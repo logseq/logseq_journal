@@ -137,7 +137,7 @@ import SwiftUI
           .first()
           .receive(on: DispatchQueue.main)
           .sink { _ in
-            player?.pause()
+            self.player?.pause()
             failed = true
           }
         let player = AVPlayer(playerItem: item)
