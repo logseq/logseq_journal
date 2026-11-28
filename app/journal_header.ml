@@ -24,12 +24,12 @@ module Json = struct
     { mode : string; title : string option [@default None]; connecting : bool option [@default None]; controls : bool option [@default None]
     ; text : string option [@default None]; id : string option [@default None]; level : int option [@default None]
     ; canChoose : bool option [@default None]; loading : bool option [@default None]; initial : bool option [@default None]; active : bool option [@default None]; value : float option [@default None]; message : string option [@default None]
-    ; visible : bool option [@default None] }
+    ; composerOpen : bool option [@default None] }
   [@@deriving yojson]
 end
 
-let props ~mode ?title ?connecting ?controls ?text ?id ?level ?canChoose ?loading ?initial ?active ?value ?message ?visible () : Json.props =
-  { mode; title; connecting; controls; text; id; level; canChoose; loading; initial; active; value; message; visible }
+let props ~mode ?title ?connecting ?controls ?text ?id ?level ?canChoose ?loading ?initial ?active ?value ?message ?composerOpen () : Json.props =
+  { mode; title; connecting; controls; text; id; level; canChoose; loading; initial; active; value; message; composerOpen }
 ;;
 
 let chrome =
@@ -475,7 +475,7 @@ let view_impl
         ~key:(Ui.Key.string "journal-native-bottom-bar")
         ~props_for:(fun presentation ->
           props ~mode:"bottom-bar" ~active:(context = Context.Favorites)
-            ~controls:presentation.capture_enabled ~visible:(not presentation.composer_open) ())
+            ~controls:presentation.capture_enabled ~composerOpen:presentation.composer_open ())
         ~on_event:(fun action ->
           let invoke handler =
             Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit

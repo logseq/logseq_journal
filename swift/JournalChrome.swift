@@ -379,6 +379,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let title: String?
     let connecting: Bool?
     let controls: Bool?
+    let composerOpen: Bool?
     let pending: Bool?
     let error: String?
     let text: String?
@@ -1644,7 +1645,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let content: AnyView
     let favorites: Bool
     let captureEnabled: Bool
-    let visible: Bool
+    let composerOpen: Bool
     let send: (String) -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -1737,25 +1738,36 @@ struct JournalSheetDismissButton: SwiftUI.View {
       .accessibilityIdentifier("journal-bottom-controls")
     }
 
+    private var paddedControls: some SwiftUI.View {
+      controls
+        .padding(.horizontal, 16)
+        // Preserve the original LUI row's trailing spacing.
+        .padding(.trailing, 16)
+    }
+
     var body: some SwiftUI.View {
-      let bottomPadding = verticalPadding + containerBottomInset - min(29, containerBottomInset - 3)
+      let offset = min(29, containerBottomInset - 3)
       content
         .safeAreaInset(edge: .bottom, spacing: 0) {
-          Color.clear
-            .frame(height: height + 2 * verticalPadding)
-            .allowsHitTesting(false)
+          if composerOpen {
+            // Keep the controls at the native inset below the inline composer.
+            paddedControls
+              .padding(.vertical, verticalPadding)
+              .offset(y: offset)
+          } else {
+            Color.clear
+              .frame(height: height + 2 * verticalPadding)
+              .allowsHitTesting(false)
+          }
         }
         .overlay {
           // Lay out the original floating bar inside the overlay's bounds,
           // including the space between the content and the home indicator.
-          if visible {
+          if !composerOpen {
             ZStack(alignment: .bottom) {
               Color.clear.allowsHitTesting(false)
-              controls
-                // Preserve the original LUI row's trailing spacing.
-                .padding(.trailing, 16)
-                .padding(.horizontal, 16)
-                .padding(.bottom, bottomPadding)
+              paddedControls
+                .padding(.bottom, verticalPadding + containerBottomInset - offset)
             }
             .ignoresSafeArea(.container, edges: .bottom)
           }
@@ -2061,7 +2073,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         if let favorites = properties?.active, let captureEnabled = properties?.controls,
           context.childIDs.count == 1 {
           BottomBar(content: child(0), favorites: favorites, captureEnabled: captureEnabled,
-                    visible: properties?.visible != false) { action in
+                    composerOpen: properties?.composerOpen == true) { action in
             JournalExtensions.emit(context: context, payload: Data(action.utf8))
           }
         }
