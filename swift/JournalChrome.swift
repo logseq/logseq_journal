@@ -1735,6 +1735,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
       }
       .foregroundStyle(Color.primary)
+      .accessibilityElement(children: .contain)
       .accessibilityIdentifier("journal-bottom-controls")
     }
 
