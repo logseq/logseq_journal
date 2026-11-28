@@ -23,12 +23,13 @@ module Json = struct
   type props =
     { mode : string; title : string option [@default None]; connecting : bool option [@default None]; controls : bool option [@default None]
     ; text : string option [@default None]; id : string option [@default None]; level : int option [@default None]
-    ; canChoose : bool option [@default None]; loading : bool option [@default None]; initial : bool option [@default None]; active : bool option [@default None]; value : float option [@default None]; message : string option [@default None] }
+    ; canChoose : bool option [@default None]; loading : bool option [@default None]; initial : bool option [@default None]; active : bool option [@default None]; value : float option [@default None]; message : string option [@default None]
+    ; visible : bool option [@default None] }
   [@@deriving yojson]
 end
 
-let props ~mode ?title ?connecting ?controls ?text ?id ?level ?canChoose ?loading ?initial ?active ?value ?message () : Json.props =
-  { mode; title; connecting; controls; text; id; level; canChoose; loading; initial; active; value; message }
+let props ~mode ?title ?connecting ?controls ?text ?id ?level ?canChoose ?loading ?initial ?active ?value ?message ?visible () : Json.props =
+  { mode; title; connecting; controls; text; id; level; canChoose; loading; initial; active; value; message; visible }
 ;;
 
 let chrome =
@@ -192,6 +193,7 @@ type presentation =
   ; error_available : bool
   ; local_deletion_available : bool
   ; capture_enabled : bool
+  ; composer_open : bool
   }
 
 let sync_active = function
@@ -226,6 +228,7 @@ let view_impl
       ; error_available = Option.is_some on_error_info
       ; local_deletion_available
       ; capture_enabled
+      ; composer_open = false
       }
   in
   let dynamic ~equal build =
@@ -472,7 +475,7 @@ let view_impl
         ~key:(Ui.Key.string "journal-native-bottom-bar")
         ~props_for:(fun presentation ->
           props ~mode:"bottom-bar" ~active:(context = Context.Favorites)
-            ~controls:presentation.capture_enabled ())
+            ~controls:presentation.capture_enabled ~visible:(not presentation.composer_open) ())
         ~on_event:(fun action ->
           let invoke handler =
             Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit

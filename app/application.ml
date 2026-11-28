@@ -8850,7 +8850,8 @@ let start
     ; sync_error=Option.map (fun notice->sync_failure_message notice.failure) state.sync_error
     ; error_available=error_info_available state
     ; local_deletion_available=local_deletion_available state
-    ; capture_enabled=state.write_enabled && state.pending_delete=None && state.pending_status=None && not(capture_saving state) }
+    ; capture_enabled=state.write_enabled && state.pending_delete=None && state.pending_status=None && not(capture_saving state)
+    ; composer_open=(state.modal = Capture_sheet || state.modal = Append_sheet) }
   in
   let view context model_signal _send =
     let materialized=ref [] in

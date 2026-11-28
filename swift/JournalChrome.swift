@@ -1644,6 +1644,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let content: AnyView
     let favorites: Bool
     let captureEnabled: Bool
+    let visible: Bool
     let send: (String) -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -1747,15 +1748,17 @@ struct JournalSheetDismissButton: SwiftUI.View {
         .overlay {
           // Lay out the original floating bar inside the overlay's bounds,
           // including the space between the content and the home indicator.
-          ZStack(alignment: .bottom) {
-            Color.clear.allowsHitTesting(false)
-            controls
-              // Preserve the original LUI row's trailing spacing.
-              .padding(.trailing, 16)
-              .padding(.horizontal, 16)
-              .padding(.bottom, bottomPadding)
+          if visible {
+            ZStack(alignment: .bottom) {
+              Color.clear.allowsHitTesting(false)
+              controls
+                // Preserve the original LUI row's trailing spacing.
+                .padding(.trailing, 16)
+                .padding(.horizontal, 16)
+                .padding(.bottom, bottomPadding)
+            }
+            .ignoresSafeArea(.container, edges: .bottom)
           }
-          .ignoresSafeArea(.container, edges: .bottom)
         }
     }
   }
@@ -2057,7 +2060,8 @@ struct JournalSheetDismissButton: SwiftUI.View {
         #if os(iOS)
         if let favorites = properties?.active, let captureEnabled = properties?.controls,
           context.childIDs.count == 1 {
-          BottomBar(content: child(0), favorites: favorites, captureEnabled: captureEnabled) { action in
+          BottomBar(content: child(0), favorites: favorites, captureEnabled: captureEnabled,
+                    visible: properties?.visible != false) { action in
             JournalExtensions.emit(context: context, payload: Data(action.utf8))
           }
         }
