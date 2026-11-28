@@ -1750,6 +1750,8 @@ struct JournalSheetDismissButton: SwiftUI.View {
           ZStack(alignment: .bottom) {
             Color.clear.allowsHitTesting(false)
             controls
+              // Preserve the original LUI row's trailing spacing.
+              .padding(.trailing, 16)
               .padding(.horizontal, 16)
               .padding(.bottom, bottomPadding)
           }
