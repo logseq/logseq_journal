@@ -6292,6 +6292,7 @@ let test_reactive_header_current_controls () =
     ; error_available = false
     ; local_deletion_available = false
     ; capture_enabled = true
+    ; composer_open = false
     }
   in
   let app =

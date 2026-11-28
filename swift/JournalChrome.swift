@@ -379,6 +379,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let title: String?
     let connecting: Bool?
     let controls: Bool?
+    let composerOpen: Bool?
     let pending: Bool?
     let error: String?
     let text: String?
@@ -398,6 +399,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let pageID: String?
     let targetID: String?
     let targetPageID: String?
+    let sourceGraphName: String?
     let targetGraphName: String?
     let residentPageIDs: [String]?
     let slotOwners: [String]?
@@ -1227,9 +1229,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           let from=properties.pageID,let to=properties.targetPageID,
           from != to,(properties.residentPageIDs ?? []).contains(to) else {return}
         _=handoff.startGesture();source=from;target=to;dragging=true
-        withAnimation(reduceMotion ? nil : .easeOut(duration:0.12)) {
-          graphName.show(source:from,target:to,name:properties.targetGraphName)
-        }
+        graphName.show(source:from,target:to,sourceName:properties.sourceGraphName,name:properties.targetGraphName)
         let cold = !slots.contains(where:{$0.owner==to}) && coldMotion.begin(source:from,target:to)
         if !cold {emit("prepare",source:from,target:to)}
         translation=min(width,max(0,pan.translation(in:pan.view).x))
@@ -1245,9 +1245,14 @@ struct JournalSheetDismissButton: SwiftUI.View {
         let commit=distance>width*0.3 || (distance>30 && velocity>650)
         settling=true;committing=commit
         if commit,let source,let target { graphName.commit(source:source,target:target) }
+        let destination: CGFloat = commit ? width : 0
         if coldMotion.ticket != nil {
+          // The opaque cold surface animates the snapshot, while translation
+          // keeps the title in step with that motion.
+          withAnimation(reduceMotion ? .linear(duration:0.01) : .easeOut(duration:0.24)) {
+            translation=destination
+          }
           if commit {
-            withTransaction(Transaction(animation:nil)){translation=width}
             coldMotion.commit(width:width,reduced:reduceMotion,
               prepare:{emit("prepare",source:source,target:target)},complete:{
                 guard properties.enabled==true,handoff.acceptsGesture(gesture),let source,let target,
@@ -1256,13 +1261,12 @@ struct JournalSheetDismissButton: SwiftUI.View {
                 emit("commit",source:source,target:target)
               },cancelled:{reset(notify:true)})
           } else {
-            withTransaction(Transaction(animation:nil)){translation=0}
             coldMotion.returnToSource(reduced:reduceMotion){reset(notify:true)}
           }
           return
         }
         withAnimation(reduceMotion ? .linear(duration:0.01) : .smooth(duration:0.24),completionCriteria:.removed) {
-          translation=commit ? width : 0
+          translation=destination
         } completion: {
           guard properties.enabled==true,handoff.acceptsGesture(gesture),let source,let target,
             source==properties.pageID,target==properties.targetPageID else {return}
@@ -1316,10 +1320,12 @@ struct JournalSheetDismissButton: SwiftUI.View {
           }
         }
         .overlay(alignment:.top) {
-          if let name = graphName.presentation?.name {
-            nameCapsule(name)
-              // Reserve the full 44pt menu + progress + spacing on either side.
-              .frame(maxWidth:min(240,max(0,bounds.size.width-192)))
+          // Reserve the 44pt menu, progress, and spacing on either side.
+          let nameWidth = min(240,max(0,bounds.size.width-192))
+          if nameWidth > 0, let name = graphName.presentation {
+            let progress = name.phase == .confirmed || name.sourceName == nil
+              ? 1 : translation / bounds.size.width
+            nameCapsule(name,width:nameWidth,progress:progress)
               .padding(.top,containerTopInset+4)
               .transition(.opacity)
               .allowsHitTesting(false)
@@ -1410,13 +1416,29 @@ struct JournalSheetDismissButton: SwiftUI.View {
       .fixedSize(horizontal:false,vertical:true)
     }
 
-    @ViewBuilder private func nameCapsule(_ name:String) -> some SwiftUI.View {
+    private func fittedName(_ name:String) -> some SwiftUI.View {
       // This transient HUD shares the fixed gap above the date. Native fitting
       // preserves that slot at accessibility sizes; VoiceOver retains the full name.
-      let label = ViewThatFits(in:.vertical) {
+      ViewThatFits(in:.vertical) {
         nameLabel(name,font:.subheadline.weight(.semibold))
         nameLabel(name,font:.system(size:17,weight:.semibold))
-      }.frame(height:32)
+      }
+    }
+
+    @ViewBuilder private func nameCapsule(_ name:JournalGraphNameFeedback.Presentation,
+                                          width:CGFloat,progress:CGFloat) -> some SwiftUI.View {
+      let label = ZStack {
+        if let source = name.sourceName {
+          fittedName(source)
+            .offset(x:width * progress)
+            .accessibilityHidden(progress >= 0.5)
+        }
+        fittedName(name.name)
+          .offset(x:width * (progress - 1))
+          .accessibilityHidden(progress < 0.5)
+      }
+      .frame(width:width,height:32)
+      .clipShape(Capsule())
       if reduceTransparency {
         label.background(Color(uiColor:.secondarySystemBackground),in:Capsule())
       } else {
@@ -1620,8 +1642,10 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
   #if os(iOS)
   private struct BottomBar: SwiftUI.View {
+    let content: AnyView
     let favorites: Bool
     let captureEnabled: Bool
+    let composerOpen: Bool
     let send: (String) -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -1630,6 +1654,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     private let height: CGFloat = 60.7
     private let controlScale: CGFloat = 0.9
     private let captureLift: CGFloat = 22
+    private let verticalPadding: CGFloat = 8
 
     private struct NativeTabs: UIViewControllerRepresentable {
       enum Destination: Int, CaseIterable {
@@ -1684,7 +1709,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
       }
     }
 
-    var body: some SwiftUI.View {
+    private var controls: some SwiftUI.View {
       HStack(spacing: 0) {
         NativeTabs(selection: favorites ? .favorites : .journals, send: send)
           .frame(width: 190, height: height)
@@ -1710,7 +1735,44 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
       }
       .foregroundStyle(Color.primary)
-      .offset(y: min(29, containerBottomInset - 3))
+      .accessibilityElement(children: .contain)
+      .accessibilityIdentifier("journal-bottom-controls")
+    }
+
+    private var paddedControls: some SwiftUI.View {
+      controls
+        .padding(.horizontal, 16)
+        // Preserve the original LUI row's trailing spacing.
+        .padding(.trailing, 16)
+    }
+
+    var body: some SwiftUI.View {
+      let offset = min(29, containerBottomInset - 3)
+      content
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+          if composerOpen {
+            // Keep the controls at the native inset below the inline composer.
+            paddedControls
+              .padding(.vertical, verticalPadding)
+              .offset(y: offset)
+          } else {
+            Color.clear
+              .frame(height: height + 2 * verticalPadding)
+              .allowsHitTesting(false)
+          }
+        }
+        .overlay {
+          // Lay out the original floating bar inside the overlay's bounds,
+          // including the space between the content and the home indicator.
+          if !composerOpen {
+            ZStack(alignment: .bottom) {
+              Color.clear.allowsHitTesting(false)
+              paddedControls
+                .padding(.bottom, verticalPadding + containerBottomInset - offset)
+            }
+            .ignoresSafeArea(.container, edges: .bottom)
+          }
+        }
     }
   }
   #endif
@@ -2009,8 +2071,10 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
       case .bottomBar:
         #if os(iOS)
-        if let favorites = properties?.active, let captureEnabled = properties?.controls {
-          BottomBar(favorites: favorites, captureEnabled: captureEnabled) { action in
+        if let favorites = properties?.active, let captureEnabled = properties?.controls,
+          context.childIDs.count == 1 {
+          BottomBar(content: child(0), favorites: favorites, captureEnabled: captureEnabled,
+                    composerOpen: properties?.composerOpen == true) { action in
             JournalExtensions.emit(context: context, payload: Data(action.utf8))
           }
         }
