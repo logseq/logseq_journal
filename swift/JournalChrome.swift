@@ -1429,13 +1429,11 @@ struct JournalSheetDismissButton: SwiftUI.View {
       let label = ZStack {
         if let source = name.sourceName {
           fittedName(source)
-            .offset(x:reduceMotion ? 0 : width * progress)
-            .opacity(reduceMotion ? 1 - progress : 1)
+            .offset(x:width * progress)
             .accessibilityHidden(progress >= 0.5)
         }
         fittedName(name.name)
-          .offset(x:reduceMotion ? 0 : width * (progress - 1))
-          .opacity(reduceMotion ? progress : 1)
+          .offset(x:width * (progress - 1))
           .accessibilityHidden(progress < 0.5)
       }
       .frame(width:width,height:32)
@@ -1643,6 +1641,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
   #if os(iOS)
   private struct BottomBar: SwiftUI.View {
+    let content: AnyView
     let favorites: Bool
     let captureEnabled: Bool
     let send: (String) -> Void
@@ -1653,6 +1652,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     private let height: CGFloat = 60.7
     private let controlScale: CGFloat = 0.9
     private let captureLift: CGFloat = 22
+    private let verticalPadding: CGFloat = 8
 
     private struct NativeTabs: UIViewControllerRepresentable {
       enum Destination: Int, CaseIterable {
@@ -1707,10 +1707,11 @@ struct JournalSheetDismissButton: SwiftUI.View {
       }
     }
 
-    var body: some SwiftUI.View {
+    private var controls: some SwiftUI.View {
       HStack(spacing: 0) {
         NativeTabs(selection: favorites ? .favorites : .journals, send: send)
           .frame(width: 190, height: height)
+          .scaleEffect(controlScale, anchor: UnitPoint(x: 0, y: (height - captureLift) / height))
         Spacer(minLength: 0)
         if !favorites {
           Button { send("capture") } label: {
@@ -1728,10 +1729,32 @@ struct JournalSheetDismissButton: SwiftUI.View {
           .accessibilityLabel("Capture")
           .accessibilityIdentifier("journal-capture-open")
           .scaleEffect(controlScale, anchor: .bottomTrailing)
-          .offset(y: min(29, containerBottomInset - 3) - captureLift)
+          .offset(y: -captureLift)
         }
       }
       .foregroundStyle(Color.primary)
+      .accessibilityIdentifier("journal-bottom-controls")
+    }
+
+    var body: some SwiftUI.View {
+      let bottomPadding = verticalPadding + containerBottomInset - min(29, containerBottomInset - 3)
+      content
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+          Color.clear
+            .frame(height: height + 2 * verticalPadding)
+            .allowsHitTesting(false)
+        }
+        .overlay {
+          // Lay out the original floating bar inside the overlay's bounds,
+          // including the space between the content and the home indicator.
+          ZStack(alignment: .bottom) {
+            Color.clear.allowsHitTesting(false)
+            controls
+              .padding(.horizontal, 16)
+              .padding(.bottom, bottomPadding)
+          }
+          .ignoresSafeArea(.container, edges: .bottom)
+        }
     }
   }
   #endif
@@ -2030,8 +2053,9 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
       case .bottomBar:
         #if os(iOS)
-        if let favorites = properties?.active, let captureEnabled = properties?.controls {
-          BottomBar(favorites: favorites, captureEnabled: captureEnabled) { action in
+        if let favorites = properties?.active, let captureEnabled = properties?.controls,
+          context.childIDs.count == 1 {
+          BottomBar(content: child(0), favorites: favorites, captureEnabled: captureEnabled) { action in
             JournalExtensions.emit(context: context, payload: Data(action.utf8))
           }
         }

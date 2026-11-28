@@ -464,36 +464,38 @@ let view_impl
     |> test_id "journal-floating-chrome"
     |> V.Body.static
   in
-  if platform <> "ios" || Option.is_none capture_expanded
-  then
+  if platform = "ios" then
+    match capture_expanded with
+    | Some _ -> body
+    | None ->
+      reactive_widget
+        ~key:(Ui.Key.string "journal-native-bottom-bar")
+        ~props_for:(fun presentation ->
+          props ~mode:"bottom-bar" ~active:(context = Context.Favorites)
+            ~controls:presentation.capture_enabled ())
+        ~on_event:(fun action ->
+          let invoke handler =
+            Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit
+          in
+          match action with
+          | `Journals -> invoke on_journals
+          | `Choose_graph -> ()
+          | `Favorites -> invoke on_favorites
+          | `Capture ->
+            let current = Option.fold ~none:initial ~some:Signal.sample presentation_signal in
+            if context = Context.Journals && current.capture_enabled then invoke on_capture)
+        ~children:[ V.Body.Private.to_widget body ]
+        ()
+      |> V.Body.static
+  else
     bottom_controls
       ~key:"journal-bottom-controls"
       ~controls:
-        ((if platform = "ios" then
-            V.row [reactive_widget
-              ~key:(Ui.Key.string "journal-native-bottom-bar")
-              ~props_for:(fun presentation ->
-                props ~mode:"bottom-bar" ~active:(context = Context.Favorites)
-                  ~controls:presentation.capture_enabled ())
-              ~on_event:(fun action ->
-                let invoke handler =
-                  Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit
-                in
-                match action with
-                | `Journals -> invoke on_journals
-                | `Choose_graph -> ()
-                | `Favorites -> invoke on_favorites
-                | `Capture ->
-                  let current = Option.fold ~none:initial ~some:Signal.sample presentation_signal in
-                  if context = Context.Journals && current.capture_enabled then invoke on_capture)
-              ~children:[] () ]
-          else
-            V.row ~spacing:16.
-              ([ destinations; V.spacer () ]
-               @ (match context with Context.Journals -> [ capture ] | Favorites -> [])))
+        (V.row ~spacing:16.
+           ([ destinations; V.spacer () ]
+            @ (match context with Context.Journals -> [ capture ] | Favorites -> []))
          |> test_id "journal-bottom-controls")
       body
-  else body
 ;;
 
 let view
