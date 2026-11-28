@@ -1,5 +1,5 @@
-import AVKit
 import AVFoundation
+import AVKit
 import Combine
 import LUIAppleBackend
 import SwiftUI
@@ -34,6 +34,7 @@ import SwiftUI
   private struct Cover: View {
     let properties: ThumbnailProperties
     @State private var image: CGImage?
+    @State private var generator: AVAssetImageGenerator?
 
     var body: some View {
       ZStack {
@@ -56,17 +57,25 @@ import SwiftUI
       .clipShape(.rect(cornerRadius: 10))
       .contentShape(.rect(cornerRadius: 10))
       .task {
+        guard image == nil, !Task.isCancelled else { return }
         let url = URL(fileURLWithPath: properties.path)
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 576, height: 576)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
-        let frame = try? await withTaskCancellationHandler {
-          try await generator.image(at: .zero).image
-        } onCancel: {
-          generator.cancelAllCGImageGeneration()
+        self.generator = generator
+        let frame: CGImage? = await withCheckedContinuation { continuation in
+          generator.generateCGImageAsynchronously(for: .zero) { image, _, _ in
+            continuation.resume(returning: image)
+          }
         }
-        if !Task.isCancelled { image = frame }
+        guard !Task.isCancelled else { return }
+        self.generator = nil
+        image = frame
+      }
+      .onDisappear {
+        generator?.cancelAllCGImageGeneration()
+        generator = nil
       }
     }
   }
