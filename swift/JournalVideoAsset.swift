@@ -112,10 +112,12 @@ import SwiftUI
               if let player, let item = player.currentItem {
                 VideoPlayer(player: player)
                   .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
-                    if status == .failed {
-                      player.pause()
-                      failed = true
-                    }
+                    if status == .failed { showFallback() }
+                  }
+                  .onReceive(NotificationCenter.default.publisher(
+                    for: AVPlayerItem.failedToPlayToEndTimeNotification, object: item
+                  ).receive(on: DispatchQueue.main)) { _ in
+                    showFallback()
                   }
               } else {
                 ProgressView().tint(.white)
@@ -138,6 +140,11 @@ import SwiftUI
         player.play()
       }
       .onDisappear { player?.pause() }
+    }
+
+    private func showFallback() {
+      player?.pause()
+      failed = true
     }
   }
 }
