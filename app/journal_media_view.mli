@@ -1,3 +1,20 @@
+(** {1 TLDR}
+
+    Render attachment thumbnails and file rows using the caller's media store.
+    Media events request files and hold the selected preview's leases through
+    dismissal. The store publishes presentation updates without doing I/O.
+
+    {1 Minimal usage example}
+
+    The caller supplies a mounted body, its root and scope, and a media event
+    handler. It publishes runtime updates with {!Store.update}.
+    {[
+      let store = Store.create () in
+      view ~store ~root ~scope ~on_event body
+    ]}
+
+    {1 Capability details} *)
+
 module Store : sig
   type t
 
@@ -33,6 +50,8 @@ type event =
   ; slot : string
   }
 
+(** [known_images] can carry image or video identities and file types so
+    thumbnail space is reserved before the corresponding file is available. *)
 val view
   :  store:Store.t
   -> ?title:string
@@ -47,9 +66,10 @@ val view
   -> Journal_view.View.t
 
 val is_image_type : string -> bool
+val is_thumbnail_type : string -> bool
 
-(** [image_children] carries known graph image identities and types, including
-    the root itself when it is an image asset. No runtime descriptor is required. *)
+(** [image_children] carries known image and video identities and file types,
+    including the root when it has a thumbnail. *)
 val row
   :  store:Store.t
   -> ?title:string

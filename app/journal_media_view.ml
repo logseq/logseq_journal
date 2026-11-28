@@ -2,7 +2,16 @@ module Ui = Journal_view
 module L = Lui_elements
 
 module Json = struct
-  type preview = { paths : string list; selected_index : int; document : bool option [@default None]; title : string option [@default None] }
+  type preview =
+    { paths : string list
+    ; selected_index : int
+    ; document : bool option [@default None]
+    ; video : bool option [@default None]
+    ; title : string option [@default None]
+    }
+  [@@deriving yojson]
+
+  type thumbnail = { path : string; width : int; height : int; accessibility_id : string }
   [@@deriving yojson]
   type event = { event_type : string [@key "type"] } [@@deriving yojson]
   let dismissed payload =
@@ -192,6 +201,17 @@ type event =
 let preview_slot = Signal.state_slot "journal-media-preview"
 let is_image_type = Journal_model.is_image_file_type
 
+let is_video_type value =
+  match String.lowercase_ascii (String.trim value) with
+  | "mp4" | "mov" | "m4v" -> true
+  | _ -> false
+;;
+
+let is_thumbnail_type value = is_image_type value || is_video_type value
+let thumbnail_size ~gallery = if gallery then 190, 90 else 102, 102
+
+type preview_kind = Image | Video | Document
+
 let size_text size =
   if size < 1000L
   then Printf.sprintf "%Ld B" size
@@ -208,7 +228,7 @@ let view_content
       ?(on_region = fun _ -> ())
       ?(observed_roots = [])
       ?asset_root
-      ?(known_images = [])
+      ?known_images:(known_thumbnails = [])
       ~scope
       ~root
       ~media
@@ -225,9 +245,9 @@ let view_content
     | None -> [], false, None
     | Some view -> view.Journal_media_runtime.items, view.more, view.error
   in
-  let images, files =
+  let thumbnails, files =
     List.partition
-      (fun (i : Journal_media_runtime.item) -> is_image_type i.file_type)
+      (fun (i : Journal_media_runtime.item) -> is_thumbnail_type i.file_type)
       items
   in
   (* Graph identity/type arrives independently of file availability. Keep its
@@ -235,25 +255,25 @@ let view_content
   let uuid (item : Journal_media_runtime.item) =
     Logseq_db_types.Graph_types.Uuid.to_string item.asset.uuid
   in
-  let by_id = Hashtbl.create (List.length images) in
-  List.iter (fun item -> Hashtbl.replace by_id (uuid item) item) images;
-  let known_ids = Hashtbl.create (List.length known_images) in
+  let by_id = Hashtbl.create (List.length thumbnails) in
+  List.iter (fun item -> Hashtbl.replace by_id (uuid item) item) thumbnails;
+  let known_ids = Hashtbl.create (List.length known_thumbnails) in
   let known_slots =
     List.filter_map
       (fun (id, file_type) ->
-         if (not (is_image_type file_type)) || Hashtbl.mem known_ids id
+         if (not (is_thumbnail_type file_type)) || Hashtbl.mem known_ids id
          then None
          else (
            Hashtbl.add known_ids id ();
            Some (id, Hashtbl.find_opt by_id id)))
-      known_images
+      known_thumbnails
   in
-  let image_slots =
+  let thumbnail_slots =
     List.filter_map
       (fun item ->
          let id = uuid item in
          if Hashtbl.mem known_ids id then None else Some (id, Some item))
-      images
+      thumbnails
     @ known_slots
   in
   Ui.View.of_lui (fun context parent ->
@@ -287,19 +307,26 @@ let view_content
       let selected = owner, item.token, path, selected_slot in
       if Store.interactive store && unchanged selected
       then (
+        let kind =
+          if is_image_type item.file_type then Image
+          else if is_video_type item.file_type then Video
+          else Document
+        in
         let group =
-          if is_image_type item.file_type
+          if kind = Image
           then
             List.filter_map
               (fun (_, candidate) ->
-                 Option.bind candidate (fun (candidate : Journal_media_runtime.item) ->
+                 match candidate with
+                 | Some (candidate : Journal_media_runtime.item) when is_image_type candidate.file_type ->
                    let owner = asset_root candidate.token in
                    Option.bind (current owner candidate.token) (fun current ->
                      match current.presentation with
                      | Journal_media.File path ->
                        Some (owner, candidate.token, path, root ^ ":" ^ candidate.token)
-                     | Hidden | Placeholder _ | Failed _ | Network_failed _ | External _ -> None)))
-              image_slots
+                     | Hidden | Placeholder _ | Failed _ | Network_failed _ | External _ -> None)
+                 | _ -> None)
+              thumbnail_slots
           else [ selected ]
         in
         (* Acquire every new preview reference before releasing previous ones.
@@ -326,7 +353,7 @@ let view_content
           | (_, token, _, _) :: _ when token = item.token -> position
           | _ :: rest -> index (position + 1) rest
         in
-        Signal.set preview (Some (paths, index 0 group, is_image_type item.file_type));
+        Signal.set preview (Some (paths, index 0 group, kind));
         let subscriptions =
           List.map
             (fun ((owner, token, _, _) as member) ->
@@ -371,20 +398,34 @@ let view_content
     let render_item ~gallery (item : Journal_media_runtime.item) =
       let visible _ = emit ~target_root:(asset_root item.token) ~asset:item.token Asset in
       let id = "journal-media:" ^ item.token in
+      let width, height = thumbnail_size ~gallery in
       match item.presentation with
       | Journal_media.File path when is_image_type item.file_type ->
         L.file_image
           ~key:item.token
           ~path
           ~max_pixel_size:1024
-          ~width:(if gallery then 190 else 102)
-          ~height:(if gallery then 90 else 102)
+          ~width
+          ~height
           ~fit:`fill
           ~corner_radius:10
           ~accessibility_identifier:id
           ~on_appear:visible
           ~on_press:(fun _ -> preview_file item path)
           []
+      | File path when is_video_type item.file_type ->
+        let payload =
+          Json.thumbnail_to_yojson { path; width; height; accessibility_id = id }
+          |> Yojson.Safe.to_string
+        in
+        L.column
+          ~key:item.token
+          ~on_appear:visible
+          [ Journal_lui_native.video_thumbnail
+              ~payload
+              ~on_event:(fun event ->
+                if event.payload = "play" then preview_file item path)
+          ]
       | File path ->
         let typ =
           if item.file_type = "" then "File" else String.uppercase_ascii item.file_type
@@ -461,6 +502,7 @@ let view_content
           []
     in
     let render_slot ~gallery (id, (item : Journal_media_runtime.item option)) =
+      let width, height = thumbnail_size ~gallery in
       let render_content (item : Journal_media_runtime.item option) =
         match item with
         | Some ({ presentation = File _ | External _; _ } as item) ->
@@ -513,8 +555,8 @@ let view_content
       in
       L.column
         ~key:("image-slot:" ^ id)
-        ~width:(if gallery then 190 else 102)
-        ~height:(if gallery then 90 else 102)
+        ~width
+        ~height
         ~cross:`start
         ~background:"#839B7F0B"
         ~corner_radius:10
@@ -522,7 +564,7 @@ let view_content
         [ content ]
     in
     let gallery =
-      match image_slots with
+      match thumbnail_slots with
       | [] | [ _ ] -> []
       | slots ->
         [ L.scroll
@@ -531,7 +573,7 @@ let view_content
         ]
     in
     let body =
-      match image_slots with
+      match thumbnail_slots with
       | [ slot ] ->
         L.row
           ~gap:15
@@ -571,11 +613,16 @@ let view_content
             ~equal:( = )
             (function
               | None -> L.column ~width:0 ~height:0 []
-              | Some (paths, selected_index, image) ->
+              | Some (paths, selected_index, kind) ->
                 let payload =
                   Json.preview_to_yojson
-                    { paths; selected_index; document = (if image then None else Some true)
-                    ; title = (if image then None else Some (Option.value title ~default:"Attachment")) }
+                    { paths
+                    ; selected_index
+                    ; document = (if kind = Document then Some true else None)
+                    ; video = (if kind = Video then Some true else None)
+                    ; title =
+                        (if kind = Image then None else Some (Option.value title ~default:"Attachment"))
+                    }
                   |> Yojson.Safe.to_string
                 in
                 Journal_lui_native.image_preview
@@ -667,7 +714,7 @@ let view
       child)
 ;;
 
-(* Aggregate the known root image and direct image asset children. Their own descriptors
+(* Aggregate the known root thumbnail and direct thumbnail assets. Their own descriptors
    keep their lease/event owner, even when the parent references the same asset. *)
 let row_content
       ~store
@@ -675,7 +722,7 @@ let row_content
       ?(on_region = fun _ -> ())
       ~scope
       ~root
-      ~image_children
+      ~image_children:thumbnail_children
       ~on_event
       child
   =
@@ -683,8 +730,8 @@ let row_content
   let uuid (item : Runtime.item) =
     Logseq_db_types.Graph_types.Uuid.to_string item.asset.uuid
   in
-  let child_ids = Hashtbl.create (List.length image_children) in
-  let image_children =
+  let child_ids = Hashtbl.create (List.length thumbnail_children) in
+  let thumbnail_children =
     List.filter
       (fun (id, _) ->
          if Hashtbl.mem child_ids id
@@ -692,7 +739,7 @@ let row_content
          else (
            Hashtbl.add child_ids id ();
            true))
-      image_children
+      thumbnail_children
   in
   let parent = Store.find store root in
   let parent_items =
@@ -747,7 +794,7 @@ let row_content
          in
          items, errors)
       (initial, [])
-      image_children
+      thumbnail_children
   in
   let base =
     Option.value parent ~default:{ Runtime.items = []; more = false; error = None }
@@ -764,8 +811,8 @@ let row_content
     ~store
     ?title
     ~on_region
-    ~known_images:image_children
-    ~observed_roots:(root :: List.map fst image_children)
+    ~known_images:thumbnail_children
+    ~observed_roots:(root :: List.map fst thumbnail_children)
     ~asset_root:(fun token -> Hashtbl.find_opt owners token |> Option.value ~default:root)
     ~scope
     ~root
@@ -780,14 +827,14 @@ let row
       ?(on_region = fun _ -> ())
       ~scope
       ~root
-      ~image_children
+      ~image_children:thumbnail_children
       ~on_event
       child
   =
   reactive_structure
     store
-    ~roots:(root :: List.map fst image_children)
+    ~roots:(root :: List.map fst thumbnail_children)
     ~on_region
     (fun () ->
-       row_content ~store ?title ~on_region ~scope ~root ~image_children ~on_event child)
+       row_content ~store ?title ~on_region ~scope ~root ~image_children:thumbnail_children ~on_event child)
 ;;

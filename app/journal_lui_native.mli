@@ -1,14 +1,21 @@
-(** Journal-specific lui extension components.
+(** {1 TLDR}
 
-   Replaces the [Ui.Native_widget.Extension] registrations that previously
-   carried kinds 2103, 2104 and 2106 over the bonsai_swiftui
-   native-widget channel, plus the native collection.
+   Journal-specific LUI extension components. The Apple host provides the
+   native views, while the caller supplies their properties and handles events.
+
    Components ship their content as one [payload] string field holding
-   the same JSON object the Swift [Properties] structs already decode, and
-   reports events through one ["event"] extension event with [id] (int) and
-   [payload] (JSON string) fields, matching the old
-   [BonsaiNativeEvent(id, payload)] contract. Native lists carry their independent
-   scroll command in a separate [scroll_request] string property. *)
+   the JSON object decoded by the Swift view. Native lists carry their
+   independent scroll command in a separate [scroll_request] string property.
+
+   {1 Minimal usage example}
+
+   Compose a video cover with the caller's encoded properties and play handler:
+   {[
+     let tile = video_thumbnail ~payload ~on_event in
+     Lui_elements.column [tile]
+   ]}
+
+   {1 Capability details} *)
 
 (** Lui extension identifiers (slugs). *)
 val chrome_identifier : string
@@ -54,10 +61,14 @@ val list
   -> Lui_elements.t list
   -> Lui_elements.t
 
-(** Native QuickLook image group, using display order and a selected index. *)
+(** Native local-file presentation. Image groups use display order and a
+    selected index. Documents and videos use one path. *)
 val image_preview
   :  ?key:string
   -> payload:string
   -> ?on_event:(event -> unit)
   -> Lui_elements.t list
   -> Lui_elements.t
+
+(** Native video tile. The event payload is [play] when its button is pressed. *)
+val video_thumbnail : payload:string -> on_event:(event -> unit) -> Lui_elements.t
