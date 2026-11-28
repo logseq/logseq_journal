@@ -6,11 +6,12 @@
 
     {1 Minimal usage example}
 
-    The caller supplies a mounted body, its root and scope, and a media event
-    handler. It publishes runtime updates with {!Store.update}.
+    The caller supplies the body, root, scope, media event handler and mount
+    function. After receiving a runtime update, it publishes the new view.
     {[
       let store = Store.create () in
-      view ~store ~root ~scope ~on_event body
+      mount (view ~store ~root ~scope ~on_event body);
+      Store.update store ~root (Some updated_media)
     ]}
 
     {1 Capability details} *)

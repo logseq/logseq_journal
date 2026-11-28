@@ -9,8 +9,14 @@
 
    {1 Minimal usage example}
 
-   Compose a video cover with the caller's encoded properties and play handler:
+   Compose a video cover for the caller's leased [path] and play handler:
    {[
+     let payload = Yojson.Safe.to_string (`Assoc
+       [ "path", `String path
+       ; "width", `Int 102
+       ; "height", `Int 102
+       ; "accessibility_id", `String accessibility_id
+       ]) in
      let tile = video_thumbnail ~payload ~on_event in
      Lui_elements.column [tile]
    ]}
@@ -70,5 +76,7 @@ val image_preview
   -> Lui_elements.t list
   -> Lui_elements.t
 
-(** Native video tile. The event payload is [play] when its button is pressed. *)
+(** Native video tile. The JSON payload requires [path] (local file path),
+    [width] and [height] (tile dimensions in points), and [accessibility_id]
+    (string). The event payload is [play] when its button is pressed. *)
 val video_thumbnail : payload:string -> on_event:(event -> unit) -> Lui_elements.t
