@@ -198,7 +198,6 @@ type event =
   ; slot : string
   }
 
-let preview_slot = Signal.state_slot "journal-media-preview"
 let is_image_type = Journal_model.is_image_file_type
 
 let is_video_type value =
@@ -211,6 +210,10 @@ let is_thumbnail_type value = is_image_type value || is_video_type value
 let thumbnail_size ~gallery = if gallery then 190, 90 else 102, 102
 
 type preview_kind = Image | Video | Document
+
+let preview_slot : (string list * int * preview_kind) option Signal.state_slot =
+  Signal.state_slot "journal-media-preview"
+;;
 
 let size_text size =
   if size < 1000L
