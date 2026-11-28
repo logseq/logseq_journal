@@ -85,6 +85,7 @@ import SwiftUI
     let onClose: () -> Void
     @ViewBuilder let fallback: () -> Fallback
     @State private var player: AVPlayer?
+    @State private var failureObservation: AnyCancellable?
     @State private var failed = false
 
     var body: some View {
@@ -109,16 +110,8 @@ import SwiftUI
 
             ZStack {
               Color.black
-              if let player, let item = player.currentItem {
+              if let player {
                 VideoPlayer(player: player)
-                  .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
-                    if status == .failed { showFallback() }
-                  }
-                  .onReceive(NotificationCenter.default.publisher(
-                    for: AVPlayerItem.failedToPlayToEndTimeNotification, object: item
-                  ).receive(on: DispatchQueue.main)) { _ in
-                    showFallback()
-                  }
               } else {
                 ProgressView().tint(.white)
               }
@@ -135,16 +128,28 @@ import SwiftUI
         let playable = (try? await asset.load(.isPlayable)) == true
         guard !Task.isCancelled else { return }
         guard playable else { failed = true; return }
-        let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        let item = AVPlayerItem(asset: asset)
+        let failedStatus = item.publisher(for: \.status).filter { $0 == .failed }.map { _ in () }
+        let failedToFinish = NotificationCenter.default.publisher(
+          for: AVPlayerItem.failedToPlayToEndTimeNotification, object: item
+        ).map { _ in () }
+        failureObservation = failedStatus.merge(with: failedToFinish)
+          .first()
+          .receive(on: DispatchQueue.main)
+          .sink { _ in
+            player?.pause()
+            failed = true
+          }
+        let player = AVPlayer(playerItem: item)
         self.player = player
         player.play()
       }
-      .onDisappear { player?.pause() }
-    }
-
-    private func showFallback() {
-      player?.pause()
-      failed = true
+      .onDisappear {
+        failureObservation?.cancel()
+        failureObservation = nil
+        player?.pause()
+        player = nil
+      }
     }
   }
 }
