@@ -670,48 +670,134 @@ end
 
 (** {2 Host handoff} *)
 
-(** Pure one-use host permission policy. External settlement inputs are supplied
-    only after actual I/O/resource owners have acknowledged. This model itself
-    performs no quiescence, callbacks, randomness, file inspection or deletion. *)
+(** Coordinate one-use permissions for graph and account host changes. *)
 module Host_handoff : sig
-  type mode=Normal|Force
-  type change=Close_graph of Logseq_db_types.Graph_types.Uuid.t
-    |Remove_graph of Logseq_db_types.Graph_types.Uuid.t * mode
-    |Replace_account|Stop_connection
-  type facts={authenticated:bool;version:int64;registration:int64 option;account:Logseq_sync_pure_reducer.Core.account_scope option;
-    scopes:Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t;catalog:Logseq_db_types.Graph_types.Uuid.t Rrbvec.t}
-  type request={version:int64;id:Logseq_db_types.Graph_types.Uuid.t;registration:int64;
-    owner:Logseq_sync_pure_reducer.Core.account_scope;change:change;
-    expected:Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t;
-    captured:Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t}
+  (** {1 TLDR}
+
+      [step] tracks preparation, physical settlement, and single-use
+      consumption in memory. The worker captures facts, applies instructions
+      in order, and reports physical acknowledgements on serialized turns. *)
+
   type t
   type attempt
+  (** Issued when preparation starts. A physical result must carry the
+      original attempt in the same worker lifetime. *)
+
   type receipt
-  type error=Busy|Retired|Mismatch|Owner_changed|Scopes_changed|Baseline_changed|Full|Missing_copy_witness|Not_settled
-  type phase=Preparing|Safe of receipt|Consumed of receipt|Failed of error
-  type admission=Start of attempt|Existing of phase|Refused of error
-  val empty:lifetime:Logseq_db_types.Graph_types.Uuid.t -> t
-  val capture:owner:Logseq_sync_pure_reducer.Core.account_scope -> change:change
-    -> Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t -> Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
-  val prepare:t -> facts -> request -> t * admission
-  val observe:t -> facts -> t
-  val settled:t -> attempt -> copy_generation:Logseq_overlay_db.Types.mirror_generation option -> t
-  val failed:t -> attempt -> t
-  val released_registration:t -> int64 -> t * Logseq_db_types.Graph_types.Uuid.t option
-  val phase:t -> Logseq_db_types.Graph_types.Uuid.t -> phase option
+  (** Issued after matching physical settlement. It grants one consumption
+      for the bound request, owner, registration, and worker lifetime. *)
+
+  type mode = Normal | Force
+  type change =
+    | Close_graph of Logseq_db_types.Graph_types.Uuid.t
+    | Remove_graph of Logseq_db_types.Graph_types.Uuid.t * mode
+    | Replace_account
+    | Stop_connection
+
+  type facts =
+    { authenticated : bool
+    ; version : int64
+    ; registration : int64 option
+    ; account : Logseq_sync_pure_reducer.Core.account_scope option
+    ; scopes : Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
+    ; catalog : Logseq_db_types.Graph_types.Uuid.t Rrbvec.t
+    }
+
+  type request =
+    { version : int64
+    ; id : Logseq_db_types.Graph_types.Uuid.t
+    ; registration : int64
+    ; owner : Logseq_sync_pure_reducer.Core.account_scope
+    ; change : change
+    ; expected : Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
+    ; captured : Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
+    }
+
+  type error =
+    | Busy | Retired | Mismatch | Owner_changed | Scopes_changed
+    | Baseline_changed | Full | Missing_copy_witness | Not_settled
+
+  type phase = Preparing | Safe of receipt | Consumed of receipt | Failed of error
+  type admission = Start of attempt | Existing of phase | Refused of error
+
+  type input_event =
+    | Facts_observed of facts
+    | Prepare_requested of facts * request
+    | Preparation_finished of facts * attempt * Logseq_overlay_db.Types.mirror_generation option
+    | Preparation_failed of facts * attempt
+    | Consume_requested of facts * receipt
+    | Action_completed of receipt
+    | Registration_released of int64
+
+  type output_instruction = private
+    | Admission of admission
+    | Settlement of (receipt, error) result
+    | Consumption of (change, error) result
+    | Complete_account_handoff of receipt
+    | Release_fence of Logseq_db_types.Graph_types.Uuid.t
+
+  type config = Logseq_db_types.Graph_types.Uuid.t
+  (** Fresh worker lifetime supplied by the caller. *)
+
+  type init_error = |
+
+  include Stm_spec.S with type t := t
+    and type input_event := input_event
+    and type output_instruction := output_instruction
+    and type config := config
+    and type init_error := init_error
+
+  (** {1 Minimal usage example}
+
+      The caller supplies a fresh [lifetime], captured [facts], the [request],
+      and [admit], which handles the admission and queues a later settlement
+      turn after any physical preparation.
+
+      {[
+        let state = ref (Result.get_ok (initial lifetime)) in
+        let transition = step !state (Prepare_requested (facts, request)) in
+        state := transition.next;
+        List.iter (function Admission decision -> admit decision | _ -> ()) transition.effects
+      ]} *)
+
+  (** {1 Construction and validation} *)
+
+  val capture :
+    owner:Logseq_sync_pure_reducer.Core.account_scope -> change:change
+    -> Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
+    -> Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
+  (** Select the physical scopes the requested operation can affect. *)
+
+  (** {1 Lifecycle and recovery}
+
+      A changed owner or a reopened scope invalidates a pending or safe
+      attempt. Invalidating pending preparation retains exclusivity until its
+      physical result is reported. [Preparation_finished] acknowledges only
+      its matching attempt. Removal requires an exclusive copy witness.
+
+      Successful consumption spends the receipt and holds the gate until
+      physical action completion or eligible registration cleanup. A matching
+      cleanup releases its fence by ID. Account replacement can request a
+      queued completion after the original account ceases to be current. *)
+
+  (** {1 Observation and helpers} *)
+
+  val phase : t -> Logseq_db_types.Graph_types.Uuid.t -> phase option
+  val current : t -> (request * phase) option
+  val receipt_request : receipt -> request
+  val receipt_copy_generation : receipt -> Logseq_overlay_db.Types.mirror_generation option
 
   (** Read-only exact original capability check. Only account replacement and
       connection stop have no post-consumption physical action. Unavailable or
       foreign rounds are errors, never evidence of absence. *)
-  val consumed:t -> receipt -> (bool,error)result
-  val consume:t -> facts -> receipt -> t * (change,error)result
+  val consumed : t -> receipt -> (bool, error) result
 
-  (** Consuming is terminal for the capability but retains exclusivity until
-      the bound physical action finishes. A later prepare cannot overlap it. *)
-  val completed:t -> receipt -> t
-  val current:t -> (request * phase)option
-  val receipt_request:receipt -> request
-  val receipt_copy_generation:receipt -> Logseq_overlay_db.Types.mirror_generation option
+  module Test : Stm_spec.TEST with type t = t
+    and type input_event = input_event
+    and type output_instruction = output_instruction
+    and type transition = transition
+    and type config = config
+    and type init_error = init_error
 end
 
 (** {1 Observation and helpers} *)

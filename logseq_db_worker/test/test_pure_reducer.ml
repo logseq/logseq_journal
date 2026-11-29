@@ -2069,140 +2069,117 @@ let test_account_host_gate_blocks_new_catalog_producer () =
 
 let test_host_handoff_single_use_and_reopen () =
   let module H=Core.Host_handoff in
+  let step=H.Test.step in
+  let prepare state facts request =
+    let {H.next; effects}=step state (H.Prepare_requested (facts,request)) in
+    match effects with [H.Admission decision]->next,decision |_->assert false in
+  let settle state facts attempt copy_generation =
+    step state (H.Preparation_finished (facts,attempt,copy_generation)) in
+  let observe state facts=(step state (H.Facts_observed facts)).next in
+  let consume state facts receipt =
+    let {H.next; effects}=step state (H.Consume_requested (facts,receipt)) in
+    match effects with [H.Consumption result]->next,result |_->assert false in
+  let complete state receipt=(step state (H.Action_completed receipt)).next in
   let _,scope=worker_open_graph() in
   let facts:H.facts={authenticated=true;version=1L;registration=Some 91L;account=Some scope.account;
     scopes=Rrbvec.singleton scope;catalog=Rrbvec.singleton scope.graph_id} in
   let request:H.request={version=1L;id=uuid "10000000-0000-4000-8000-000000080001";registration=91L;
     owner=scope.account;change=H.Close_graph scope.graph_id;expected=Rrbvec.singleton scope;captured=Rrbvec.singleton scope} in
-  let initial=H.empty ~lifetime:(uuid "10000000-0000-4000-8000-000000080000") in
-  let _,stale=H.prepare initial {facts with version=2L;scopes=Rrbvec.empty} request in
+  let initial=H.Test.initial (uuid "10000000-0000-4000-8000-000000080000") |> Result.get_ok in
+  let _,stale=prepare initial {facts with version=2L;scopes=Rrbvec.empty} request in
   Alcotest.(check bool) "delayed prepare cannot cross a changed authoritative baseline" true(stale=H.Refused H.Baseline_changed);
-  let pending,outcome=H.prepare initial facts request in
+  let pending,outcome=prepare initial facts request in
   let attempt=match outcome with H.Start attempt->attempt|_->Alcotest.fail "host prepare refused valid frame" in
   Alcotest.(check bool) "prepare cannot manufacture Ready" true(H.phase pending request.id=Some H.Preparing);
-  let ready=H.settled pending attempt ~copy_generation:None in
-  let receipt=match H.phase ready request.id with Some(H.Safe receipt)->receipt|_->Alcotest.fail "actual settlement did not create receipt" in
+  let {H.next=ready; effects} = settle pending facts attempt None in
+  let receipt=match effects with [H.Settlement (Ok receipt)]->receipt|_->Alcotest.fail "actual settlement did not create receipt" in
   let focus={facts with account=Some{scope.account with presentation_generation=99}} in
-  let consumed,result=H.consume ready focus receipt in
+  let consumed,result=consume ready focus receipt in
   Alcotest.(check bool) "focus alone does not invalidate execution permission" true(result=Ok request.change);
   Alcotest.(check bool) "late failed preparation cannot erase actual consumption" true
-    (H.phase(H.failed consumed attempt)request.id=Some(H.Consumed receipt));
-  Alcotest.(check bool) "same receipt cannot consume twice" true(Result.is_error(snd(H.consume consumed facts receipt)));
+    (H.phase (step consumed (H.Preparation_failed (facts,attempt))).next request.id=Some(H.Consumed receipt));
+  Alcotest.(check bool) "same receipt cannot consume twice" true(Result.is_error(snd(consume consumed facts receipt)));
   List.iter(fun change->
     let account_request={request with change} in
-    let preparing,decision=H.prepare initial facts account_request in
+    let preparing,decision=prepare initial facts account_request in
     let attempt=match decision with H.Start value->value|_->assert false in
-    let safe=H.settled preparing attempt ~copy_generation:None in
+    let safe=(settle preparing facts attempt None).next in
     let receipt=match H.phase safe request.id with Some(H.Safe receipt)->receipt|_->assert false in
     Alcotest.(check bool) "issued but unused original permission is absent" true(H.consumed safe receipt=Ok false);
-    let consumed,_=H.consume safe facts receipt in
+    let consumed,_=consume safe facts receipt in
     Alcotest.(check bool) "same owner confirms actual consumption" true(H.consumed consumed receipt=Ok true);
-    Alcotest.(check bool) "actual owner completion retains original consumption evidence" true(H.consumed(H.completed consumed receipt)receipt=Ok true);
+    Alcotest.(check bool) "actual owner completion retains original consumption evidence" true(H.consumed(complete consumed receipt)receipt=Ok true);
     Alcotest.(check bool) "late failure cannot turn consumed readback into false" true
-      (H.consumed(H.failed consumed attempt)receipt=Ok true);
+      (H.consumed (step consumed (H.Preparation_failed (facts,attempt))).next receipt=Ok true);
     Alcotest.(check bool) "readback does not mutate prior safe state" true(H.consumed safe receipt=Ok false);
-    let failed=H.failed safe attempt in
+    let failed=(step safe (H.Preparation_failed (facts,attempt))).next in
     Alcotest.(check bool) "known original never consumed can be confirmed false" true(H.consumed failed receipt=Ok false);
-    let released,_=H.released_registration safe request.registration in
+    let released=(step safe (H.Registration_released request.registration)).next in
     Alcotest.(check bool) "retired or missing capability is not evidence of absence" true(Result.is_error(H.consumed released receipt));
     Alcotest.(check bool) "foreign lifetime cannot confirm consumption" true
-      (Result.is_error(H.consumed(H.empty ~lifetime:(uuid "10000000-0000-4000-8000-000000080099"))receipt)))
+      (Result.is_error(H.consumed (H.Test.initial (uuid "10000000-0000-4000-8000-000000080099") |> Result.get_ok) receipt)))
     [H.Replace_account;H.Stop_connection];
   let next_request={request with id=uuid "10000000-0000-4000-8000-000000080003"} in
   Alcotest.(check bool) "consumption keeps physical action exclusive until completed" true
-    (snd(H.prepare consumed facts next_request)=H.Refused H.Busy);
-  let completed=H.completed consumed receipt in
-  Alcotest.(check bool) "physical action completion permits a new round" true
-    (match snd(H.prepare completed facts next_request)with H.Start _->true|_->false);
+    (snd(prepare consumed facts next_request)=H.Refused H.Busy);
+  let completed=complete consumed receipt in
+  let retry,decision=prepare completed facts next_request in
+  let next_attempt=match decision with H.Start attempt->attempt |_->Alcotest.fail "physical completion did not admit a new round" in
+  let retry_ready=(settle retry facts next_attempt None).next in
+  Alcotest.(check bool) "old settlement cannot acknowledge a newer safe round" true
+    ((settle retry_ready facts attempt None).effects=[]);
+  Alcotest.(check bool) "old completion cannot request another fence release" true
+    ((step retry_ready (H.Action_completed receipt)).effects=[]);
   let reopened={facts with scopes=Rrbvec.singleton{scope with graph_generation=scope.graph_generation+1}} in
-  let invalid=H.observe ready reopened in
-  let closed_again=H.observe invalid {facts with scopes=Rrbvec.empty} in
-  Alcotest.(check bool) "reopen then close cannot revive safe receipt" true(Result.is_error(snd(H.consume closed_again facts receipt)));
+  let invalid=observe ready reopened in
+  let closed_again=observe invalid {facts with scopes=Rrbvec.empty} in
+  Alcotest.(check bool) "reopen then close cannot revive safe receipt" true(Result.is_error(snd(consume closed_again facts receipt)));
   Alcotest.(check bool) "late physical result cannot revive invalid frame" true
-    (H.phase(H.settled closed_again attempt ~copy_generation:None)request.id=H.phase closed_again request.id);
-  let failed_while_running=H.observe pending reopened in
+    (H.phase (settle closed_again facts attempt None).next request.id=H.phase closed_again request.id);
+  let failed_while_running=observe pending reopened in
   Alcotest.(check bool) "invalidated preparation still owns its actual in-flight settlement" true
-    (snd(H.prepare failed_while_running facts next_request)=H.Refused H.Busy);
-  let failed_but_finished=H.settled failed_while_running attempt ~copy_generation:None in
+    (snd(prepare failed_while_running facts next_request)=H.Refused H.Busy);
+  let failed_but_finished=(settle failed_while_running facts attempt None).next in
   Alcotest.(check bool) "actual end permits a retry without reviving old receipt" true
-    (match snd(H.prepare failed_but_finished facts next_request)with H.Start _->true|_->false);
-  let foreign=H.empty ~lifetime:(uuid "10000000-0000-4000-8000-000000080099") in
-  Alcotest.(check bool) "foreign Worker lifetime cannot consume receipt" true(Result.is_error(snd(H.consume foreign facts receipt)));
+    (match snd(prepare failed_but_finished facts next_request)with H.Start _->true|_->false);
+  let foreign=H.Test.initial (uuid "10000000-0000-4000-8000-000000080099") |> Result.get_ok in
+  Alcotest.(check bool) "foreign Worker lifetime cannot consume receipt" true(Result.is_error(snd(consume foreign facts receipt)));
   let remove={request with id=uuid "10000000-0000-4000-8000-000000080002";change=H.Remove_graph(scope.graph_id,H.Force)} in
-  let pending,outcome=H.prepare initial facts remove in
+  let pending,outcome=prepare initial facts remove in
   let attempt=match outcome with H.Start attempt->attempt|_->assert false in
-  let invalid=H.settled pending attempt ~copy_generation:None in
+  let invalid=(settle pending facts attempt None).next in
   Alcotest.(check bool) "remove needs actual exclusive local-copy witness" true
     (match H.phase invalid remove.id with Some(H.Failed _)->true|_->false);
   (* This is only a pure external physical-ACK input; storage tests establish
      actual release. Removing a consumed permission must never rerun its action. *)
   let generation=Logseq_overlay_db.Types.Mirror_generation.of_string "mirror-generation:v1:pure-held-copy" |> Result.get_ok in
-  let safe=H.settled pending attempt ~copy_generation:(Some generation) in
+  let safe=(settle pending facts attempt (Some generation)).next in
   let receipt=match H.phase safe remove.id with Some(H.Safe value)->value|_->assert false in
-  let consumed,_=H.consume safe facts receipt in
-  let released,retired=H.released_registration consumed request.registration in
-  Alcotest.(check bool) "checked unregister can retire consumed removal cleanup" true(retired=Some remove.id);
-  Alcotest.(check bool) "released consumed removal is never an action retry" true(Result.is_error(snd(H.consume released facts receipt)))
+  let consumed,_=consume safe facts receipt in
+  let {H.next=released; effects}=step consumed (H.Registration_released request.registration) in
+  Alcotest.(check bool) "checked unregister can retire consumed removal cleanup" true
+    (match effects with [H.Release_fence id]->id=remove.id |_->false);
+  Alcotest.(check bool) "released consumed removal is never an action retry" true(Result.is_error(snd(consume released facts receipt)))
 ;;
 
 let test_host_handoff_properties () =
   let module H=Core.Host_handoff in
-  let _,scope=worker_open_graph() in
-  let run actions=
-    let facts=ref H.{authenticated=true;version=1L;registration=Some 92L;account=Some scope.account;
-      scopes=Rrbvec.singleton scope;catalog=Rrbvec.singleton scope.graph_id} in
-    let state=ref(H.empty ~lifetime:(uuid "10000000-0000-4000-8000-000000081000")) in
-    let attempts=ref [] and receipts=ref [] and serial=ref 0 and active=ref None and registration=ref 92L in
-    List.iter(fun action->
-      let before= !state in
-      let before_active= !active in
-      let before_phase=Option.bind before_active(H.phase before) in
-      (match action mod 8 with
-       |0|1->incr serial;
-         let request:H.request={version=(!facts).version;id=uuid(Printf.sprintf "10000000-0000-4000-8000-%012d" (81000+ !serial));registration=Option.value (!facts).registration ~default:!registration;
-           owner=Option.value (!facts).account ~default:scope.account;change=(match action/8 mod 3 with 0->H.Close_graph scope.graph_id|1->H.Replace_account|_->H.Stop_connection);expected=(!facts).scopes;
-           captured=(!facts).scopes} in
-         let next,outcome=H.prepare before !facts request in state:=next;
-         (match outcome with H.Start ticket->attempts:=ticket::!attempts;active:=Some request.id|_->())
-       |2->(match !attempts with []->()|ticket::_->state:=H.settled before ticket ~copy_generation:None)
-       |3->(match Option.bind !active(H.phase before)with Some(H.Safe receipt)->receipts:=receipt::!receipts;
-         let next,outcome=H.consume before !facts receipt in state:=next;
-         if Result.is_ok outcome then (
-           (match H.receipt_request receipt with {change=(H.Replace_account|Stop_connection);_}->
-             Alcotest.(check bool) "generated consumed fact survives delayed failed settlement" true
-               (H.consumed(H.failed next(List.hd !attempts))receipt=Ok true)
-            |_->());
-           Alcotest.(check bool) "successful consume is permanently single-use" true
-             (Result.is_error(snd(H.consume next !facts receipt)));state:=H.completed next receipt;active:=None)
-         |_->())
-       |4->let next={scope with graph_generation=scope.graph_generation+1+action} in
-         facts:={!facts with scopes=Rrbvec.singleton next};state:=H.observe before !facts
-       |5->facts:={!facts with scopes=Rrbvec.empty};state:=H.observe before !facts
-       |6->
-         registration:=Int64.succ !registration;
-         facts:={!facts with registration=(if action mod 2=0 then None else Some !registration)};
-         state:=H.observe before !facts;
-         (match H.current !state with
-          |Some(request,_)->let next,retired=H.released_registration !state request.registration in
-            state:=next;if retired<>None then active:=None
-          |_->())
-       |_->(match !receipts with []->()|receipt::_->
-         let next,result=H.consume before !facts receipt in
-         Alcotest.(check bool) "retained old receipt never consumes another round" true(Result.is_error result);state:=next));
-      Alcotest.(check bool) "previous immutable host state unchanged" true
-        (Option.bind before_active(H.phase before)=before_phase);
-      (match before_phase,Option.bind !active(H.phase !state)with
-       |Some(H.Failed _),Some(H.Safe _)->Alcotest.fail "stale I/O revived failed handoff"|_->()))actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec remove prefix=function []->actions
-      |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      |action::rest->remove(action::prefix)rest in remove [] actions in
+  let module T=H.Test in
+  let initial=T.initial (uuid "10000000-0000-4000-8000-000000081000") |> Result.get_ok in
   for seed=0 to 99 do
-    let random=Random.State.make[|0x4A6D;seed|] in
-    let actions=[0;2;4;5;2;3;0;2;3;7] @ List.init 80(fun _->Random.State.int random 64) in
-    if fails actions then Alcotest.failf "host handoff seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
+    let random=Random.State.make [|0x4A6D; seed|] in
+    let state=ref initial in
+    for turn=0 to 99 do
+      let before= !state in
+      let before_view=H.current before in
+      let input=QCheck.Gen.generate1 ~rand:random (T.arb_input_event before).gen in
+      let context=Printf.sprintf "seed=%d turn=%d %s / %s" seed turn (T.show before) (T.show_input_event input) in
+      Alcotest.(check bool) ("generated input satisfies precondition: " ^ context) true (T.precond before input);
+      let transition=T.step before input in
+      Alcotest.(check bool) ("transition satisfies postcondition: " ^ context) true (T.postcond before input transition);
+      Alcotest.(check bool) ("previous state remains immutable: " ^ context) true (H.current before=before_view);
+      state:=transition.next
+    done
   done
 ;;
 

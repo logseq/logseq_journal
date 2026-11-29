@@ -133,9 +133,18 @@ let fixture_coordination ?account ?(version=1L) ?(phase=Logseq_db_worker.Graph_o
 
 (* A UI fixture uses the public pure permission owner. It proves wiring and
    one-use envelopes only; physical settlement has separate real Service tests. *)
+module Host_handoff_fixture = struct
+  include Logseq_db_worker_pure_reducer.Core.Host_handoff
+
+  let dispatch state_ref event =
+    let {next; effects}=step !state_ref event in
+    state_ref:=next;
+    effects
+end
+
 let fixture_host_handoffs ~lifetime ~registered ~baseline ~apply =
-  let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
-  let state=ref(H.empty ~lifetime) in
+  let module H=Host_handoff_fixture in
+  let state=ref (Result.get_ok (H.initial lifetime)) in
   let facts registration =
     let value=baseline registration in
     let sync=value.Service.baseline.state.sync in
@@ -149,10 +158,9 @@ let fixture_host_handoffs ~lifetime ~registered ~baseline ~apply =
     let request:H.request={version=plan.version;id=plan.id;registration=plan.registration;
       owner=plan.owner;change=plan.change;expected=plan.expected;
       captured=H.capture ~owner:plan.owner ~change:plan.change facts.scopes} in
-    let next,decision=H.prepare !state facts request in state:=next;
-    (match decision with H.Start attempt->
-      state:=H.settled !state attempt ~copy_generation:None;
-      (match H.phase !state plan.id with Some(H.Safe receipt)->Ok(Service.Coordination_host_prepared receipt)
+    (match H.dispatch state (H.Prepare_requested (facts,request)) with [H.Admission (H.Start attempt)]->
+      (match H.dispatch state (H.Preparation_finished (facts,attempt,None)) with
+       |[H.Settlement (Ok receipt)]->Ok(Service.Coordination_host_prepared receipt)
        |_->Error "UI fixture permission settlement failed")
      |_->Error "UI fixture refused host preparation")
   |Coordination_confirm_host_change receipt->
@@ -160,10 +168,11 @@ let fixture_host_handoffs ~lifetime ~registered ~baseline ~apply =
       |> Result.map(fun consumed->Service.Coordination_host_confirmed(receipt,consumed))
   |Coordination_apply_host_change receipt->
     let request=H.receipt_request receipt in
-    let next,result=H.consume !state (facts request.registration)receipt in state:=next;
-    (match result with Error _->Error "UI fixture refused stale or reused permission"
-     |Ok change->Result.map(fun()->state:=H.completed !state receipt;
-       Service.Coordination_host_applied request.id)(apply context change))
+    (match H.dispatch state (H.Consume_requested (facts request.registration,receipt)) with
+     |[H.Consumption (Ok change)]->Result.map(fun()->
+       ignore (H.dispatch state (H.Action_completed receipt) : H.output_instruction list);
+       Service.Coordination_host_applied request.id)(apply context change)
+     |_->Error "UI fixture refused stale or reused permission")
   |_->Error "Not a UI fixture host operation"
 ;;
 
@@ -7726,8 +7735,8 @@ let test_graph_picker_controls scenario () =
     fixture_coordination ~version ?account:(if value.snapshot.startup.authenticated then Some(resident_scope first 1).account else None) value registration in
   let coordination_registration=Atomic.make None and coordination_version=Atomic.make 1 in
   let current = Atomic.make manager and commands = Atomic.make [] in
-  let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
-  let handoffs=ref(H.empty ~lifetime:(uuid 90000)) in
+  let module H=Host_handoff_fixture in
+  let handoffs=ref (Result.get_ok (H.initial (uuid 90000))) in
   let host_prepared=Atomic.make 0 and host_applied=Atomic.make 0 in
   let prepare_held=Atomic.make false and release_prepare=Atomic.make false in
   let prepare_failed=Atomic.make false and registration_count=Atomic.make 0 in
@@ -7807,13 +7816,12 @@ let test_graph_picker_controls scenario () =
           let request:H.request={version=plan.version;id=plan.id;registration=plan.registration;
             owner=plan.owner;change=plan.change;expected=plan.expected;
             captured=H.capture ~owner:plan.owner ~change:plan.change scopes} in
-          let next,admission=H.prepare !handoffs facts request in handoffs:=next;
-          (match admission with H.Start attempt->
+          (match H.dispatch handoffs (H.Prepare_requested (facts,request)) with [H.Admission (H.Start attempt)]->
             let copy_generation=match plan.change with H.Remove_graph _->
               Some(Logseq_overlay_db.Types.Mirror_generation.of_string "mirror-generation:v1:ui-fixture-only" |> Result.get_ok)
               |_->None in
-            handoffs:=H.settled !handoffs attempt ~copy_generation;
-            (match H.phase !handoffs plan.id with Some(H.Safe receipt)->
+            (match H.dispatch handoffs (H.Preparation_finished (facts,attempt,copy_generation)) with
+             |[H.Settlement (Ok receipt)]->
               Atomic.incr host_prepared;Ok(Service.Coordination_host_prepared receipt)
              |_->Error "Fixture host settlement refused")
            |_->Error "Fixture host plan refused")
@@ -7829,8 +7837,8 @@ let test_graph_picker_controls scenario () =
             registration=Atomic.get coordination_registration;account=baseline.baseline.state.sync.account;
             scopes=Rrbvec.of_list(List.map fst baseline.baseline.state.sync.residents);
             catalog=Rrbvec.of_list(List.map(fun(g:Service.graph)->g.graph_id)(Atomic.get current).snapshot.catalog)} in
-          let next,result=H.consume !handoffs facts receipt in handoffs:=next;
-          (match result with Ok(H.Close_graph graph_id)->
+          (match H.dispatch handoffs (H.Consume_requested (facts,receipt)) with
+           |[H.Consumption (Ok (H.Close_graph graph_id))]->
             let previous=Atomic.get current in
             let resident_graphs=List.filter((<>)graph_id)previous.snapshot.resident_graphs in
             let resident_scopes=List.filter(fun(scope:Service.asset_scope)->scope.graph_id<>graph_id)previous.snapshot.resident_scopes in
@@ -7841,13 +7849,15 @@ let test_graph_picker_controls scenario () =
                 |Some scope->scope.graph_generation|None->previous.snapshot.startup.graph_generation)selected_graph in
             publish{previous with snapshot={previous.snapshot with resident_graphs;resident_scopes;selected_graph;
               startup={previous.snapshot.startup with graph_generation;awaiting_selection=selected_graph=None}}};
-            handoffs:=H.completed !handoffs receipt;Atomic.incr host_applied;
+            ignore (H.dispatch handoffs (H.Action_completed receipt) : H.output_instruction list);
+            Atomic.incr host_applied;
             Ok(Service.Coordination_host_applied request.id)
-           |Ok(H.Remove_graph(graph_id,_))->
+           |[H.Consumption (Ok (H.Remove_graph(graph_id,_)))]->
              let result=delete_copy{graph_id;account_generation=request.owner.account_generation} in
-             handoffs:=H.completed !handoffs receipt;Atomic.incr host_applied;
+             ignore (H.dispatch handoffs (H.Action_completed receipt) : H.output_instruction list);
+             Atomic.incr host_applied;
              Result.map(fun()->Service.Coordination_host_applied request.id)result
-           |Ok(H.Replace_account|H.Stop_connection)->
+           |[H.Consumption (Ok (H.Replace_account|H.Stop_connection))]->
              let previous=Atomic.get current in
              publish{previous with snapshot={previous.snapshot with selected_graph=None;
                resident_graphs=[];resident_scopes=[];
