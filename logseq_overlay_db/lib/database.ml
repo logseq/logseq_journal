@@ -78,6 +78,7 @@ type outbox_record = Persistence_outbox_v16.t =
   ; mutation : Types.local_mutation
   ; normalized_transaction : string
   ; append_create : bool
+  ; append_creator : Graph.Uuid.t option
   ; mutable dependency_shadows : dependency_shadows
   ; effect_footprint : footprint
   ; delete_artifacts : delete_artifacts option
@@ -1638,6 +1639,8 @@ let property_value_of_uuid property_type uuid =
     -> Any_value (Internal_uuid uuid)
 ;;
 
+let created_by_ident = "logseq.property/created-by-ref"
+
 let set_uuid_property_values ?cache database ident uuids properties =
   let existing =
     List.find_opt
@@ -2969,6 +2972,12 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                   |Some status->(match status_entity authoritative (Types.Status_uuid status) with None->inserted.block.properties
                     |Some entity->set_property_values ?cache authoritative "logseq.property/status"
                       [Datascript.Ref entity] inserted.block.properties) in
+                let properties =
+                  match record.append_creator with
+                  | None -> properties
+                  | Some creator ->
+                    set_uuid_property_values ?cache authoritative created_by_ident [creator] properties
+                in
                 let tags =
                   if not (record_changes_task_tag ?cache ~submitted:true record uuid)
                   then inserted.block.tags
@@ -5457,8 +5466,28 @@ let published_asset_matches descriptor version =
   | _ -> false
 ;;
 
+let append_creator_profile database ~now creator =
+  if Option.is_some (entity_of_uuid database creator) then uuid_lookup creator, []
+  else
+    (* Offline account bindings contain only the Cognito subject. Give the
+       reference a page with a stable title when there is no graph profile. *)
+    let uuid = Graph.Uuid.to_string creator in
+    let page = uuid_temp "overlay-creator" creator in
+    page,
+    Datascript.[
+      Add (page, "block/uuid", Uuid uuid);
+      Add (page, "block/title", String uuid);
+      Add (page, "block/name", String uuid);
+      Add (page, "block/tags", Ref_to (Ident "logseq.class/Page"));
+      Add (page, "block/created-at", Int64 now);
+      Add (page, "block/updated-at", Int64 now);
+    ]
+;;
+
 let rec local_operations
       ?(changes_task_tag = fun _ -> true)
+      ?append_creator
+      ~authoritative
       ~append_create
       ~fingerprint:_
       ~intent_time_ms
@@ -5490,9 +5519,16 @@ let rec local_operations
       ]
     | Types.Append_journal{mutation_id;page=_;title;journal_day;root}->
       let page=List.hd effect_footprint.page_uuids in
-      let run mutation=local_operations ~append_create:false ~fingerprint:""
+      let run mutation=local_operations ~authoritative ~append_create:false ~fingerprint:""
         ~intent_time_ms ~next_tx ~orders ~effect_footprint ~delete_artifacts:None mutation in
       let creation=if append_create then run(Types.Create_journal_page{mutation_id;page;title;journal_day}) else [] in
+      let creator_ref, creator_profile =
+        match append_creator with
+        | None -> None, []
+        | Some creator ->
+          let reference, profile = append_creator_profile authoritative ~now:intent_time_ms creator in
+          Some reference, profile
+      in
       let rec add_tree parent_ref (node:Types.append_node) =
         let node_ref=Datascript.Temp_id (insert_temp_id node.uuid) in
         let fields=Datascript.[
@@ -5501,6 +5537,11 @@ let rec local_operations
           Add(node_ref,"block/order",String(assigned_order orders node.uuid));
           Add(node_ref,"block/created-at",Int64 intent_time_ms);Add(node_ref,"block/updated-at",Int64 intent_time_ms);
           Add(node_ref,"block/tx-id",Int64(Int64.of_int next_tx))] in
+        let fields = match creator_ref with
+          | None -> fields
+          | Some reference ->
+            Datascript.Add (node_ref, created_by_ident, Ref_to reference) :: fields
+        in
         let fields = match node.task_status with
           | None -> fields
           | Some _ when changes_task_tag node.uuid ->
@@ -5514,7 +5555,7 @@ let rec local_operations
           |None->Seq.empty
           |Some status->run(Types.Set_task_status{mutation_id;block=node.uuid;status=Types.Status_uuid status}) |> List.to_seq)
         |> List.of_seq in
-      let operations=creation@insertion@statuses in
+      let operations=creator_profile@creation@insertion@statuses in
       if not append_create then operations else
         let page_ref=uuid_temp "overlay-page" page in
         List.map(function
@@ -5644,9 +5685,11 @@ let rec local_operations
   operations
 ;;
 
-let record_operations (record : outbox_record) =
+let record_operations ~authoritative (record : outbox_record) =
   local_operations
     ~changes_task_tag:(record_changes_task_tag record)
+    ?append_creator:record.append_creator
+    ~authoritative
     ~append_create:record.append_create
     ~fingerprint:record.fingerprint
     ~intent_time_ms:record.intent_time_ms
@@ -5659,6 +5702,7 @@ let record_operations (record : outbox_record) =
 
 let normalized_transaction_in
       ?changes_task_tag
+      ?append_creator
       ~append_create
       authoritative_database
       ~fingerprint
@@ -5671,6 +5715,8 @@ let normalized_transaction_in
   =
   local_operations
     ?changes_task_tag
+    ?append_creator
+    ~authoritative:authoritative_database
     ~append_create
     ~fingerprint
     ~intent_time_ms
@@ -5681,11 +5727,6 @@ let normalized_transaction_in
     mutation
   |> Sync_tx_codec.encode ~db:authoritative_database
   |> Result.get_ok
-;;
-
-let normalized_transaction database ~planned_tx =
-  let authoritative_database = authoritative_database database in
-  normalized_transaction_in authoritative_database ~planned_tx
 ;;
 
 let fingerprint = Overlay_planner.fingerprint
@@ -6488,6 +6529,7 @@ let dependency_shadows_for database (record:outbox_record) =
 let local_candidate_record
       database
       context
+      ?append_creator
       ~fingerprint
       ~effect_footprint
       ~delete_artifacts
@@ -6508,12 +6550,14 @@ let local_candidate_record
     | _->false in
   { mutation_id
   ; append_create
+  ; append_creator
   ; fingerprint
   ; mutation
   ; normalized_transaction =
-      normalized_transaction
+      normalized_transaction_in
+        ?append_creator
+        (authoritative_database database)
         ~append_create
-        database
         ~fingerprint
         ~intent_time_ms
         ~planned_tx
@@ -7031,6 +7075,23 @@ let serialize_commit database operation =
          outcome))
 ;;
 
+let capture_account_uuid (intent : local_intent) =
+  (* The worker seals the graph and account in the v1 intent namespace.
+     Recover the original account here even when replaying an offline capture. *)
+  let open Yojson.Safe.Util in
+  try
+    let payload = Yojson.Safe.from_string intent.payload in
+    let owner = member "owner" payload in
+    let canonical_owner = Yojson.Safe.to_string (Yojson.Safe.sort owner) in
+    let namespace = Digestif.SHA256.digest_string canonical_owner |> Digestif.SHA256.to_hex in
+    if member "version" payload = `Int 1
+       && member "graph" owner = `String (Graph.Uuid.to_string intent.graph_uuid)
+       && namespace = intent.namespace
+    then Graph.Uuid.of_string (to_string (member "user" owner)) |> Result.to_option
+    else None
+  with Yojson.Json_error _ | Type_error _ -> None
+;;
+
 let commit_local_with_intent ?intent database ~expected mutation =
   serialize_commit database (fun () ->
     let change, outcome =
@@ -7073,10 +7134,21 @@ let commit_local_with_intent ?intent database ~expected mutation =
                         with
                         | Error error -> None, Error error
                         | Ok (effect_footprint, delete_artifacts) ->
+                          let append_creator =
+                            match mutation with
+                            | Types.Append_journal _ ->
+                              (match List.assoc_opt created_by_ident
+                                       (Datascript.schema (authoritative_database database)) with
+                               | Some { Datascript.value_type = Some RefType; _ } ->
+                                 Option.bind intent capture_account_uuid
+                               | _ -> None)
+                            | _ -> None
+                          in
                           let candidate_record =
                             local_candidate_record
                               database
                               context
+                              ?append_creator
                               ~fingerprint
                               ~effect_footprint
                               ~delete_artifacts
@@ -7894,7 +7966,7 @@ let begin_outbox_transition database ~expected transition =
                 let items =
                   records
                   |> List.concat_map (fun (record : outbox_record) ->
-                    record_operations record
+                    record_operations ~authoritative:(authoritative_database database) record
                     |> Sync_tx_codec.protected_plaintexts
                     |> Result.get_ok
                     |> List.map (fun value -> record.mutation_id, value))
@@ -8108,7 +8180,9 @@ let make_batch preparation encrypted =
           then List.rev reversed
           else invalid_arg "encrypted value count exceeds normalized transaction"
         | (record : outbox_record) :: rest ->
-          let operations = record_operations record in
+          let operations =
+            record_operations ~authoritative:(authoritative_database preparation.transition_owner) record
+          in
           let expected =
             operations
             |> Sync_tx_codec.protected_plaintexts
@@ -8398,8 +8472,8 @@ let split_prefix count values =
   loop count [] values
 ;;
 
-let synchronized_record_operations (record : outbox_record) =
-  record_operations record
+let synchronized_record_operations database (record : outbox_record) =
+  record_operations ~authoritative:database record
   |> Sync_tx_codec.synchronized_operations
 ;;
 
@@ -8455,7 +8529,7 @@ let expected_record_operations database (record : outbox_record) =
       (fun decrypted_values ->
          Sync_tx_codec.decode ~db:database ~decrypted_values submitted
          |> Result.map_error decode_error)
-  | _ -> Ok (synchronized_record_operations record)
+  | _ -> Ok (synchronized_record_operations database record)
 ;;
 
 let expected_record_transaction_data database record =
@@ -9862,6 +9936,7 @@ let replan_queued_ordinary database authoritative_database records =
                  normalized_transaction =
                    normalized_transaction_in
                      ~changes_task_tag:(record_changes_task_tag record)
+                     ?append_creator:record.append_creator
                      authoritative_database
                      ~append_create
                       ~fingerprint:record.fingerprint
