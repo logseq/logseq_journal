@@ -1680,11 +1680,12 @@ let test_late_capture_completion_preserves_newer_edit () =
 
 let test_uncertain_append_keeps_original_attempt () =
   let module D = Journal_detail in
+  let step owner event = (check_detail_transition owner event).next in
   let root = block () in
   let owner, request =
     D.create ~session_number:11L (detail ~root ())
     |> fun owner ->
-    D.update_child_source owner "Original"
+    step owner (Edit_child_source "Original")
     |> fun owner ->
     D.admit_child
       owner
@@ -1706,11 +1707,19 @@ let test_uncertain_append_keeps_original_attempt () =
       ~selection_end:9
       ()
   in
-  let blocked = D.apply_child_edit owner edited in
-  require_string "Corrected" (Journal_capture.source(Option.get(D.child_capture blocked)))
+  let in_flight = step owner (Edit_child edited) in
+  require_string "Corrected" (Journal_capture.source (Option.get (D.child_capture in_flight)))
     "in-flight editor buffer";
+  (match request with
+   | Some (Journal_graph_request.Create_child command) ->
+     require (D.has_child_request in_flight command) "in-flight edit replaced the admitted append";
+     require_string "Original" command.source "append froze its submitted text"
+   | _ -> fail "append admission did not produce a child request");
+  require
+    (step in_flight (Toggle_child_task Default_status) == in_flight)
+    "in-flight task toggle changed a frozen append";
   let failed = D.fail owner ~message:"Offline" in
-  let changed = D.apply_child_edit failed edited in
+  let changed = step failed (Edit_child edited) in
   require_string "Corrected" (Journal_capture.source(Option.get(D.child_capture changed)))
     "failed Append editor buffer";
   require
@@ -1722,11 +1731,20 @@ let test_uncertain_append_keeps_original_attempt () =
       ~parent_id:(Some (Journal_model.id root))
       ()
   in
-  let late = D.apply_child_created changed ~child ~parent:root in
+  let wrong_child = block ~id:(generated_block_id 551) ~parent_id:(Some (Journal_model.id root)) () in
+  require
+    (step in_flight (Child_created { child = wrong_child; parent = root }) == in_flight)
+    "foreign child completion retired a pending append";
+  let completion = D.Child_created { child; parent = root } in
+  let completed = step in_flight completion in
+  require_string "Corrected" (Journal_capture.source (Option.get (D.child_capture completed)))
+    "matching completion erased the draft typed during submission";
+  require (step completed completion == completed) "duplicate child completion republished Detail";
+  let late = step changed completion in
   require_string "Corrected" (Journal_capture.source(Option.get(D.child_capture late)))
     "matching late insertion erased the newer child draft";
   require(Journal_capture.can_save(Option.get(D.child_capture late))) "settled child kept the newer draft blocked";
-  let toggled = D.toggle_child_task failed in
+  let toggled = step failed (Toggle_child_task Default_status) in
   require
     (D.mode toggled = Failed "Offline" && snd (D.retry toggled) <> None)
     "task edit discarded uncertain insertion";
@@ -1734,7 +1752,7 @@ let test_uncertain_append_keeps_original_attempt () =
     (Journal_capture.task_state (Option.get (D.child_capture toggled))
      = Journal_model.Default_status)
     "failed Append task edit ignored";
-  let text_changed = D.update_child_source failed "Replacement" in
+  let text_changed = step failed (Edit_child_source "Replacement") in
   require_string "Replacement" (Journal_capture.source(Option.get(D.child_capture text_changed)))
     "uncertain Append editor buffer";
   require(snd(D.retry text_changed)=request) "editor buffer replaced the original child request"

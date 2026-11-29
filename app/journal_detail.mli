@@ -33,6 +33,14 @@ type input_event =
   | Append_failed of string * string
   | Admit_child of child_admission
   | Retry_child
+  | Edit_child_source of string
+  | Edit_child of Journal_view.Event.Payload.text_edit
+  (** A current editor may continue editing the next draft during submission. *)
+  | Set_child_task of Journal_model.task_state
+  | Toggle_child_task of Journal_model.task_state
+  (** The payload selects the task state used when the current choice is empty. *)
+  | Child_created of { child : Journal_model.t; parent : Journal_model.t }
+  (** A matching completion retires the pending insertion and preserves newer text. *)
 
 type output_instruction = Journal_graph_request.t
 
