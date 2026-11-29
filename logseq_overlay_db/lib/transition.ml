@@ -71,6 +71,17 @@ type instruction =
   | Publish_commit
   | Roll_back of Types.outbox_transition_error
 
+type dependency_candidate =
+  { mutation_id : Graph.Uuid.t
+  ; owner_sequence : int
+  ; introduced : Graph.Uuid.t list Lazy.t
+  }
+
+type dependency_evidence =
+  { required : Graph.Uuid.t list Lazy.t list
+  ; candidates : dependency_candidate Seq.t
+  }
+
 type input_event =
   | Begin of
       { request : Types.outbox_transition
@@ -78,7 +89,7 @@ type input_event =
       ; token_matches : bool
       }
   | Captured of target
-  | Dependencies_observed of Graph.Uuid.t option
+  | Dependencies_observed of dependency_evidence
   | Commit_requested of
       { owner_matches : bool
       ; database_closed : bool
@@ -147,7 +158,8 @@ let uuid_lists_equal left right =
   List.length left = List.length right && List.for_all2 Graph.Uuid.equal left right
 ;;
 
-let rec ordered_after previous = function
+let rec ordered_after previous (members : member list) =
+  match members with
   | [] -> true
   | member :: rest -> member.sequence > previous && ordered_after member.sequence rest
 ;;
@@ -181,6 +193,59 @@ let validate_submission_members config ids members =
   else if not (ordered_after 0 members)
   then Error "submit members are reordered"
   else Ok ()
+;;
+
+let first_dependency_conflict (members : member list) evidence =
+  let key = Graph.Uuid.to_string in
+  let selected_ids = Hashtbl.create (List.length members) in
+  List.iter (fun (member : member) -> Hashtbl.add selected_ids (key member.id) ()) members;
+  let owners = Hashtbl.create 16 in
+  let remaining = ref evidence.candidates in
+  (* Reuse the scanned prefix for later members. The first introduction of a
+     UUID establishes its owner for every subsequent member. *)
+  let rec scan_before sequence unresolved =
+    if Hashtbl.length unresolved = 0
+    then false
+    else (
+      match !remaining () with
+      | Seq.Cons (candidate, rest) when candidate.owner_sequence < sequence ->
+        remaining := rest;
+        let unselected = not (Hashtbl.mem selected_ids (key candidate.mutation_id)) in
+        List.exists
+          (fun introduced ->
+             let uuid = key introduced in
+             if Hashtbl.mem owners uuid
+             then false
+             else (
+               Hashtbl.add owners uuid unselected;
+               let was_required = Hashtbl.mem unresolved uuid in
+               if was_required then Hashtbl.remove unresolved uuid;
+               unselected && was_required))
+          (Lazy.force candidate.introduced)
+        || scan_before sequence unresolved
+      | _ -> false)
+  in
+  let rec check members requirements =
+    match members, requirements with
+    | [], [] -> None
+    | (member : member) :: rest, required :: remaining_requirements ->
+      let unresolved = Hashtbl.create 4 in
+      if
+        List.exists
+          (fun required ->
+             let uuid = key required in
+             match Hashtbl.find_opt owners uuid with
+             | Some unselected -> unselected
+             | None ->
+               Hashtbl.replace unresolved uuid ();
+               false)
+          (Lazy.force required)
+        || scan_before member.sequence unresolved
+      then Some member.id
+      else check rest remaining_requirements
+    | _ -> invalid_arg "outbox dependency evidence does not match its members"
+  in
+  check members evidence.required
 ;;
 
 let submit config members = function
@@ -410,8 +475,8 @@ module Machine = struct
          when same_batch id batch_id ->
          planned config (reject config id resolution members terminal)
        | _ -> emit Denied (invalid "outbox request does not match its captured target"))
-    | Awaiting_dependencies (config, members), Dependencies_observed conflict ->
-      planned config (submit config members conflict)
+    | Awaiting_dependencies (config, members), Dependencies_observed evidence ->
+      planned config (submit config members (first_dependency_conflict members evidence))
     | ( (Prepared _ | Writing | Consumed)
       , Commit_requested { owner_matches; database_closed } ) ->
       if not owner_matches
@@ -466,9 +531,7 @@ module Machine = struct
         token_matches
     | Captured (Submission _) -> "captured submission"
     | Captured (Existing_batch _) -> "captured batch"
-    | Dependencies_observed None -> "dependencies eligible"
-    | Dependencies_observed (Some id) ->
-      "dependency conflict for " ^ Graph.Uuid.to_string id
+    | Dependencies_observed _ -> "observed submission dependencies"
     | Commit_requested { owner_matches; database_closed } ->
       Printf.sprintf
         "commit requested (owner=%b, closed=%b)"
@@ -517,11 +580,8 @@ module Test = struct
     | Validating _, Commit_checked _
     | Writing, Persistence_finished _ -> true
     | Awaiting_evidence (_, request), Captured target -> matches request target
-    | Awaiting_dependencies (_, members), Dependencies_observed conflict ->
-      Option.fold
-        ~none:true
-        ~some:(fun id -> uuid_member id (member_ids members))
-        conflict
+    | Awaiting_dependencies (_, members), Dependencies_observed { required; _ } ->
+      List.length members = List.length required
     | _ -> false
   ;;
 
@@ -544,6 +604,20 @@ module Test = struct
     | None, Deny Outbox_limit_exceeded ->
       ((not includes_delete) || count = 1) && bytes > state.maximum_wire_bytes
     | _ -> false
+  ;;
+
+  let earliest_dependency_conflict (members : member list) evidence =
+    let ids = member_ids members in
+    List.combine members evidence.required
+    |> List.find_map (fun ((member : member), required) ->
+      let is_ineligible uuid =
+        (* The reference contract checks one requirement at a time. *)
+        evidence.candidates
+        |> Seq.take_while (fun candidate -> candidate.owner_sequence < member.sequence)
+        |> Seq.find (fun candidate -> uuid_member uuid (Lazy.force candidate.introduced))
+        |> Option.exists (fun candidate -> not (uuid_member candidate.mutation_id ids))
+      in
+      if List.exists is_ineligible (Lazy.force required) then Some member.id else None)
   ;;
 
   let proves_acceptance checkpoint (barrier : Types.acceptance_barrier) member =
@@ -757,11 +831,16 @@ module Test = struct
         (match effects with
         | [ instruction ] -> batch_contract config id members terminal request instruction
         | _ -> false)
-    | Awaiting_dependencies (config, members), Dependencies_observed conflict ->
+    | Awaiting_dependencies (config, members), Dependencies_observed evidence ->
       check_plan config next effects
       &&
         (match effects with
-        | [ instruction ] -> submit_contract config members conflict instruction
+        | [ instruction ] ->
+          submit_contract
+            config
+            members
+            (earliest_dependency_conflict members evidence)
+            instruction
         | _ -> false)
     | ( (Prepared _ | Writing | Consumed)
       , Commit_requested { owner_matches; database_closed } ) ->
@@ -935,8 +1014,18 @@ module Test = struct
                { id; members = []; terminal = Ok (Some Terminal_proven_unexecuted) })
         ]
       | Awaiting_dependencies (_, members) ->
-        Dependencies_observed None
-        :: List.map (fun member -> Dependencies_observed (Some member.id)) members
+        let required = List.map (fun (_ : member) -> lazy [ missing ]) members in
+        let no_owner = Dependencies_observed { required; candidates = Seq.empty } in
+        (match members with
+         | [] -> [ no_owner ]
+         | member :: _ ->
+           let owner =
+             { mutation_id = missing
+             ; owner_sequence = member.sequence - 1
+             ; introduced = lazy [ missing ]
+             }
+           in
+           [ no_owner; Dependencies_observed { required; candidates = Seq.return owner } ])
       | Prepared _ | Consumed -> commit_events
       | Validating { revision; _ } ->
         [ Commit_checked { revision; validation = Ok () }

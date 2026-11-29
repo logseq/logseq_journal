@@ -174,6 +174,44 @@ let outbox_transport_contract () =
             true)
        |> QCheck.Test.check_exn ~rand:(Random.State.make [| 0x4f5554 |]))
     scenarios;
+  let selected_owner = member 2 in
+  let first_dependent = member 4 in
+  let later_dependent = member 5 in
+  let selected = [ selected_owner; first_dependent; later_dependent ] in
+  let submission_config, target = config (submission selected) in
+  let state = Result.get_ok (Test.initial submission_config) in
+  let admitted =
+    begin_request state (Submit_group (List.map (fun row -> row.Transition.id) selected))
+  in
+  let submission_ready = (checked admitted.next (Captured target)).next in
+  let shared_uuid = id 100 in
+  let other_uuid = id 101 in
+  let owner sequence introduced : Transition.dependency_candidate =
+    { mutation_id = id sequence; owner_sequence = sequence; introduced }
+  in
+  let indexed candidates =
+    checked
+      submission_ready
+      (Dependencies_observed
+         { required = [ lazy []; lazy [ shared_uuid ]; lazy [ other_uuid ] ]
+         ; candidates = List.to_seq candidates
+         })
+  in
+  let expect_conflict expected (result : Test.transition) =
+    match result.effects with
+    | [ Deny (Outbox_dependency_ineligible rejected) ]
+      when Transition.Graph.Uuid.equal expected rejected -> ()
+    | _ -> Alcotest.fail "expected denial for the first ineligible member"
+  in
+  let later_introduced = lazy (List.map id [ 100; 101 ]) in
+  indexed [ owner 1 (lazy [ shared_uuid ]); owner 2 later_introduced ]
+  |> expect_conflict first_dependent.id;
+  Alcotest.(check bool)
+    "a confirmed conflict leaves later owners unread"
+    false
+    (Lazy.is_val later_introduced);
+  indexed [ owner 2 (lazy [ shared_uuid ]); owner 3 (lazy [ shared_uuid; other_uuid ]) ]
+  |> expect_conflict later_dependent.id;
   let config, durable = config (batch [ frozen ]) in
   let prepare_retry config =
     let state = Result.get_ok (Test.initial config) in

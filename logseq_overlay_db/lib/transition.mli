@@ -105,6 +105,23 @@ type instruction = private
   | Publish_commit
   | Roll_back of Types.outbox_transition_error
 
+type dependency_candidate =
+  { mutation_id : Graph.Uuid.t
+  ; owner_sequence : int
+  ; introduced : Graph.Uuid.t list Lazy.t
+  }
+
+type dependency_evidence =
+  { required : Graph.Uuid.t list Lazy.t list
+  ; candidates : dependency_candidate Seq.t
+  }
+
+(** Supply one [required] entry per captured member, in request order.
+    [candidates] is a replayable snapshot stream in increasing sequence order.
+    Each [introduced] value lists UUIDs owned by a queued record and is empty
+    for records outside the queue. The stream and lazy values are pure and
+    consumed inside the lock before preparation leaves the runner. *)
+
 type input_event =
   | Begin of
       { request : Types.outbox_transition
@@ -112,7 +129,7 @@ type input_event =
       ; token_matches : bool
       }
   | Captured of target
-  | Dependencies_observed of Graph.Uuid.t option
+  | Dependencies_observed of dependency_evidence
   | Commit_requested of
       { owner_matches : bool
       ; database_closed : bool
@@ -150,8 +167,9 @@ end
 (** {1 Lifecycle and recovery}
 
     [Capture_evidence] follows request admission. [Check_dependencies] follows
-    member validation and asks for the first requested member with an
-    unselected earlier queued owner, if any. [Apply] creates a preparation.
+    member validation and asks for dependency evidence. [Dependencies_observed]
+    rejects the first requested member with an unselected earlier queued owner.
+    [Apply] creates a preparation.
 
     Commit checks the owner and closed status before checking consumption.
     [Validate_commit] asks for the checked wire result. Validation errors take

@@ -7626,44 +7626,20 @@ let mutation_required_uuids (record:outbox_record) = match record.mutation with
 ;;
 
 
-let first_submission_dependency_conflict database selected =
-  let selected_ids = Hashtbl.create (List.length selected) in
-  let key = Graph.Uuid.to_string in
-  List.iter
-    (fun (record : outbox_record) -> Hashtbl.add selected_ids (key record.mutation_id) ())
-    selected;
-  let owners = Hashtbl.create 16 in
-  (* The outbox is in increasing sequence order. Extend the index only through
-     the prefix earlier than the selected record under consideration. *)
-  let rec index_before sequence = function
-    | (record : outbox_record) :: rest when record.sequence < sequence ->
-      if record.transport_state = Types.Queued
-      then
-        List.iter
-          (fun introduced ->
-             let uuid = key introduced in
-             if not (Hashtbl.mem owners uuid)
-             then Hashtbl.add owners uuid record.mutation_id)
-          (mutation_introduced_uuids record);
-      index_before sequence rest
-    | rest -> rest
-  in
-  let remaining = ref database.outbox in
-  List.find_map
-    (fun (record : outbox_record) ->
-       match mutation_required_uuids record with
-       | [] -> None
-       | required ->
-         remaining := index_before record.sequence !remaining;
-         if
-           List.exists
-             (fun uuid ->
-                Hashtbl.find_opt owners (key uuid)
-                |> Option.exists (fun id -> not (Hashtbl.mem selected_ids (key id))))
-             required
-         then Some record.mutation_id
-         else None)
-    selected
+let submission_dependency_evidence database selected =
+  { Transition.required = List.map (fun record -> lazy (mutation_required_uuids record)) selected
+  ; candidates =
+      List.to_seq database.outbox
+      |> Seq.map (fun (record : outbox_record) ->
+        { Transition.mutation_id = record.mutation_id
+        ; owner_sequence = record.sequence
+        ; introduced =
+            lazy
+              (if record.transport_state = Types.Queued
+               then mutation_introduced_uuids record
+               else [])
+        })
+  }
 ;;
 
 let expected_origin_cursor (record : outbox_record) =
@@ -7927,8 +7903,8 @@ let begin_outbox_transition database ~expected transition =
       let planned =
         match captured.effects with
         | [ Check_dependencies ] ->
-          let conflict = first_submission_dependency_conflict database records in
-          Transition.Machine.step captured.next (Dependencies_observed conflict)
+          let evidence = submission_dependency_evidence database records in
+          Transition.Machine.step captured.next (Dependencies_observed evidence)
         | _ -> captured
       in
       let make plan protection_request =
