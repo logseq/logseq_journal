@@ -430,30 +430,102 @@ module Orphan_cleanup : sig
   val completed : t -> work -> (unit,string) result -> t
 end
 
-(** Admission/tombstones for typed demand rounds on the existing Service. A
-    retired round cannot allocate later, even when release overtook Replace.
-    Physical settlement remains separate from command admission. *)
+(** {2 TLDR}
+
+    Track process-local reservation, retirement, and finalization for typed
+    asset demand rounds. Install [next] before interpreting the returned
+    instructions. The Worker owns physical asset operations and sends
+    [Physical_settled] only after the requested cleanup completes. *)
 module Demand_registry : sig
   type t
-  type owner={registration:int64;scope:Logseq_sync_pure_reducer.Core.graph_scope;consumer:string}
-  type reservation=Start|Existing|Retired|Mismatch|Full|Invalid
-  type release=Release|Already_settled|Unknown|Mismatch|Full
-  val empty:t
-  val reserve:t -> owner -> priority:Logseq_sync_pure_reducer.Asset_transfer.priority
-    -> assets:Logseq_db_types.Asset_descriptor.t list -> t * reservation
-  val admitted:t -> owner -> bool
-  val retire:t -> owner -> t * release
-  val settled:t -> owner -> t
-  val pending:t -> registration:int64 -> owner Rrbvec.t
-  val creator_finished:t -> registration:int64 -> consumer:string -> t
 
-  (** Exact settled owner only; absent is a non-allocating idempotent no-op.
-      Completion of the creator alone does not settle a physical demand. *)
-  val finalize:t -> owner -> t * (unit,string) result
+  type owner =
+    { registration : int64
+    ; scope : Logseq_sync_pure_reducer.Core.graph_scope
+    ; consumer : string
+    }
 
-  (** Permanently fences this and older registrations before pruning completed
-      tombstones. Unsettled resource owners remain pending. *)
-  val forget_settled:t -> registration:int64 -> t
+  type payload = Logseq_sync_pure_reducer.Asset_transfer.priority * Logseq_db_types.Asset_descriptor.t list
+  type input_event =
+    | Reserve of owner * payload
+    | Retire of owner
+    | Physical_settled of owner
+    | Creator_finished of { registration : int64; consumer : string }
+    | Finalize of owner
+    | Forget_settled of int64
+
+  type reservation = Start | Existing | Retired | Mismatch | Full | Invalid
+  type retirement = Release of owner | Already_settled | Unknown | Mismatch | Full
+
+  type output_instruction =
+    | Reservation of reservation
+    | Retirement of retirement
+    | Finalized of (unit, string) result
+
+  type config = unit
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
+  (** {2 Minimal usage example}
+
+      The caller supplies [owner], [priority], [assets], and [interpret].
+      The interpreter starts the asset command on [Reservation Start] and
+      handles the other decisions as replies. It feeds later creator and
+      physical completion events through [apply], in their actual arrival order.
+      {[
+        let state = ref (Result.get_ok (initial ())) in
+        let apply event =
+          let { next; effects } = step !state event in
+          state := next;
+          List.iter interpret effects
+        in
+        apply (Reserve (owner, (priority, assets)));
+        (* In a later turn when the caller releases the demand. *)
+        apply (Retire owner)
+      ]}
+      [Retirement (Release original)] asks the runner to settle the
+      original owner's resources. After creator completion and settlement,
+      [Finalize owner] can prune the tombstone. *)
+
+  (** {2 Lifecycle and recovery}
+
+      [Reserve] returns one [Reservation]. The pair of registration and
+      consumer identifies a round. The original graph incarnation, priority,
+      and descriptors must match for an existing reservation. Reservations
+      validate the owner and the bounded asset batch before allocating.
+
+      [Retire] returns one [Retirement]. It fences a queued reservation
+      before physical cleanup starts. [Unknown] proves there was no allocation
+      for the round. [Release original] carries the saved owner, which the
+      caller uses for cleanup and for the later [Physical_settled] event.
+      Retrying before settlement can return the same cleanup instruction.
+
+      [Finalize] returns one [Finalized]. Existing rounds require matching
+      ownership, retirement, physical settlement, and creator completion.
+      Finalizing an absent round succeeds without creating an entry.
+
+      The other inputs return no instructions. [Forget_settled] fences this
+      and older registrations before pruning settled rounds and their creator
+      markers. It retains unsettled owners for subsequent cleanup. *)
+
+  (** {2 Observation and helpers} *)
+
+  val admitted : t -> owner -> bool
+  val pending : t -> registration:int64 -> owner Rrbvec.t
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error
 end
 
 (** Pure admission and completion ledger for physical graph operations. A fence

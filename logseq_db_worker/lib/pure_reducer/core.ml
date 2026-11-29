@@ -1589,71 +1589,331 @@ module Orphan_cleanup = struct
 end
 
 module Demand_registry = struct
-  type owner={registration:int64;scope:Logseq_sync_pure_reducer.Core.graph_scope;consumer:string}
-  module Keys=Map.Make(struct type t=int64*string let compare=Stdlib.compare end)
-  type payload=Logseq_sync_pure_reducer.Asset_transfer.priority * Logseq_db_types.Asset_descriptor.t list
-  type entry={owner:owner;payload:payload option;retired:bool;settled:bool}
-  type t={entries:entry Keys.t;finished:unit Keys.t;closed:int64}
-  type reservation=Start|Existing|Retired|Mismatch|Full|Invalid
-  type release=Release|Already_settled|Unknown|Mismatch|Full
-  let empty={entries=Keys.empty;finished=Keys.empty;closed=0L}
-  let key owner=owner.registration,owner.consumer
-  let same_scope (a:Logseq_sync_pure_reducer.Core.graph_scope) (b:Logseq_sync_pure_reducer.Core.graph_scope)=
-    a.graph_id=b.graph_id && a.graph_generation=b.graph_generation
-    && a.account.user_id=b.account.user_id && Uri.equal a.account.managed_sync_origin b.account.managed_sync_origin
-    && a.account.account_generation=b.account.account_generation
-    && a.account.lifecycle_generation=b.account.lifecycle_generation
-  let admitted t owner=owner.registration>t.closed && match Keys.find_opt(key owner)t.entries with
-    | Some entry->not entry.retired && same_scope entry.owner.scope owner.scope
-    | None->false
-  let reserve t owner ~priority ~assets : t * reservation =
-    if owner.registration<=t.closed then t,Retired
-    else if owner.registration<=0L || owner.consumer="" || String.length owner.consumer>512
-         || List.length assets>Worker_pure_data.maximum_page_size then t,Invalid else
-    let bytes=List.fold_left(fun bytes asset->if bytes>Worker_pure_data.maximum_response_bytes then bytes else
-      bytes+1+String.length(Yojson.Safe.to_string(Logseq_db_types.Asset_descriptor.to_yojson asset)))2 assets in
-    if bytes>Worker_pure_data.maximum_response_bytes then t,Invalid else
-    match Keys.find_opt(key owner)t.entries with
-    | Some entry when not(same_scope entry.owner.scope owner.scope)->t,Mismatch
-    | Some{retired=true;_}->t,Retired
-    | Some entry when entry.payload=Some(priority,assets)->t,Existing
-    | Some _->t,Mismatch
-    | None when Keys.mem(key owner)t.finished->t,Retired
-    | None->
-      let pending=Keys.fold(fun _ entry count->count+(if entry.settled then 0 else 1))t.entries 0 in
-      if pending>=128 || Keys.cardinal t.entries>=8192 then t,Full else
-      {t with entries=Keys.add(key owner){owner;payload=Some(priority,assets);retired=false;settled=false}t.entries},Start
-  let retire t owner : t * release =
-    if owner.registration<=0L || owner.consumer="" || String.length owner.consumer>512 then t,Mismatch else
-    match Keys.find_opt(key owner)t.entries with
-    | Some entry when not(same_scope entry.owner.scope owner.scope)->t,Mismatch
-    | Some{settled=true;_}->t,Already_settled
-    | Some entry->{t with entries=Keys.add(key owner){entry with retired=true}t.entries},Release
-    | None when owner.registration<=t.closed->t,Unknown
-    | None when Keys.cardinal t.entries>=8192->t,Full
-    | None->{t with entries=Keys.add(key owner){owner;payload=None;retired=true;settled=true}t.entries},Unknown
-  let settled t owner=match Keys.find_opt(key owner)t.entries with
-    | Some entry when entry.retired && same_scope entry.owner.scope owner.scope->
-      {t with entries=Keys.add(key owner){entry with settled=true;payload=None}t.entries}
-    | _->t
-  let pending t ~registration=Keys.fold(fun _ entry values->
-    if entry.owner.registration=registration && not entry.settled then Rrbvec.push_back values entry.owner else values)
-    t.entries Rrbvec.empty
-  let creator_finished t ~registration ~consumer =
-    let key=registration,consumer in
-    if registration<=0L || (registration<=t.closed && not(Keys.mem key t.entries)) then t
-    else {t with finished=Keys.add key () t.finished}
-  let finalize t owner =
-    let remove ()={t with entries=Keys.remove(key owner)t.entries;finished=Keys.remove(key owner)t.finished},Ok() in
-    match Keys.find_opt(key owner)t.entries with
-    |None->remove()
-    |Some entry when same_scope entry.owner.scope owner.scope && entry.retired && entry.settled
-        && Keys.mem(key owner)t.finished->remove()
-    |Some _->t,Error "Demand owner, creator or physical cleanup is not settled"
-  let forget_settled t ~registration=
-    let entries=Keys.filter(fun _ entry->entry.owner.registration>registration || not entry.settled)t.entries in
-    let finished=Keys.filter(fun((binding,_)as key) _->binding>registration || Keys.mem key entries)t.finished in
-    {closed=max t.closed registration;entries;finished}
+  type owner =
+    { registration : int64
+    ; scope : Sync.graph_scope
+    ; consumer : string
+    }
+
+  type payload = Logseq_sync_pure_reducer.Asset_transfer.priority * Logseq_db_types.Asset_descriptor.t list
+  type input_event =
+    | Reserve of owner * payload
+    | Retire of owner
+    | Physical_settled of owner
+    | Creator_finished of { registration : int64; consumer : string }
+    | Finalize of owner
+    | Forget_settled of int64
+
+  type reservation = Start | Existing | Retired | Mismatch | Full | Invalid
+  type retirement = Release of owner | Already_settled | Unknown | Mismatch | Full
+  type output_instruction =
+    | Reservation of reservation
+    | Retirement of retirement
+    | Finalized of (unit, string) result
+
+  module Key = struct
+    type t = int64 * string
+    let compare = Stdlib.compare
+  end
+
+  module Entries = Map.Make (Key)
+  module Finished = Set.Make (Key)
+
+  type phase = Active of payload | Retiring | Settled
+  type entry = { owner : owner; phase : phase }
+  type t = { entries : entry Entries.t; finished : Finished.t; closed : int64 }
+  type transition = { next : t; effects : output_instruction list }
+  type config = unit
+  type init_error = |
+
+  let initial () = Ok { entries = Entries.empty; finished = Finished.empty; closed = 0L }
+  let key (owner : owner) = owner.registration, owner.consumer
+  let entry t owner = Entries.find_opt (key owner) t.entries
+  let store t owner phase =
+    { t with entries = Entries.add (key owner) { owner; phase } t.entries }
+
+  let same_scope (a : Sync.graph_scope) (b : Sync.graph_scope) =
+    a.graph_id = b.graph_id && a.graph_generation = b.graph_generation
+    && a.account.user_id = b.account.user_id
+    && Uri.equal a.account.managed_sync_origin b.account.managed_sync_origin
+    && a.account.account_generation = b.account.account_generation
+    && a.account.lifecycle_generation = b.account.lifecycle_generation
+
+  let admitted t (owner : owner) =
+    owner.registration > t.closed
+    && match entry t owner with
+       | Some { owner = original; phase = Active _ } -> same_scope original.scope owner.scope
+       | _ -> false
+
+  let pending t ~registration =
+    Entries.fold
+      (fun _ entry owners ->
+        if entry.owner.registration = registration && entry.phase <> Settled
+        then Rrbvec.push_back owners entry.owner
+        else owners)
+      t.entries Rrbvec.empty
+
+  let valid_owner (owner : owner) =
+    owner.registration > 0L && owner.consumer <> "" && String.length owner.consumer <= 512
+
+  let valid_assets assets =
+    let budget = Worker_pure_data.maximum_response_bytes in
+    List.length assets <= Worker_pure_data.maximum_page_size
+    && List.fold_left
+         (fun bytes asset ->
+           if bytes > budget then bytes
+           else bytes + 1 + String.length (Yojson.Safe.to_string (Logseq_db_types.Asset_descriptor.to_yojson asset)))
+         2 assets <= budget
+
+  let history_full t = Entries.cardinal t.entries >= 8192
+  let active_capacity_full t =
+    Entries.fold (fun _ entry count -> if entry.phase = Settled then count else count + 1) t.entries 0
+    >= 128
+
+  let reserve t owner ((_, assets) as payload) =
+    let decide next result = { next; effects = [Reservation result] } in
+    if owner.registration <= t.closed then decide t Retired
+    else if not (valid_owner owner && valid_assets assets) then decide t Invalid
+    else
+      match entry t owner with
+      | Some existing when not (same_scope existing.owner.scope owner.scope) -> decide t Mismatch
+      | Some { phase = Retiring | Settled; _ } -> decide t Retired
+      | Some { phase = Active previous; _ } ->
+        decide t (if previous = payload then Existing else Mismatch)
+      | None when Finished.mem (key owner) t.finished -> decide t Retired
+      | None when history_full t || active_capacity_full t -> decide t Full
+      | None -> decide (store t owner (Active payload)) Start
+
+  let retire t owner =
+    let decide next result = { next; effects = [Retirement result] } in
+    if not (valid_owner owner) then decide t Mismatch
+    else
+      match entry t owner with
+      | Some existing when not (same_scope existing.owner.scope owner.scope) -> decide t Mismatch
+      | Some { phase = Settled; _ } -> decide t Already_settled
+      | Some existing -> decide (store t existing.owner Retiring) (Release existing.owner)
+      | None when owner.registration <= t.closed -> decide t Unknown
+      | None when history_full t -> decide t Full
+      | None -> decide (store t owner Settled) Unknown
+
+  let step t = function
+    | Reserve (owner, payload) -> reserve t owner payload
+    | Retire owner -> retire t owner
+    | Physical_settled owner ->
+      let next =
+        match entry t owner with
+        | Some { owner = original; phase = Retiring } when same_scope original.scope owner.scope ->
+          store t original Settled
+        | _ -> t
+      in
+      { next; effects = [] }
+    | Creator_finished { registration; consumer } ->
+      let key = registration, consumer in
+      let next =
+        if registration <= 0L || (registration <= t.closed && not (Entries.mem key t.entries))
+        then t
+        else { t with finished = Finished.add key t.finished }
+      in
+      { next; effects = [] }
+    | Finalize owner ->
+      let key = key owner in
+      let remove () =
+        { next = { t with entries = Entries.remove key t.entries; finished = Finished.remove key t.finished }
+        ; effects = [Finalized (Ok ())]
+        }
+      in
+      (match entry t owner with
+       | None -> remove ()
+       | Some { owner = original; phase = Settled }
+         when same_scope original.scope owner.scope && Finished.mem key t.finished -> remove ()
+       | Some _ ->
+         { next = t; effects = [Finalized (Error "Demand owner, creator or physical cleanup is not settled")] })
+    | Forget_settled registration ->
+      let entries =
+        Entries.filter (fun (binding, _) entry -> binding > registration || entry.phase <> Settled) t.entries
+      in
+      let finished = Finished.filter (fun ((binding, _) as key) -> binding > registration || Entries.mem key entries) t.finished in
+      { next = { closed = max t.closed registration; entries; finished }; effects = [] }
+
+  let show_key (registration, consumer) = Printf.sprintf "%Ld/%S" registration consumer
+  let show_owner (owner : owner) =
+    Printf.sprintf "%s graph=%s generation=%d account=%d lifecycle=%Ld"
+      (show_key (key owner)) (Logseq_db_types.Graph_types.Uuid.to_string owner.scope.graph_id)
+      owner.scope.graph_generation owner.scope.account.account_generation owner.scope.account.lifecycle_generation
+
+  let show_input_event = function
+    | Reserve (owner, (priority, assets)) ->
+      Printf.sprintf "Reserve %s %s (%d assets)" (show_owner owner)
+        (match priority with Foreground -> "foreground" | Background -> "background") (List.length assets)
+    | Retire owner -> "Retire " ^ show_owner owner
+    | Physical_settled owner -> "Physical_settled " ^ show_owner owner
+    | Creator_finished { registration; consumer } -> "Creator_finished " ^ show_key (registration, consumer)
+    | Finalize owner -> "Finalize " ^ show_owner owner
+    | Forget_settled registration -> Printf.sprintf "Forget_settled %Ld" registration
+
+  let show t =
+    let entries =
+      Entries.bindings t.entries
+      |> List.map (fun (key, entry) ->
+        let phase = match entry.phase with Active _ -> "active" | Retiring -> "retiring" | Settled -> "settled" in
+        Printf.sprintf "%s: %s%s" (show_owner entry.owner) phase
+          (if Finished.mem key t.finished then ", creator finished" else ""))
+    in
+    let finished_only = Finished.elements t.finished |> List.filter (fun key -> not (Entries.mem key t.entries)) in
+    Printf.sprintf "closed through %Ld, entries [%s], finished creators without entries [%s]"
+      t.closed (String.concat "; " entries) (String.concat "; " (List.map show_key finished_only))
+
+  module Test = struct
+    type nonrec t = t
+    type nonrec input_event = input_event
+    type nonrec output_instruction = output_instruction
+    type nonrec transition = transition = { next : t; effects : output_instruction list }
+    type nonrec config = config
+    type nonrec init_error = init_error
+
+    let initial = initial
+    let step = step
+    let show = show
+    let show_input_event = show_input_event
+
+    (* The runner may deliver stale, duplicate, or malformed inputs in any state. *)
+    let precond _ _ = true
+
+    let same_state a b =
+      a.closed = b.closed && Entries.equal ( = ) a.entries b.entries && Finished.equal a.finished b.finished
+
+    let postcond before event { next; effects } =
+      let unchanged expected = effects = expected && same_state before next in
+      let changes_entry owner replacement expected =
+        let key = key owner in
+        effects = expected && next.closed = before.closed
+        && Finished.equal next.finished before.finished
+        && Entries.find_opt key next.entries = Some replacement
+        && Entries.equal ( = ) (Entries.remove key next.entries) (Entries.remove key before.entries)
+      in
+      let scope_matches requested entry = same_scope requested.scope entry.owner.scope in
+      match event with
+      | Reserve (owner, ((_, assets) as payload)) ->
+        let refuses result = unchanged [Reservation result] in
+        if owner.registration <= before.closed then refuses Retired
+        else if not (valid_owner owner && valid_assets assets) then refuses Invalid
+        else
+          (match entry before owner with
+           | Some existing when not (scope_matches owner existing) -> refuses Mismatch
+           | Some { phase = Active previous; _ } -> refuses (if payload = previous then Existing else Mismatch)
+           | Some { phase = Retiring | Settled; _ } -> refuses Retired
+           | None when Finished.mem (key owner) before.finished -> refuses Retired
+           | None when history_full before || active_capacity_full before -> refuses Full
+           | None ->
+             changes_entry owner { owner; phase = Active payload } [Reservation Start]
+             && admitted next owner)
+      | Retire owner ->
+        let refuses result = unchanged [Retirement result] in
+        if not (valid_owner owner) then refuses Mismatch
+        else
+          (match entry before owner with
+           | Some existing when not (scope_matches owner existing) -> refuses Mismatch
+           | Some { phase = Settled; _ } -> refuses Already_settled
+           | Some existing ->
+             changes_entry owner { existing with phase = Retiring } [Retirement (Release existing.owner)]
+             && not (admitted next owner)
+           | None when owner.registration <= before.closed -> refuses Unknown
+           | None when history_full before -> refuses Full
+           | None -> changes_entry owner { owner; phase = Settled } [Retirement Unknown])
+      | Physical_settled owner ->
+        (match entry before owner with
+         | Some ({ phase = Retiring; _ } as existing) when scope_matches owner existing ->
+           changes_entry owner { existing with phase = Settled } []
+         | _ -> unchanged [])
+      | Creator_finished { registration; consumer } ->
+        let key = registration, consumer in
+        if registration > 0L && (registration > before.closed || Entries.mem key before.entries)
+        then
+          effects = [] && next.closed = before.closed && Entries.equal ( = ) next.entries before.entries
+          && Finished.mem key next.finished
+          && Finished.equal (Finished.remove key next.finished) (Finished.remove key before.finished)
+        else unchanged []
+      | Finalize owner ->
+        let key = key owner in
+        let may_finalize =
+          Option.fold (entry before owner) ~none:true ~some:(fun existing ->
+            existing.phase = Settled && scope_matches owner existing && Finished.mem key before.finished)
+        in
+        if may_finalize then
+          effects = [Finalized (Ok ())] && next.closed = before.closed
+          && not (Entries.mem key next.entries) && not (Finished.mem key next.finished)
+          && Entries.equal ( = ) next.entries (Entries.remove key before.entries)
+          && Finished.equal next.finished (Finished.remove key before.finished)
+        else
+          (match effects with [Finalized (Error _)] -> same_state before next | _ -> false)
+      | Forget_settled cutoff ->
+        effects = [] && next.closed = max before.closed cutoff
+        && Entries.for_all (fun key entry -> Entries.find_opt key before.entries = Some entry) next.entries
+        && Entries.for_all
+             (fun ((registration, _) as key) entry ->
+               Entries.mem key next.entries = (registration > cutoff || entry.phase <> Settled))
+             before.entries
+        && Finished.subset next.finished before.finished
+        && Finished.for_all
+             (fun ((registration, _) as key) ->
+               Finished.mem key next.finished = (registration > cutoff || Entries.mem key next.entries))
+             before.finished
+
+    let scope : Sync.graph_scope =
+      { account =
+          { managed_sync_origin = Uri.of_string "https://example.invalid"
+          ; user_id = "demand-test"
+          ; account_generation = 1
+          ; presentation_generation = 1
+          ; lifecycle_generation = 1L
+          }
+      ; graph_id = Logseq_db_types.Graph_types.Uuid.of_string "a7044921-e088-4fc1-909d-b0f10f10773c" |> Result.get_ok
+      ; graph_generation = 1
+      }
+
+    let arb_input_event t =
+      let open QCheck.Gen in
+      let creator (owner : owner) =
+        Creator_finished { registration = owner.registration; consumer = owner.consumer }
+      in
+      let fresh =
+        let next_registration = if t.closed = Int64.max_int then t.closed else Int64.succ t.closed in
+        let* registration = oneof_list [ t.closed; next_registration; Int64.max 1L (Int64.pred t.closed) ] in
+        let* consumer = map (fun i -> "round-" ^ string_of_int i) (int_bound 7) in
+        let owner = { registration; scope; consumer } in
+        oneof_list [ Reserve (owner, (Foreground, [])); Retire owner; creator owner; Finalize owner; Forget_settled registration ]
+      in
+      let for_entry { owner; phase } =
+        let foreign = { owner with scope = { owner.scope with graph_generation = owner.scope.graph_generation + 1 } } in
+        let refocused =
+          let account = owner.scope.account in
+          { owner with scope = { owner.scope with account = { account with presentation_generation = account.presentation_generation + 1 } } }
+        in
+        let common = [ creator owner; Physical_settled foreign; Finalize foreign; Retire foreign ] in
+        oneof_list
+          (match phase with
+           | Active payload ->
+             let priority, assets = payload in
+             let other_priority =
+               match priority with
+               | Foreground -> Logseq_sync_pure_reducer.Asset_transfer.Background
+               | Background -> Foreground
+             in
+             Reserve (owner, payload) :: Reserve (owner, (other_priority, assets))
+             :: Retire refocused :: Physical_settled owner :: Finalize owner :: common
+           | Retiring ->
+             Retire owner :: Physical_settled owner :: Physical_settled refocused :: Finalize owner :: common
+           | Settled ->
+             Reserve (owner, (Foreground, [])) :: Retire owner :: Finalize owner
+             :: Forget_settled owner.registration :: common)
+      in
+      let gen =
+        match Entries.bindings t.entries with
+        | [] -> fresh
+        | entries -> oneof_weighted [ 1, fresh; 3, (let* _, entry = oneof_list entries in for_entry entry) ]
+      in
+      QCheck.make ~print:show_input_event gen
+  end
 end
 
 module Writer_fence = struct

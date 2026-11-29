@@ -2,6 +2,7 @@ module Config = Logseq_db_worker_contract.Config
 module Error = Logseq_db_worker_contract.Error
 module Pure_reducer = Logseq_db_worker_pure_reducer.Core
 module Effect_runner = Logseq_db_worker_effect_runner.Effect_runner
+module Demand = Pure_reducer.Demand_registry
 
 module Sync = Logseq_sync_pure_reducer.Core
 
@@ -90,7 +91,7 @@ type queued_event =
   | Event of Pure_reducer.event
   | Delete_copy of local_deletion_waiter
   | Asset_command_barrier of
-      { serial:int64; event:Pure_reducer.event; owner:Pure_reducer.Demand_registry.owner; data:bool
+      { serial:int64; event:Pure_reducer.event; owner:Demand.owner; data:bool
       ; resolve:(Effect_runner.asset_cleanup_snapshot,string)result Eio.Promise.u }
 
 type coordination_snapshot =
@@ -114,7 +115,7 @@ type t =
   ; mutable host_handoff : Host.t
   ; host_stopped : unit Eio.Promise.t * unit Eio.Promise.u
   ; host_tasks : (Logseq_db_types.Graph_types.Uuid.t,int64 * (unit Eio.Promise.t * unit Eio.Promise.u))Hashtbl.t
-  ; mutable demand_registry : Pure_reducer.Demand_registry.t
+  ; mutable demand_registry : Demand.t
   ; mutable next_asset_command_barrier : int64
   ; asset_command_waiters : (int64,(Effect_runner.asset_cleanup_snapshot,string)result Eio.Promise.u)Hashtbl.t
   }
@@ -283,7 +284,7 @@ let dispatch_queued t = function
     Hashtbl.remove t.asset_command_waiters serial;
     let result=if t.stopped then Error "The Worker stopped before resource settlement."
       else if data && (not(coordination_live t owner.registration)
-        || not(Pure_reducer.Demand_registry.admitted t.demand_registry owner))
+        || not(Demand.admitted t.demand_registry owner))
       then Error "The asset demand round retired before application."
       else (dispatch t event;Ok(Effect_runner.asset_cleanup_snapshot t.runner ~scope:owner.scope)) in
     ignore(Eio.Promise.try_resolve resolve result:bool)
@@ -335,7 +336,7 @@ let create ~sw ~config ~runner_dependencies =
          ; coordination={version=0L;presentation=0L;state=Pure_reducer.coordination_state state}
          ; coordination_registration=0L;coordination_notify=None;coordination_retirement=Pure_reducer.Registration_retirement.empty
          ; host_handoff=Host.empty ~lifetime:(fresh_host_lifetime());host_stopped=Eio.Promise.create();host_tasks=Hashtbl.create 2
-         ; demand_registry=Pure_reducer.Demand_registry.empty;next_asset_command_barrier=0L
+         ; demand_registry=Result.get_ok (Demand.initial ());next_asset_command_barrier=0L
          ; asset_command_waiters=Hashtbl.create 16 }
        in
        event_sink := route_event t;
@@ -384,52 +385,57 @@ let run_asset_command_barrier t ~owner ~data event =
     Eio.Promise.await promise)
 ;;
 
+let step_demand t event =
+  let transition = Demand.step t.demand_registry event in
+  t.demand_registry <- transition.next;
+  transition.effects
+;;
+
 let replace_coordinated_asset_demand t ~registration ~scope ~consumer ~priority ~assets =
-  let module R=Pure_reducer.Demand_registry in
   if not(coordination_current t ~registration) then Error "The coordination binding retired."
   else
-    let owner:R.owner={registration;scope;consumer} in
-    let registry,decision=R.reserve t.demand_registry owner ~priority ~assets in
-    t.demand_registry<-registry;
-    match decision with
-    | R.Existing->Ok()
-    | R.Retired->Error "The asset demand round retired."
-    | R.Mismatch->Error "The asset demand round changed its immutable owner or descriptors."
-    | R.Full->Error "Asset demand ownership capacity is full. Retire previous rounds."
-    | R.Invalid->Error "Invalid bounded asset demand."
-    | R.Start->
+    let owner : Demand.owner = { registration; scope; consumer } in
+    match step_demand t (Reserve (owner, (priority, assets))) with
+    | [Demand.Reservation Existing] -> Ok ()
+    | [Demand.Reservation Retired] -> Error "The asset demand round retired."
+    | [Demand.Reservation Mismatch] -> Error "The asset demand round changed its immutable owner or descriptors."
+    | [Demand.Reservation Full] -> Error "Asset demand ownership capacity is full. Retire previous rounds."
+    | [Demand.Reservation Invalid] -> Error "Invalid bounded asset demand."
+    | [Demand.Reservation Start] ->
       Eio.Cancel.protect(fun()->
         run_asset_command_barrier t ~owner ~data:true
           (Pure_reducer.Asset_requested_for_scope(scope,Logseq_sync_pure_reducer.Asset_transfer.Replace{consumer;priority;assets}))
         |> Result.map(fun _->()))
+    | _ -> assert false
 ;;
 
 let asset_demand_creator_finished t ~registration ~consumer =
-  t.demand_registry<-Pure_reducer.Demand_registry.creator_finished t.demand_registry ~registration ~consumer
+  ignore (step_demand t (Creator_finished { registration; consumer }) : Demand.output_instruction list)
 ;;
+
 let finalize_coordinated_asset_demand t ~registration ~scope ~consumer =
-  let owner:Pure_reducer.Demand_registry.owner={registration;scope;consumer} in
-  let next,result=Pure_reducer.Demand_registry.finalize t.demand_registry owner in
-  t.demand_registry<-next;result
+  match step_demand t (Finalize { registration; scope; consumer }) with
+  | [Demand.Finalized result] -> result
+  | _ -> assert false
 ;;
 
 let release_coordinated_asset_demand t ~registration ~scope ~consumer =
-  let module R=Pure_reducer.Demand_registry in
   if t.stopped then Error "The Worker stopped before resource release."
   else if registration<=0L || registration>t.coordination_registration then Error "Unknown coordination resource owner." else
-  let owner:R.owner={registration;scope;consumer} in
-  let registry,decision=R.retire t.demand_registry owner in
-  t.demand_registry<-registry;
-  match decision with
-  | R.Unknown|R.Already_settled->Ok()
-  | R.Mismatch->Error "The resource cleanup owner does not match its allocation."
-  | R.Full->Error "Asset demand retirement capacity is full."
-  | R.Release->
-    let actual=R.pending t.demand_registry ~registration |> Rrbvec.find_opt(fun owner->owner.R.consumer=consumer) |> Option.get in
-    Result.bind(run_asset_command_barrier t ~owner:actual ~data:false
-      (Pure_reducer.Asset_requested_for_scope(actual.scope,Logseq_sync_pure_reducer.Asset_transfer.Release consumer)))
-      (fun snapshot->Result.map(fun()->t.demand_registry<-R.settled t.demand_registry actual)
-        (Effect_runner.await_asset_cleanup t.runner snapshot))
+  match step_demand t (Retire { registration; scope; consumer }) with
+  | [Demand.Retirement (Unknown | Already_settled)] -> Ok ()
+  | [Demand.Retirement Mismatch] -> Error "The resource cleanup owner does not match its allocation."
+  | [Demand.Retirement Full] -> Error "Asset demand retirement capacity is full."
+  | [Demand.Retirement (Release original)] ->
+    Result.bind
+      (run_asset_command_barrier t ~owner:original ~data:false
+         (Pure_reducer.Asset_requested_for_scope
+            (original.scope, Logseq_sync_pure_reducer.Asset_transfer.Release original.consumer)))
+      (fun snapshot ->
+        Result.map
+          (fun () -> ignore (step_demand t (Physical_settled original) : Demand.output_instruction list))
+          (Effect_runner.await_asset_cleanup t.runner snapshot))
+  | _ -> assert false
 ;;
 
 let release_coordination t ~registration =
@@ -441,8 +447,8 @@ let release_coordination t ~registration =
   List.iter Eio.Promise.await jobs;
   let error=ref None in
   let record=function Ok()->()|Error message->if !error=None then error:=Some message in
-  Pure_reducer.Demand_registry.pending t.demand_registry ~registration
-  |> Rrbvec.iter(fun owner->record(release_coordinated_asset_demand t ~registration ~scope:owner.Pure_reducer.Demand_registry.scope ~consumer:owner.consumer));
+  Demand.pending t.demand_registry ~registration
+  |> Rrbvec.iter(fun owner->record(release_coordinated_asset_demand t ~registration ~scope:owner.Demand.scope ~consumer:owner.consumer));
   record(Effect_runner.release_observations_checked t.runner ~registration);
   let plan_retirement ()=Pure_reducer.Registration_retirement.begin_release t.coordination_retirement
     ~registration ~active_account:t.coordination.state.sync.account
@@ -477,7 +483,7 @@ let release_coordination t ~registration =
      Result.map(fun()->
        t.coordination_retirement<-Pure_reducer.Registration_retirement.released t.coordination_retirement ~registration;
        Effect_runner.retire_observation_registration t.runner ~registration;
-       t.demand_registry<-Pure_reducer.Demand_registry.forget_settled t.demand_registry ~registration)
+       ignore (step_demand t (Forget_settled registration) : Demand.output_instruction list))
        (Eio.Fiber.first(fun()->Eio.Promise.await promise)
          (fun()->Eio.Promise.await(fst t.host_stopped);Error "Worker stopped before host retirement.")))
 ;;
