@@ -9,12 +9,13 @@ enum JournalCodeBlock {
     private enum CodingKeys: String, CodingKey { case language, text }
 
     let language: String?
+    let text: String
     let lines: [String]
 
     init(from decoder: any Decoder) throws {
       let props = try decoder.container(keyedBy: CodingKeys.self)
       language = try props.decodeIfPresent(String.self, forKey: .language)
-      let text = try props.decode(String.self, forKey: .text)
+      text = try props.decode(String.self, forKey: .text)
       // The fenced body ends with a source line terminator, even when its last line is blank.
       lines = Array(text.replacingOccurrences(of: "\r\n", with: "\n")
         .components(separatedBy: "\n").dropLast())
@@ -37,12 +38,13 @@ enum JournalCodeBlock {
     private static let lineLimit = 8
     let source: Source
     @Environment(\.openJournalCode) private var openCode
+    @State private var copiedAt: ContinuousClock.Instant?
 
     var body: some View {
       let expandable = source.lines.count > Self.lineLimit && openCode != nil
       let preview = source.lines.prefix(Self.lineLimit)
       VStack(alignment: .leading, spacing: 0) {
-        HStack {
+        HStack(spacing: 0) {
           Text(source.language ?? "Code")
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
@@ -61,8 +63,25 @@ enum JournalCodeBlock {
             .accessibilityLabel("Show all \(source.lines.count) lines")
             .accessibilityIdentifier("journal-code-expand")
           }
+          Button {
+            guard JournalClipboard.write(source.text) else { return }
+            copiedAt = .now
+            AccessibilityNotification.Announcement("Code copied").post()
+          } label: {
+            Image(systemName: copiedAt == nil ? "document.on.document" : "checkmark")
+              .frame(width: 44, height: 44)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.borderless)
+          .accessibilityLabel("Copy code")
+          .accessibilityIdentifier("journal-code-copy")
+          .task(id: copiedAt) {
+            guard let copiedAt else { return }
+            do { try await ContinuousClock().sleep(until: copiedAt + .seconds(2)) }
+            catch { return }
+            if self.copiedAt == copiedAt { self.copiedAt = nil }
+          }
         }
-        .frame(minHeight: 32)
         if !preview.isEmpty {
           if expandable {
             NumberedLines(lines: preview)
