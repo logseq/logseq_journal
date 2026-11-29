@@ -5501,7 +5501,7 @@ module Source_recovery_cases = struct
     let step state pending = M.step state (Reconcile { coordinator = ready; pending }) in
     let complete state read error = M.step state (Read_completed { coordinator = ready; read; error }) in
     let pending = Rrbvec.singleton intent in
-    let first = step (Result.get_ok (M.initial ())) pending in
+    let first = step (Result.get_ok (M.initial { coordinator = ready; sample_inputs = [] })) pending in
     let read = expect_read first in
     let retired = step first.next Rrbvec.empty in
     let transient = Some (W.Service_failed "synthetic failure") in
@@ -5512,15 +5512,26 @@ module Source_recovery_cases = struct
     let current = expect_read reintroduced in
     let stale = complete reintroduced.next read transient in
     require (stale.effects = []) "retired attempt must not retry a reintroduced source";
-    let retry = expect_read (complete stale.next current transient) in
-    require (retry.attempt = 1) "reintroduced source did not retain its retry"
+    let retried = complete stale.next current transient in
+    let retry = expect_read retried in
+    require (retry.attempt = 1) "reintroduced source did not retain its retry";
+    let settled = complete retried.next retry transient in
+    require
+      (match settled.effects with
+       | [ M.Report_failure (session, error) ] ->
+         W.compare_session session retry.session = 0 && Some error = transient
+       | _ -> false)
+      "a second service failure must report once";
+    require ((complete settled.next retry transient).effects = []) "settlement repeated";
+    require ((step settled.next pending).effects = []) "settled candidate issued another read"
   ;;
 
   let ordered_reads () =
     let ready, _, session, intent, second, foreign = fixture () in
     let canonical = List.sort Bytes.compare (List.map W.encode_asset_import_intent [ intent; second ]) in
     let pending = Rrbvec.of_list [ second; foreign; intent; second ] in
-    let transition = M.step (Result.get_ok (M.initial ())) (Reconcile { coordinator = ready; pending }) in
+    let state = Result.get_ok (M.initial { coordinator = ready; sample_inputs = [] }) in
+    let transition = M.step state (Reconcile { coordinator = ready; pending }) in
     let requested =
       List.map
         (function
@@ -5534,89 +5545,28 @@ module Source_recovery_cases = struct
     require (requested = canonical) "reconciliation must deduplicate and order restored inputs"
   ;;
 
-  type phase = Absent | Reading of M.read | Finished
-
   let generated_lifetimes () =
-    let ready, unavailable, session, intent, _, foreign = fixture () in
-    let encoded = W.encode_asset_import_intent intent in
+    let ready, unavailable, _, intent, second, foreign = fixture () in
     let pending = Rrbvec.of_list [ intent; intent; foreign ] in
-    let foreign_only = Rrbvec.singleton foreign in
-    let transient = W.Service_failed "synthetic failure" in
-    let permanent = W.Invalid_input "synthetic failure" in
+    let sample_inputs =
+      [ ready, pending
+      ; ready, Rrbvec.of_list [ second; intent ]
+      ; ready, Rrbvec.singleton foreign
+      ; unavailable, pending
+      ]
+    in
+    let module Contract = M.Test in
     let run draws =
-      let phase = ref Absent and seen = ref [] in
-      let eligible coordinator intents = coordinator == ready && intents == pending in
-      let module Contract : Stm_spec.TEST
-        with type t = M.t
-         and type input_event = M.input_event
-         and type output_instruction = M.output_instruction
-         and type transition = M.transition
-         and type config = M.config
-         and type init_error = M.init_error = struct
-        include M
-
-        let precond _ = function
-          | Reconcile _ -> true
-          | Read_completed { read; _ } -> List.exists (fun (issued : read) -> issued.id = read.id) !seen
-
-        let postcond _ event transition =
-          let requests attempt =
-            match transition.effects with
-            | [ Request_read read ] ->
-              read.attempt = attempt
-              && W.compare_session read.session session = 0
-              && W.encode_asset_import_intent read.intent = encoded
-              && List.for_all (fun (older : read) -> read.id <> older.id) !seen
-            | _ -> false
-          in
-          let expected =
-            match event, !phase with
-            | Reconcile { coordinator; pending }, Absent when eligible coordinator pending -> requests 0
-            | Read_completed { coordinator; read; error }, Reading current
-              when current.id = read.id && coordinator == ready ->
-              (match error with
-               | Some (W.Service_failed _) when current.attempt = 0 -> requests 1
-               | Some (W.Service_failed _ | W.Invalid_input _) ->
-                 (match transition.effects with
-                  | [ Report_failure (owner, actual) ] ->
-                    W.compare_session owner session = 0 && Some actual = error
-                  | _ -> false)
-               | _ -> transition.effects = [])
-            | _ -> transition.effects = []
-          in
-          expected && (step transition.next event).effects = []
-
-        let arb_input_event _ =
-          let open QCheck.Gen in
-          let scope = oneof_list [ ready; ready; ready; unavailable ] in
-          let reconcile =
-            map2
-              (fun coordinator pending -> Reconcile { coordinator; pending })
-              scope
-              (oneof_list [ pending; pending; pending; Rrbvec.empty; foreign_only ])
-          in
-          let events =
-            match !seen with
-            | [] -> reconcile
-            | seen ->
-              let reads = match !phase with Reading read -> read :: read :: seen | _ -> seen in
-              let outcomes =
-                oneof_list
-                  [ None; Some transient; Some transient; Some permanent
-                  ; Some W.Revoked_session; Some W.Host_change_in_progress
-                  ]
-              in
-              let complete =
-                map3 (fun coordinator read error -> Read_completed { coordinator; read; error })
-                  scope (oneof_list reads) outcomes
-              in
-              oneof [ reconcile; complete ]
-          in
-          QCheck.make ~print:show_input_event events
-      end in
+      let seen = ref [] in
       let advance state draw =
         let rand = Random.State.make [| draw |] in
-        let event = QCheck.Gen.generate1 ~rand (QCheck.gen (Contract.arb_input_event state)) in
+        let event =
+          match !seen with
+          | reads when draw land 7 = 0 && reads <> [] ->
+            let read = QCheck.Gen.generate1 ~rand (QCheck.Gen.oneof_list reads) in
+            M.Read_completed { coordinator = ready; read; error = Some (W.Service_failed "late reply") }
+          | _ -> QCheck.Gen.generate1 ~rand (QCheck.gen (Contract.arb_input_event state))
+        in
         let snapshot = Marshal.to_string state [] in
         let transition = Contract.step state event in
         let repeated = Contract.step state event in
@@ -5626,18 +5576,15 @@ module Source_recovery_cases = struct
         require (Marshal.to_string transition [] = Marshal.to_string repeated [])
           "%s is nondeterministic" description;
         require (snapshot = Marshal.to_string state []) "%s mutated its prior state" description;
-        (match event, transition.effects, !phase with
-         | _, [ M.Request_read read ], _ ->
-           seen := read :: !seen;
-           phase := Reading read
-         | M.Reconcile { coordinator; pending }, _, _ when not (eligible coordinator pending) ->
-           phase := Absent
-         | M.Read_completed { read; _ }, _, Reading current when read.id = current.id ->
-           phase := Finished
-         | _ -> ());
+        require ((Contract.step transition.next event).effects = [])
+          "%s repeated its effect from the returned state" description;
+        List.iter
+          (function M.Request_read read -> seen := read :: !seen | Report_failure _ -> ())
+          transition.effects;
         transition.next
       in
-      ignore (List.fold_left advance (Result.get_ok (Contract.initial ())) draws);
+      let state = Result.get_ok (Contract.initial { coordinator = ready; sample_inputs }) in
+      ignore (List.fold_left advance state draws);
       true
     in
     let traces = QCheck.(list_size (Gen.return 60) int) in

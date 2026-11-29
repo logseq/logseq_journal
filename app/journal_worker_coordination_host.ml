@@ -89,20 +89,28 @@ type watch =
       -> watch
 
 module Pure_source_recovery = struct
+  let compare_source_key (left, wire) (right, other) =
+    let order = Worker.compare_session left right in
+    if order = 0 then String.compare wire other else order
+
   module Source_keys = Map.Make (struct
     type t = Worker.session * string
 
-    let compare (left, wire) (right, other) =
-      let order = Worker.compare_session left right in
-      if order = 0 then String.compare wire other else order
+    let compare = compare_source_key
   end)
 
+  type config =
+    { coordinator : Core.t
+    ; sample_inputs : (Core.t * Worker.asset_import_intent Rrbvec.t) list
+    }
+
   type attempt_id = int64
-  type source_phase = Reading of attempt_id | Finished
+  type source_phase = Reading of { id : attempt_id; attempt : int } | Finished
 
   type t =
     { sources : source_phase Source_keys.t
     ; next_attempt_id : attempt_id
+    ; config : config
     }
 
   type read =
@@ -125,10 +133,9 @@ module Pure_source_recovery = struct
     ; effects : output_instruction list
     }
 
-  type config = unit
   type init_error = |
 
-  let initial () = Ok { sources = Source_keys.empty; next_attempt_id = 0L }
+  let initial config = Ok { sources = Source_keys.empty; next_attempt_id = 0L; config }
 
   let source_key session intent =
     session, Bytes.to_string (Worker.encode_asset_import_intent intent)
@@ -155,7 +162,8 @@ module Pure_source_recovery = struct
   let issue state ((session, _) as key) intent attempt =
     let id = state.next_attempt_id in
     let next =
-      { sources = Source_keys.add key (Reading id) state.sources
+      { state with
+        sources = Source_keys.add key (Reading { id; attempt }) state.sources
       ; next_attempt_id = Int64.succ id
       }
     in
@@ -178,7 +186,7 @@ module Pure_source_recovery = struct
   let complete state coordinator read error =
     let key = source_key read.session read.intent in
     match Source_keys.find_opt key state.sources with
-    | Some (Reading id) when id = read.id ->
+    | Some (Reading { id; _ }) when id = read.id ->
       let current = Result.is_ok (Core.validate_session coordinator read.session) in
       (match error with
        | Some (Worker.Service_failed _) when current && read.attempt = 0 ->
@@ -218,6 +226,120 @@ module Pure_source_recovery = struct
     in
     Printf.sprintf "Source recovery (%d reading, %d finished, next id=%Ld)"
       reading (Source_keys.cardinal state.sources - reading) state.next_attempt_id
+
+  module Test = struct
+    type nonrec t = t
+    type nonrec input_event = input_event
+    type nonrec output_instruction = output_instruction
+    type nonrec config = config
+    type nonrec init_error = init_error
+    type nonrec transition = transition =
+      { next : t
+      ; effects : output_instruction list
+      }
+
+    let initial = initial
+    let step = step
+    let show = show
+    let show_input_event = show_input_event
+
+    (* Late and duplicate completions are valid inputs and are ignored. *)
+    let precond _ _ = true
+
+    let next_matches next ~sources ~id =
+      next.next_attempt_id = id && Source_keys.equal ( = ) next.sources sources
+
+    let matches_read (read : read) key ~id ~attempt =
+      read.id = id
+      && read.attempt = attempt
+      && compare_source_key (source_key read.session read.intent) key = 0
+
+    let check_reconcile (state : t) coordinator pending transition =
+      let eligible = candidates coordinator pending in
+      let retained = Source_keys.filter (fun key _ -> Source_keys.mem key eligible) state.sources in
+      let added = Source_keys.filter (fun key _ -> not (Source_keys.mem key retained)) eligible in
+      let rec check sources id entries instructions =
+        match entries, instructions with
+        | [], [] -> next_matches transition.next ~sources ~id
+        | (key, _) :: entries, Request_read read :: instructions
+          when matches_read read key ~id ~attempt:0 ->
+          let sources = Source_keys.add key (Reading { id; attempt = 0 }) sources in
+          check sources (Int64.succ id) entries instructions
+        | _ -> false
+      in
+      check retained state.next_attempt_id (Source_keys.bindings added) transition.effects
+
+    let check_completion (state : t) coordinator (read : read) error transition =
+      let key = source_key read.session read.intent in
+      match Source_keys.find_opt key state.sources with
+      | Some (Reading { id; attempt }) when id = read.id ->
+        let current = Result.is_ok (Core.validate_session coordinator read.session) in
+        (match error with
+         | Some (Worker.Service_failed _) when current && attempt = 0 ->
+           let id = state.next_attempt_id in
+           let sources = Source_keys.add key (Reading { id; attempt = 1 }) state.sources in
+           next_matches transition.next ~sources ~id:(Int64.succ id)
+           && (match transition.effects with
+               | [ Request_read retry ] -> matches_read retry key ~id ~attempt:1
+               | _ -> false)
+         | _ ->
+           let sources = Source_keys.add key Finished state.sources in
+           next_matches transition.next ~sources ~id:state.next_attempt_id
+           && (match error, current, transition.effects with
+               | (None | Some (Worker.Revoked_session | Worker.Host_change_in_progress)), _, []
+               | _, false, [] -> true
+               | Some (Worker.Revoked_session | Worker.Host_change_in_progress), _, _ -> false
+               | Some expected, true, [ Report_failure (session, reported) ] ->
+                 Worker.compare_session read.session session = 0 && expected = reported
+               | _ -> false))
+      | _ ->
+        transition.effects = []
+        && next_matches transition.next ~sources:state.sources ~id:state.next_attempt_id
+
+    let postcond state event transition =
+      state.config == transition.next.config
+      && (match event with
+          | Reconcile { coordinator; pending } -> check_reconcile state coordinator pending transition
+          | Read_completed { coordinator; read; error } ->
+            check_completion state coordinator read error transition)
+
+    let arb_input_event state =
+      let open QCheck.Gen in
+      let samples = (state.config.coordinator, Rrbvec.empty) :: state.config.sample_inputs in
+      let sample = oneof_list samples in
+      let reconcile = map (fun (coordinator, pending) -> Reconcile { coordinator; pending }) sample in
+      let reads =
+        Source_keys.fold
+          (fun (session, wire) phase reads ->
+            match phase with
+            | Finished -> reads
+            | Reading { id; attempt } ->
+              (match Worker.restore_asset_import_intent session (Bytes.of_string wire) with
+               | Ok intent -> { session; intent; attempt; id } :: reads
+               | Error _ -> reads))
+          state.sources []
+      in
+      let event =
+        match reads with
+        | [] -> reconcile
+        | _ ->
+          let errors =
+            oneof_list
+              [ None
+              ; Some (Worker.Service_failed "source read failed")
+              ; Some (Worker.Invalid_input "invalid source evidence")
+              ; Some Worker.Revoked_session
+              ; Some Worker.Host_change_in_progress
+              ]
+          in
+          let complete =
+            map3 (fun (coordinator, _) read error -> Read_completed { coordinator; read; error })
+              sample (oneof_list reads) errors
+          in
+          oneof [ reconcile; complete ]
+      in
+      QCheck.make ~print:show_input_event event
+  end
 end
 
 type t =
@@ -277,7 +399,9 @@ let create ~client ~client_id ~managed_origin ~user_id ~enqueue ~changed =
       Option.iter flush !host))
   |> Result.map (fun value ->
     runner := Some value;
-    let source_reads = ref (Result.get_ok (Pure_source_recovery.initial ())) in
+    let source_reads =
+      ref (Result.get_ok (Pure_source_recovery.initial { coordinator = !state; sample_inputs = [] }))
+    in
     let value = { state; runner = value; enqueue; watches = ref Rrbvec.empty; host_watches = ref Rrbvec.empty; source_reads } in
     host := Some value;
     value)
