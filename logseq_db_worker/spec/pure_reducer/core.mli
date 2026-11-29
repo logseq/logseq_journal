@@ -411,23 +411,88 @@ end
 
 (** {2 Orphan resource cleanup} *)
 
-(** Cleanup ownership transferred by the real Mailbox's exactly-once discarded
-    success callback. Any unsettled physical release blocks new acquisition;
-    failure retains that obligation. Attempt tokens prevent an old ACK from settling a retry. No
-    clock, callback, transport or filesystem access occurs here. *)
 module Orphan_cleanup : sig
+  (** {1 TLDR}
+
+      Track retained resources transferred by the Mailbox's discarded success
+      callback until their physical release succeeds. Install the state returned
+      by [step] before handling a [Release] instruction. The runner owns
+      serialization, waiting, diagnostics and release I/O. *)
+
   type resource = { scope : Logseq_sync_pure_reducer.Core.graph_scope; handle : string }
   type t
-  type work
-  val empty : t
-  val count : t -> int
+  type attempt
+
+  type release = private
+    { resource : resource
+    ; attempt : attempt
+    ; report_failure : bool
+    ; retry_delay : float
+    }
+
+  type input_event =
+    | Track of resource
+    | Request_release
+    | Release_completed of resource * attempt * (unit, string) result
+
+  type output_instruction = Release of release
+  type config = unit
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
   val acquisition_open : t -> bool
-  val track : t -> resource -> t
-  val next : t -> t * work option
-  val resource : work -> resource
-  val first_attempt : work -> bool
-  val retry_delay : work -> float
-  val completed : t -> work -> (unit,string) result -> t
+  (** Acquisition is open when every retained resource has been released. *)
+
+  (** {1 Minimal usage example}
+
+      The runner supplies [resource] and [schedule_release]. The callback
+      passed to [schedule_release] posts the physical result on a later
+      serialized turn. This runner calls [dispatch Request_release] when ready
+      for further work.
+
+      {[
+        let state = ref (Result.get_ok (initial ())) in
+        let rec dispatch event =
+          let transition = step !state event in
+          state := transition.next;
+          List.iter
+            (fun (Release work) ->
+              schedule_release work (fun result ->
+                dispatch (Release_completed (work.resource, work.attempt, result))))
+            transition.effects
+        in
+        dispatch (Track resource);
+        dispatch Request_release
+      ]}
+
+      {1 Lifecycle and recovery}
+
+      [Track] adds one live obligation per scope and handle. [Request_release]
+      is the only event that emits an instruction and starts the oldest queued
+      obligation, if any. A completion matches both
+      the resource and its current in-flight attempt. Other completions leave
+      the state unchanged. A failed attempt goes to the end of the queue with
+      a new token, available for the next request. [retry_delay] is in seconds
+      and capped at one second. [report_failure] is set only on the first
+      attempt. Tokens and state are process-local.
+
+      {1 Observation and helpers} *)
+
+  val count : t -> int
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error
 end
 
 (** Admission/tombstones for typed demand rounds on the existing Service. A

@@ -1787,67 +1787,80 @@ let test_observation_registry_capacity () =
     (result = O.Release_full)
 ;;
 let test_orphan_cleanup_retains_failed_release () =
-  let module O=Core.Orphan_cleanup in
-  let _,scope=worker_open_graph() in
-  let resource:O.resource={scope;handle="actual-retained-lease"} in
-  let tracked=O.track O.empty resource in
-  Alcotest.(check int) "one successful retain transfers exactly one cleanup" 1(O.count tracked);
-  Alcotest.(check bool) "unsettled first release gates further acquisition" false(O.acquisition_open tracked);
-  let running,work=O.next tracked in
-  let work=Option.get work in
-  Alcotest.(check bool) "first release reports its failure once" true(O.first_attempt work);
-  Alcotest.(check (float 0.0001)) "first release is immediate" 0.(O.retry_delay work);
-  Alcotest.(check bool) "release preserves exact physical owner" true(O.resource work=resource);
-  let duplicate=O.track running resource in
-  Alcotest.(check int) "duplicate live obligation is not a second retain" 1(O.count duplicate);
-  let failed=O.completed duplicate work(Error "physical release failed") in
-  Alcotest.(check int) "failed release retains cleanup" 1(O.count failed);
-  Alcotest.(check bool) "failed cleanup gates acquisition" false(O.acquisition_open failed);
-  let retrying,retry=O.next failed in
-  let retry=Option.get retry in
-  Alcotest.(check bool) "automatic retry does not repeat diagnostics" false(O.first_attempt retry);
-  Alcotest.(check (float 0.0001)) "pure retry policy yields bounded delay" 0.05(O.retry_delay retry);
-  let stale=O.completed retrying work(Ok()) in
-  Alcotest.(check int) "old ACK cannot settle new attempt" 1(O.count stale);
-  let done_=O.completed stale retry(Ok()) in
-  Alcotest.(check int) "actual retry ACK settles cleanup" 0(O.count done_);
-  Alcotest.(check bool) "settled cleanup permits acquisition" true(O.acquisition_open done_);
-  Alcotest.(check int) "duplicate completion is inert" 0(O.count(O.completed done_ retry(Ok())));
-  Alcotest.(check int) "pure transitions preserve prior state" 1(O.count tracked);
-  let other:O.resource={scope={scope with graph_generation=scope.graph_generation+1};handle=resource.handle} in
-  let run actions=
-    let state=ref(O.track(O.track O.empty resource)other) and settled=ref [] and stale=ref None in
-    List.iter(fun action->
-      let old= !state in let snapshot=Marshal.to_string old [] in
-      let running,work=O.next old in
-      let repeated,repeated_work=O.next old in
-      Alcotest.(check bool) "deterministic pure cleanup selection" true(running=repeated && work=repeated_work);
-      Alcotest.(check string) "selection preserves input" snapshot(Marshal.to_string old []);
-      match work with
-      | None->state:=running
-      | Some work->
-        let physical=O.resource work in
-        Alcotest.(check bool) "settled lease cannot be released twice" false(List.mem physical !settled);
-        let running=match !stale with None->running|Some previous->
-          let late=O.completed running previous(Ok()) in
-          Alcotest.(check bool) "stale ACK is inert" true(late=running);late in
-        let success=action mod 4=0 in
-        state:=O.completed running work(if success then Ok() else Error "storage unavailable");
-        stale:=Some work;
-        if success then settled:=physical::!settled;
-        Alcotest.(check int) "no obligation disappears without its exact physical ACK"
-          (2-List.length !settled)(O.count !state))actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec remove prefix=function
-      | []->actions
-      | _::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      | item::rest->remove(item::prefix)rest in remove [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0xC1EA;seed|] in
-    let actions=List.init 80(fun _->Random.State.int random 32) in
-    if fails actions then Alcotest.failf "cleanup seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
+  let module O = Core.Orphan_cleanup in
+  let module Test = O.Test in
+  let empty = Result.get_ok (Test.initial ()) in
+  let check_transition location state event =
+    if not (Test.precond state event) then
+      Alcotest.failf "%s: inadmissible %s on %s" location (Test.show_input_event event) (Test.show state);
+    let transition = Test.step state event in
+    if not (Test.postcond state event transition) then
+      Alcotest.failf "%s: invalid %s on %s" location (Test.show_input_event event) (Test.show state);
+    transition
+  in
+  let step = check_transition "fixture" in
+  let request_release state =
+    let transition = step state O.Request_release in
+    match transition.effects with
+    | [ O.Release work ] -> transition.next, work
+    | _ -> Alcotest.fail "expected one physical release instruction"
+  in
+  let complete state (work : O.release) result =
+    (step state (Release_completed (work.resource, work.attempt, result))).next
+  in
+  let _, scope = worker_open_graph () in
+  let resource : O.resource = { scope; handle = "actual-retained-lease" } in
+  let other : O.resource =
+    { resource with scope = { scope with graph_generation = scope.graph_generation + 1 } }
+  in
+  let tracked = (step empty (Track resource)).next in
+  Alcotest.(check bool) "first release gates acquisition" false (O.acquisition_open tracked);
+  let running, first = request_release tracked in
+  let _, replay = request_release tracked in
+  Alcotest.(check bool) "repeating a pure request preserves its instruction" true (first = replay);
+  Alcotest.(check bool) "first release preserves its owner and reports once" true
+    (first.resource = resource && first.report_failure);
+  Alcotest.(check (float 0.0001)) "first release is immediate" 0. first.retry_delay;
+  let duplicate = (step running (Track resource)).next in
+  Alcotest.(check int) "duplicate live obligation is retained once" 1 (O.count duplicate);
+  let queued = (step duplicate (Track other)).next in
+  let failed = complete queued first (Error "physical release failed") in
+  Alcotest.(check int) "failure retains both physical owners" 2 (O.count failed);
+  Alcotest.(check bool) "failed cleanup gates acquisition" false (O.acquisition_open failed);
+  let other_running, other_work = request_release failed in
+  Alcotest.(check bool) "queued owner from a different graph generation precedes retry" true
+    (other_work.resource = other);
+  let other_settled = complete other_running other_work (Ok ()) in
+  let retrying, retry = request_release other_settled in
+  Alcotest.(check bool) "retry uses a fresh token without repeating diagnostics" true
+    (retry.resource = resource && retry.attempt <> first.attempt && not retry.report_failure);
+  Alcotest.(check (float 0.0001)) "first retry waits 50ms" 0.05 retry.retry_delay;
+  let stale = complete retrying first (Ok ()) in
+  Alcotest.(check int) "old ACK cannot settle new attempt" 1 (O.count stale);
+  let capped, final_retry =
+    List.fold_left
+      (fun (state, work) delay ->
+        let state, retry = request_release (complete state work (Error "physical release failed")) in
+        Alcotest.(check (float 0.0001)) "retry backoff caps at one second" delay retry.retry_delay;
+        state, retry)
+      (stale, retry)
+      [ 0.1; 0.2; 0.4; 0.8; 1.; 1. ]
+  in
+  let settled = complete capped final_retry (Ok ()) in
+  Alcotest.(check bool) "current successful ACK permits acquisition" true (O.acquisition_open settled);
+  Alcotest.(check int) "duplicate completion is inert" 0 (O.count (complete settled final_retry (Ok ())));
+  Alcotest.(check int) "pure transitions preserve prior state" 1 (O.count tracked);
+
+  for seed = 0 to 99 do
+    let rand = Random.State.make [| 0xC1EA; seed |] in
+    let rec run state turn =
+      if turn < 80 then (
+        let event = QCheck.Gen.generate1 ~rand (Test.arb_input_event state).gen in
+        let location = Printf.sprintf "seed %d turn %d" seed turn in
+        let transition = check_transition location state event in
+        run transition.next (turn + 1))
+    in
+    run empty 0
   done
 ;;
 
