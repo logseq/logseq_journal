@@ -6866,33 +6866,26 @@ let start
   let timeline_drain_callback = function
     | None -> Effect.ignore
     | Some (generation, request) ->
-      let output = submit (worker_request generation request) in
-      Effect.bind
-        (set_state (fun state ->
-           if
-             Int64.equal state.next_request_generation generation
-             && Journal_timeline_state.next_request state.timeline = Some request
-           then
-             { state with
-               timeline =
-                 advance_timeline state.timeline (Begin_request { generation; request })
-             ; next_request_generation = Int64.succ generation
-             }
-           else state))
-        ~f:(fun () ->
-          Effect.bind
-            (Effect.of_thunk (fun () -> deliver_output output))
-            ~f:(fun delivery ->
-              set_state (fun state ->
-                let state = apply_delivery_responses state delivery in
-                match delivery.error, request with
-                | Some message, Journal_timeline_state.Day { day; _ } ->
-                  { state with
-                    timeline =
-                      advance_timeline state.timeline
-                        (Fail_day_request { generation; day; stale_cursor = false; message })
-                  }
-                | _ -> state)))
+      set_state_and_effect (fun state ->
+        if timeline_drain_key state <> Some (generation, request)
+        then state, Effect.ignore
+        else
+          let timeline = advance_timeline state.timeline (Begin_request { generation; request }) in
+          ( { state with timeline; next_request_generation = Int64.succ generation }
+          , Effect.bind
+              (Effect.of_thunk (fun () ->
+                 deliver_output (submit (worker_request generation request))))
+              ~f:(fun delivery ->
+                set_state (fun state ->
+                  let state = apply_delivery_responses state delivery in
+                  match delivery.error, request with
+                  | Some message, Journal_timeline_state.Day { day; _ } ->
+                    { state with
+                      timeline =
+                        advance_timeline state.timeline
+                          (Fail_day_request { generation; day; stale_cursor = false; message })
+                    }
+                  | _ -> state)) ))
   in
   let send_route_requests effects =
     Effect.many
