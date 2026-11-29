@@ -1852,12 +1852,21 @@ module Observation_registry = struct
     (* Stale and malformed inputs are meaningful reducer inputs. *)
     let precond _ _ = true
 
+    let retained_scope_equal (left : S.graph_scope) (right : S.graph_scope) =
+      same_scope left right
+      && left.account.presentation_generation = right.account.presentation_generation
+    ;;
+
     let entry_equal left right =
       match left, right with
       | Live a, Live b ->
-        a.scope = b.scope && a.epoch = b.epoch && Read.equal_packed_query a.read b.read
-      | Closing a, Closing b | Gone a, Gone b -> a = b
-      | Gone_unallocated a, Gone_unallocated b -> a = b
+        retained_scope_equal a.scope b.scope
+        && a.epoch = b.epoch
+        && Read.equal_packed_query a.read b.read
+      | Closing a, Closing b | Gone a, Gone b -> retained_scope_equal a b
+      | Gone_unallocated a, Gone_unallocated b ->
+        equal_owner a b
+        && a.startup.presentation_generation = b.startup.presentation_generation
       | _ -> false
     ;;
 
