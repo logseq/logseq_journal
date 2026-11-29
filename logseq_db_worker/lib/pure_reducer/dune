@@ -9,6 +9,7 @@
   stm_spec
   qcheck-core
   rrbvec
+  logseq_db_worker.identity
   logseq_db_worker.typed_read
   logseq_db_worker.contract
   logseq_db_types

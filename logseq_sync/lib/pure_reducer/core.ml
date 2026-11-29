@@ -4589,7 +4589,7 @@ let run_session core (identity : graph_scope) event =
     {next;effects=if visible=Some fresh.graph_id then transition.effects
       else scoped_publications fresh transition.effects}
 let empty_session core =
-  let blank=initial core.config |> Result.get_ok in
+  let blank=initialize core.config |> Result.get_ok in
   let identity=Option.get core.current_graph_scope in
   let empty=freeze_session identity blank in
   let next=restore_session core empty in
@@ -4615,7 +4615,7 @@ let configure_residents core ids =
     if Option.is_some (scope_for_graph core ~graph_id:id) then core,effects else
     let base = match core.current_graph_scope with
       | Some _ -> empty_session core
-      | None -> let blank=initial core.config |> Result.get_ok in
+      | None -> let blank=initialize core.config |> Result.get_ok in
         let base={blank with host_fence=core.host_fence;host_cleanup_scopes=core.host_cleanup_scopes;user_id=core.user_id;next_effect_id=core.next_effect_id;
           pending_effects=List.filter is_catalog_fetch core.pending_effects;
           resident_order=core.resident_order;resident_enabled=true;resident_sessions=core.resident_sessions;
@@ -4658,7 +4658,7 @@ let resume_resident_network core =
       else scoped_publications session.saved_identity resumed.effects)) (remember_current core,[]) sessions in
   {next=restore_visible next original;effects}
 let cleanup_session core session =
-  let empty=freeze_session session.saved_identity (initial core.config |> Result.get_ok) in
+  let empty=freeze_session session.saved_identity (initialize core.config |> Result.get_ok) in
   {empty with saved_asset_known_scopes=session.saved_asset_known_scopes;
     saved_asset_retirement_observed=session.saved_asset_retirement_observed;
     saved_assets_pending=session.saved_assets_pending;
