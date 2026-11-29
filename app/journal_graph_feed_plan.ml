@@ -3,8 +3,33 @@ module Projection = Journal_graph_projection
 module Worker = Journal_worker_coordination.Worker_api
 module Paging = Journal_timeline_cursor.Timeline_cursor
 
+(* These tables are updated only by the turn that owns their wrapper. The
+   persistent backing map lets later turns copy a wrapper without copying the
+   retained window. *)
+module Table (Key : Map.OrderedType) = struct
+  module Map = Map.Make (Key)
+  type 'a t = 'a Map.t ref
+  let create () = ref Map.empty
+  let copy table = ref !table
+  let clear table = table := Map.empty
+  let is_empty table = Map.is_empty !table
+  let length table = Map.cardinal !table
+  let find_opt table key = Map.find_opt key !table
+  let mem table key = Map.mem key !table
+  let replace table key value = table := Map.add key value !table
+  let remove table key = table := Map.remove key !table
+  let filter_map_inplace f table = table := Map.filter_map f !table
+  let iter f table = Map.iter f !table
+  let to_seq table = Map.to_seq !table
+end
+
+module Strings = Table (String)
+module Ids = Map.Make (Int64)
+module Times = Map.Make (Float)
+
 type scope = Coverage_scope | Dates_scope of Worker.journal_day * Worker.journal_day | Roots_scope of string | Preview_scope of string * string
-type proofs = (scope, Paging.packed_receipt) Hashtbl.t
+module Scopes = Table (struct type t = scope let compare = compare end)
+type proofs = Paging.packed_receipt Scopes.t
 
 type day_feed =
   { page : Projection.page
@@ -31,7 +56,7 @@ type feed_scan =
   ; mutable root_date_boundary : int option
   ; mutable root_priority_pending : bool
   ; root_publish_partial : bool
-  ; root_consumed_by_page : (string, int) Hashtbl.t
+  ; root_consumed_by_page : int Strings.t
   ; mutable root_remaining : int
   ; mutable root_page_size : int
   ; mutable root_list_size : int
@@ -40,13 +65,14 @@ type feed_scan =
   ; mutable root_journal_cursor : Worker_pure_data.journal_item Paging.cursor option
   ; mutable root_journal_through : int
   ; mutable root_journal_boundary : int option
-  ; root_journal_boundary_pages : (string, unit) Hashtbl.t
+  ; root_journal_boundary_pages : unit Strings.t
   ; mutable root_date_retries : int
   ; mutable root_journals_done : bool
   }
 
 type root_refresh =
   { refresh_session : int64
+  ; refresh_work : int64
   ; refresh_proofs : proofs
   ; mutable refresh_retries : int
   ; mutable refresh_prefix : day_feed option
@@ -74,7 +100,7 @@ type root_batch =
   ; root_members : Projection.tree_member Rrbvec.t
   ; root_proofs : proofs
   ; mutable root_pending_previews : int
-  ; mutable root_preview_results : Projection.tree_member Rrbvec.t array
+  ; mutable root_preview_results : Projection.tree_member Rrbvec.t Rrbvec.t
   ; mutable root_preview_queue : (int * Projection.tree_member) list
   ; mutable root_batch_aborted : bool
   }
@@ -99,7 +125,7 @@ type validation_action = Assemble of root_batch | Publish_feed of feed_scan | Wi
 type validation = { action : validation_action; proofs : (scope * Paging.packed_receipt) Rrbvec.t
   ; session : int64; epoch : int64 }
 
-type operation =
+type pending_read =
   | Check of validation
   | Root_dates of feed_scan * journal_request
   | Root_today of feed_scan * journal_request
@@ -107,21 +133,69 @@ type operation =
   | Root_preview of root_preview
 
 type failure_scope = Feed of int64 | Day of { day : int; request_generation : int64 } | Reconciliation
+type work = Feed_work of int64 | Page_work of int64 | Window_work of int64
+module Work = Map.Make (struct type t = work let compare = compare end)
+
+type operation = { id : int64; work : work; scope : failure_scope; name : string }
 type publication =
   | Refresh_started of int64
   | Loaded of { request_generation : int64; feed : Projection.feed; complete : bool }
   | Reconciled of { page : Projection.page; value : Projection.timeline_entry_page }
   | Failed of { scope : failure_scope; stale_cursor : bool; message : string; cause : Worker.error option }
-type output = { requests : Graph.Uuid.t Rrbvec.t; publications : publication Rrbvec.t}
 type packet = Dates of Worker_pure_data.journal_item Seq.t | Roots of Worker_pure_data.tree_member Seq.t
   | Preview of Worker_pure_data.child_member Seq.t
 type fragment = { page : Projection.page; members : Projection.tree_member Rrbvec.t
   ; entries : Projection.timeline_entry Rrbvec.t }
 type context = { today : int option; time_context : (Projection.time_context, string) result }
-type ports =
+type host_facts =
+  { validate_session : Worker.session -> (unit, Worker.error) result
+  ; context : unit -> context
+  ; tag_titles : Graph.Uuid.t -> string list
+  ; retained_anchor : page_id:string -> (string * string) option
+  }
+
+type completion =
+  | Query_result : Worker.session option * 'a Worker.query * 'a -> completion
+  | Read_failed of Logseq_db_worker.Error.code
+
+type command =
+  | Load_feed of { cursor : Projection.feed_cursor option; root_limit : int; day_limit : int; request_generation : int64 }
+  | Load_day of { page : Projection.page; after : Projection.block_cursor option; limit : int; request_generation : int64 }
+  | Refresh_initial of int64
+  | Reconcile_page of { page : Projection.page; limit : int }
+  | Set_filter of { tags : Graph.Uuid.t list; statuses : Graph.Uuid.t list; days : (int * int) option }
+  | Validate_retained of { request_generation : int64; refresh : bool }
+  | Complete of operation * completion
+  | Superseded of operation
+  | Abandon of operation
+  | Retire of { pages : string Rrbvec.t; entries : (Projection.timeline_entry * Projection.timeline_entry option) Rrbvec.t }
+  | Reset
+
+type output_instruction =
+  | Read : { maximum_items : int; operation : operation; query : 'a Worker.query } -> output_instruction
+  | Observe_packet of packet
+  | Remember_fragment of fragment
+  | Retain_root_interest of Projection.page * int
+  | Report of operation option * string * (string * Yojson.Safe.t) list
+  | Publish of publication
+  | Unhandled
+
+type facts =
+  { session_check : (unit, Worker.error) result option
+  ; today : int option
+  ; local_times : (Unix.tm, exn) result Times.t
+  ; time_error : string option
+  ; titles : (Graph.Uuid.t * string list) list
+  ; anchors : (string * (string * string) option) list
+  }
+type input_event = { command : command; facts : facts }
+
+(* These operations are created inside [step] from captured facts and the
+   turn-local instruction buffer. No runtime callback enters the reducer. *)
+type turn =
   { now : unit -> int64
   ; validate_session : Worker.session -> (unit, Worker.error) result
-  ; plan_read : 'a. maximum_items:int -> operation -> 'a Worker.query -> Graph.Uuid.t
+  ; plan_read : 'a. maximum_items:int -> pending_read -> 'a Worker.query -> operation
   ; context : unit -> context
   ; tag_titles : Graph.Uuid.t -> string list
   ; project_journal_page : Graph.page -> Projection.page option
@@ -129,7 +203,7 @@ type ports =
   ; retained_anchor : page_id:string -> (string * string) option
   ; observe_packet : packet -> unit
   ; remember_fragment : fragment -> unit
-  ; report : string -> (string * Yojson.Safe.t) list -> unit
+  ; report : ?request:operation -> string -> (string * Yojson.Safe.t) list -> unit
   }
 type t =
   { mutable tags : Graph.Uuid.t list
@@ -140,17 +214,20 @@ type t =
   ; mutable session : Worker.session option
   ; mutable owner : int64
   ; mutable window_epoch : int64
+  ; mutable next_id : int64
+  ; mutable pending : pending_read Ids.t Work.t
   ; retained : proofs
-  ; retained_prefixes : (string, day_feed) Hashtbl.t
-  ; root_page_limits : (string, int) Hashtbl.t
-  ; root_page_epochs : (string, int64) Hashtbl.t
-  ; root_page_counts : (string, int) Hashtbl.t
-  ; root_page_following_days : (string, Projection.feed_cursor option) Hashtbl.t
+  ; retained_prefixes : day_feed Strings.t
+  ; root_page_limits : int Strings.t
+  ; root_page_epochs : int64 Strings.t
+  ; root_page_counts : int Strings.t
+  ; root_page_following_days : Projection.feed_cursor option Strings.t
   }
-let empty = { requests = Rrbvec.empty; publications = Rrbvec.empty}
-let requests values = { empty with requests = Rrbvec.of_list values }
-let responses values = { empty with publications = Rrbvec.of_list values }
-let response value = value
+type transition = { next : t; effects : output_instruction list }
+type config = unit
+type init_error = |
+let empty = Rrbvec.empty
+let responses = Rrbvec.of_list
 let feed_failure request_generation message = responses [Failed { scope = Feed request_generation; stale_cursor = false; message; cause=None }]
 let day_failure ~day request_generation message = responses [Failed { scope = Day {day;request_generation}; stale_cursor = false; message; cause=None }]
 let reject message = responses [Failed { scope = Reconciliation; stale_cursor = false; message; cause=None }]
@@ -160,23 +237,106 @@ let create () =
   ; session = None
   ; owner = 0L
   ; window_epoch = 0L
-  ; retained = Hashtbl.create 32
-  ; retained_prefixes = Hashtbl.create 32
-  ; root_page_limits = Hashtbl.create 32
-  ; root_page_epochs = Hashtbl.create 32
-  ; root_page_counts = Hashtbl.create 32
-  ; root_page_following_days = Hashtbl.create 32
+  ; next_id = 1L
+  ; pending = Work.empty
+  ; retained = Scopes.create ()
+  ; retained_prefixes = Strings.create ()
+  ; root_page_limits = Strings.create ()
+  ; root_page_epochs = Strings.create ()
+  ; root_page_counts = Strings.create ()
+  ; root_page_following_days = Strings.create ()
   }
+
+let initial () = Ok (create ())
+
+let copy_state t =
+  { t with
+    retained = Scopes.copy t.retained
+  ; retained_prefixes = Strings.copy t.retained_prefixes
+  ; root_page_limits = Strings.copy t.root_page_limits
+  ; root_page_epochs = Strings.copy t.root_page_epochs
+  ; root_page_counts = Strings.copy t.root_page_counts
+  ; root_page_following_days = Strings.copy t.root_page_following_days
+  }
+
+let next_id t =
+  let id = t.next_id in
+  t.next_id <- Int64.succ id;
+  id
+
+let find_pending t operation =
+  Option.bind (Work.find_opt operation.work t.pending) (Ids.find_opt operation.id)
+
+let put_group t work group =
+  t.pending <-
+    if Ids.is_empty group then Work.remove work t.pending
+    else Work.add work group t.pending
+
+let forget t operation =
+  Option.iter (fun group -> put_group t operation.work (Ids.remove operation.id group))
+    (Work.find_opt operation.work t.pending)
+
+(* A feed scan or reconciliation shares its accumulators across the in-flight
+   preview reads. Fork that work group once per turn, preserving the aliases
+   among its remaining reads. No writable accumulator escapes in a handle. *)
+let copy_group group =
+  let shared copy =
+    let copies = ref [] in
+    fun original ->
+      match List.find_opt (fun (old, _) -> old == original) !copies with
+      | Some (_, fresh) -> fresh
+      | None ->
+        let fresh = copy original in
+        copies := (original, fresh) :: !copies;
+        fresh
+  in
+  let scan = shared (fun (scan : feed_scan) ->
+    { scan with
+      root_proofs = Scopes.copy scan.root_proofs
+    ; root_consumed_by_page = Strings.copy scan.root_consumed_by_page
+    ; root_journal_boundary_pages = Strings.copy scan.root_journal_boundary_pages
+    })
+  in
+  let refresh = shared (fun r -> { r with refresh_proofs = Scopes.copy r.refresh_proofs }) in
+  let batch = shared (fun (b : root_batch) ->
+    { b with
+      root_owner = (match b.root_owner with
+        | Feed_roots s -> Feed_roots (scan s)
+        | Changed_roots r -> Changed_roots (refresh r))
+    ; root_proofs = Scopes.copy b.root_proofs
+    })
+  in
+  Ids.map (function
+    | Root_dates (s, params) -> Root_dates (scan s, params)
+    | Root_today (s, params) -> Root_today (scan s, params)
+    | Root_tree b -> Root_tree (batch b)
+    | Root_preview p -> Root_preview { p with preview_batch = batch p.preview_batch }
+    | Check check ->
+      let action = match check.action with
+        | Assemble b -> Assemble (batch b)
+        | Publish_feed s -> Publish_feed (scan s)
+        | Window _ as action -> action in
+      Check { check with action }) group
+
+let take t operation =
+  match find_pending t operation with
+  | None -> None
+  | Some _ ->
+    let group = copy_group (Work.find operation.work t.pending) in
+    put_group t operation.work (Ids.remove operation.id group);
+    Ids.find_opt operation.id group
+
 let reset t =
   t.session <- None;
+  t.pending <- Work.empty;
   t.owner <- Int64.succ t.owner;
   t.window_epoch <- Int64.succ t.window_epoch;
-  Hashtbl.clear t.retained;
-  Hashtbl.clear t.retained_prefixes;
-  Hashtbl.clear t.root_page_limits;
-  Hashtbl.clear t.root_page_epochs;
-  Hashtbl.clear t.root_page_counts;
-  Hashtbl.clear t.root_page_following_days;
+  Scopes.clear t.retained;
+  Strings.clear t.retained_prefixes;
+  Strings.clear t.root_page_limits;
+  Strings.clear t.root_page_epochs;
+  Strings.clear t.root_page_counts;
+  Strings.clear t.root_page_following_days;
   t.initial_feed_spec <- None;
   t.feed_session <- Int64.succ t.feed_session
 ;;
@@ -224,7 +384,7 @@ let root_owner_current t = function
 let root_batch_current t batch =
   (not batch.root_batch_aborted)
   && root_owner_current t batch.root_owner
-  && Hashtbl.find_opt t.root_page_epochs batch.root_page.Projection.id
+  && Strings.find_opt t.root_page_epochs batch.root_page.Projection.id
      = Some batch.root_epoch
 ;;
 
@@ -249,12 +409,12 @@ let make_root_batch t ~ports owner ~page_uuid (page : Projection.page) cursor li
   (match owner with
    | Feed_roots scan when has_membership_filter t && scan.root_start_day = None -> ()
    | _ ->
-     Hashtbl.replace t.root_page_limits page.id (max limit (Option.value ~default:1 (Hashtbl.find_opt t.root_page_limits page.id)));
+     Strings.replace t.root_page_limits page.id (max limit (Option.value ~default:1 (Strings.find_opt t.root_page_limits page.id)));
      ports.retain_root_interest page ~minimum_limit:limit);
-  let epoch = match Hashtbl.find_opt t.root_page_epochs page.id with
+  let epoch = match Strings.find_opt t.root_page_epochs page.id with
     | Some epoch -> epoch
     | None -> let epoch = ports.now () in
-      Hashtbl.replace t.root_page_epochs page.id epoch; epoch in
+      Strings.replace t.root_page_epochs page.id epoch; epoch in
   { root_owner = owner
   ; root_page_uuid = page_uuid
   ; root_page = page
@@ -263,9 +423,9 @@ let make_root_batch t ~ports owner ~page_uuid (page : Projection.page) cursor li
   ; root_cursor = cursor
   ; root_next = None
   ; root_members = Rrbvec.empty
-  ; root_proofs = Hashtbl.create 8
+  ; root_proofs = Scopes.create ()
   ; root_pending_previews = 0
-  ; root_preview_results = [||]
+  ; root_preview_results = Rrbvec.empty
   ; root_preview_queue = []
   ; root_batch_aborted = false
   }
@@ -282,12 +442,11 @@ let plan_root_batch t ~ports batch =
                     else Paging.roots_through_grandchildren ~page:batch.root_page_uuid ~tags:t.tags ~statuses:t.statuses)
          ; after = batch.root_cursor })
   in
-  (match batch.root_owner with
+  match batch.root_owner with
    | Feed_roots scan ->
-     ports.report
+     ports.report ~request
        "runtime-feed-tree-request"
-       [ "request", `String (Graph.Uuid.to_string request)
-       ; "requestGeneration", `String (Int64.to_string scan.root_generation)
+       [ "requestGeneration", `String (Int64.to_string scan.root_generation)
        ; "target", timeline_uuid batch.root_page.id
        ; "day", `Int batch.root_page.day
        ; "limit", `Int limit
@@ -295,8 +454,7 @@ let plan_root_batch t ~ports batch =
        ; "hasContinuation", `Bool (Option.is_some batch.root_cursor)
        ; "kind", `String "roots"
        ]
-   | Changed_roots _ -> ());
-  request
+   | Changed_roots _ -> ()
 ;;
 
 let read_root_batch t ~ports owner (page:Projection.page) cursor limit =
@@ -307,20 +465,20 @@ let read_root_batch t ~ports owner (page:Projection.page) cursor limit =
 
 let continue_root_batch t ~ports owner page cursor limit =
   match read_root_batch t ~ports owner page cursor limit with
-  | Ok request -> requests [request]
+  | Ok () -> empty
   | Error message -> (match owner with Feed_roots scan -> scan_failure scan message | Changed_roots _ -> reject message)
 ;;
 
 let scope_page = function Roots_scope id | Preview_scope (id, _) -> Some id | Dates_scope _ | Coverage_scope -> None
 let drop_page t id =
-  Hashtbl.remove t.retained_prefixes id;
-  Hashtbl.filter_map_inplace (fun scope proof ->
+  Strings.remove t.retained_prefixes id;
+  Scopes.filter_map_inplace (fun scope proof ->
     if scope_page scope = Some id then None else Some proof) t.retained
 ;;
 
-let retire t ~ports ~pages ~entries ~pending =
-  let removed_pages = Hashtbl.create (Rrbvec.length pages) in
-  let changed_entries = Hashtbl.create (Rrbvec.length entries) in
+let retire t ~ports ~pages ~entries =
+  let removed_pages = Hashtbl.create ~random:false (Rrbvec.length pages) in
+  let changed_entries = Hashtbl.create ~random:false (Rrbvec.length entries) in
   Rrbvec.iter (fun id -> Hashtbl.replace removed_pages id ()) pages;
   Rrbvec.iter (fun ((old:Projection.timeline_entry),replacement) ->
     let same_page = Option.exists (fun (fresh:Projection.timeline_entry) ->
@@ -331,7 +489,7 @@ let retire t ~ports ~pages ~entries ~pending =
         (Journal_model.page_id old.block,Journal_model.id old.block)
         (if same_page then replacement else None)) entries;
   if Hashtbl.length removed_pages > 0 || Hashtbl.length changed_entries > 0 then (
-    let filter_proofs proofs = Hashtbl.filter_map_inplace (fun scope proof ->
+    let filter_proofs proofs = Scopes.filter_map_inplace (fun scope proof ->
       let removed = match scope with
         | Dates_scope _ | Coverage_scope -> false
         | Roots_scope page -> Hashtbl.mem removed_pages page
@@ -346,53 +504,58 @@ let retire t ~ports ~pages ~entries ~pending =
     t.window_epoch <- Int64.succ t.window_epoch;
     filter_proofs t.retained;
     Rrbvec.iter (fun id ->
-      Hashtbl.remove t.retained_prefixes id;
-      Hashtbl.remove t.root_page_limits id;
-      Hashtbl.remove t.root_page_epochs id;
-      Hashtbl.remove t.root_page_counts id;
-      Hashtbl.remove t.root_page_following_days id) pages;
+      Strings.remove t.retained_prefixes id;
+      Strings.remove t.root_page_limits id;
+      Strings.remove t.root_page_epochs id;
+      Strings.remove t.root_page_counts id;
+      Strings.remove t.root_page_following_days id) pages;
     Hashtbl.iter (fun (page,_) replacement ->
       if not (Hashtbl.mem removed_pages page) then (
-        Hashtbl.replace t.root_page_epochs page (ports.now ());
+        Strings.replace t.root_page_epochs page (ports.now ());
         if replacement = None then
-          Option.iter (fun count -> Hashtbl.replace t.root_page_counts page (max 0 (count-1)))
-            (Hashtbl.find_opt t.root_page_counts page))) changed_entries;
-    Hashtbl.filter_map_inplace (fun _ day ->
+          Option.iter (fun count -> Strings.replace t.root_page_counts page (max 0 (count-1)))
+            (Strings.find_opt t.root_page_counts page))) changed_entries;
+    Strings.filter_map_inplace (fun _ day ->
       Rrbvec.nth_opt (filter_days (Rrbvec.singleton day)) 0) t.retained_prefixes;
     let clean_scan (scan:feed_scan) =
       filter_proofs scan.root_proofs;
       scan.root_days <- filter_days scan.root_days;
       scan.root_queued <- Rrbvec.filter (fun (page:Projection.page) ->
         not (Hashtbl.mem removed_pages page.id)) scan.root_queued;
-      Rrbvec.iter (Hashtbl.remove scan.root_consumed_by_page) pages in
+      Rrbvec.iter (Strings.remove scan.root_consumed_by_page) pages in
     let clean_batch batch = match batch.root_owner with
       | Feed_roots scan -> clean_scan scan
       | Changed_roots _ -> () in
-    Seq.iter (function
-      | Root_dates (scan,_) | Root_today (scan,_) -> clean_scan scan
-      | Root_tree batch | Root_preview {preview_batch=batch;_}
-      | Check {action=Assemble batch;_} -> clean_batch batch
-      | Check {action=Publish_feed scan;_} -> clean_scan scan
-      | Check {action=Window _;_} -> ()) pending)
+    let work = Feed_work t.feed_session in
+    Option.iter (fun group ->
+      let group = copy_group group in
+      Ids.iter (fun _ -> function
+        | Root_dates (scan,_) | Root_today (scan,_) -> clean_scan scan
+        | Root_tree batch | Root_preview {preview_batch=batch;_}
+        | Check {action=Assemble batch;_} -> clean_batch batch
+        | Check {action=Publish_feed scan;_} -> clean_scan scan
+        | Check {action=Window _;_} -> ()) group;
+      put_group t work group) (Work.find_opt work t.pending))
 ;;
 
 let read_changed_roots t ~ports page limit =
   (* One invalidation owns both the retained suffix and its concurrent feed
      prefix. Only a newer invalidation fences their shared page observation. *)
-  Hashtbl.replace t.root_page_epochs page.Projection.id (ports.now ());
+  Strings.replace t.root_page_epochs page.Projection.id (ports.now ());
   drop_page t page.id;
   let target =
     max
       1
       (Option.value
-         (Hashtbl.find_opt t.root_page_counts page.Projection.id)
+         (Strings.find_opt t.root_page_counts page.Projection.id)
          ~default:limit)
   in
   let anchor = ports.retained_anchor ~page_id:page.id in
   read_root_batch t ~ports
     (Changed_roots
        { refresh_session = t.owner
-       ; refresh_proofs = Hashtbl.create 8
+       ; refresh_work = next_id t
+       ; refresh_proofs = Scopes.create ()
        ; refresh_retries = 0
        ; refresh_prefix = None
        ; refresh_prefix_limit = Option.fold ~none:limit ~some:fst t.initial_feed_spec
@@ -427,17 +590,16 @@ let read_root_dates t ~ports scan =
          { query = Paging.dates ~coverage_scope:(dates_coverage_scope t) ~from_day:params.from_day ~through_day:params.through_day
          ; after = params.after })
   in
-  ports.report
+  ports.report ~request
     "runtime-feed-request"
-    [ "request", `String (Graph.Uuid.to_string request)
-    ; "requestGeneration", `String (Int64.to_string scan.root_generation)
+    [ "requestGeneration", `String (Int64.to_string scan.root_generation)
     ; "beforeDay", Option.fold ~none:`Null ~some:(fun d -> `Int d) scan.root_before_day
     ; "dayLimit", `Int scan.root_list_size
     ; "rootRemaining", `Int scan.root_remaining
     ; "hasContinuation", `Bool (Option.is_some scan.root_journal_cursor)
     ; "kind", `String "date-catalog"
     ];
-  requests [request]
+  empty
 ;;
 
 let root_date_continuation scan =
@@ -465,17 +627,16 @@ let read_priority_today t ~ports scan =
          { query = Paging.dates ~coverage_scope:(dates_coverage_scope t) ~from_day:params.from_day ~through_day:params.through_day
          ; after = params.after })
   in
-  ports.report
+  ports.report ~request
     "runtime-feed-request"
-    [ "request", `String (Graph.Uuid.to_string request)
-    ; "requestGeneration", `String (Int64.to_string scan.root_generation)
+    [ "requestGeneration", `String (Int64.to_string scan.root_generation)
     ; "day", `Int today
     ; "dayLimit", `Int 1
     ; "rootRemaining", `Int scan.root_remaining
     ; "hasContinuation", `Bool false
     ; "kind", `String "priority-today"
     ];
-  requests [request]
+  empty
 ;;
 
 let root_feed_response ~ports scan complete =
@@ -503,12 +664,12 @@ let root_feed_response ~ports scan complete =
     ; "roots", `List (Rrbvec.to_seq days |> Seq.flat_map (fun (d:day_feed)->Rrbvec.to_seq d.entries)
         |> Seq.take 16 |> Seq.map (fun (e:Projection.timeline_entry)->timeline_uuid (Journal_model.id e.block)) |> List.of_seq)
     ];
-  response (Loaded {request_generation=scan.root_generation;feed;complete})
+  Loaded {request_generation=scan.root_generation;feed;complete}
 ;;
 let owner_proofs = function Feed_roots scan -> scan.root_proofs | Changed_roots refresh -> refresh.refresh_proofs
-let merge_proofs into source = Hashtbl.iter (Hashtbl.replace into) source
-let retained_page t id = Hashtbl.mem t.retained (Roots_scope id)
-let has_retained t = Hashtbl.length t.retained > 0
+let merge_proofs into source = Scopes.iter (Scopes.replace into) source
+let retained_page t id = Scopes.mem t.retained (Roots_scope id)
+let has_retained t = not (Scopes.is_empty t.retained)
 let validation_failure action message = match action with
   | Assemble batch -> root_failure batch message
   | Publish_feed scan -> scan_failure scan message
@@ -518,18 +679,19 @@ let validation_failure action message = match action with
   | Window _ -> reject message
 
 let check t ~ports action =
-  let proofs = Hashtbl.copy t.retained in
+  let proofs = Scopes.copy t.retained in
   (match action with
    | Assemble batch -> merge_proofs proofs (owner_proofs batch.root_owner); merge_proofs proofs batch.root_proofs
    | Publish_feed scan -> merge_proofs proofs scan.root_proofs
    | Window _ -> ());
-  if Hashtbl.length proofs > Paging.maximum_receipts then
+  if Scopes.length proofs > Paging.maximum_receipts then
     validation_failure action "The retained Timeline window exceeds the receipt budget."
   else
-    let proofs = Hashtbl.to_seq proofs |> Rrbvec.of_seq in
-    requests [ports.plan_read ~maximum_items:1
+    let proofs = Scopes.to_seq proofs |> Rrbvec.of_seq in
+    let _ = ports.plan_read ~maximum_items:1
       (Check {action;proofs;session=t.owner;epoch=t.window_epoch})
-      (Worker.Timeline_check (Rrbvec.map snd proofs))]
+      (Worker.Timeline_check (Rrbvec.map snd proofs)) in
+    empty
 ;;
 
 let validate_retained t ~ports ~request_generation ~refresh =
@@ -547,7 +709,7 @@ let rec next_feed_batch ?(verified=false) t ~ports scan =
     match Rrbvec.pop_front scan.root_queued with
     | Some (page, rest) ->
       scan.root_queued <- rest;
-      (match if scan.root_reuse then Hashtbl.find_opt t.retained_prefixes page.id else None with
+      (match if scan.root_reuse then Strings.find_opt t.retained_prefixes page.id else None with
        | Some day when day.page.day = page.day && Rrbvec.length day.entries <= scan.root_remaining ->
          scan.root_remaining <- scan.root_remaining - Rrbvec.length day.entries;
          if not (Rrbvec.is_empty day.entries) then
@@ -587,7 +749,7 @@ let complete_verified_batch t ~ports batch =
               scan.root_date_boundary <- Some batch.root_page.day;
             (* Date traversal belongs to the retained page, not the disposable
                Worker structure cursor used by recovery and reconciliation. *)
-            Hashtbl.replace t.root_page_following_days batch.root_page.id
+            Strings.replace t.root_page_following_days batch.root_page.id
               (root_date_continuation scan));
          ports.remember_fragment { page = batch.root_page
            ; members = batch.root_members
@@ -605,17 +767,17 @@ let complete_verified_batch t ~ports batch =
               then 0
               else
                 Option.value
-                  (Hashtbl.find_opt scan.root_consumed_by_page batch.root_page.id)
+                  (Strings.find_opt scan.root_consumed_by_page batch.root_page.id)
                   ~default:0
             in
             let consumed = previous + consumed in
-            Hashtbl.replace scan.root_consumed_by_page batch.root_page.id consumed;
+            Strings.replace scan.root_consumed_by_page batch.root_page.id consumed;
             let retained =
               Option.value
-                (Hashtbl.find_opt t.root_page_counts batch.root_page.id)
+                (Strings.find_opt t.root_page_counts batch.root_page.id)
                 ~default:0
             in
-            Hashtbl.replace
+            Strings.replace
               t.root_page_counts
               batch.root_page.id
               (if batch.root_next = None then consumed else max retained consumed)
@@ -653,21 +815,20 @@ let complete_verified_batch t ~ports batch =
                  continue_root_batch t ~ports batch.root_owner batch.root_page (Some cursor)
                    (if refresh.refresh_remaining>0 then min batch.root_limit refresh.refresh_remaining else 1)
              | None | Some _ ->
-               Hashtbl.replace
+               Strings.replace
                  t.root_page_counts
                  batch.root_page.id
                  refresh.refresh_consumed;
-               Option.iter (fun prefix -> Hashtbl.replace t.retained_prefixes batch.root_page.id prefix)
+               Option.iter (fun prefix -> Strings.replace t.retained_prefixes batch.root_page.id prefix)
                  refresh.refresh_prefix;
                responses
-                 [ response
-                     (Reconciled
+                 [ Reconciled
                         { page = batch.root_page
                         ; value =
                             { projected with
                               entries = Rrbvec.to_list refresh.refresh_entries
                             }
-                        })
+                        }
                  ])
           | Feed_roots scan ->
             let previous =
@@ -700,8 +861,8 @@ let complete_verified_batch t ~ports batch =
               ; continuation = projected.continuation
               }
             in
-            if scan.root_start_day = None || not (Hashtbl.mem t.retained_prefixes batch.root_page.id) then
-              Hashtbl.replace t.retained_prefixes batch.root_page.id day;
+            if scan.root_start_day = None || not (Strings.mem t.retained_prefixes batch.root_page.id) then
+              Strings.replace t.retained_prefixes batch.root_page.id day;
             scan.root_days
             <- (match previous with
                 | None when Rrbvec.is_empty day.entries && scan.root_start_day = None -> scan.root_days
@@ -721,8 +882,8 @@ let complete_verified_batch t ~ports batch =
                     (min scan.root_page_size scan.root_remaining)
               | None | Some _ -> next_feed_batch ~verified:true t ~ports scan
             in
-            if Rrbvec.is_empty next.publications && scan.root_publish_partial && not (Rrbvec.is_empty scan.root_days)
-            then { next with publications = Rrbvec.singleton (root_feed_response ~ports scan false) }
+            if Rrbvec.is_empty next && scan.root_publish_partial && not (Rrbvec.is_empty scan.root_days)
+            then Rrbvec.singleton (root_feed_response ~ports scan false)
             else next)))
 ;;
 
@@ -738,20 +899,18 @@ let read_root_preview t ~ports preview =
          { query
          ; after = preview.preview_cursor })
   in
-  (match preview.preview_batch.root_owner with
+  match preview.preview_batch.root_owner with
    | Feed_roots scan ->
-     ports.report
+     ports.report ~request
        "runtime-feed-tree-request"
-       [ "request", `String (Graph.Uuid.to_string request)
-       ; "requestGeneration", `String (Int64.to_string scan.root_generation)
+       [ "requestGeneration", `String (Int64.to_string scan.root_generation)
        ; "target", `String (Graph.Uuid.to_string preview.preview_root.block.uuid)
        ; "day", `Int preview.preview_batch.root_page.day
        ; "limit", `Int preview.preview_limit
        ; "hasContinuation", `Bool (Option.is_some preview.preview_cursor)
        ; "kind", `String "child-preview"
        ]
-   | Changed_roots _ -> ());
-  request
+   | Changed_roots _ -> ()
 ;;
 
 let max_concurrent_root_previews = 8
@@ -765,7 +924,7 @@ let start_root_previews t ~ports batch todo =
     then check t ~ports (Assemble batch)
     else (
       batch.root_pending_previews <- count;
-      batch.root_preview_results <- Array.make count Rrbvec.empty;
+      batch.root_preview_results <- Rrbvec.init count (fun _ -> Rrbvec.empty);
       let indexed =
         Rrbvec.to_seq todo |> Seq.mapi (fun index root -> index, root) |> List.of_seq
       in
@@ -776,22 +935,18 @@ let start_root_previews t ~ports batch todo =
       in
       let initial, queued = split max_concurrent_root_previews [] indexed in
       batch.root_preview_queue <- queued;
-      let planned =
-        List.map
-          (fun (index, root) ->
-            read_root_preview
-              t
-              ~ports
-              { preview_batch = batch
-              ; preview_index = index
-              ; preview_root = root
-              ; preview_members = Rrbvec.empty
-              ; preview_cursor = None
-              ; preview_limit = 3
-              })
-          initial
-      in
-      requests planned))
+      List.iter
+        (fun (index, root) ->
+          read_root_preview t ~ports
+            { preview_batch = batch
+            ; preview_index = index
+            ; preview_root = root
+            ; preview_members = Rrbvec.empty
+            ; preview_cursor = None
+            ; preview_limit = 3
+            })
+        initial;
+      empty))
 ;;
 
 let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation ?(reuse=false) ?after () =
@@ -826,8 +981,8 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
        preview receipts still belong to every retained page. *)
     let appended_coverage =
       if Option.is_some cursor || Option.exists (fun (_, cursor) -> Option.is_some cursor) after
-      then Hashtbl.find_opt t.retained Coverage_scope else None in
-    Hashtbl.filter_map_inplace (fun scope proof -> match scope with
+      then Scopes.find_opt t.retained Coverage_scope else None in
+    Scopes.filter_map_inplace (fun scope proof -> match scope with
       | Coverage_scope -> appended_coverage
       | Dates_scope _ -> None | _ -> Some proof) t.retained;
     if cursor = None && after = None
@@ -836,7 +991,7 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
       { root_session = t.feed_session
       ; root_from_day = from_day
       ; root_through_day = through_day
-      ; root_proofs = Hashtbl.create 16
+      ; root_proofs = Scopes.create ()
       ; root_retries = 0
       ; root_reuse = reuse && not (has_membership_filter t)
       ; root_generation = request_generation
@@ -856,7 +1011,7 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
       ; root_date_boundary = before_day
       ; root_priority_pending = cursor = None && after = None
       ; root_publish_partial = cursor = None && after = None
-      ; root_consumed_by_page = Hashtbl.create 32
+      ; root_consumed_by_page = Strings.create ()
       ; root_remaining = root_limit
       ; root_page_size = min root_limit Worker_pure_data.maximum_page_size
       ; root_list_size = min day_limit Worker_pure_data.maximum_page_size
@@ -866,7 +1021,7 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
       ; root_journal_through =
           min through_day (Option.fold ~none:through_day ~some:previous_journal_day before_day)
       ; root_journal_boundary = None
-      ; root_journal_boundary_pages = Hashtbl.create 8
+      ; root_journal_boundary_pages = Strings.create ()
       ; root_date_retries = 0
       ; root_journals_done = after <> None && cursor = None
       }
@@ -876,10 +1031,10 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
     | Some (page, cursor) ->
       if Option.is_some cursor
       then
-        Hashtbl.replace
+        Strings.replace
           scan.root_consumed_by_page
           page.id
-          (Option.value (Hashtbl.find_opt t.root_page_counts page.id) ~default:0);
+          (Option.value (Strings.find_opt t.root_page_counts page.id) ~default:0);
       continue_root_batch t ~ports (Feed_roots scan) page
         (Option.bind cursor (fun c -> match c.Projection.protocol_cursor with
           | Some (Projection.Root_tree_cursor cursor)->Some cursor
@@ -890,7 +1045,7 @@ let superseded_root_batch t ~ports batch =
   match batch.root_owner with
   | Feed_roots scan when (not batch.root_batch_aborted)
                          && root_owner_current t batch.root_owner
-                         && Hashtbl.mem t.root_page_limits batch.root_page.id ->
+                         && Strings.mem t.root_page_limits batch.root_page.id ->
     batch.root_batch_aborted <- true;
     (match scan.root_start_day with
      | None ->
@@ -903,9 +1058,8 @@ let superseded_root_batch t ~ports batch =
          ~request_generation:scan.root_generation ()
      | Some day ->
        responses
-         [ response
-             (Failed { scope = Day { day; request_generation = scan.root_generation };
-                   stale_cursor = true; cause=None; message = "The root read was superseded by a refresh." })
+         [ Failed { scope = Day { day; request_generation = scan.root_generation };
+                   stale_cursor = true; cause=None; message = "The root read was superseded by a refresh." }
          ])
   | Feed_roots _ | Changed_roots _ -> empty
 ;;
@@ -923,7 +1077,7 @@ let receive_root_tree t ~ports batch (packet : Worker_pure_data.tree_member Pagi
   else if next_cursor <> None && next_cursor = batch.root_cursor
   then root_failure batch "The root cursor did not advance."
   else (
-    Hashtbl.replace batch.root_proofs (Roots_scope batch.root_page.id) (Paging.Receipt packet.receipt);
+    Scopes.replace batch.root_proofs (Roots_scope batch.root_page.id) (Paging.Receipt packet.receipt);
     let members = Rrbvec.map (fun (m : Worker_pure_data.tree_member) ->
       Projection.{block=m.value.block;revision=m.revision;depth=0}) items in
     match (ports.context ()).time_context with
@@ -944,15 +1098,15 @@ let receive_root_tree t ~ports batch (packet : Worker_pure_data.tree_member Pagi
            | Some cursor -> continue_root_batch t ~ports batch.root_owner batch.root_page (Some cursor) batch.root_limit
            | None ->
              if not (retained_page t batch.root_page.id) then
-               Hashtbl.remove t.root_page_epochs batch.root_page.id;
+               Strings.remove t.root_page_epochs batch.root_page.id;
              if Some batch.root_page.day <> scan.root_skipped_day then
                scan.root_date_boundary <- Some batch.root_page.day;
              next_feed_batch t ~ports scan)
         | _ ->
           if has_membership_filter t && not (Rrbvec.is_empty todo) then (
             let id = batch.root_page.id in
-            Hashtbl.replace t.root_page_limits id (max batch.root_limit
-              (Option.value ~default:1 (Hashtbl.find_opt t.root_page_limits id)));
+            Strings.replace t.root_page_limits id (max batch.root_limit
+              (Option.value ~default:1 (Strings.find_opt t.root_page_limits id)));
             ports.retain_root_interest batch.root_page ~minimum_limit:batch.root_limit);
           start_root_previews t ~ports
           {batch with root_members=members;root_next=next_cursor} todo)
@@ -976,7 +1130,7 @@ let receive_root_preview t ~ports preview (packet : Worker_pure_data.child_membe
   else if Rrbvec.length items > preview.preview_limit then
     root_failure batch "The preview packet exceeded its requested item budget."
   else (
-    Hashtbl.replace batch.root_proofs
+    Scopes.replace batch.root_proofs
       (Preview_scope (batch.root_page.id, Graph.Uuid.to_string parent)) (Paging.Receipt packet.receipt);
     let members =
       Rrbvec.append preview.preview_members
@@ -1015,21 +1169,18 @@ let receive_root_preview t ~ports preview (packet : Worker_pure_data.child_membe
          then
            if next_cursor = preview.preview_cursor
            then root_failure batch "The child cursor did not advance."
-           else
-             requests
-               [ read_root_preview t ~ports
-                   { preview with
-                     preview_members = selected
-                   ; preview_cursor = next_cursor
-                   }
-               ]
+           else (
+             read_root_preview t ~ports
+               { preview with preview_members = selected; preview_cursor = next_cursor };
+             empty)
          else (
-           batch.root_preview_results.(preview.preview_index) <- selected;
+           batch.root_preview_results <-
+             Rrbvec.set batch.root_preview_results preview.preview_index selected;
            batch.root_pending_previews <- batch.root_pending_previews - 1;
            if batch.root_pending_previews = 0
            then (
              let all_members =
-               Array.fold_left Rrbvec.append batch.root_members batch.root_preview_results
+               Rrbvec.fold_left Rrbvec.append batch.root_members batch.root_preview_results
              in
              check t ~ports (Assemble { batch with root_members = all_members }))
            else (
@@ -1037,18 +1188,15 @@ let receive_root_preview t ~ports preview (packet : Worker_pure_data.child_membe
              | [] -> empty
              | (next_index, next_root) :: rest ->
                batch.root_preview_queue <- rest;
-               requests
-                 [ read_root_preview
-                     t
-                     ~ports
-                     { preview_batch = batch
-                     ; preview_index = next_index
-                     ; preview_root = next_root
-                     ; preview_members = Rrbvec.empty
-                     ; preview_cursor = None
-                     ; preview_limit = 3
-                     }
-                 ]))))
+               read_root_preview t ~ports
+                 { preview_batch = batch
+                 ; preview_index = next_index
+                 ; preview_root = next_root
+                 ; preview_members = Rrbvec.empty
+                 ; preview_cursor = None
+                 ; preview_limit = 3
+                 };
+               empty))))
 ;;
 
 let stale_continuation scan =
@@ -1060,7 +1208,7 @@ let stale_continuation scan =
 let restart_batch t ~ports batch =
   batch.root_batch_aborted <- true;
   let proofs = owner_proofs batch.root_owner in
-  Hashtbl.filter_map_inplace (fun scope proof ->
+  Scopes.filter_map_inplace (fun scope proof ->
     if scope_page scope = Some batch.root_page.id then None else Some proof) proofs;
   drop_page t batch.root_page.id;
   match batch.root_owner with
@@ -1073,7 +1221,7 @@ let restart_batch t ~ports batch =
         if day.page.id = batch.root_page.id then n + Rrbvec.length day.entries else n) 0 scan.root_days in
       scan.root_remaining <- scan.root_remaining + previous;
       scan.root_days <- Rrbvec.filter (fun (day:day_feed) -> day.page.id <> batch.root_page.id) scan.root_days;
-      Hashtbl.remove scan.root_consumed_by_page batch.root_page.id;
+      Strings.remove scan.root_consumed_by_page batch.root_page.id;
       continue_root_batch t ~ports batch.root_owner batch.root_page None
         (min scan.root_page_size scan.root_remaining))
   | Changed_roots refresh ->
@@ -1094,9 +1242,9 @@ let restart_dates t ~ports scan =
   else if scan.root_retries >= 2 then scan_failure scan "Timeline dates changed repeatedly during assembly."
   else (
     scan.root_retries <- scan.root_retries + 1;
-    Hashtbl.clear scan.root_proofs;
-    Hashtbl.clear scan.root_consumed_by_page;
-    Hashtbl.filter_map_inplace (fun scope proof -> match scope with Dates_scope _ | Coverage_scope -> None | _ -> Some proof) t.retained;
+    Scopes.clear scan.root_proofs;
+    Strings.clear scan.root_consumed_by_page;
+    Scopes.filter_map_inplace (fun scope proof -> match scope with Dates_scope _ | Coverage_scope -> None | _ -> Some proof) t.retained;
     scan.root_days <- Rrbvec.empty;
     scan.root_queued <- Rrbvec.empty;
     scan.root_remaining <- scan.root_requested_root_limit;
@@ -1105,7 +1253,7 @@ let restart_dates t ~ports scan =
     scan.root_journal_cursor <- None;
     scan.root_journal_through <- min scan.root_through_day (Option.fold ~none:scan.root_through_day ~some:previous_journal_day scan.root_before_day);
     scan.root_journal_boundary <- None;
-    Hashtbl.clear scan.root_journal_boundary_pages;
+    Strings.clear scan.root_journal_boundary_pages;
     scan.root_journals_done <- false;
     read_root_dates t ~ports scan)
 ;;
@@ -1115,9 +1263,9 @@ let with_coverage t ~ports scan receipt accept =
   match Paging.coverage receipt with
   | None -> scan_failure scan "Filtered Timeline read returned no coverage witness."
   | Some proof ->
-    let previous = match Hashtbl.find_opt scan.root_proofs Coverage_scope with
+    let previous = match Scopes.find_opt scan.root_proofs Coverage_scope with
       | Some _ as previous -> previous
-      | None -> Hashtbl.find_opt t.retained Coverage_scope in
+      | None -> Scopes.find_opt t.retained Coverage_scope in
     match previous with
     | Some old when not (Paging.equal_coverage proof old) ->
       if scan.root_continued then stale_continuation scan
@@ -1125,9 +1273,9 @@ let with_coverage t ~ports scan receipt accept =
         let output = start_feed_scan t ~ports ~cursor:None
           ~root_limit:scan.root_requested_root_limit ~day_limit:scan.root_requested_day_limit
           ~request_generation:scan.root_generation () in
-        {output with publications=Rrbvec.push_front output.publications (Refresh_started scan.root_generation)}
+        Rrbvec.push_front output (Refresh_started scan.root_generation)
       else restart_dates t ~ports scan
-    | _ -> Hashtbl.replace scan.root_proofs Coverage_scope proof; accept ()
+    | _ -> Scopes.replace scan.root_proofs Coverage_scope proof; accept ()
 ;;
 
 let operation_failure operation message = match operation with
@@ -1137,9 +1285,9 @@ let operation_failure operation message = match operation with
 ;;
 
 let with_worker_cause error output =
-  {output with publications=Rrbvec.map (function
+  Rrbvec.map (function
     | Failed failure -> Failed {failure with cause=Some error}
-    | publication -> publication) output.publications}
+    | publication -> publication) output
 ;;
 
 let paging_failure failure error =
@@ -1169,7 +1317,7 @@ let receive_check t ~ports validation (checked : Paging.check) =
       index+1, (match result with Ok () -> failures | Error error -> Rrbvec.push_back failures (scope,error)))
       (0,Rrbvec.empty) checked.results |> snd in
     if Rrbvec.is_empty invalid then (
-      Rrbvec.iter (fun (scope,proof) -> Hashtbl.replace t.retained scope proof) validation.proofs;
+      Rrbvec.iter (fun (scope,proof) -> Scopes.replace t.retained scope proof) validation.proofs;
       match validation.action with
       | Assemble batch ->
         merge_proofs (owner_proofs batch.root_owner) batch.root_proofs;
@@ -1188,9 +1336,9 @@ let receive_check t ~ports validation (checked : Paging.check) =
         paging_failure (validation_failure validation.action) error
       | None ->
         let dates_changed = Rrbvec.exists (fun (scope,_) -> match scope with Dates_scope _ | Coverage_scope -> true | _ -> false) invalid in
-        let pages = Hashtbl.create 8 in
+        let pages = Hashtbl.create ~random:false 8 in
         Rrbvec.iter (fun (scope,_) ->
-          Hashtbl.remove t.retained scope;
+          Scopes.remove t.retained scope;
           Option.iter (fun id -> Hashtbl.replace pages id ()) (scope_page scope)) invalid;
         let current_page = match validation.action with
           | Assemble batch -> Some batch.root_page.id | _ -> None in
@@ -1199,18 +1347,18 @@ let receive_check t ~ports validation (checked : Paging.check) =
             Rrbvec.exists (fun (day:day_feed) -> Hashtbl.mem pages day.page.id) scan.root_days
           | _ -> false in
         let coverage_changed = Rrbvec.exists (fun (scope,_) -> scope = Coverage_scope) invalid in
-        let roots = if coverage_changed then Rrbvec.empty else Hashtbl.to_seq_keys pages |> Seq.filter_map (fun id ->
-          if current_page = Some id then None else
-          let day = Hashtbl.find_opt t.retained_prefixes id in
-          drop_page t id;
-          let accumulated = match validation.action with
-            | Assemble {root_owner=Feed_roots scan;_} ->
-              Rrbvec.exists (fun (day:day_feed) -> day.page.id = id) scan.root_days
-            | _ -> false in
-          if scan_sibling_changed && accumulated then None else
-          Option.bind day (fun (day:day_feed) -> read_changed_roots t ~ports day.page
-            (Option.value ~default:1 (Hashtbl.find_opt t.root_page_limits id)) |> Result.to_option)) |> Rrbvec.of_seq in
-        let next = match validation.action with
+        if not coverage_changed then Hashtbl.to_seq_keys pages |> Seq.iter (fun id ->
+          if current_page <> Some id then (
+            let day = Strings.find_opt t.retained_prefixes id in
+            drop_page t id;
+            let accumulated = match validation.action with
+              | Assemble {root_owner=Feed_roots scan;_} ->
+                Rrbvec.exists (fun (day:day_feed) -> day.page.id = id) scan.root_days
+              | _ -> false in
+            if not (scan_sibling_changed && accumulated) then
+              Option.iter (fun (day:day_feed) -> ignore (read_changed_roots t ~ports day.page
+                (Option.value ~default:1 (Strings.find_opt t.root_page_limits id)))) day));
+        match validation.action with
          | Assemble batch ->
            if dates_changed || scan_sibling_changed then (match batch.root_owner with
              | Feed_roots scan -> restart_dates t ~ports scan
@@ -1223,37 +1371,30 @@ let receive_check t ~ports validation (checked : Paging.check) =
              Option.fold ~none:empty ~some:(fun (root_limit,day_limit) ->
                let output = start_feed_scan t ~ports ~cursor:None ~root_limit ~day_limit ~request_generation () in
                if refresh then output else
-                 {output with publications=Rrbvec.push_front output.publications (Refresh_started request_generation)}) t.initial_feed_spec
+                 Rrbvec.push_front output (Refresh_started request_generation)) t.initial_feed_spec
            else if dates_changed || refresh then
              Option.fold ~none:empty ~some:(fun (root_limit,day_limit) ->
                start_feed_scan t ~ports ~cursor:None ~root_limit ~day_limit ~request_generation ~reuse:true ()) t.initial_feed_spec
-           else empty in
-        {next with requests=Rrbvec.append roots next.requests}
+           else empty
 ;;
 
-let failure_scope = function
-  | Check {action=Assemble {root_owner=Changed_roots _;_};_}
+let pending_scope =
+  let scope_of_scan scan = match scan.root_start_day with
+    | None -> Feed scan.root_generation
+    | Some day -> Day {day;request_generation=scan.root_generation} in
+  function
   | Check {action=Window _;_} -> Reconciliation
-  | Check {action=Assemble {root_owner=Feed_roots scan;_};_}
-  | Check {action=Publish_feed scan;_} ->
-    (match scan.root_start_day with None -> Feed scan.root_generation
-     | Some day -> Day {day;request_generation=scan.root_generation})
-  | Root_dates (scan, _) | Root_today (scan, _) ->
-    (match scan.root_start_day with None -> Feed scan.root_generation
-       | Some day -> Day {day;request_generation=scan.root_generation})
-  | Root_tree batch ->
-    (match batch.root_owner with Changed_roots _ -> Reconciliation
-     | Feed_roots scan -> match scan.root_start_day with None -> Feed scan.root_generation
-       | Some day -> Day {day;request_generation=scan.root_generation})
-  | Root_preview {preview_batch=batch;_} ->
-    batch.root_preview_queue <- [];
-    (match batch.root_owner with Changed_roots _ -> Reconciliation
-     | Feed_roots scan -> match scan.root_start_day with None -> Feed scan.root_generation
-       | Some day -> Day {day;request_generation=scan.root_generation})
-;;
-let operation_name = function Check _ -> "checkTimelineWindow" | Root_dates _ | Root_today _ -> "listTimelineDates"
+  | Root_dates (scan, _) | Root_today (scan, _) | Check {action=Publish_feed scan;_} -> scope_of_scan scan
+  | Root_tree batch | Root_preview {preview_batch=batch;_} | Check {action=Assemble batch;_} ->
+    match batch.root_owner with
+    | Changed_roots _ -> Reconciliation
+    | Feed_roots scan -> scope_of_scan scan
+let pending_name = function Check _ -> "checkTimelineWindow" | Root_dates _ | Root_today _ -> "listTimelineDates"
   | Root_tree _ -> "readTimelineRoots" | Root_preview _ -> "readTimelinePreview"
-let is_current t = function
+let failure_scope operation = operation.scope
+let operation_name operation = operation.name
+
+let pending_is_current t = function
   | Check validation -> validation.session = t.owner && validation.epoch = t.window_epoch && (match validation.action with
       | Assemble batch -> root_batch_current t batch
       | Publish_feed scan -> root_owner_current t (Feed_roots scan)
@@ -1261,6 +1402,20 @@ let is_current t = function
   | Root_dates (scan, _) | Root_today (scan, _) -> root_owner_current t (Feed_roots scan)
   | Root_tree batch -> root_batch_current t batch
   | Root_preview preview -> root_batch_current t preview.preview_batch
+
+let is_current t operation =
+  Option.exists (pending_is_current t) (find_pending t operation)
+
+let work_of_plan id =
+  let scan s = Feed_work s.root_session in
+  let batch b = match b.root_owner with
+    | Feed_roots s -> scan s
+    | Changed_roots r -> Page_work r.refresh_work in
+  function
+  | Root_dates (s, _) | Root_today (s, _) | Check {action=Publish_feed s;_} -> scan s
+  | Root_tree b | Root_preview {preview_batch=b;_} | Check {action=Assemble b;_} -> batch b
+  | Check {action=Window _;_} -> Window_work id
+
 let superseded t ~ports = function
   | Check validation when validation.session <> t.owner -> empty
   | Check {action=Assemble batch;_} when root_batch_current t batch -> check t ~ports (Assemble batch)
@@ -1272,16 +1427,19 @@ let superseded t ~ports = function
   | Check _ | Root_dates _ | Root_today _ -> empty
   | Root_tree batch -> superseded_root_batch t ~ports batch
   | Root_preview preview -> superseded_root_batch t ~ports preview.preview_batch
-let receive : type a. ?session:Worker.session -> t -> ports:ports
-  -> operation -> a Worker.query -> a -> output option =
-  fun ?session t ~ports operation query value ->
-  let handles = match operation, query with
+let accepts_query : type a. pending_read -> a Worker.query -> bool =
+  fun operation query -> match operation, query with
     | Check _, Worker.Timeline_check _ -> true
     | (Root_dates _ | Root_today _), Worker.Timeline_read {query=Paging.Dates _;_} -> true
     | Root_tree _, Worker.Timeline_read {query=(Paging.Roots _ | Paging.Roots_through_grandchildren _);_} -> true
     | Root_preview _, Worker.Timeline_read {query=Paging.Preview_children _;_} -> true
-    | _ -> false in
-  if not handles then None else if not (is_current t operation) then Some empty else
+    | _ -> false
+
+let receive : type a. ?session:Worker.session -> t -> ports:turn
+  -> pending_read -> a Worker.query -> a -> publication Rrbvec.t option =
+  fun ?session t ~ports operation query value ->
+  if not (accepts_query operation query) then None
+  else if not (pending_is_current t operation) then Some empty else
   let session = match session with Some _ -> session | None -> t.session in
   match Option.map ports.validate_session session with
   | Some (Error error) ->
@@ -1293,7 +1451,7 @@ let receive : type a. ?session:Worker.session -> t -> ports:ports
       | Check validation, Worker.Timeline_check _, checked -> receive_check t ~ports validation checked
       | Root_dates (scan, params), Worker.Timeline_read {query=Paging.Dates _;_}, Ok packet ->
         with_coverage t ~ports scan packet.receipt (fun () ->
-        if not (has_membership_filter t) then Hashtbl.replace scan.root_proofs
+        if not (has_membership_filter t) then Scopes.replace scan.root_proofs
           (Dates_scope (params.from_day, params.through_day))
           (Paging.Receipt packet.receipt);
         let items = packet.items in
@@ -1301,7 +1459,7 @@ let receive : type a. ?session:Worker.session -> t -> ports:ports
         ports.observe_packet (Dates (Rrbvec.to_seq items));
         let boundary_page (i : Worker_pure_data.journal_item) =
           scan.root_journal_boundary = Some i.journal_day
-          && Hashtbl.mem scan.root_journal_boundary_pages (Graph.Uuid.to_string i.page.uuid)
+          && Strings.mem scan.root_journal_boundary_pages (Graph.Uuid.to_string i.page.uuid)
         in
         (* Stale recovery rereads the oldest catalog date inclusively. *)
         let items = Rrbvec.filter (fun i -> not (boundary_page i)) items in
@@ -1330,10 +1488,10 @@ let receive : type a. ?session:Worker.session -> t -> ports:ports
                     scan.root_journal_boundary
                then (
                  scan.root_journal_boundary <- Some i.journal_day;
-                 Hashtbl.reset scan.root_journal_boundary_pages);
+                 Strings.clear scan.root_journal_boundary_pages);
                if scan.root_journal_boundary = Some i.journal_day
                then
-                 Hashtbl.replace
+                 Strings.replace
                    scan.root_journal_boundary_pages
                    (Graph.Uuid.to_string i.page.uuid)
                    ())
@@ -1366,7 +1524,7 @@ let receive : type a. ?session:Worker.session -> t -> ports:ports
           else next_feed_batch t ~ports scan))
       | Root_today (scan, params), Worker.Timeline_read {query=Paging.Dates _;_}, Ok packet ->
         with_coverage t ~ports scan packet.receipt (fun () ->
-        if not (has_membership_filter t) then Hashtbl.replace scan.root_proofs
+        if not (has_membership_filter t) then Scopes.replace scan.root_proofs
           (Dates_scope (params.from_day, params.through_day))
           (Paging.Receipt packet.receipt);
         let items = packet.items in
@@ -1428,8 +1586,9 @@ let failed t ~ports operation ~code =
         | _ -> ());
        continue_root_batch t ~ports batch.root_owner batch.root_page batch.root_cursor limit
      | Root_preview preview, Logseq_db_worker.Error.Response_too_large when preview.preview_limit>1 ->
-       requests [read_root_preview t ~ports {preview with preview_limit=max 1 (preview.preview_limit/2);
-         preview_members=Rrbvec.empty;preview_cursor=None}]
+       read_root_preview t ~ports {preview with preview_limit=max 1 (preview.preview_limit/2);
+         preview_members=Rrbvec.empty;preview_cursor=None};
+       empty
   | _ -> empty)
 ;;
 let load_feed t ~ports ~cursor ~root_limit ~day_limit ~request_generation =
@@ -1443,7 +1602,7 @@ let load_day t ~ports ~page ~after ~limit ~request_generation =
   else (
   if after = None then drop_page t page.id;
   start_feed_scan t ~ports
-    ~cursor:(Hashtbl.find_opt t.root_page_following_days page.Projection.id |> Option.join)
+    ~cursor:(Strings.find_opt t.root_page_following_days page.Projection.id |> Option.join)
     ~root_limit:limit ~day_limit ~request_generation ~after:(page,after) ())
 let has_initial_feed t = Option.is_some t.initial_feed_spec
 let refresh_initial t ~ports ~request_generation =
@@ -1454,3 +1613,324 @@ let reconcile_page t ~ports ~page ~limit =
   then None else match Graph.Uuid.of_string page.Projection.id with
   | Error _ -> None
   | Ok _ -> read_changed_roots t ~ports page limit |> Result.to_option
+
+let project_journal_page (page : Graph.page) =
+  Projection.page_of_summary Graph.
+    { uuid = page.uuid; name = page.name; title = page.title
+    ; kind = page.kind; recycled = page.recycled }
+
+let no_facts =
+  { session_check = None; today = None; local_times = Times.empty
+  ; time_error = Some "The host calendar is unavailable."; titles = []; anchors = [] }
+
+let capture_times (context : context) facts blocks =
+  match context.time_context with
+  | Error _ -> facts
+  | Ok time_context ->
+    let capture_time times millis =
+      let seconds = Int64.to_float millis /. 1_000. in
+      if Times.mem seconds times then times else
+        let value = try Ok (time_context.localtime seconds) with exn -> Error exn in
+        Times.add seconds value times
+    in
+    let capture_block times (block : Graph.block) =
+      List.fold_left (fun times (property : Graph.property_summary) ->
+        List.fold_left (fun times -> function
+          | Graph.Datetime_value {unix_ms} -> capture_time times unix_ms
+          | _ -> times) times property.values)
+        (capture_time times block.created_at_ms) block.properties
+    in
+    { facts with local_times = Seq.fold_left capture_block facts.local_times blocks }
+
+let sample_packet_roots context facts items =
+  let items = Rrbvec.to_seq items in
+  let titles = Seq.fold_left (fun titles (item : Worker_pure_data.tree_member) ->
+    (item.value.block.uuid, item.value.tag_titles) :: titles) [] items in
+  let blocks = Seq.map (fun (item : Worker_pure_data.tree_member) -> item.value.block) items in
+  capture_times context {facts with titles} blocks
+
+let sample_check t (host : host_facts) context facts validation (checked : Paging.check) =
+  if Rrbvec.length checked.results <> Rrbvec.length validation.proofs then facts
+  else if Rrbvec.for_all Result.is_ok checked.results then
+    match validation.action with
+    | Assemble batch ->
+      let blocks = Rrbvec.to_seq batch.root_members |> Seq.filter_map
+        (fun (member : Projection.tree_member) ->
+          if member.depth = 0 then Some member.block else None) in
+      let titles = blocks |> Seq.map (fun (block : Graph.block) ->
+        block.uuid, host.tag_titles block.uuid) |> List.of_seq in
+      capture_times context {facts with titles} blocks
+    | Publish_feed _ | Window _ -> facts
+  else if Rrbvec.exists (function
+      | Ok () | Error (Paging.Invalidated Scope_changed) -> false
+      | Error _ -> true) checked.results then facts
+  else
+    let invalid = Rrbvec.to_seq checked.results
+      |> Seq.zip (Rrbvec.to_seq validation.proofs)
+      |> Seq.filter_map (function ((scope,_), Error _) -> Some scope | _ -> None)
+      |> List.of_seq in
+    if List.mem Coverage_scope invalid then facts else
+      let pages = List.filter_map scope_page invalid |> List.sort_uniq String.compare in
+      let anchors = List.filter_map (fun page_id ->
+        if Strings.mem t.retained_prefixes page_id then
+          Some (page_id, host.retained_anchor ~page_id)
+        else None) pages in
+      {facts with anchors}
+
+let default_host =
+  { validate_session = (fun _ -> Error Worker.Revoked_session)
+  ; context = (fun () -> {today = None; time_context = Error "The host calendar is unavailable."})
+  ; tag_titles = (fun _ -> [])
+  ; retained_anchor = (fun ~page_id:_ -> None)
+  }
+
+let capture t ?(host = default_host) command =
+  let with_context session_check =
+    let context = host.context () in
+    context, {no_facts with session_check; today = context.today
+      ; time_error = (match context.time_context with Ok _ -> None | Error message -> Some message)}
+  in
+  let facts = match command with
+    | Load_feed _ | Refresh_initial _ | Superseded _ -> snd (with_context None)
+    | Load_day _ -> snd (with_context (Option.map host.validate_session t.session))
+    | Reconcile_page {page;_} ->
+      if Option.exists (fun (first, last) -> page.day < first || page.day > last) t.days
+         || Result.is_error (Graph.Uuid.of_string page.id)
+      then no_facts
+      else {no_facts with anchors = [page.id, host.retained_anchor ~page_id:page.id]}
+    | Complete (operation, Query_result (session, query, value)) ->
+      (match find_pending t operation with
+       | Some pending when pending_is_current t pending && accepts_query pending query ->
+         let session_check = Option.map host.validate_session
+           (match session with Some _ -> session | None -> t.session) in
+         let context, facts = with_context session_check in
+         if Option.exists Result.is_error session_check then facts else
+           (match pending, query, value with
+            | Root_tree _, Worker.Timeline_read {query = Paging.Roots _;_}, Ok packet ->
+              sample_packet_roots context facts packet.items
+            | Root_tree _, Worker.Timeline_read {query = Paging.Roots_through_grandchildren _;_}, Ok packet ->
+              sample_packet_roots context facts packet.items
+            | Root_preview preview, Worker.Timeline_read {query = Paging.Preview_children _;_}, Ok _ ->
+              capture_times context facts (Seq.return preview.preview_root.block)
+            | Check validation, Worker.Timeline_check _, checked ->
+              sample_check t host context facts validation checked
+            | _ -> facts)
+       | Some _ | None -> no_facts)
+    | Complete (_, Read_failed _) | Set_filter _ | Validate_retained _ | Retire _ | Abandon _ | Reset ->
+      no_facts in
+  {command; facts}
+
+let step state {command; facts} =
+  let t = copy_state state in
+  let effects = ref [] in
+  let emit instruction = effects := instruction :: !effects in
+  let plan_read ~maximum_items pending query =
+    let id = next_id t in
+    let work = work_of_plan id pending in
+    let operation = {id; work; scope = pending_scope pending; name = pending_name pending} in
+    let group = Option.value ~default:Ids.empty (Work.find_opt work t.pending) in
+    put_group t work (Ids.add id pending group);
+    emit (Read {maximum_items; operation; query});
+    operation
+  in
+  let time_context = match facts.time_error with
+    | Some message -> Error message
+    | None -> Ok Projection.{localtime = (fun seconds -> match Times.find seconds facts.local_times with
+        | Ok time -> time
+        | Error exn -> raise exn)} in
+  let ports =
+    { now = (fun () -> next_id t)
+    ; validate_session = (fun _ -> Option.value ~default:(Ok ()) facts.session_check)
+    ; plan_read
+    ; context = (fun () -> { today = facts.today; time_context })
+    ; tag_titles = (fun uuid -> Option.value ~default:[] (List.assoc_opt uuid facts.titles))
+    ; project_journal_page
+    ; retain_root_interest = (fun page ~minimum_limit -> emit (Retain_root_interest (page, minimum_limit)))
+    ; retained_anchor = (fun ~page_id -> Option.join (List.assoc_opt page_id facts.anchors))
+    ; observe_packet = (fun packet -> emit (Observe_packet packet))
+    ; remember_fragment = (fun fragment -> emit (Remember_fragment fragment))
+    ; report = (fun ?request name fields -> emit (Report (request, name, fields)))
+    } in
+  let publish publications = Rrbvec.iter (fun publication -> emit (Publish publication)) publications in
+  (match command with
+   | Set_filter {tags;statuses;days} -> set_filter t ~tags ~statuses ~days
+   | Reset -> reset t
+   | Retire {pages;entries} -> retire t ~ports ~pages ~entries
+   | Abandon operation -> forget t operation
+   | Load_feed {cursor; root_limit; day_limit; request_generation} ->
+     publish (load_feed t ~ports ~cursor ~root_limit ~day_limit ~request_generation)
+   | Load_day {page; after; limit; request_generation} ->
+     publish (load_day t ~ports ~page ~after ~limit ~request_generation)
+   | Refresh_initial request_generation -> Option.iter publish (refresh_initial t ~ports ~request_generation)
+   | Reconcile_page {page;limit} -> ignore (reconcile_page t ~ports ~page ~limit)
+   | Validate_retained {request_generation;refresh} ->
+     publish (validate_retained t ~ports ~request_generation ~refresh)
+   | Superseded operation ->
+     (match find_pending t operation with
+      | Some plan when not (pending_is_current t plan) ->
+        Option.iter (fun plan -> publish (superseded t ~ports plan)) (take t operation)
+      | Some _ | None -> ())
+   | Complete (operation, completion) ->
+     (match take t operation with
+      | None -> ()
+      | Some plan when not (pending_is_current t plan) -> publish (superseded t ~ports plan)
+      | Some plan ->
+        let output = match completion with
+          | Query_result (session, query, value) -> receive ?session t ~ports plan query value
+          | Read_failed code -> failed t ~ports plan ~code in
+        match output with
+        | Some output -> publish output
+        | None ->
+          (* The graph runtime publishes the original worker error. Keep
+             already-issued previews but stop refilling their queue. *)
+          (match plan with
+           | Root_preview {preview_batch;_} -> preview_batch.root_preview_queue <- []
+           | _ -> ());
+          emit Unhandled));
+  { next = t; effects = List.rev !effects }
+
+let show_input_event {command;_} = match command with
+  | Load_feed _ -> "Load_feed"
+  | Load_day _ -> "Load_day"
+  | Refresh_initial _ -> "Refresh_initial"
+  | Reconcile_page _ -> "Reconcile_page"
+  | Set_filter _ -> "Set_filter"
+  | Validate_retained _ -> "Validate_retained"
+  | Complete (operation, _) -> "Complete(" ^ operation_name operation ^ ")"
+  | Superseded operation -> "Superseded(" ^ operation_name operation ^ ")"
+  | Abandon _ -> "Abandon"
+  | Retire _ -> "Retire"
+  | Reset -> "Reset"
+
+let show t =
+  let pending = Work.fold (fun _ group total -> total + Ids.cardinal group) t.pending 0 in
+  Printf.sprintf "Feed_plan{initial=%b; retained=%d; pending=%d}"
+    (has_initial_feed t) (Scopes.length t.retained) pending
+
+module Test = struct
+  type nonrec t = t
+  type nonrec input_event = input_event
+  type nonrec output_instruction = output_instruction
+  type nonrec transition = transition = { next : t; effects : output_instruction list }
+  type nonrec config = config
+  type nonrec init_error = init_error
+
+  let initial = initial
+  let step = step
+  let show_input_event = show_input_event
+  let show = show
+
+  let precond t {command;_} = match command with
+    | Complete (operation, Query_result (_, query, _)) ->
+      Option.exists (fun plan -> pending_is_current t plan && accepts_query plan query)
+        (find_pending t operation)
+    | Complete (operation, Read_failed _) | Abandon operation ->
+      Option.is_some (find_pending t operation)
+    | Superseded operation ->
+      Option.exists (fun plan -> not (pending_is_current t plan)) (find_pending t operation)
+    | _ -> true
+
+  let each_pending t f =
+    Work.for_all (fun work group -> Ids.for_all (fun id plan ->
+      f {id;work;scope=pending_scope plan;name=pending_name plan} plan) group) t.pending
+
+  let postcond t {command;_} {next;effects} =
+    let reads = List.filter_map (function
+      | Read {operation;maximum_items;_} -> Some (operation, maximum_items)
+      | _ -> None) effects in
+    let publications = List.filter_map (function Publish value -> Some value | _ -> None) effects in
+    let reads_are_fresh =
+      List.for_all (fun (operation, maximum_items) ->
+        maximum_items > 0 && maximum_items <= Worker_pure_data.maximum_page_size
+        && Option.is_none (find_pending t operation) && is_current next operation) reads
+      && List.length reads = List.length (List.sort_uniq Int64.compare
+           (List.map (fun (operation, _) -> operation.id) reads)) in
+    let has_matching_failure scope =
+      match publications with [Failed failure] -> failure.scope = scope | _ -> false in
+    let terminal operation = Option.is_none (find_pending next operation) in
+    reads_are_fresh &&
+    match command with
+    | Reset ->
+      effects = [] && Work.is_empty next.pending
+      && not (has_initial_feed next) && not (has_retained next)
+    | Set_filter {tags;statuses;days} ->
+      let ordered = List.sort_uniq Graph.Uuid.compare in
+      let changed = ordered tags <> t.tags || ordered statuses <> t.statuses || days <> t.days in
+      effects = [] &&
+      (if changed then Work.is_empty next.pending && not (has_retained next)
+                        && not (has_initial_feed next)
+       else each_pending t (fun op _ -> is_current t op = is_current next op))
+    | Abandon operation ->
+      effects = [] && terminal operation
+      && each_pending t (fun other _ ->
+        other = operation || is_current t other = is_current next other)
+    | Superseded operation -> terminal operation
+    | Complete (operation, completion) ->
+      terminal operation &&
+      (match find_pending t operation, completion with
+       | None, _ -> effects = []
+       | Some (Root_dates (_, params)), Read_failed Response_too_large ->
+         if params.limit > 1 then
+           (match reads with
+            | [fresh, limit] -> failure_scope fresh = failure_scope operation
+              && limit = max 1 (params.limit / 2) && publications = []
+            | _ -> false)
+         else effects = [Unhandled]
+       | Some (Root_dates (scan, _)),
+         Query_result (_, Worker.Timeline_read {query = Paging.Dates _;_}, Error (Paging.Invalidated Scope_changed)) ->
+         if scan.root_continued then
+           reads = [] && (match publications with [Failed {stale_cursor=true;_}] -> true | _ -> false)
+         else if scan.root_retries >= 2 then reads = [] && has_matching_failure (failure_scope operation)
+         else
+           (match reads with
+            | [fresh, _] -> failure_scope fresh = failure_scope operation && publications = []
+            | _ -> false)
+       | _, _ -> true)
+    | Load_feed {cursor=None;root_limit;day_limit;request_generation}
+      when root_limit > 0 && day_limit > 0 && t.days = None ->
+      has_initial_feed next && publications = []
+      && (match reads with
+          | [operation, limit] ->
+            operation_name operation = "listTimelineDates"
+            && failure_scope operation = Feed request_generation
+            && limit = min day_limit Worker_pure_data.maximum_page_size
+          | _ -> false)
+      && each_pending t (fun operation plan -> match plan with
+           | Root_dates _ | Root_today _ -> not (is_current next operation)
+           | _ -> true)
+    | Load_day _ | Load_feed _ | Refresh_initial _ | Reconcile_page _
+    | Retire _ | Validate_retained _ -> true
+
+  let arb_input_event t =
+    let open QCheck.Gen in
+    let load =
+      let+ root_limit = int_range 1 32
+      and+ day_limit = int_range 1 24
+      and+ generation = int_range 1 1000 in
+      Load_feed {cursor=None;root_limit;day_limit;request_generation=Int64.of_int generation}
+    in
+    let current = Work.fold (fun work group choices ->
+      Ids.fold (fun id plan choices ->
+        let operation = {id;work;scope=pending_scope plan;name=pending_name plan} in
+        if not (pending_is_current t plan) then Superseded operation :: choices
+        else
+          let choices = Abandon operation :: choices in
+          match plan with
+          | Root_dates (_, params) ->
+            let query = Worker.Timeline_read
+              {query = Paging.dates ~coverage_scope:(dates_coverage_scope t)
+                 ~from_day:params.from_day ~through_day:params.through_day;
+               after = params.after} in
+            Complete (operation, Query_result (None, query, Error (Paging.Invalidated Scope_changed))) ::
+            Complete (operation, Read_failed Response_too_large) :: choices
+          | _ -> choices) group choices) t.pending [] in
+    let control =
+      let* restricted = bool in
+      let days = if restricted then Some (20260101, 20261231) else None in
+      oneof_list [Reset; Set_filter {tags=[];statuses=[];days}; Refresh_initial 2L]
+    in
+    let inputs = match current with
+      | [] -> oneof_weighted [5, load; 1, control]
+      | _ -> oneof_weighted [2, load; 1, control; 7, oneof_list current] in
+    QCheck.make ~print:show_input_event (map (capture t) inputs)
+end
