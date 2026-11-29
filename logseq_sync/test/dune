@@ -31,6 +31,7 @@
   melange-transit-native
   mtime
   ptime.clock.os
+  qcheck-core
   unix
   uri
   x509
@@ -39,7 +40,7 @@
 (test
  (name test_asset_transfer)
  (modules test_asset_transfer)
- (libraries alcotest logseq_db_types logseq_sync.pure_reducer uri))
+ (libraries alcotest logseq_db_types logseq_sync.pure_reducer qcheck-core uri))
 
 (test
  (name test_asset_codec)

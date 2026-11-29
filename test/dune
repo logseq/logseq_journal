@@ -196,6 +196,7 @@
  (name journal_routes_test)
  (modules journal_routes_test)
  (libraries datascript-ocaml-native logseq_db_worker.typed_read logseq_db_worker.identity app coordination_test_fixture
+  qcheck-core
   logseq_db_types
   logseq_db_worker
   logseq_db_worker.contract
@@ -342,6 +343,7 @@
  (name worker_coordination_pure_test)
  (modules worker_coordination_pure_test)
  (libraries datascript-ocaml-native logseq_db_worker.typed_read logseq_db_worker.identity coordination_test_fixture datascript_ocaml journal_worker_coordination_impl logseq_journal.worker_coordination
+  qcheck-core
   logseq_db_worker logseq_sync.pure_reducer uri
   logseq_db_types
   logseq_db_worker.contract
