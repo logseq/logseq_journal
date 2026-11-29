@@ -306,6 +306,37 @@ let test_direct_capture_preserves_source_and_mutation_identity () =
     "direct Capture retry did not return to Saving"
 ;;
 
+let test_capture_stm_traces () =
+  let module Capture = Journal_capture in
+  let module Test = Capture.Test in
+  for seed = 0 to 63 do
+    let random = Random.State.make [| 0xCA97; seed |] in
+    let fresh session =
+      let source = if seed mod 2 = 0 then "" else "Original draft 中文" in
+      Test.initial { session_number = Int64.of_int session; source } |> Result.get_ok
+    in
+    let state = ref (fresh 1) in
+    for turn = 1 to 64 do
+      let before = !state in
+      let arbitrary = Test.arb_input_event before in
+      let event = QCheck.Gen.generate1 ~rand:random arbitrary.gen in
+      let check condition stage =
+        require condition "Capture STM %s at seed %d turn %d: %s, %s"
+          stage seed turn (Test.show before) (Test.show_input_event event)
+      in
+      check (Test.precond before event) "generated inadmissible input";
+      let transition = Test.step before event in
+      check (Test.postcond before event transition) "violated transition contract";
+      state :=
+        match transition.effects with
+        | [ Capture.Discard_draft ] -> fresh (1000 * turn)
+        | _ -> transition.next
+    done
+  done
+;;
+
+let () = test_capture_stm_traces ()
+
 let staged_pick ~operation ~path ~title ~file_type =
   match
     Journal_asset_import.decode_event
