@@ -1,6 +1,7 @@
 module Config = Logseq_db_worker_contract.Config
 module Error = Logseq_db_worker_contract.Error
 module Pure_reducer = Logseq_db_worker_pure_reducer.Core
+module Retirement = Pure_reducer.Registration_retirement
 module Effect_runner = Logseq_db_worker_effect_runner.Effect_runner
 
 module Sync = Logseq_sync_pure_reducer.Core
@@ -109,7 +110,7 @@ type t =
   ; mutable local_deletion_waiter : local_deletion_waiter option
   ; mutable coordination : coordination_snapshot
   ; mutable coordination_registration : int64
-  ; mutable coordination_retirement : Pure_reducer.Registration_retirement.t
+  ; mutable coordination_retirement : Retirement.t
   ; mutable coordination_notify : (int64 * (coordination_snapshot -> unit)) option
   ; mutable host_handoff : Host.t
   ; host_stopped : unit Eio.Promise.t * unit Eio.Promise.u
@@ -161,8 +162,11 @@ let dispatch t event =
         Int64.succ previous.presentation) in
     t.coordination <- {state;version=Int64.succ previous.version;presentation};
     Option.iter (fun (_,notify)->notify t.coordination) t.coordination_notify);
-  t.coordination_retirement<-Pure_reducer.Registration_retirement.observe t.coordination_retirement
-    ~registration:(Option.map fst t.coordination_notify) ~account:t.coordination.state.sync.account;
+  let retirement =
+    Retirement.step t.coordination_retirement
+      (Observe (Option.map fst t.coordination_notify, t.coordination.state.sync.account))
+  in
+  t.coordination_retirement <- retirement.next;
   List.iter (function
     | Host.Complete_account_handoff receipt ->
       let _,resolve=Eio.Promise.create() in
@@ -336,11 +340,14 @@ let create ~sw ~config ~runner_dependencies =
      with
      | Error (Effect_runner.Invalid_create message) -> Error (Invalid_create message)
      | Ok runner ->
+       let coordination_retirement =
+         match Retirement.initial () with Ok state -> state | Error _ -> .
+       in
        let t =
          { state = state_ref; runner; events;followups=Queue.create(); next_request_id = 0L; stopped = false
          ; local_deletion_waiter = None
          ; coordination={version=0L;presentation=0L;state=Pure_reducer.coordination_state state}
-         ; coordination_registration=0L;coordination_notify=None;coordination_retirement=Pure_reducer.Registration_retirement.empty
+         ; coordination_registration=0L;coordination_notify=None;coordination_retirement
          ; host_handoff=Result.get_ok (Host.initial (fresh_host_lifetime()));host_stopped=Eio.Promise.create();host_tasks=Hashtbl.create 2
          ; demand_registry=Pure_reducer.Demand_registry.empty;next_asset_command_barrier=0L
          ; asset_command_waiters=Hashtbl.create 16 }
@@ -370,13 +377,18 @@ let register_coordination t ~registration ~notify =
   if t.stopped then Error "Worker stopped"
   else if coordination_current t ~registration then Ok t.coordination
   else if registration<=t.coordination_registration then Error "Coordination binding retired"
-  else (
-    Result.map(fun retirement->
-      t.coordination_retirement<-retirement;
-      t.coordination_registration<-registration;
-      t.coordination_notify<-Some(registration,notify);
-      t.coordination)(Pure_reducer.Registration_retirement.bind t.coordination_retirement
-        ~registration ~account:t.coordination.state.sync.account))
+  else
+    let transition = Retirement.step t.coordination_retirement
+      (Bind (registration, t.coordination.state.sync.account))
+    in
+    match transition.effects with
+    | [Binding_result (Ok ())] ->
+      t.coordination_retirement <- transition.next;
+      t.coordination_registration <- registration;
+      t.coordination_notify <- Some (registration, notify);
+      Ok t.coordination
+    | [Binding_result (Error error)] -> Error (Retirement.bind_error_message error)
+    | _ -> failwith "Unexpected retirement binding instructions"
 ;;
 
 let run_asset_command_barrier t ~owner ~data event =
@@ -451,11 +463,21 @@ let release_coordination t ~registration =
   Pure_reducer.Demand_registry.pending t.demand_registry ~registration
   |> Rrbvec.iter(fun owner->record(release_coordinated_asset_demand t ~registration ~scope:owner.Pure_reducer.Demand_registry.scope ~consumer:owner.consumer));
   record(Effect_runner.release_observations_checked t.runner ~registration);
-  let plan_retirement ()=Pure_reducer.Registration_retirement.begin_release t.coordination_retirement
-    ~registration ~active_account:t.coordination.state.sync.account
-    ~active_scopes:(Rrbvec.of_list(Pure_reducer.graph_scopes !(t.state)))
-    ~physical_scopes:(Effect_runner.physical_host_scopes t.runner) in
-  let retirement,plan=plan_retirement() in t.coordination_retirement<-retirement;
+  let plan_retirement () =
+    let transition = Retirement.step t.coordination_retirement
+      (Begin_release
+         { registration
+         ; active_account = t.coordination.state.sync.account
+         ; active_scopes = Rrbvec.of_list (Pure_reducer.graph_scopes !(t.state))
+         ; physical_scopes = Effect_runner.physical_host_scopes t.runner
+         })
+    in
+    t.coordination_retirement <- transition.next;
+    match transition.effects with
+    | [Retirement_planned plan] -> plan
+    | _ -> failwith "Unexpected retirement planning instructions"
+  in
+  let plan = plan_retirement () in
   if plan.blocked then record(Error "A newer live account still owns this resource namespace.") else (
     (match Host.current t.host_handoff with
      |Some(request,phase) when request.registration=registration->
@@ -470,7 +492,7 @@ let release_coordination t ~registration =
     record(Effect_runner.await_sync_io t.runner ~scope))plan.owner;
   (* Joining IO yields. Recheck the original pure owner before touching its
      logical namespace; a later live incarnation cannot be purged by this ACK. *)
-  let retirement,current=plan_retirement() in t.coordination_retirement<-retirement;
+  let current = plan_retirement () in
   if current.blocked then record(Error "The account reopened during physical retirement.")
   else if plan.join_account && !error=None then Option.iter(fun owner->
     record(Effect_runner.retire_account t.runner ~account:owner))plan.owner;
@@ -482,7 +504,8 @@ let release_coordination t ~registration =
      if not t.stopped then Eio.Stream.add t.events(Host_release_registration(registration,resolve))
      else ignore(Eio.Promise.try_resolve resolve(Error "Worker stopped before host retirement."):bool);
      Result.map(fun()->
-       t.coordination_retirement<-Pure_reducer.Registration_retirement.released t.coordination_retirement ~registration;
+       let transition = Retirement.step t.coordination_retirement (Release_acknowledged registration) in
+       t.coordination_retirement <- transition.next;
        Effect_runner.retire_observation_registration t.runner ~registration;
        t.demand_registry<-Pure_reducer.Demand_registry.forget_settled t.demand_registry ~registration)
        (Eio.Fiber.first(fun()->Eio.Promise.await promise)
