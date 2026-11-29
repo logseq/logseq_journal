@@ -821,10 +821,7 @@ let test_logseq_overlay_db_install_manifest filename =
     (fun installed_interface ->
        if not (contains contents installed_interface)
        then fail "installed logseq_overlay_db package is missing %s" installed_interface)
-    [ "/logseq_overlay_db/types.mli"
-    ; "/logseq_overlay_db/database.mli"
-    ; "/logseq_overlay_db/transition.mli"
-    ];
+    [ "/logseq_overlay_db/types.mli"; "/logseq_overlay_db/database.mli" ];
   List.iter
     (fun (source, compiled) ->
        if not (contains contents ("/impl/" ^ source ^ ".mli"))
@@ -836,6 +833,7 @@ let test_logseq_overlay_db_install_manifest filename =
     [ "queryable_outbox", "logseq_overlay_db__logseq_overlay_db_impl__Queryable_outbox"
     ; "overlay_read", "logseq_overlay_db__logseq_overlay_db_impl__Overlay_read"
     ; "overlay_planner", "logseq_overlay_db__logseq_overlay_db_impl__Overlay_planner"
+    ; "transition", "logseq_overlay_db__logseq_overlay_db_impl__Transition"
     ; ( "authoritative_store"
       , "logseq_overlay_db__logseq_overlay_db_impl__Authoritative_store" )
     ]
