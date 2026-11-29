@@ -256,6 +256,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     case boundedText = "bounded-text"
     case filterOverlay = "filter-overlay"
     case filterTrigger = "filter-trigger"
+    case featureDemos = "feature-demos"
   }
 
   private struct FilterChoice: Decodable, Identifiable {
@@ -1983,6 +1984,13 @@ struct JournalSheetDismissButton: SwiftUI.View {
           .animation(timelineModeAnimation, value: detailed)
         } else {
           timelineRowContent(enabled: properties?.enabled)
+        }
+      case .featureDemos:
+        child(0).background {
+          JournalFeatureDemos.Presenter(
+            isPresented: properties?.visible == true,
+            close: { JournalExtensions.emit(context: context, payload: Data("dismissed".utf8)) }
+          )
         }
       case .filterOverlay:
         #if os(iOS)

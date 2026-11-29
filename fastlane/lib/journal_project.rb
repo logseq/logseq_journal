@@ -67,6 +67,9 @@ module JournalRelease
     grammars=group.new_file(File.join(root,'swift/HighlightJS'))
     grammars.last_known_file_type='folder'
     target.resources_build_phase.add_file_reference(grammars)
+    demos=group.new_file(File.join(root,'assets/apple/FeatureDemos'))
+    demos.last_known_file_type='folder'
+    target.resources_build_phase.add_file_reference(demos)
     package=project.new(Xcodeproj::Project::Object::XCLocalSwiftPackageReference)
     package.relative_path=lui; project.root_object.package_references << package
     product=project.new(Xcodeproj::Project::Object::XCSwiftPackageProductDependency)

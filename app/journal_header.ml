@@ -209,6 +209,7 @@ type account_action =
   | Open_asset_settings
   | Open_diagnostics
   | Switch_graph
+  | Open_feature_demos
   | Request_local_cache_reset
   | Sign_out
 
@@ -314,6 +315,10 @@ let view_impl
                , Switch_graph
                , V.Button_role.Normal )
              ]
+             @ (match context with
+                | Context.Journals ->
+                  [ 6L, "Feature Demos", "play.rectangle", Open_feature_demos, V.Button_role.Normal ]
+                | Context.Favorites -> [])
              @ [ ( 4L
                  , "Sign out"
                  , "rectangle.portrait.and.arrow.right"
@@ -369,7 +374,12 @@ let view_impl
                  ~properties:
                    (Ui.Semantics.create
                       ~label:"Options"
-                      ~hint:"Attachment settings, diagnostics, graph and account actions"
+                      ~hint:
+                        (match context with
+                         | Context.Journals ->
+                           "Attachment settings, diagnostics, graph, feature demos and account actions"
+                         | Context.Favorites ->
+                           "Attachment settings, diagnostics, graph and account actions")
                       ~role:Button
                       ())
             |> test_id "journal-account-menu-button"

@@ -17,6 +17,7 @@ type account_action =
   | Open_asset_settings
   | Open_diagnostics
   | Switch_graph
+  | Open_feature_demos
   | Request_local_cache_reset
   | Sign_out
 

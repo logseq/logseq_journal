@@ -1037,6 +1037,7 @@ class Build:
         # SwiftPM resource bundles must travel with the executable.
         for bundle in product.parent.glob("*.bundle"):
             shutil.copytree(bundle, resource / bundle.name)
+        shutil.copytree(ROOT / "assets/apple/FeatureDemos", resource / "FeatureDemos")
         self.run("bash", ROOT / ".agents/skills/journal-build/scripts/package_journal_apple_icons.sh", self.args.platform, app)
         if not (resource / "Assets.car").is_file():
             raise RuntimeError("icon Assets.car missing")
