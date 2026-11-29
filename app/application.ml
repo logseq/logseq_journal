@@ -2186,34 +2186,190 @@ module Root_navigation = struct
 end
 
 module Account_pure_lifecycle = struct
-  type verification={ticket:Journal_startup.Presentation.ticket;user_id:string option}
-  type claim={serial:int64;verification:verification}
-  type instruction=Revoke of claim|Retire_previous|Install of claim
-  type t={serial:int64;latest:claim option;waiting:bool;pending:claim option;stopping:bool}
-  let initial={serial=0L;latest=None;waiting=false;pending=None;stopping=false}
-  let verification (claim:claim)=claim.verification
-  let waiting state=state.waiting
-  let current state (claim:claim)=Option.exists(fun(latest:claim)->
-    latest.serial=claim.serial && latest.verification=claim.verification)state.latest
-    && (not state.stopping || claim.verification.user_id=None)
-  let invalidate state={state with latest=None;pending=None}
-  let stop state={state with latest=None;pending=None;stopping=true}
-  let resume state={state with latest=None;pending=None;stopping=false}
-  let observe state ~needs_retirement verification =
-    if state.stopping && verification.user_id<>None then state,[] else
-    let verification=if state.serial=Int64.max_int then {verification with user_id=None}else verification in
-    let serial=if state.serial=Int64.max_int then state.serial else Int64.succ state.serial in
-    let claim={serial;verification} in
-    let waiting=state.waiting || needs_retirement in
-    let begin_retirement=if needs_retirement && not state.waiting then [Retire_previous]else[] in
-    let state={state with serial;latest=Some claim;waiting} in
-    match verification.user_id with
-    |None->{state with pending=None},Revoke claim::begin_retirement
-    |Some _ when waiting->{state with pending=Some claim},Revoke claim::begin_retirement
-    |Some _->{state with pending=None},[Install claim]
-  let retired state=if not state.waiting then state,[] else
-    {state with waiting=false;pending=None},
-    (if state.stopping then []else Option.to_list(Option.map(fun claim->Install claim)state.pending))
+  module Machine = struct
+    type verification =
+      { ticket : Journal_startup.Presentation.ticket
+      ; user_id : string option
+      }
+
+    type claim = { serial : int64; verification : verification }
+
+    type input_event =
+      | Verified of { verification : verification; needs_retirement : bool }
+      | Previous_retired
+      | Invalidate
+      | Stop
+      | Resume
+
+    type output_instruction = Revoke of claim | Retire_previous | Install of claim
+
+    type t =
+      { serial : int64
+      ; latest : claim option
+      ; waiting : bool
+      ; stopping : bool
+      }
+
+    type transition = { next : t; effects : output_instruction list }
+    type config = unit
+    type init_error = |
+
+    let initial () : (t, init_error) result =
+      Ok { serial = 0L; latest = None; waiting = false; stopping = false }
+    ;;
+
+    let verification (claim : claim) = claim.verification
+    let waiting state = state.waiting
+
+    let current state (claim : claim) =
+      state.latest = Some claim && (not state.stopping || claim.verification.user_id = None)
+    ;;
+
+    let step state = function
+      | Invalidate -> { next = { state with latest = None }; effects = [] }
+      | Stop -> { next = { state with latest = None; stopping = true }; effects = [] }
+      | Resume -> { next = { state with latest = None; stopping = false }; effects = [] }
+      | Previous_retired when state.waiting ->
+        let effects =
+          match state.latest with
+          | Some ({ verification = { user_id = Some _; _ }; _ } as claim)
+            when not state.stopping -> [ Install claim ]
+          | _ -> []
+        in
+        { next = { state with waiting = false }; effects }
+      | Previous_retired -> { next = state; effects = [] }
+      | Verified { verification = { user_id = Some _; _ }; _ } when state.stopping ->
+        { next = state; effects = [] }
+      | Verified { verification; needs_retirement } ->
+        let serial, verification =
+          if state.serial = Int64.max_int
+          then state.serial, { verification with user_id = None }
+          else Int64.succ state.serial, verification
+        in
+        let claim = { serial; verification } in
+        let waiting = state.waiting || needs_retirement in
+        let effects =
+          if Option.is_some verification.user_id && not waiting
+          then [ Install claim ]
+          else if needs_retirement && not state.waiting
+          then [ Revoke claim; Retire_previous ]
+          else [ Revoke claim ]
+        in
+        { next = { state with serial; latest = Some claim; waiting }; effects }
+    ;;
+
+    let show_input_event = function
+      | Verified { verification; needs_retirement } ->
+        Printf.sprintf "Verified (signed_in=%b, needs_retirement=%b)"
+          (Option.is_some verification.user_id) needs_retirement
+      | Previous_retired -> "Previous_retired"
+      | Invalidate -> "Invalidate"
+      | Stop -> "Stop"
+      | Resume -> "Resume"
+    ;;
+
+    let show state =
+      Printf.sprintf "Account_lifecycle (serial=%Ld, has_claim=%b, waiting=%b, stopping=%b)"
+        state.serial (Option.is_some state.latest) state.waiting state.stopping
+    ;;
+  end
+
+  include Machine
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error = struct
+    include Machine
+
+    let precond state = function
+      | Stop -> not state.stopping
+      | Resume -> state.stopping
+      | Previous_retired | Invalidate | Verified _ -> true
+    ;;
+
+    let postcond state event { next; effects } =
+      let clears_claim ~stopping =
+        next.serial = state.serial
+        && next.latest = None
+        && next.waiting = state.waiting
+        && next.stopping = stopping
+        && effects = []
+      in
+      match event with
+      | Invalidate -> clears_claim ~stopping:state.stopping
+      | Stop -> clears_claim ~stopping:true
+      | Resume -> clears_claim ~stopping:false
+      | Previous_retired ->
+        next.serial = state.serial
+        && next.latest = state.latest
+        && next.stopping = state.stopping
+        && not next.waiting
+        && (match state.latest with
+            | Some claim when state.waiting && not state.stopping
+                              && Option.is_some claim.verification.user_id ->
+              effects = [ Install claim ]
+            | _ -> effects = [])
+      | Verified { verification; needs_retirement } ->
+        if state.stopping && Option.is_some verification.user_id
+        then next = state && effects = []
+        else
+          let saturated = state.serial = Int64.max_int in
+          let was_signed_in = Option.is_some verification.user_id in
+          let deferred = state.waiting || needs_retirement in
+          next.stopping = state.stopping
+          && next.waiting = deferred
+          && (if saturated then next.serial = state.serial
+              else Int64.sub next.serial state.serial = 1L)
+          && (match next.latest with
+              | None -> false
+              | Some claim ->
+                claim.serial = next.serial
+                && claim.verification.ticket = verification.ticket
+                && (if saturated then claim.verification.user_id = None
+                    else claim.verification.user_id = verification.user_id)
+                && (match effects with
+                    | [ Install installed ] ->
+                      installed = claim && was_signed_in && not saturated && not deferred
+                    | [ Revoke revoked ] ->
+                      revoked = claim && (not was_signed_in || saturated || deferred)
+                      && (not needs_retirement || state.waiting)
+                    | [ Revoke revoked; Retire_previous ] ->
+                      revoked = claim && needs_retirement && not state.waiting
+                    | _ -> false))
+    ;;
+
+    let arb_input_event state =
+      let open QCheck.Gen in
+      let ticket =
+        Journal_startup.Presentation.create () |> Journal_startup.Presentation.account_ticket
+      in
+      let synthetic =
+        List.map (fun user_id -> { ticket; user_id }) [ None; Some "A"; Some "B" ]
+      in
+      let verifications =
+        match state.latest with
+        | Some claim -> claim.verification :: synthetic
+        | None -> synthetic
+      in
+      let verified =
+        map2
+          (fun verification needs_retirement -> Verified { verification; needs_retirement })
+          (oneof_list verifications)
+          bool
+      in
+      QCheck.make ~print:show_input_event
+        (oneof_weighted
+           [ 5, verified
+           ; (if state.waiting then 4 else 1), return Previous_retired
+           ; 1, return Invalidate
+           ; 1, return (if state.stopping then Resume else Stop)
+           ])
+    ;;
+  end
 end
 
 let application_theme () = Ui.Theme.create ~mode:System ()
@@ -3793,7 +3949,16 @@ let start
   let coordination_sdk_seen = ref false in
   let retired_coordination_hosts = ref Rrbvec.empty in
   let coordination_lifecycle_changed = ref(fun()->()) in
-  let account_lifecycle=ref Account_pure_lifecycle.initial in
+  let account_lifecycle =
+    match Account_pure_lifecycle.initial () with
+    | Ok initial -> ref initial
+    | Error _ -> .
+  in
+  let step_account_lifecycle event =
+    let transition = Account_pure_lifecycle.step !account_lifecycle event in
+    account_lifecycle := transition.next;
+    transition.effects
+  in
   let account_lifecycle_changed=ref(fun()->()) in
   let detail_observations_changed = ref(fun()->()) in
   let coordination_assets_changed=ref(fun (_:Wc.asset_notice Rrbvec.t)->()) in
@@ -6146,8 +6311,7 @@ let start
     if Account_pure_lifecycle.waiting !account_lifecycle && coordination_stopped()
       && Hashtbl.length runtime_owners=0 && Hashtbl.length worker_owners=0
       && Rrbvec.length !retired_runtime_io=0 then (
-      let next,instructions=Account_pure_lifecycle.retired !account_lifecycle in
-      account_lifecycle:=next;
+      let instructions = step_account_lifecycle Previous_retired in
       Journal_pump.enqueue pump(fun()->Effect.run(run_account_instructions instructions))));
   let apply_authenticated_user ?ticket payload =
     let key=Option.value ticket ~default:(Journal_startup.Presentation.account_ticket !state_ref.startup_presentation) in
@@ -6163,9 +6327,9 @@ let start
         && (Coordination.shutdown_state(Coordination_host.view host)<>Coordination.Active
           || match !coordination_host with Some((_,previous,_),active)when active==host->user_id<>Some previous|_->true))
         (all_coordination_hosts()) in
-      let next,instructions=Account_pure_lifecycle.observe !account_lifecycle ~needs_retirement
-        {ticket=key;user_id} in
-      account_lifecycle:=next;
+      let instructions =
+        step_account_lifecycle (Verified { verification = { ticket = key; user_id }; needs_retirement })
+      in
       Effect.bind(run_account_instructions instructions) ~f:(fun()->Effect.of_thunk(fun()->
         Journal_pump.enqueue pump(fun()-> !account_lifecycle_changed())))
   in
@@ -6226,7 +6390,7 @@ let start
     then Effect.of_thunk(fun()->
       if not !termination_in_flight then (
         !flush_restart_drafts ();
-        account_lifecycle:=Account_pure_lifecycle.stop !account_lifecycle;
+        ignore (step_account_lifecycle Stop);
         let owner=ensure_coordination() in
         termination_in_flight:=true;termination_host_completed:=false;
         termination_requires_host:=Result.is_ok owner;
@@ -6235,7 +6399,7 @@ let start
           |Error _->shutdown_coordination();Effect.run(send_manager Graph_service.Return_to_graph_picker)
           |Ok host->Effect.run(begin_host_change ~host Wc.Connection_will_stop ~f:(function
             |Error error->termination_in_flight:=false;
-              account_lifecycle:=Account_pure_lifecycle.resume !account_lifecycle;
+              ignore (step_account_lifecycle Resume);
               set_root_state(fun state->{state with local_copy_message=Some (Error (coordinated_error_message error))})
             |Ok()->termination_host_completed:=true;shutdown_coordination();finish_termination())));
         Effect.run(finish_termination())))
@@ -6857,7 +7021,7 @@ let start
     in
     match payload with
     | Startup_retry ->
-      account_lifecycle:=Account_pure_lifecycle.invalidate !account_lifecycle;
+      ignore (step_account_lifecycle Invalidate);
       Effect.bind (update (fun state -> {state with startup_presentation=
         step_startup_presentation state.startup_presentation Retry})) ~f:(fun () -> managed_startup)
     | Open_asset_settings ->
@@ -7528,7 +7692,7 @@ let start
         | _ -> state, Effect.ignore)
     | Sign_out ->
       pending_resident_selection:=None;
-      account_lifecycle:=Account_pure_lifecycle.invalidate !account_lifecycle;
+      ignore (step_account_lifecycle Invalidate);
       begin_host_change Wc.Account_will_change ~f:(function
         |Error error->set_root_state(fun state->{state with local_copy_message=Some (Error (coordinated_error_message error))})
         |Ok()->
