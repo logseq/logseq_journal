@@ -3185,7 +3185,8 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
       ~some:(fun detail ->
         List.filter_map
           (function
-            | Journal_detail.Block { block; _ } -> Some (Journal_model.id block)
+            | Journal_detail.Block { block; _ } ->
+              Some (Journal_model.id block, Journal_model.asset_file_type block)
             | More _ -> None)
           (Journal_detail.rows detail))
       detail

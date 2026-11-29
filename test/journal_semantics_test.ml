@@ -2419,20 +2419,22 @@ let test_gallery_preview_filters_unavailable_and_closes_on_retirement () =
     ; media_item 84 "png" (Placeholder "Unavailable") None
     ; clip
     ; media_item 85 "png" (External "https://example.com/photo.png") None
-    ; other
     ]
   in
-  let store = seeded_media_store [ block_id, media_state items ] in
+  let root = asset_id ready in
+  let store = seeded_media_store [ root, media_state items; block_id, media_state [ other ] ] in
   let events = ref [] in
   with_mounted
     (Journal_media_view.view
        ~store
        ~scope:"preview-retirement"
-       ~root:block_id
+       ~root
+       ~known_images:[ root, "png" ]
+       ~preview_roots:[ root, Some "png"; block_id, None ]
        ~on_event:(fun event -> events := event :: !events)
        (V.text "Fixture"))
     (fun app ops ->
-       let image = mounted_node (ops ()) PathValue (StringValue "/tmp/other.jpg") in
+       let image = mounted_node (ops ()) PathValue (StringValue "/tmp/ready.png") in
        ignore (Lui_app.dispatch_event app (Press image));
        ignore (Lui_app.flush app);
        let _, payload =
@@ -2443,20 +2445,27 @@ let test_gallery_preview_filters_unavailable_and_closes_on_retirement () =
        require
          (Yojson.Safe.Util.member "items" payload
           = `List
-              [ preview_item "/tmp/ready.png"
-              ; preview_item ~video:true "/tmp/clip.mov"
+              [ preview_item ~video:true "/tmp/clip.mov"
+              ; preview_item "/tmp/ready.png"
               ; preview_item "/tmp/other.jpg"
               ])
          "preview lost the mixed media order or included an unavailable file";
        require
-         (Yojson.Safe.Util.member "selected_index" payload = `Int 2)
+         (Yojson.Safe.Util.member "selected_index" payload = `Int 1)
          "the opened image must keep its position after the video";
        events := [];
+       let retired =
+         List.map
+           (fun (item : Journal_media_runtime.item) ->
+              if item.token = clip.token
+              then { item with presentation = Placeholder "Removed" }
+              else item)
+           items
+       in
        Journal_media_view.Store.update
          store
-         ~root:block_id
-         (Some
-            (media_state [ ready; { clip with presentation = Placeholder "Removed" }; other ]));
+         ~root
+         (Some (media_state retired));
        ignore (Lui_app.flush app);
        require
          (List.length

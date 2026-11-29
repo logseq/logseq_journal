@@ -210,6 +210,33 @@ let is_video_type value =
 let is_thumbnail_type value = is_image_type value || is_video_type value
 let thumbnail_size ~gallery = if gallery then 190, 90 else 102, 102
 
+let asset_id (item : Journal_media_runtime.item) =
+  Logseq_db_types.Graph_types.Uuid.to_string item.asset.uuid
+;;
+
+let ordered_thumbnail_slots ~known thumbnails =
+  (* Graph identity/type reserves a slot even before its file is available. *)
+  let by_id = Hashtbl.create (List.length thumbnails) in
+  List.iter (fun item -> Hashtbl.replace by_id (asset_id item) item) thumbnails;
+  let known_ids = Hashtbl.create (List.length known) in
+  let known_slots =
+    List.filter_map
+      (fun (id, file_type) ->
+         if (not (is_thumbnail_type file_type)) || Hashtbl.mem known_ids id
+         then None
+         else (
+           Hashtbl.add known_ids id ();
+           Some (id, Hashtbl.find_opt by_id id)))
+      known
+  in
+  List.filter_map
+    (fun item ->
+       let id = asset_id item in
+       if Hashtbl.mem known_ids id then None else Some (id, Some item))
+    thumbnails
+  @ known_slots
+;;
+
 type preview_member =
   { owner : string
   ; token : string
@@ -260,32 +287,7 @@ let view_content
       (fun (i : Journal_media_runtime.item) -> is_thumbnail_type i.file_type)
       items
   in
-  (* Graph identity/type arrives independently of file availability. Keep its
-     slot and composition even while the runtime descriptor is absent. *)
-  let uuid (item : Journal_media_runtime.item) =
-    Logseq_db_types.Graph_types.Uuid.to_string item.asset.uuid
-  in
-  let by_id = Hashtbl.create (List.length thumbnails) in
-  List.iter (fun item -> Hashtbl.replace by_id (uuid item) item) thumbnails;
-  let known_ids = Hashtbl.create (List.length known_thumbnails) in
-  let known_slots =
-    List.filter_map
-      (fun (id, file_type) ->
-         if (not (is_thumbnail_type file_type)) || Hashtbl.mem known_ids id
-         then None
-         else (
-           Hashtbl.add known_ids id ();
-           Some (id, Hashtbl.find_opt by_id id)))
-      known_thumbnails
-  in
-  let thumbnail_slots =
-    List.filter_map
-      (fun item ->
-         let id = uuid item in
-         if Hashtbl.mem known_ids id then None else Some (id, Some item))
-      thumbnails
-    @ known_slots
-  in
+  let thumbnail_slots = ordered_thumbnail_slots ~known:known_thumbnails thumbnails in
   Ui.View.of_lui (fun context parent ->
     let context = Lui_ui.child_context context ("media:" ^ scope ^ ":" ^ root) in
     let preview =
@@ -338,21 +340,33 @@ let view_content
                   thumbnail_slots
               | roots ->
                 List.concat_map
-                  (fun owner ->
+                  (fun (owner, file_type) ->
                      match Store.find store owner with
                      | None -> []
-                     | Some media -> List.map (fun candidate -> owner, candidate) media.items)
+                     | Some media ->
+                       let thumbnails =
+                         List.filter
+                           (fun (item : Journal_media_runtime.item) ->
+                              is_thumbnail_type item.file_type)
+                           media.items
+                       in
+                       let known =
+                         List.map (fun file_type -> owner, file_type) (Option.to_list file_type)
+                       in
+                       ordered_thumbnail_slots ~known thumbnails
+                       |> List.filter_map (fun (_, item) ->
+                         Option.map (fun item -> owner, item) item))
                   roots
             in
             let seen = Hashtbl.create 16 in
             List.filter_map
               (fun (owner, (candidate : Journal_media_runtime.item)) ->
-                 let id = uuid candidate in
+                 let id = asset_id candidate in
                  match candidate.presentation with
                  | Journal_media.File path
                    when is_thumbnail_type candidate.file_type && not (Hashtbl.mem seen id) ->
                    Hashtbl.add seen id ();
-                   Some (if id = uuid item then selected else member owner candidate path)
+                   Some (if id = asset_id item then selected else member owner candidate path)
                  | _ -> None)
               candidates)
         in
