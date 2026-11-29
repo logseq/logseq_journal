@@ -173,10 +173,10 @@ type cleanup = Discard_staged_file of Journal_asset_import.staged
     {1 TLDR}
 
     [initial] prepares the root model. [step] computes its next state and ordered
-    instructions without doing I/O. The application applies staging cleanup
-    through its ownership guard, installs the next state, then records feed
-    telemetry. A stale picker reply may require cleanup even when state identity
-    is unchanged. *)
+    instructions without doing I/O. After the transition passes the persistence
+    check and the application installs its next state, it interprets instructions
+    in order. Staging cleanup checks current import ownership at execution.
+    A stale picker reply may require cleanup even when state identity is unchanged. *)
 module Root_navigation : sig
   type t
 
@@ -219,18 +219,20 @@ module Root_navigation : sig
 
   (** {1 Minimal usage example}
 
-      The serialized caller supplies [state], [event], [discard] for guarded
-      staging cleanup, and [record_feed] for startup telemetry:
+      The serialized caller supplies [state], [event], [before_install] for the
+      persistence check, [discard] for guarded cleanup, and [record_feed] for
+      startup telemetry.
       {[
         let transition = Root_navigation.step !state event in
-        let telemetry =
-          List.filter_map (function
-            | Root_navigation.Cleanup cleanup -> discard cleanup; None
-            | Record_feed_loaded { days; entries } -> Some (days, entries))
-            transition.effects
-        in
-        state := transition.next;
-        List.iter (fun (days, entries) -> record_feed ~days ~entries) telemetry
+        match before_install !state transition.next with
+        | Error _ as error -> error
+        | Ok () ->
+          state := transition.next;
+          List.iter (function
+            | Root_navigation.Cleanup cleanup -> discard cleanup
+            | Record_feed_loaded { days; entries } -> record_feed ~days ~entries)
+            transition.effects;
+          Ok ()
       ]}
       Use [initial Startup] when starting the application. *)
 

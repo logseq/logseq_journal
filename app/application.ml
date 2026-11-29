@@ -2672,32 +2672,35 @@ let secondary_text value =
   V.text ~style:(Ui.Style.Text_style.create ~foreground:Secondary ()) value
 ;;
 
-(* Staging cleanup uses the pre-install ownership guard. Telemetry is an Update
-   effect and runs only after the accepted state is installed in [state_ref]. *)
-let step_root_with_effects ?allow_discard state event =
+(* Interpret instructions only after [process_transition] accepts and installs
+   the next state. Check staging ownership when the cleanup effect runs. *)
+let step_root_with_effects ~allow_discard state event =
   let { Root_navigation.next; effects } = Root_navigation.step state event in
-  let after_install = List.filter_map (function
-    | Root_navigation.Cleanup cleanup ->
-      run_cleanup_instruction ?allow_discard cleanup;
-      None
-    | Record_feed_loaded { days; entries } ->
-      Some (Effect.of_thunk (fun () ->
-        log_startup_stage ~stage:"app.feed_loaded"
-          ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" days entries) ()))) effects
+  let after_install =
+    List.map
+      (fun instruction ->
+        Effect.of_thunk (fun () ->
+          match instruction with
+          | Root_navigation.Cleanup cleanup ->
+            run_cleanup_instruction ~allow_discard cleanup
+          | Record_feed_loaded { days; entries } ->
+            log_startup_stage ~stage:"app.feed_loaded"
+              ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" days entries) ()))
+      effects
   in
   next, after_install
 ;;
 
-let step_root ?allow_discard state event =
-  match step_root_with_effects ?allow_discard state event with
-  | next, [] -> next
-  | _, _ :: _ -> assert false
+let step_root state event =
+  let { Root_navigation.next; effects } = Root_navigation.step state event in
+  assert (effects = []);
+  next
 ;;
 
-let step_root_delivery ~on_error state (delivery : Journal_graph_transport.delivery) =
+let step_root_delivery ~allow_discard ~on_error state (delivery : Journal_graph_transport.delivery) =
   let next, reversed =
     List.fold_left (fun (state, reversed) response ->
-      let next, after_install = step_root_with_effects state (Completed response) in
+      let next, after_install = step_root_with_effects ~allow_discard state (Completed response) in
       next, List.rev_append after_install reversed) (state, []) delivery.responses
   in
   let next = Option.fold ~none:next ~some:(on_error next) delivery.error in
@@ -4355,7 +4358,12 @@ let start
   let explicit_finish_cleanup=finish_cleanup in
   let run_cleanup cleanup=run_cleanup ~allow_discard:allow_import_source_discard cleanup in
   let finish_cleanup transition=finish_cleanup ~allow_discard:allow_import_source_discard transition in
-  let step_root state event=step_root ~allow_discard:allow_import_source_discard state event in
+  let step_root_with_effects =
+    step_root_with_effects ~allow_discard:allow_import_source_discard in
+  let root_event event state =
+    let next, after_install = step_root_with_effects state event in
+    next, Effect.many after_install in
+  let step_root_delivery = step_root_delivery ~allow_discard:allow_import_source_discard in
   let manager_state_transition state manager=manager_state_transition ~allow_discard:allow_import_source_discard state manager in
   let import_failure_transition state batch=import_failure_transition ~allow_discard:allow_import_source_discard state batch in
   let shutdown_coordination () =
@@ -5804,7 +5812,7 @@ let start
     if Option.exists(fun owner->not(runtime_owner_is_live !state_ref owner))(current_owner())
     then Effect.ignore else
     let update =
-      set_state (fun state ->
+      set_state_and_effect (fun state ->
         let state =
           match graph_state.phase, graph_state.error with
           | Graph_failed, Some error
@@ -5833,25 +5841,26 @@ let start
           | Graph_open, _
           | Graph_closing, _ -> None
         in
-        let state =
+        let state, after_install =
           if
             state.graph_state.generation <> graph_state.generation
             || state.graph_state.graph_id <> graph_state.graph_id
           then
-            step_root
-              state
+            root_event
               (Graph_replaced
                  { generation = graph_state.generation; graph_id = graph_state.graph_id })
-          else state
+              state
+          else state, Effect.ignore
         in
-        { state with
+        ( { state with
           graph_state
         ; write_enabled =
             (if graph_state.phase = Graph_open then state.write_enabled else false)
         ; graph_ready =
             (if graph_state.phase = Graph_open then state.graph_ready else false)
         ; graph_error
-        })
+          }
+        , after_install ))
     in
     if
       graph_state.phase <> Graph_open
@@ -7755,7 +7764,7 @@ let start
       update (fun state -> step_root state Capture_opened)
     | Close_composer -> update (fun state -> step_root state Capture_closed)
     | Discard_capture ->
-      update (fun state -> step_root state Capture_discarded)
+      set_state_and_effect (root_event Capture_discarded)
     | Capture_attach value ->
       update (fun state ->
         match current_composer_owner state with
@@ -7800,11 +7809,9 @@ let start
                Journal_capture.remove_attachment capture ~token))
            | _ -> state)))
        | Journal_asset_import.Picked_batch (items, request_id, error) ->
-         update (fun state ->
-           step_root state (Capture_assets_picked (items, request_id, error)))
+         set_state_and_effect (root_event (Capture_assets_picked (items, request_id, error)))
        | Journal_asset_import.Picked (staged, request_id) ->
-         update (fun state ->
-           step_root state (Capture_asset_picked (staged, request_id))))
+         set_state_and_effect (root_event (Capture_asset_picked (staged, request_id))))
     | (Capture_task_on | Capture_task_off) as action ->
       update (fun state ->
         step_root state (Capture_task_intent (action = Capture_task_on)))
@@ -8014,8 +8021,10 @@ let start
           pending_startup_commands:=[];Hashtbl.clear pending_scope_refreshes;
           cancel_copy();retire_graph_scope();started_graph_generation:=None;
           sign_out_in_flight:=true;
-          Effect.bind(set_root_state(fun state->let state=step_root state Account_cleared in
-            {state with startup_presentation=step_startup_presentation state.startup_presentation Signed_out}))
+          Effect.bind(set_root_state_and_effect(fun state->
+            let state, after_install = root_event Account_cleared state in
+            {state with startup_presentation=step_startup_presentation state.startup_presentation Signed_out},
+            after_install))
             ~f:(fun()->Effect.bind(send_manager(Graph_service.Reconcile_authenticated_user{user_id=None}))
               ~f:(fun()->shutdown_coordination();Effect.ignore)))
     | Submit_e2ee_password ->
