@@ -70,7 +70,7 @@ enum JournalExtensionFingerprint {
   ) -> String {
     JournalExtensionFingerprint.make(
       identifier: identifier, profiles: profiles,
-      standardChildren: standardChildren, children: journalChildIdentifiers,
+      standardChildren: standardChildren, children: standardChildren ? journalChildIdentifiers : [],
       properties: identifier == "journal-list" ? [payloadProperty, scrollRequestProperty] : [payloadProperty],
       events: events ? [event] : [])
   }
@@ -162,7 +162,7 @@ enum JournalExtensionFingerprint {
         identifier: identifier, profiles: profiles,
         standardChildren: standardChildren, events: events),
       acceptsStandardChildren: standardChildren,
-      childIdentifiers: journalChildIdentifiers,
+      childIdentifiers: standardChildren ? journalChildIdentifiers : [],
       properties: identifier == "journal-list"
         ? [.init(name: "payload", kind: .string, isRequired: true),
            .init(name: "scroll_request", kind: .string)]
@@ -206,6 +206,13 @@ enum JournalExtensionFingerprint {
     }
   }
 
+  static func videoThumbnailExtension() -> LUIAppleExtension {
+    journalExtension(identifier: "journal-video-thumbnail", profiles: appleProfiles,
+      standardChildren: false, events: true) { context in
+      AnyView(JournalVideoAsset.Thumbnail(context: context))
+    }
+  }
+
   static func registry() throws -> LUIAppleExtensionRegistry {
     let registry = LUIAppleExtensionRegistry()
     try LUINavigation.register(in: registry)
@@ -215,6 +222,7 @@ enum JournalExtensionFingerprint {
       assetSettingsExtension(),
       listExtension(),
       imagePreviewExtension(),
+      videoThumbnailExtension(),
     ] {
       try registry.register(journalExtension)
     }

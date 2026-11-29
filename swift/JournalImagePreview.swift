@@ -13,6 +13,7 @@ import UIKit
     let paths: [String]
     let selected_index: Int
     let document: Bool?
+    let video: Bool?
     let title: String?
   }
 
@@ -21,10 +22,10 @@ import UIKit
   struct View: SwiftUI.View {
     let context: LUIAppleExtensionViewContext
     @State private var opened = false
-    #if os(iOS)
     @State private var presented = false
-    #else
+    #if os(macOS)
     @State private var selectedURL: URL?
+    @State private var fallbackURL: URL?
     #endif
 
     private var properties: Properties? {
@@ -44,7 +45,13 @@ import UIKit
         Color.clear
           .frame(width: 0, height: 0)
           .fullScreenCover(isPresented: $presented, onDismiss: dismissed) {
-            if properties.document == true, let url = urls.first {
+            if properties.video == true, let url = urls.first {
+              JournalVideoAsset.Player(url: url, onClose: { presented = false }) {
+                Document(url: url, title: properties.title ?? "Attachment") {
+                  presented = false
+                }.ignoresSafeArea()
+              }
+            } else if properties.document == true, let url = urls.first {
               Document(url: url, title: properties.title ?? "Attachment") {
                 presented = false
               }.ignoresSafeArea()
@@ -63,10 +70,28 @@ import UIKit
         Color.clear
           .frame(width: 0, height: 0)
           .quickLookPreview($selectedURL, in: urls)
+          .sheet(isPresented: $presented, onDismiss: dismissed) {
+            if let url = urls.first {
+              JournalVideoAsset.Player(url: url, onClose: { presented = false }) {
+                VStack(spacing: 16) {
+                  Label("Video unavailable", systemImage: "video.slash")
+                  Button("Open Attachment") { fallbackURL = url }
+                  Button("Close") { presented = false }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .quickLookPreview($fallbackURL)
+              }
+              .frame(minWidth: 640, minHeight: 400)
+            }
+          }
           .onAppear {
             guard !opened, urls.indices.contains(properties.selected_index) else { return }
             opened = true
-            selectedURL = urls[properties.selected_index]
+            if properties.video == true {
+              presented = true
+            } else {
+              selectedURL = urls[properties.selected_index]
+            }
           }
           .onChange(of: selectedURL) { previous, current in
             if opened, previous != nil, current == nil { dismissed() }
