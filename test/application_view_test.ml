@@ -7553,7 +7553,7 @@ let test_picker_presence_native_patch_lifecycle () =
 
 let test_account_pure_lifecycle_latest_after_actual_retirement () =
   let module A=Application.Account_pure_lifecycle in
-  let ticket=Journal_startup.Presentation.create() |> Journal_startup.Presentation.account_ticket in
+  let ticket = Journal_startup.Presentation.(initial () |> Result.get_ok |> account_ticket) in
   let verified user_id:A.verification={ticket;user_id} in
   let waiting,effects=A.observe A.initial ~needs_retirement:true(verified(Some "B")) in
   Alcotest.(check bool) "new account revokes old authority before joining" true
@@ -7582,7 +7582,7 @@ let test_account_pure_lifecycle_latest_after_actual_retirement () =
 
 let test_account_pure_lifecycle_properties () =
   let module A=Application.Account_pure_lifecycle in
-  let ticket=Journal_startup.Presentation.create() |> Journal_startup.Presentation.account_ticket in
+  let ticket = Journal_startup.Presentation.(initial () |> Result.get_ok |> account_ticket) in
   let run actions=
     let state=ref A.initial and latest=ref None and stopping=ref false and queued=ref [] in
     let accept instructions=List.iter(function A.Install claim->queued:=claim::!queued|_->())instructions in
