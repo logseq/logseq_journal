@@ -1231,9 +1231,30 @@ let decrypt_submitted_request request behavior =
   request, plaintexts
 ;;
 
-let atomic_append_submits_and_replays_complete_tree ?(remote_day=false) database =
+let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database =
   let behavior="atomic append submission and authoritative echo" in
   T.seed_task_statuses database;
+  let module Uuid = Logseq_db_types.Graph_types.Uuid in
+  let creator = T.mutation_uuid 7789 in
+  let profile_title = "Existing creator" in
+  if remote_day then (
+    let module J = Transit_core.Json in
+    let add = T.status_add (J.String "creator") in
+    T.apply_test_transaction database ~cursor:2
+      [ add "block/uuid" (J.Uuid (Uuid.to_string creator))
+      ; add "block/title" (J.String profile_title)
+      ; add "block/name" (J.String "existing creator")
+      ]);
+  let owner =
+    `Assoc
+      [ "graph", `String (Uuid.to_string T.graph_uuid)
+      ; "origin", `String "https://sync.example.test"
+      ; "user", `String (Uuid.to_string creator)
+      ]
+  in
+  let namespace =
+    Digestif.SHA256.digest_string (Yojson.Safe.to_string owner) |> Digestif.SHA256.to_hex
+  in
   let page=T.mutation_uuid 7790 and root_uuid=T.mutation_uuid 7791 and child_uuid=T.mutation_uuid 7792 in
   let task = T.uuid "00000002-1282-1814-5700-000000000000" in
   let plain_uuid = T.mutation_uuid 7796 in
@@ -1243,7 +1264,7 @@ let atomic_append_submits_and_replays_complete_tree ?(remote_day=false) database
     children=Rrbvec.of_list
       [{uuid=child_uuid;title="Atomic wire child";task_status=child_status;children=Rrbvec.empty};
        {uuid=plain_uuid;title="Plain child";task_status=None;children=Rrbvec.empty}]} in
-  let check_tags stage =
+  let check_tags database stage =
     let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
     Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
       match Database.get_outline_blocks snapshot [root_uuid; child_uuid; plain_uuid]
@@ -1253,12 +1274,40 @@ let atomic_append_submits_and_replays_complete_tree ?(remote_day=false) database
           "%s: only status-bearing capture nodes must have the built-in Task tag" stage
       | _ -> Alcotest.fail (stage ^ ": capture nodes missing"))
   in
+  let check_creators database stage =
+    let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+    Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
+      let blocks = Database.get_outline_blocks snapshot [root_uuid; child_uuid; plain_uuid]
+        |> T.require_ok ~behavior in
+      T.require
+        (List.for_all (function
+          | Present_block { value; _ } ->
+            let property =
+              List.find_opt (fun (property : Logseq_db_types.Graph_types.property_summary) ->
+                property.ident = "logseq.property/created-by-ref") value.block.properties
+            in
+            (match property with
+             | Some property -> remote_day && property.values = [Entity_value creator]
+             | None -> not remote_day)
+          | Missing_block _ -> false) blocks)
+        "%s: Capture must attribute blocks only when the account profile exists" stage;
+      match Database.get_pages snapshot [creator] |> T.require_ok ~behavior with
+      | [Present_page {value; _}] ->
+        T.require (remote_day && value.page.title = profile_title)
+          "%s: Capture created or changed a creator page" stage
+      | [Missing_page _] -> T.require (not remote_day) "%s: creator page missing" stage
+      | _ -> Alcotest.fail (stage ^ ": unexpected page lookup result"))
+  in
   let mutation=Types.Append_journal{mutation_id=T.mutation_uuid 7793;page;title="2026-11-02";journal_day=20261102;root} in
   let expected=Database.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> T.require_ok ~behavior in
-  let intent=Database.persist_local_intent database ~namespace:(String.make 64 'f') ~payload:"complete append wire"
+  let payload = Yojson.Safe.to_string (`Assoc ["owner", owner; "version", `Int 1]) in
+  let intent=Database.persist_local_intent database ~namespace ~payload
     ~expected mutation |> T.require_ok ~behavior in
   let proof=Database.commit_local_intent database intent |> T.require_ok ~behavior in
-  let local=Database.intent_commit_outcome proof in
+  let local = Database.intent_commit_outcome proof in
+  check_creators database "local commit";
+  let database = reopen database in
+  check_creators database "reopened queue";
   let earlier_root_uuid = T.mutation_uuid 7797 and tail_root_uuid = T.mutation_uuid 7795 in
   let resolved_page=if not remote_day then page else (
     let module J=Transit_core.Json in
@@ -1271,7 +1320,7 @@ let atomic_append_submits_and_replays_complete_tree ?(remote_day=false) database
        add "block/title" (J.String title); add "block/parent" page_entity;
        add "block/page" page_entity; add "block/order" (J.String order);
        add "logseq.property/status" (T.status_lookup (T.status_uuid 2))] in
-    T.apply_test_transaction database ~cursor:2
+    T.apply_test_transaction database ~cursor:3
       ([add_page "block/uuid" (J.Uuid(Logseq_db_types.Graph_types.Uuid.to_string web));
         add_page "block/title" (J.String "Web day");add_page "block/name" (J.String "web-remote-day");
         add_page "block/journal-day" (J.Int 20261102)]
@@ -1283,14 +1332,14 @@ let atomic_append_submits_and_replays_complete_tree ?(remote_day=false) database
         |[Present_block{value;_}]->value.block.parent=web && String.compare value.block.order "a9">0
         |_->false) "queued append did not follow the Web day's existing tail");
     web) in
-  let echo_cursor=if remote_day then 3 else 2 in
+  let echo_cursor = if remote_day then 4 else 2 in
   let page_value ()=
     let snapshot=Database.current_snapshot database |> T.require_ok ~behavior in
     Fun.protect ~finally:(fun()->Database.release_snapshot snapshot)(fun()->
       match Database.get_pages snapshot [resolved_page] |> T.require_ok ~behavior with
       |[Present_page{value;_}]->value|_->Alcotest.fail "atomic page disappeared") in
   let before_submit=page_value() in
-  if not remote_day then check_tags "local commit";
+  if not remote_day then check_tags database "local commit";
   let submitted=submit_one database local behavior in
   T.require(page_value()=before_submit) "transport submission changed complete append page DTO";
   T.require(List.length(submission_batch_wires submitted)=1) "append split one atomic action into separate outbox transactions";
@@ -1341,7 +1390,8 @@ let atomic_append_submits_and_replays_complete_tree ?(remote_day=false) database
         let fresh, next = read after None |> T.require_ok ~behavior in
         T.require (fresh = first && Option.is_some next && read ~limit:2 after next = Ok suffix)
           "fresh authoritative prefix and continuation changed logical results"));
-  if not remote_day then check_tags "authoritative echo";
+  if not remote_day then check_tags database "authoritative echo";
+  check_creators database "authoritative echo";
   let snapshot=Database.current_snapshot database |> T.require_ok ~behavior in
   Fun.protect ~finally:(fun()->Database.release_snapshot snapshot)(fun()->
     (match Database.get_pages snapshot [resolved_page] |> T.require_ok ~behavior with
@@ -1359,6 +1409,31 @@ let atomic_append_submits_and_replays_complete_tree ?(remote_day=false) database
   T.require(sync_view_submissions sync=[]) "authoritative append did not retire its accepted outbox record";
   T.require(Database.intent_commit_outcome(Database.commit_local_intent database intent |> T.require_ok ~behavior)=local)
     "authoritative echo replaced original append proof"
+;;
+
+let atomic_append_with_reopen name ~remote_day =
+  Alcotest.test_case name `Quick (fun () ->
+    T.with_temp_directory "overlay-append-reopen-" (fun support ->
+      ignore (T.seed_mirror support);
+      let dependencies = T.dependencies ~behavior:name in
+      Eio_main.run (fun _ ->
+        Eio.Switch.run (fun sw ->
+          let open_database () =
+            let inspection =
+              Database.inspect_mirror ~application_support_directory:support ~graph_id:T.graph_uuid
+              |> T.require_ok ~behavior:name
+            in
+            Database.open_ ~sw dependencies inspection ~graph_name:"oracle-graph"
+            |> T.require_ok ~behavior:name
+          in
+          let current = ref (open_database ()) in
+          let reopen database =
+            Database.close database |> T.require_ok ~behavior:name;
+            current := open_database ();
+            !current
+          in
+          Fun.protect ~finally:(fun () -> ignore (Database.close !current)) (fun () ->
+            atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen !current)))))
 ;;
 
 let atomic_append_queue_replans_actual_owners database =
@@ -5035,8 +5110,8 @@ let () =
     "logseq_overlay_db sync"
     [ "atomic append",[T.database_case "tail survives later submitted shadow" atomic_append_tail_includes_later_submitted_shadow;
       T.database_case "mixed-day queued prefix uses incremental owners" atomic_append_queue_replans_actual_owners;
-      T.database_case "complete protected transaction echoes atomically" (atomic_append_submits_and_replays_complete_tree ~remote_day:false);
-      T.database_case "queued append adopts remote day and follows its tail" (atomic_append_submits_and_replays_complete_tree ~remote_day:true);
+      atomic_append_with_reopen "complete protected transaction echoes atomically" ~remote_day:false;
+      atomic_append_with_reopen "queued append adopts remote day and follows its tail" ~remote_day:true;
       T.database_case "journal catalog keeps submitted page shadow" submitted_append_page_shadow_stays_in_journal_index]
     ; "task tags",
       [ T.database_case "clear preserves title and unrelated tags" (clear_removes_only_builtin_task ~stale:false)
