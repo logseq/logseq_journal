@@ -3180,6 +3180,17 @@ end
 
 let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_completed dispatch =
   let detail = Journal_routes.detail state.routes in
+  let preview_roots =
+    Option.fold ~none:[]
+      ~some:(fun detail ->
+        List.filter_map
+          (function
+            | Journal_detail.Block { block; _ } ->
+              Some (Journal_model.id block, Journal_model.asset_file_type block)
+            | More _ -> None)
+          (Journal_detail.rows detail))
+      detail
+  in
   let scope = Detail_outline.scope state.routes in
   let media_scope = media_presentation_scope state ~detail:true in
   let sources = state.reference_sources in
@@ -3216,7 +3227,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
   Journal_detail_view.view props
     ~render_media:(fun ~known_images ~title ~root child ->
       Journal_media_view.view ~store:media_store ~on_region ~scope:media_scope
-        ~known_images ~title ~root
+        ~known_images ~preview_roots ~title ~root
         ~on_event:(fun event -> dispatch.send (Media (media_scope, event))) child)
     ~on_scroll_completed
     ~on_action:(function

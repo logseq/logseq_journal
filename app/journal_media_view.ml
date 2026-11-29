@@ -2,11 +2,12 @@ module Ui = Journal_view
 module L = Lui_elements
 
 module Json = struct
+  type preview_item = { path : string; video : bool } [@@deriving yojson]
+
   type preview =
-    { paths : string list
+    { items : preview_item list
     ; selected_index : int
     ; document : bool option [@default None]
-    ; video : bool option [@default None]
     ; title : string option [@default None]
     }
   [@@deriving yojson]
@@ -209,9 +210,41 @@ let is_video_type value =
 let is_thumbnail_type value = is_image_type value || is_video_type value
 let thumbnail_size ~gallery = if gallery then 190, 90 else 102, 102
 
-type preview_kind = Image | Video | Document
+let asset_id (item : Journal_media_runtime.item) =
+  Logseq_db_types.Graph_types.Uuid.to_string item.asset.uuid
+;;
 
-let preview_slot : (string list * int * preview_kind) option Signal.state_slot =
+let ordered_thumbnail_slots ~known thumbnails =
+  (* Graph identity/type reserves a slot even before its file is available. *)
+  let by_id = Hashtbl.create (List.length thumbnails) in
+  List.iter (fun item -> Hashtbl.replace by_id (asset_id item) item) thumbnails;
+  let known_ids = Hashtbl.create (List.length known) in
+  let known_slots =
+    List.filter_map
+      (fun (id, file_type) ->
+         if (not (is_thumbnail_type file_type)) || Hashtbl.mem known_ids id
+         then None
+         else (
+           Hashtbl.add known_ids id ();
+           Some (id, Hashtbl.find_opt by_id id)))
+      known
+  in
+  List.filter_map
+    (fun item ->
+       let id = asset_id item in
+       if Hashtbl.mem known_ids id then None else Some (id, Some item))
+    thumbnails
+  @ known_slots
+;;
+
+type preview_member =
+  { owner : string
+  ; token : string
+  ; slot : string
+  ; file : Json.preview_item
+  }
+
+let preview_slot : Json.preview option Signal.state_slot =
   Signal.state_slot "journal-media-preview"
 ;;
 
@@ -232,6 +265,7 @@ let view_content
       ?(observed_roots = [])
       ?asset_root
       ?known_images:(known_thumbnails = [])
+      ?(preview_roots = [])
       ~scope
       ~root
       ~media
@@ -253,32 +287,7 @@ let view_content
       (fun (i : Journal_media_runtime.item) -> is_thumbnail_type i.file_type)
       items
   in
-  (* Graph identity/type arrives independently of file availability. Keep its
-     slot and composition even while the runtime descriptor is absent. *)
-  let uuid (item : Journal_media_runtime.item) =
-    Logseq_db_types.Graph_types.Uuid.to_string item.asset.uuid
-  in
-  let by_id = Hashtbl.create (List.length thumbnails) in
-  List.iter (fun item -> Hashtbl.replace by_id (uuid item) item) thumbnails;
-  let known_ids = Hashtbl.create (List.length known_thumbnails) in
-  let known_slots =
-    List.filter_map
-      (fun (id, file_type) ->
-         if (not (is_thumbnail_type file_type)) || Hashtbl.mem known_ids id
-         then None
-         else (
-           Hashtbl.add known_ids id ();
-           Some (id, Hashtbl.find_opt by_id id)))
-      known_thumbnails
-  in
-  let thumbnail_slots =
-    List.filter_map
-      (fun item ->
-         let id = uuid item in
-         if Hashtbl.mem known_ids id then None else Some (id, Some item))
-      thumbnails
-    @ known_slots
-  in
+  let thumbnail_slots = ordered_thumbnail_slots ~known:known_thumbnails thumbnails in
   Ui.View.of_lui (fun context parent ->
     let context = Lui_ui.child_context context ("media:" ^ scope ^ ":" ^ root) in
     let preview =
@@ -293,44 +302,78 @@ let view_content
       (unsubscribe_preview := fun () -> ());
       Signal.set preview None;
       List.iter
-        (fun (owner, token, _, slot) ->
+        (fun { owner; token; slot; _ } ->
            emit ~target_root:owner ~asset:token ~slot ~visible:false Preview)
         selected
     in
     let preview_file (item : Journal_media_runtime.item) path =
       let owner = asset_root item.token in
       let current owner token = Store.item store owner token in
-      let unchanged (owner, token, path, _) =
+      let unchanged { owner; token; file; _ } =
         Option.map
           (fun (item : Journal_media_runtime.item) -> item.presentation)
           (current owner token)
-        = Some (Journal_media.File path)
+        = Some (Journal_media.File file.path)
       in
-      let selected_slot = root ^ ":" ^ item.token in
-      let selected = owner, item.token, path, selected_slot in
+      let member owner (item : Journal_media_runtime.item) path =
+        { owner; token = item.token; slot = root ^ ":" ^ item.token
+        ; file = { path; video = is_video_type item.file_type } }
+      in
+      let selected = member owner item path in
       if Store.interactive store && unchanged selected
       then (
-        let kind =
-          if is_image_type item.file_type then Image
-          else if is_video_type item.file_type then Video
-          else Document
+        let document = not (is_thumbnail_type item.file_type) in
+        let group =
+          if document then [ selected ]
+          else (
+            let candidates =
+              match preview_roots with
+              | [] ->
+                List.filter_map
+                  (fun (_, candidate) ->
+                     Option.bind candidate (fun (candidate : Journal_media_runtime.item) ->
+                       let owner = asset_root candidate.token in
+                       Option.map
+                         (fun (current : Journal_media_runtime.item) ->
+                            owner, { current with file_type = candidate.file_type })
+                         (current owner candidate.token)))
+                  thumbnail_slots
+              | roots ->
+                List.concat_map
+                  (fun (owner, file_type) ->
+                     match Store.find store owner with
+                     | None -> []
+                     | Some media ->
+                       let thumbnails =
+                         List.filter
+                           (fun (item : Journal_media_runtime.item) ->
+                              is_thumbnail_type item.file_type)
+                           media.items
+                       in
+                       let known =
+                         List.map (fun file_type -> owner, file_type) (Option.to_list file_type)
+                       in
+                       ordered_thumbnail_slots ~known thumbnails
+                       |> List.filter_map (fun (_, item) ->
+                         Option.map (fun item -> owner, item) item))
+                  roots
+            in
+            let seen = Hashtbl.create 16 in
+            List.filter_map
+              (fun (owner, (candidate : Journal_media_runtime.item)) ->
+                 let id = asset_id candidate in
+                 match candidate.presentation with
+                 | Journal_media.File path
+                   when is_thumbnail_type candidate.file_type && not (Hashtbl.mem seen id) ->
+                   Hashtbl.add seen id ();
+                   Some (if id = asset_id item then selected else member owner candidate path)
+                 | _ -> None)
+              candidates)
         in
         let group =
-          if kind = Image
-          then
-            List.filter_map
-              (fun (_, candidate) ->
-                 match candidate with
-                 | Some (candidate : Journal_media_runtime.item) when is_image_type candidate.file_type ->
-                   let owner = asset_root candidate.token in
-                   Option.bind (current owner candidate.token) (fun current ->
-                     match current.presentation with
-                     | Journal_media.File path ->
-                       Some (owner, candidate.token, path, root ^ ":" ^ candidate.token)
-                     | Hidden | Placeholder _ | Failed _ | Network_failed _ | External _ -> None)
-                 | _ -> None)
-              thumbnail_slots
-          else [ selected ]
+          if List.exists (fun entry -> entry.token = selected.token) group
+          then group
+          else selected :: group
         in
         (* Acquire every new preview reference before releasing previous ones.
            Each member has a separate runtime slot, so swiping never relinquishes
@@ -340,26 +383,31 @@ let view_content
         (unsubscribe_preview := fun () -> ());
         selected_preview := group;
         List.iter
-          (fun (owner, token, _, slot) ->
+          (fun { owner; token; slot; _ } ->
              emit ~target_root:owner ~asset:token ~slot Preview)
           group;
         let retained = Hashtbl.create (List.length group) in
-        List.iter (fun (_, _, _, slot) -> Hashtbl.replace retained slot ()) group;
+        List.iter (fun member -> Hashtbl.replace retained member.slot ()) group;
         List.iter
-          (fun (owner, token, _, slot) ->
+          (fun { owner; token; slot; _ } ->
              if not (Hashtbl.mem retained slot)
              then emit ~target_root:owner ~asset:token ~slot ~visible:false Preview)
           previous;
-        let paths = List.map (fun (_, _, path, _) -> path) group in
         let rec index position = function
           | [] -> 0
-          | (_, token, _, _) :: _ when token = item.token -> position
+          | { token; _ } :: _ when token = item.token -> position
           | _ :: rest -> index (position + 1) rest
         in
-        Signal.set preview (Some (paths, index 0 group, kind));
+        Signal.set preview
+          (Some
+             { items = List.map (fun member -> member.file) group
+             ; selected_index = index 0 group
+             ; document = (if document then Some true else None)
+             ; title
+             });
         let subscriptions =
           List.map
-            (fun ((owner, token, _, _) as member) ->
+            (fun ({ owner; token; _ } as member) ->
                Store.subscribe_item store owner token (fun () ->
                  if not (unchanged member) then close_preview ()))
             group
@@ -616,18 +664,8 @@ let view_content
             ~equal:( = )
             (function
               | None -> L.column ~width:0 ~height:0 []
-              | Some (paths, selected_index, kind) ->
-                let payload =
-                  Json.preview_to_yojson
-                    { paths
-                    ; selected_index
-                    ; document = (if kind = Document then Some true else None)
-                    ; video = (if kind = Video then Some true else None)
-                    ; title =
-                        (if kind = Image then None else Some (Option.value title ~default:"Attachment"))
-                    }
-                  |> Yojson.Safe.to_string
-                in
+              | Some preview ->
+                let payload = Json.preview_to_yojson preview |> Yojson.Safe.to_string in
                 Journal_lui_native.image_preview
                   ~payload
                   ~on_event:(fun event ->
@@ -696,6 +734,7 @@ let view
       ?(observed_roots = [])
       ?asset_root
       ?(known_images = [])
+      ?(preview_roots = [])
       ~scope
       ~root
       ~on_event
@@ -710,6 +749,7 @@ let view
       ~observed_roots
       ?asset_root
       ~known_images
+      ~preview_roots
       ~scope
       ~root
       ~media:(Store.find store root)

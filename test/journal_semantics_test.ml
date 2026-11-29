@@ -2331,6 +2331,10 @@ let gallery_preview ops =
       (List.rev ops))
 ;;
 
+let preview_item ?(video = false) path =
+  `Assoc [ "path", `String path; "video", `Bool video ]
+;;
+
 let test_gallery_preview_order_selection_and_leases () =
   let entry, views, first, second = child_gallery_fixture ~duplicates:true () in
   let events = ref [] in
@@ -2354,9 +2358,11 @@ let test_gallery_preview_order_selection_and_leases () =
        in
        let open Yojson.Safe.Util in
        require
-         (member "paths" payload
+         (member "items" payload
           = `List
-              [ `String "/tmp/synthetic-first.png"; `String "/tmp/synthetic-second.jpg" ]
+              [ preview_item "/tmp/synthetic-first.png"
+              ; preview_item "/tmp/synthetic-second.jpg"
+              ]
          )
          "preview did not preserve displayed order or included PDF/grandchildren";
        require
@@ -2406,25 +2412,29 @@ let test_gallery_preview_order_selection_and_leases () =
 let test_gallery_preview_filters_unavailable_and_closes_on_retirement () =
   let ready = media_item 81 "png" (File "/tmp/ready.png") None in
   let other = media_item 82 "jpg" (File "/tmp/other.jpg") None in
+  let clip = media_item 86 "mov" (File "/tmp/clip.mov") None in
   let items =
     [ ready
     ; media_item 83 "pdf" (File "/tmp/document.pdf") None
     ; media_item 84 "png" (Placeholder "Unavailable") None
+    ; clip
     ; media_item 85 "png" (External "https://example.com/photo.png") None
-    ; other
     ]
   in
-  let store = seeded_media_store [ block_id, media_state items ] in
+  let root = asset_id ready in
+  let store = seeded_media_store [ root, media_state items; block_id, media_state [ other ] ] in
   let events = ref [] in
   with_mounted
     (Journal_media_view.view
        ~store
        ~scope:"preview-retirement"
-       ~root:block_id
+       ~root
+       ~known_images:[ root, "png" ]
+       ~preview_roots:[ root, Some "png"; block_id, None ]
        ~on_event:(fun event -> events := event :: !events)
        (V.text "Fixture"))
     (fun app ops ->
-       let image = mounted_node (ops ()) PathValue (StringValue "/tmp/other.jpg") in
+       let image = mounted_node (ops ()) PathValue (StringValue "/tmp/ready.png") in
        ignore (Lui_app.dispatch_event app (Press image));
        ignore (Lui_app.flush app);
        let _, payload =
@@ -2433,15 +2443,29 @@ let test_gallery_preview_filters_unavailable_and_closes_on_retirement () =
          | None -> fail "ready image group did not open native preview"
        in
        require
-         (Yojson.Safe.Util.member "paths" payload
-          = `List [ `String "/tmp/ready.png"; `String "/tmp/other.jpg" ])
-         "unavailable, external or nonimage file entered image preview";
+         (Yojson.Safe.Util.member "items" payload
+          = `List
+              [ preview_item ~video:true "/tmp/clip.mov"
+              ; preview_item "/tmp/ready.png"
+              ; preview_item "/tmp/other.jpg"
+              ])
+         "preview lost the mixed media order or included an unavailable file";
+       require
+         (Yojson.Safe.Util.member "selected_index" payload = `Int 1)
+         "the opened image must keep its position after the video";
        events := [];
+       let retired =
+         List.map
+           (fun (item : Journal_media_runtime.item) ->
+              if item.token = clip.token
+              then { item with presentation = Placeholder "Removed" }
+              else item)
+           items
+       in
        Journal_media_view.Store.update
          store
-         ~root:block_id
-         (Some
-            (media_state [ { ready with presentation = Placeholder "Removed" }; other ]));
+         ~root
+         (Some (media_state retired));
        ignore (Lui_app.flush app);
        require
          (List.length
@@ -2449,7 +2473,7 @@ let test_gallery_preview_filters_unavailable_and_closes_on_retirement () =
                (fun (event : Journal_media_view.event) ->
                   event.action = Preview && not event.visible)
                !events)
-          = 2)
+          = 3)
          "retiring a preview member must release the whole gallery")
 ;;
 
@@ -2473,7 +2497,7 @@ let test_single_image_save_preview_and_document_compatibility () =
              | None -> fail "single image did not mount the Save-enabled native preview"
            in
            require
-             (Yojson.Safe.Util.member "paths" payload = `List [ `String path ]
+             (Yojson.Safe.Util.member "items" payload = `List [ preview_item path ]
               && Yojson.Safe.Util.member "selected_index" payload = `Int 0)
              "single image preview payload changed")
          else (
@@ -2692,7 +2716,7 @@ let test_document_preview_preserves_friendly_title_path_and_lease () =
                && member "title" payload = `String title)
               "document preview lost its title or exposed image actions";
             require
-              (member "paths" payload = `List [ `String path ])
+              (member "items" payload = `List [ preview_item path ])
               "friendly title must not rename the immutable cached file";
             let values =
               Lui_protocol.String_map.empty
