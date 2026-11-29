@@ -78,7 +78,7 @@ type outbox_record = Persistence_outbox_v16.t =
   ; mutation : Types.local_mutation
   ; normalized_transaction : string
   ; append_create : bool
-  ; append_creator : Graph.Uuid.t option
+  ; append_creator : (Graph.Uuid.t * int64) option
   ; mutable dependency_shadows : dependency_shadows
   ; effect_footprint : footprint
   ; delete_artifacts : delete_artifacts option
@@ -2280,7 +2280,10 @@ let frozen_outbox (records : outbox_record list) =
 
 let page_projection_effects (record:outbox_record) =
   match record.mutation with
-  | Types.Append_journal _ when not record.append_create -> []
+  | Types.Append_journal _ ->
+    let journal = if record.append_create then record.effect_footprint.page_uuids else [] in
+    List.sort_uniq Graph.Uuid.compare
+      (journal @ Option.to_list (Option.map fst record.append_creator))
   | _ -> record.effect_footprint.page_uuids
 ;;
 
@@ -2668,6 +2671,33 @@ let block_record_of_shadow shadow =
     }
 ;;
 
+let projected_creator_page ?cache database uuid ~created_at_ms =
+  let title = Graph.Uuid.to_string uuid in
+  let page_class = entity_of_ident database "logseq.class/Page" in
+  let properties =
+    []
+    |> set_property_values ?cache database "block/uuid" [ Datascript.Uuid title ]
+    |> set_property_values ?cache database "block/name" [ Datascript.String title ]
+    |> set_property_values ?cache database "block/title" [ Datascript.String title ]
+    |> set_property_values ?cache database "block/created-at" [ Datascript.Int64 created_at_ms ]
+    |> set_property_values ?cache database "block/updated-at" [ Datascript.Int64 created_at_ms ]
+    |> set_property_values ?cache database "block/tags"
+         (Option.to_list (Option.map (fun entity -> Datascript.Ref entity) page_class))
+  in
+  { Types.page =
+      { uuid
+      ; name = title
+      ; title
+      ; kind = Graph.Ordinary_page
+      ; created_at_ms
+      ; updated_at_ms = created_at_ms
+      ; tags = Option.to_list (Option.bind page_class (uuid_of_entity database))
+      ; properties
+      ; recycled = false
+      }
+  }
+;;
+
 let logical_page_at ?cache ?initial (snapshot : snapshot) uuid =
   let authoritative = Option.get snapshot.authoritative_database in
   let effects =
@@ -2743,6 +2773,13 @@ let logical_page_at ?cache ?initial (snapshot : snapshot) uuid =
                      ; recycled = false
                      }
                }
+         | Types.Append_journal _ when Option.is_none current ->
+           (match record.append_creator with
+            | Some (creator, created_at_ms)
+              when Graph.Uuid.equal uuid creator
+                   && Option.is_none (entity_of_uuid authoritative uuid) ->
+              Some (projected_creator_page ?cache authoritative uuid ~created_at_ms)
+            | _ -> current)
          | Types.Create_journal_page { page; title; journal_day; _ }
            when Graph.Uuid.equal page uuid ->
            let properties =
@@ -2975,7 +3012,7 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                 let properties =
                   match record.append_creator with
                   | None -> properties
-                  | Some creator ->
+                  | Some (creator, _) ->
                     set_uuid_property_values ?cache authoritative created_by_ident [creator] properties
                 in
                 let tags =
@@ -5525,8 +5562,8 @@ let rec local_operations
       let creator_ref, creator_profile =
         match append_creator with
         | None -> None, []
-        | Some creator ->
-          let reference, profile = append_creator_profile authoritative ~now:intent_time_ms creator in
+        | Some (creator, created_at_ms) ->
+          let reference, profile = append_creator_profile authoritative ~now:created_at_ms creator in
           Some reference, profile
       in
       let rec add_tree parent_ref (node:Types.append_node) =
@@ -7141,6 +7178,16 @@ let commit_local_with_intent ?intent database ~expected mutation =
                                        (Datascript.schema (authoritative_database database)) with
                                | Some { Datascript.value_type = Some RefType; _ } ->
                                  Option.bind intent capture_account_uuid
+                                 |> Option.map (fun creator ->
+                                   (* Each wire can create the missing profile independently.
+                                      Share its timestamp so repeated upserts are idempotent. *)
+                                   let created_at_ms =
+                                     match read_page context creator with
+                                     | Some profile when profile.page.created_at_ms <> 0L ->
+                                       profile.page.created_at_ms
+                                     | _ -> intent_time_ms
+                                   in
+                                   creator, created_at_ms)
                                | _ -> None)
                             | _ -> None
                           in

@@ -1160,9 +1160,10 @@ let dependency_shadow_is_admitted_at_first_submission () =
     | Ok _ -> Alcotest.fail "oversized dependency shadow was durably submitted")
 ;;
 
-let submit_one database (commit : local_commit) behavior =
+let submit_group database commits behavior =
+  let ids = List.map (fun (commit : local_commit) -> commit.mutation_id) commits in
   let prepared, request, _view =
-    prepare_submit database [ commit.mutation_id ] behavior
+    prepare_submit database ids behavior
   in
   let protected_values = protect request behavior in
   let committed =
@@ -1171,6 +1172,8 @@ let submit_one database (commit : local_commit) behavior =
   in
   Option.get committed.submission_batch
 ;;
+
+let submit_one database commit behavior = submit_group database [commit] behavior
 
 let submitted_transaction batch =
   batch |> submission_batch_wires |> List.hd |> submission_wire_protected_transaction
@@ -1231,7 +1234,7 @@ let decrypt_submitted_request request behavior =
   request, plaintexts
 ;;
 
-let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database =
+let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen ~epoch_ms database =
   let behavior="atomic append submission and authoritative echo" in
   T.seed_task_statuses database;
   let module Uuid = Logseq_db_types.Graph_types.Uuid in
@@ -1279,16 +1282,42 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
           | Missing_block _ -> false) blocks)
         "%s: every captured block must reference the account as creator" stage)
   in
-  let mutation=Types.Append_journal{mutation_id=T.mutation_uuid 7793;page;title="2026-11-02";journal_day=20261102;root} in
+  let creator_page database =
+    let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+    Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
+      match Database.get_pages snapshot [creator] |> T.require_ok ~behavior with
+      | [Present_page {value; _}] -> value.page
+      | _ -> Alcotest.fail "Capture did not resolve the creator page")
+  in
   let expected=Database.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> T.require_ok ~behavior in
   let payload = Yojson.Safe.to_string (`Assoc ["owner", owner; "version", `Int 1]) in
-  let intent=Database.persist_local_intent database ~namespace ~payload
-    ~expected mutation |> T.require_ok ~behavior in
+  let persist database mutation_id root =
+    let mutation = Types.Append_journal {mutation_id;page;title="2026-11-02";journal_day=20261102;root} in
+    Database.persist_local_intent database ~namespace ~payload ~expected mutation
+    |> T.require_ok ~behavior
+  in
+  let intent = persist database (T.mutation_uuid 7793) root in
+  let first_capture_time = !epoch_ms in
   let proof=Database.commit_local_intent database intent |> T.require_ok ~behavior in
   check_creators database "local commit";
+  let offline_creator = creator_page database in
+  T.require (offline_creator.title = Uuid.to_string creator
+             && offline_creator.created_at_ms = first_capture_time)
+    "offline Capture did not project the creator profile";
   let database = reopen database in
   check_creators database "reopened queue";
+  T.require (creator_page database = offline_creator) "reopening changed the creator profile";
   let local=Database.intent_commit_outcome proof in
+  let commits =
+    if remote_day then [local]
+    else (
+      epoch_ms := Int64.succ first_capture_time;
+      let another = persist database (T.mutation_uuid 7798)
+        {uuid=T.mutation_uuid 7799;title="Second offline capture";task_status=None;children=Rrbvec.empty}
+      in
+      let second = Database.commit_local_intent database another |> T.require_ok ~behavior in
+      [local; Database.intent_commit_outcome second])
+  in
   let earlier_root_uuid = T.mutation_uuid 7797 and tail_root_uuid = T.mutation_uuid 7795 in
   let resolved_page=if not remote_day then page else (
     let module J=Transit_core.Json in
@@ -1316,7 +1345,8 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
         |[Present_block{value;_}]->value.block.parent=web && String.compare value.block.order "a9">0
         |_->false) "queued append did not follow the Web day's existing tail");
     web) in
-  let echo_cursor=if remote_day then 3 else 2 in
+  let first_echo_cursor = if remote_day then 3 else 2 in
+  let echo_cursor = first_echo_cursor + List.length commits - 1 in
   let page_value ()=
     let snapshot=Database.current_snapshot database |> T.require_ok ~behavior in
     Fun.protect ~finally:(fun()->Database.release_snapshot snapshot)(fun()->
@@ -1324,10 +1354,20 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
       |[Present_page{value;_}]->value|_->Alcotest.fail "atomic page disappeared") in
   let before_submit=page_value() in
   if not remote_day then check_tags database "local commit";
-  let submitted=submit_one database local behavior in
+  let submitted = submit_group database commits behavior in
   T.require(page_value()=before_submit) "transport submission changed complete append page DTO";
-  T.require(List.length(submission_batch_wires submitted)=1) "append split one atomic action into separate outbox transactions";
-  let wire=server_transaction ~mutation_id:local.mutation_id ~operation:"append-journal" submitted in
+  let wires = submission_batch_wires submitted in
+  T.require(List.length wires = List.length commits) "each Capture must submit one atomic transaction";
+  let transactions =
+    List.mapi (fun index wire ->
+      let transaction = submission_wire_protected_transaction wire
+        |> server_normalized_transaction
+          ~mutation_id:(submission_wire_mutation_id wire) ~operation:"append-journal"
+        |> encoded ~maximum_bytes:65536
+      in
+      authoritative_transaction ~cursor:(server_cursor (first_echo_cursor + index)) ~transaction)
+      wires
+  in
   let barrier={through=server_cursor echo_cursor;checksum=checksum "1111111111111111"} in
   let sync=Database.inspect_sync database |> T.require_ok ~behavior in
   let prepared,crypto=Database.begin_outbox_transition database ~expected:(sync_view_token sync)
@@ -1335,7 +1375,7 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
   T.require(crypto=None) "append acceptance requested extra crypto";
   ignore(Database.apply_outbox_transition database prepared ~encrypted:None |> T.require_ok ~behavior);
   let batch=authoritative_batch ~maximum_count:16 ~maximum_bytes:65536
-    ~transactions:[authoritative_transaction ~cursor:(server_cursor echo_cursor) ~transaction:(encoded ~maximum_bytes:65536 wire)]
+    ~transactions
     ~through:(server_cursor echo_cursor) ~checksum:(Some barrier.checksum) |> T.require_ok ~behavior in
   let sync=Database.inspect_sync database |> T.require_ok ~behavior in
   let prepared,crypto=Database.begin_authoritative database ~expected:(sync_view_token sync)batch |> T.require_ok ~behavior in
@@ -1376,13 +1416,14 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
           "fresh authoritative prefix and continuation changed logical results"));
   if not remote_day then check_tags database "authoritative echo";
   check_creators database "authoritative echo";
+  let synced_creator = creator_page database in
+  if remote_day then
+    T.require (synced_creator.title = "Existing creator") "capture changed the graph's creator profile"
+  else
+    T.require (synced_creator = offline_creator)
+      "a later Capture changed the creator profile after sync";
   let snapshot=Database.current_snapshot database |> T.require_ok ~behavior in
   Fun.protect ~finally:(fun()->Database.release_snapshot snapshot)(fun()->
-    (match Database.get_pages snapshot [creator] |> T.require_ok ~behavior with
-     | [Present_page {value; _}] ->
-       let title = if remote_day then "Existing creator" else Uuid.to_string creator in
-       T.require (value.page.title = title) "capture changed or lost the creator profile"
-     | _ -> Alcotest.fail "creator profile missing after authoritative echo");
     (match Database.get_pages snapshot [resolved_page] |> T.require_ok ~behavior with
      | [Present_page{value;_}]->T.require(value.page.kind=Logseq_db_types.Graph_types.Journal_page{journal_day=20261102}) "echo lost day"
      | _->Alcotest.fail "echo lost append page");
@@ -1404,7 +1445,12 @@ let atomic_append_with_reopen name ~remote_day =
   Alcotest.test_case name `Quick (fun () ->
     T.with_temp_directory "overlay-append-reopen-" (fun support ->
       ignore (T.seed_mirror support);
-      let dependencies = T.dependencies ~behavior:name in
+      let epoch_ms = ref 1_704_067_200_000L in
+      let dependencies =
+        Database.dependencies ~epoch_ms:(fun () -> !epoch_ms)
+          ~monotonic_ns:(fun () -> 1_000_000L) ~limits:(T.limits ~behavior:name)
+        |> T.require_ok ~behavior:name
+      in
       Eio_main.run (fun _ ->
         Eio.Switch.run (fun sw ->
           let open_database () =
@@ -1422,7 +1468,7 @@ let atomic_append_with_reopen name ~remote_day =
             !current
           in
           Fun.protect ~finally:(fun () -> ignore (Database.close !current)) (fun () ->
-            atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen !current)))))
+            atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen ~epoch_ms !current)))))
 ;;
 
 let atomic_append_queue_replans_actual_owners database =
@@ -3626,15 +3672,6 @@ let queued_delete_detects_new_remote_descendant database =
       (List.mem Descendant_closure_changed (delete_conflict_kinds receipt.conflicts))
       "new descendant conflict omitted Descendant_closure_changed"
   | _ -> Alcotest.fail "new descendant did not resolve queued delete as Remote_won"
-;;
-
-let submit_group database commits behavior =
-  let ids = List.map (fun (commit : local_commit) -> commit.mutation_id) commits in
-  let prepared, request, _ = prepare_submit database ids behavior in
-  let protected_values = protect request behavior in
-  Database.apply_outbox_transition database prepared ~encrypted:(Some protected_values)
-  |> T.require_ok ~behavior
-  |> fun commit -> Option.get commit.submission_batch
 ;;
 
 let partial_rejection_preserves_prefix_and_retries_independent_suffix database =
