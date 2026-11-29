@@ -387,41 +387,50 @@ let test_byte_formatting () =
 
 let test_admission_refresh_coalesces_and_fences_generations () =
   let open Journal_admission_refresh in
+  let step state event =
+    let transition = Test.step state event in
+    Alcotest.(check bool) (Test.show_input_event event ^ " precondition") true
+      (Test.precond state event);
+    Alcotest.(check bool) (Test.show_input_event event ^ " postcondition") true
+      (Test.postcond state event transition);
+    transition.next, transition.effects
+  in
   let request graph_generation request_generation
     : Journal_graph_request.admission_request
     =
     { graph_generation; request_generation }
   in
-  let state, directive = open_ closed ~graph_generation:4 ~graph_open:true in
+  let initial = match Test.initial () with Ok state -> state | Error _ -> . in
+  let state, effects = step initial (Opened { graph_generation = 4; graph_open = true }) in
   Alcotest.(check bool)
     "open requests inspection"
     true
-    (directive = Request (request 4 1L));
-  let state, directive = trigger state ~graph_generation:4 ~graph_open:true in
-  Alcotest.(check bool) "in-flight trigger coalesces" true (directive = No_request);
-  let state, directive =
-    complete state ~request:(request 4 1L) ~result:(Inspected admission_inspection)
+    (effects = [ Inspect_admission (request 4 1L) ]);
+  let state, effects = step state (Refresh_requested { graph_generation = 4; graph_open = true }) in
+  Alcotest.(check bool) "in-flight trigger coalesces" true (effects = []);
+  let state, effects =
+    step state (Inspection_completed (request 4 1L, Inspected admission_inspection))
   in
-  Alcotest.(check bool) "one follow-up requested" true (directive = Request (request 4 2L));
-  let state, directive =
-    complete state ~request:(request 4 2L) ~result:(Inspected admission_inspection)
+  Alcotest.(check bool) "one follow-up requested" true (effects = [ Inspect_admission (request 4 2L) ]);
+  let state, effects =
+    step state (Inspection_completed (request 4 2L, Inspected admission_inspection))
   in
-  Alcotest.(check bool) "follow-up completes idle" true (directive = No_request);
-  let state, directive = trigger state ~graph_generation:5 ~graph_open:true in
+  Alcotest.(check bool) "follow-up completes idle" true (effects = []);
+  let state, effects = step state (Refresh_requested { graph_generation = 5; graph_open = true }) in
   Alcotest.(check bool)
     "new generation requests inspection"
     true
-    (directive = Request (request 5 3L));
-  let state, directive =
-    complete state ~request:(request 4 2L) ~result:(Inspected admission_inspection)
+    (effects = [ Inspect_admission (request 5 3L) ]);
+  let state, effects =
+    step state (Inspection_completed (request 4 2L, Inspected admission_inspection))
   in
-  Alcotest.(check bool) "stale generation ignored" true (directive = No_request);
+  Alcotest.(check bool) "stale generation ignored" true (effects = []);
   Alcotest.(check bool) "new generation remains loading" true (observation state = Loading);
-  let state = close state in
-  let state, directive =
-    complete state ~request:(request 5 3L) ~result:(Inspected admission_inspection)
+  let state, _ = step state Closed in
+  let state, effects =
+    step state (Inspection_completed (request 5 3L, Inspected admission_inspection))
   in
-  Alcotest.(check bool) "closed view ignores completion" true (directive = No_request);
+  Alcotest.(check bool) "closed view ignores completion" true (effects = []);
   Alcotest.(check bool) "closed view unavailable" true (observation state = Unavailable)
 ;;
 

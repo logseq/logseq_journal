@@ -252,6 +252,16 @@ let test_detail_commit_fence () =
     "old completion cannot discard next draft"
 ;;
 
+let checked_admission_step state event =
+  let module Test = Application.Admission_refresh.Test in
+  let context = Printf.sprintf "%s from %s" (Test.show_input_event event) (Test.show state) in
+  require (Test.precond state event) ("Invalid admission input: " ^ context);
+  let transition = Test.step state event in
+  require (Test.postcond state event transition)
+    (Printf.sprintf "Invalid admission transition: %s to %s" context (Test.show transition.next));
+  transition
+;;
+
 let test_admission_reopen_fence () =
   let open Application.Admission_refresh in
   let inspection : Worker_pure_data.admission_inspection =
@@ -263,19 +273,37 @@ let test_admission_reopen_fence () =
     ; maximum_bytes = 4096
     }
   in
-  let first, directive = open_ closed ~graph_generation:1 ~graph_open:true in
+  let initial = match Test.initial () with Ok state -> state | Error _ -> . in
+  let opened = Opened { graph_generation = 1; graph_open = true } in
+  let first = checked_admission_step initial opened in
   let request =
-    match directive with
-    | Request request -> request
-    | No_request -> failwith "missing request"
+    match first.effects with
+    | [ Inspect_admission request ] -> request
+    | _ -> failwith "expected one admission request"
   in
-  let second, _ = open_ (close first) ~graph_generation:1 ~graph_open:true in
-  let second, directive = complete second ~request ~result:(Inspected inspection) in
+  let closed = checked_admission_step first.next Closed in
+  let second = checked_admission_step closed.next opened in
+  let completed =
+    checked_admission_step second.next (Inspection_completed (request, Inspected inspection))
+  in
   equal
     Loading
-    (observation second)
+    (observation completed.next)
     "completion from closed inspection must not replace reopened request";
-  equal No_request directive "stale completion emits no follow-up"
+  equal [] completed.effects "stale completion emits no follow-up"
+;;
+
+let test_admission_generated_traces () =
+  let module Test = Application.Admission_refresh.Test in
+  let initial = match Test.initial () with Ok state -> state | Error _ -> . in
+  let rand = Random.State.make [| 38; 17 |] in
+  for _ = 1 to 100 do
+    let state = ref initial in
+    for _ = 1 to 100 do
+      let event = QCheck.Gen.generate1 ~rand (Test.arb_input_event !state).gen in
+      state := (checked_admission_step !state event).next
+    done
+  done
 ;;
 
 let test_detail_reload_after_session_replacement () =
@@ -328,6 +356,7 @@ let test_detail_reload_after_session_replacement () =
 let cases =
   [ "M05 reload after replacement session", test_detail_reload_after_session_replacement
   ; "M06 reopened request correlation", test_admission_reopen_fence
+  ; "admission generated traces", test_admission_generated_traces
   ; "M05 Capture full-value pipeline", test_capture_pipeline
   ; "M05 Detail append and retry pipeline", test_detail_pipeline
   ; "M05 invalid revisions and mode guards", test_invalid_edits

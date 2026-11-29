@@ -107,6 +107,12 @@ let reconcile_unlock previous (snapshot : Graph_service.snapshot) =
 
 module Admission_refresh = Journal_admission_refresh
 
+let initial_admission_refresh =
+  match Admission_refresh.initial () with
+  | Ok state -> state
+  | Error _ -> .
+;;
+
 type pending_delete =
   { mutation_id:string
   ; block_id:string
@@ -525,7 +531,7 @@ let initial_state =
   ; local_copy_message = None
   ; graph_state = { generation = -1; graph_id = None; phase = Graph_closed; error = None }
   ; diagnostics = None
-  ; admission_refresh = Admission_refresh.closed
+  ; admission_refresh = initial_admission_refresh
   ; bootstrap_progress = None
   ; next_worker_error_sequence = 1L
   ; worker_errors = []
@@ -723,7 +729,7 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
   ; graph_ready = false
   ; feed_refresh = None
   ; presented_feed_context = None
-  ; admission_refresh = Admission_refresh.closed
+  ; admission_refresh = initial_admission_refresh
   ; next_request_generation = Int64.succ state.next_request_generation
   ; next_local_sequence = Int64.succ state.next_local_sequence
   ; modal = No_modal
@@ -5004,9 +5010,9 @@ let start
           | _->response in
         let completion = match response.Journal_graph_runtime.payload with
           | Admission_inspected { request; observation } ->
-            Some (request, Admission_refresh.Inspected observation)
+            Some (Admission_refresh.Inspection_completed (request, Inspected observation))
           | Admission_unavailable request ->
-            Some (request, Admission_refresh.Inspection_unavailable)
+            Some (Admission_refresh.Inspection_completed (request, Inspection_unavailable))
           | _ -> None in
         match completion with
         | None ->
@@ -5043,28 +5049,22 @@ let start
               acknowledgement::effects
             | _->effects in
           next, effects
-        | Some (request, result) ->
-               let admission_refresh, directive =
-                 Admission_refresh.complete state.admission_refresh ~request ~result
-               in
-               ( { state with admission_refresh }
-               , run_admission_directive set_state_and_effect directive :: effects ))
+        | Some event ->
+          let transition = Admission_refresh.step state.admission_refresh event in
+          ( { state with admission_refresh = transition.next }
+          , run_admission_effects set_state_and_effect transition.effects :: effects ))
         (state, []) responses in
       state, Effect.many (List.rev effects))
-  and run_admission_directive set_state_and_effect = function
-    | Admission_refresh.No_request -> Effect.ignore
-    | Request request ->
+  and run_admission_effects set_state_and_effect effects =
+    effects
+    |> List.map (fun (Admission_refresh.Inspect_admission request) ->
       if request.graph_generation <> !state_ref.graph_state.generation
       then Effect.ignore
       else Effect.bind
         (Effect.of_thunk (fun () ->
            deliver_output (submit (Journal_graph_request.Inspect_admission request))))
-        ~f:(fun delivery -> apply_graph_responses set_state_and_effect delivery.responses)
-  and update_admission set_state_and_effect transition =
-    set_state_and_effect (fun state ->
-      let admission_refresh, directive = transition state in
-      ( { state with admission_refresh }
-      , run_admission_directive set_state_and_effect directive ))
+        ~f:(fun delivery -> apply_graph_responses set_state_and_effect delivery.responses))
+    |> Effect.many
   in
   let retry_media_change_application () =
     let generation= !state_ref.next_request_generation in
@@ -5082,8 +5082,13 @@ let start
   let trigger_admission set_state_and_effect ~graph_generation ~graph_open =
     match current_owner() with
     | Some owner when owner.graph_generation=graph_generation ->
-      update_admission set_state_and_effect (fun state ->
-        Admission_refresh.trigger state.admission_refresh ~graph_generation ~graph_open)
+      set_state_and_effect (fun state ->
+        let transition =
+          Admission_refresh.step state.admission_refresh
+            (Refresh_requested { graph_generation; graph_open })
+        in
+        ( { state with admission_refresh = transition.next }
+        , run_admission_effects set_state_and_effect transition.effects ))
     | _ -> Effect.ignore
   in
   let apply_delivery_responses state delivery =
@@ -7039,7 +7044,7 @@ let start
         | Diagnostics ->
           { state with
             modal = No_modal
-          ; admission_refresh = Admission_refresh.close state.admission_refresh
+          ; admission_refresh = (Admission_refresh.step state.admission_refresh Closed).next
           }
         | No_modal | Feature_demos -> state
         | Capture_sheet -> step_root state Capture_closed
@@ -7444,19 +7449,21 @@ let start
         | _ -> state)
     | Open_diagnostics ->
       set_state_and_effect (fun state ->
-        let admission_refresh, directive =
-          Admission_refresh.open_
+        let transition =
+          Admission_refresh.step
             state.admission_refresh
-            ~graph_generation:state.graph_state.generation
-            ~graph_open:(state.graph_state.phase = Graph_open)
+            (Opened
+               { graph_generation = state.graph_state.generation
+               ; graph_open = (state.graph_state.phase = Graph_open)
+               })
         in
-        ( { state with modal = Diagnostics; admission_refresh }
-        , run_admission_directive set_state_and_effect directive ))
+        ( { state with modal = Diagnostics; admission_refresh = transition.next }
+        , run_admission_effects set_state_and_effect transition.effects ))
     | Close_diagnostics ->
       update (fun state ->
         { state with
           modal = No_modal
-        ; admission_refresh = Admission_refresh.close state.admission_refresh
+        ; admission_refresh = (Admission_refresh.step state.admission_refresh Closed).next
         })
     | Open_error_info ->
       update (fun state ->
