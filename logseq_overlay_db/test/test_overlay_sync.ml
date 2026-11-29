@@ -1298,7 +1298,14 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen ~epoch_m
   in
   let intent = persist database (T.mutation_uuid 7793) root in
   let first_capture_time = !epoch_ms in
+  let changed_creator (commit : local_commit) =
+    match commit.logical_change_summary with
+    | Exact_logical_change {page_uuids; _} -> List.exists (Uuid.equal creator) page_uuids
+    | _ -> Alcotest.fail "Capture did not report an exact change"
+  in
   let proof=Database.commit_local_intent database intent |> T.require_ok ~behavior in
+  let local = Database.intent_commit_outcome proof in
+  T.require (changed_creator local) "Capture change omitted the new creator page";
   check_creators database "local commit";
   let offline_creator = creator_page database in
   T.require (offline_creator.title = Uuid.to_string creator
@@ -1307,7 +1314,6 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen ~epoch_m
   let database = reopen database in
   check_creators database "reopened queue";
   T.require (creator_page database = offline_creator) "reopening changed the creator profile";
-  let local=Database.intent_commit_outcome proof in
   let commits =
     if remote_day then [local]
     else (
@@ -1316,7 +1322,9 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen ~epoch_m
         {uuid=T.mutation_uuid 7799;title="Second offline capture";task_status=None;children=Rrbvec.empty}
       in
       let second = Database.commit_local_intent database another |> T.require_ok ~behavior in
-      [local; Database.intent_commit_outcome second])
+      let second = Database.intent_commit_outcome second in
+      T.require (not (changed_creator second)) "Capture reported an unchanged creator page";
+      [local; second])
   in
   let earlier_root_uuid = T.mutation_uuid 7797 and tail_root_uuid = T.mutation_uuid 7795 in
   let resolved_page=if not remote_day then page else (

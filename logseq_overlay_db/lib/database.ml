@@ -2287,6 +2287,16 @@ let page_projection_effects (record:outbox_record) =
   | _ -> record.effect_footprint.page_uuids
 ;;
 
+let record_change_footprint ?(creator_changed = fun _ -> true) (record : outbox_record) =
+  let footprint = record.effect_footprint in
+  match record.append_creator with
+  | Some (creator, _) when creator_changed creator ->
+    { footprint with
+      page_uuids = List.sort_uniq Graph.Uuid.compare (creator :: footprint.page_uuids)
+    }
+  | _ -> footprint
+;;
+
 let queryable_outbox_root (records : outbox_record list) =
   let outbox = frozen_outbox records in
   ( outbox
@@ -4979,9 +4989,10 @@ let maintain_timeline_scopes database (before : snapshot) (after : snapshot) =
       Uuid_map.add (Graph.Uuid.to_string record.mutation_id) record map) Uuid_map.empty records in
     let old_records = index (Option.get before.outbox) and new_records = index (Option.get after.outbox) in
     let record_jobs (record : outbox_record) =
+      let footprint = record_change_footprint record in
       Seq.map (fun uuid -> uuid, false)
-        (Seq.append (List.to_seq record.effect_footprint.block_uuids)
-           (List.to_seq record.effect_footprint.page_uuids))
+        (Seq.append (List.to_seq footprint.block_uuids)
+           (List.to_seq footprint.page_uuids))
     in
     let raw_overlay_source = function
       | None -> None
@@ -7214,8 +7225,14 @@ let commit_local_with_intent ?intent database ~expected mutation =
                             let applied = mutation_has_logical_effect context mutation in
                             let after = if applied then candidate_after else before in
                             database.projection <- after;
+                            let creator_changed creator =
+                              Option.is_none (read_page context creator)
+                              && Option.is_none
+                                   (entity_of_uuid (authoritative_database database) creator)
+                            in
                             let block_uuids, page_uuids, structure_interests =
-                              change_for_effect effect_footprint
+                              change_for_effect
+                                (record_change_footprint ~creator_changed candidate_record)
                             in
                             let summary =
                               if applied
@@ -7507,7 +7524,7 @@ let retry_blocked database ~expected ~mutation_id =
             database
             ~before:logical_before
             ~after:logical_after
-            [ record.effect_footprint ]
+            [ record_change_footprint record ]
         in
         let applied = logical_change_summary <> Types.No_logical_change in
         let after = if applied then candidate_after else before in
@@ -10429,9 +10446,7 @@ let apply_outbox_transition database preparation ~encrypted =
                     database
                     ~before
                     ~after
-                    (List.map
-                       (fun (record : outbox_record) -> record.effect_footprint)
-                       affected_records)
+                    (List.map (fun record -> record_change_footprint record) affected_records)
               in
               let logical_changed = logical_change_summary <> Types.No_logical_change in
               database.projection
@@ -11521,9 +11536,7 @@ let commit_authoritative_candidate database prepared =
                       ~authoritative_after
                       ~transaction_data:prepared.authoritative_expected_tx_data
                       ~outbox_effects:
-                        (List.map
-                           (fun (record : outbox_record) -> record.effect_footprint)
-                           transitioned_records)
+                        (List.map (fun record -> record_change_footprint record) transitioned_records)
                   in
                   let changed =
                     fanout_overflow
