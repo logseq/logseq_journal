@@ -6102,9 +6102,10 @@ let test_reference_and_favorites_preserve_typed_origin () =
          (Yojson.Safe.to_string(E.to_yojson original))
          (Yojson.Safe.to_string(E.to_yojson failure.error))
      | _ -> assert false);
-    let state,_=A.step (A.create ~graph_generation:7) (Completed response) in
+    let state = Result.get_ok (A.Test.initial (Graph_generation 7)) in
+    let { A.next; _ } = A.Test.step state (Completed response) in
     Alcotest.(check (option string)) "visible diagnostic retains storage cause"
-      (Some "SQLITE_CORRUPT") (List.assoc_opt "Origin code" (A.diagnostic_rows state))
+      (Some "SQLITE_CORRUPT") (List.assoc_opt "Origin code" (A.diagnostic_rows next))
   in
   let reference_runtime=Runtime.create () in
   let request=reference_feed reference_runtime reference |> check_target_request reference_runtime in

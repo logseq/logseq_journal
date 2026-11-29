@@ -2,14 +2,17 @@
    complete public result and assert its plan separately. *)
 module Root_state = struct
   include Application.Root_navigation
-  let step state event = fst (Application.Root_navigation.step state event)
+  let create ~graph_generation = Result.get_ok (Test.initial (Graph_generation graph_generation))
+  let step_with_cleanup state event =
+    let { next; effects } = Test.step state event in
+    next, effects
+  let step state event = fst (step_with_cleanup state event)
 end
 
 let cleanup_paths plan =
-  Rrbvec.to_seq plan
-  |> Seq.map (function
+  List.map (function
     | Application.Discard_staged_file staged -> Journal_asset_import.staged_path staged)
-  |> List.of_seq
+    plan
 ;;
 
 module ID = Journal_ids
@@ -2661,12 +2664,12 @@ let test_multiselect_order_duplicates_and_readd () =
         (List.map Journal_asset_import.staged_path (current selected) = [ a; b; c ])
         "selection order was lost";
       let duplicate_pick = multiselect_staged 4 duplicate "files:1" in
-      let deduped, plan = Application.Root_navigation.step selected (Capture_asset_picked (duplicate_pick, Some 1)) in
+      let deduped, plan = R.step_with_cleanup selected (Capture_asset_picked (duplicate_pick, Some 1)) in
       require (current deduped = picks) "same source added a duplicate attachment";
       require (cleanup_paths plan = [duplicate]) "duplicate copy was not retired";
-      let repeated, plan = Application.Root_navigation.step deduped (Capture_asset_picked (List.hd picks, Some 1)) in
+      let repeated, plan = R.step_with_cleanup deduped (Capture_asset_picked (List.hd picks, Some 1)) in
       require
-        (current repeated = picks && Rrbvec.length plan = 0)
+        (current repeated = picks && plan = [])
         "replayed event removed an owned source or added a duplicate";
       let removed =
         Journal_capture.remove_attachment
@@ -2703,7 +2706,7 @@ let test_multiselect_rejected_resource_ownership () =
         (List.filteri (fun i _ -> i < Journal_capture.attachment_limit) picks)
     in
     let overflow = List.nth picks Journal_capture.attachment_limit in
-    let next, plan = Application.Root_navigation.step full (Capture_asset_picked (overflow, Some 1)) in
+    let next, plan = R.step_with_cleanup full (Capture_asset_picked (overflow, Some 1)) in
     require
       (List.length (Journal_capture.pending_attachments (Option.get (R.capture next)))
        = Journal_capture.attachment_limit)
@@ -2725,7 +2728,7 @@ let test_multiselect_rejected_resource_ownership () =
     in
     let rejected = List.nth picks (Journal_capture.attachment_limit + 1) in
     let after, plan =
-      Application.Root_navigation.step
+      R.step_with_cleanup
         (R.step start (Capture_admitted saving))
         (Capture_asset_picked (rejected, Some 1))
     in
@@ -2756,16 +2759,16 @@ let test_multiselect_graph_owner_and_cancel () =
       require
         (Journal_asset_import.is_dismissal {|{"action":"dismissed","request":{"id":1}}|})
         "picker cancellation did not decode";
-      let collapsed, plan = Application.Root_navigation.step selected Capture_closed in
+      let collapsed, plan = R.step_with_cleanup selected Capture_closed in
       require
-        (R.capture collapsed = R.capture selected && Rrbvec.length plan = 0)
+        (R.capture collapsed = R.capture selected && plan = [])
         "cancellation/collapse erased owned attachments";
-      let switched, plan = Application.Root_navigation.step collapsed
+      let switched, plan = R.step_with_cleanup collapsed
         (Graph_replaced { graph_id = Some (graph 2); generation = 2 }) in
       let other = R.step switched Capture_opened in
-      require (Rrbvec.length plan = 0) "graph retention retired owned attachment";
+      require (plan = []) "graph retention retired owned attachment";
       let stale, plan =
-        Application.Root_navigation.step
+        R.step_with_cleanup
           other
           (Capture_asset_picked (multiselect_staged 2 late "photos:late", Some 1))
       in
@@ -2774,16 +2777,16 @@ let test_multiselect_graph_owner_and_cancel () =
         "old graph completion acquired a new draft";
       require (cleanup_paths plan = [late]) "old graph completion did not retire orphan";
       let returned, plan =
-        Application.Root_navigation.step stale (Graph_replaced { graph_id = Some (graph 1); generation = 3 })
+        R.step_with_cleanup stale (Graph_replaced { graph_id = Some (graph 1); generation = 3 })
       in
       require
         (Journal_capture.pending_attachments (Option.get (R.capture returned)) = [ pick ]
-         && Rrbvec.length plan = 0)
+         && plan = [])
         "returning graph lost staged ownership";
       let other =
         R.step returned (Graph_replaced { graph_id = Some (graph 2); generation = 4 })
       in
-      let _, plan = Application.Root_navigation.step other Account_cleared in
+      let _, plan = R.step_with_cleanup other Account_cleared in
       require (cleanup_paths plan = [kept]) "sign-out did not retire retained graph staging"
     | _ -> assert false)
 ;;
@@ -4025,7 +4028,7 @@ let test_page_detail_append_matches_exact_page () =
 ;;
 
 let test_root_cleanup_plan_contract () =
-  let module R = Application.Root_navigation in
+  let module R = Root_state in
   let failures = ref [] in
   let check name f =
     try f () with error ->
@@ -4044,7 +4047,7 @@ let test_root_cleanup_plan_contract () =
       (String.concat ";" (paths expected)) (String.concat ";" (cleanup_paths plan))
   in
   let step state event =
-    let next, plan = R.step state event in
+    let next, plan = R.step_with_cleanup state event in
     expect [] plan;
     next
   in
@@ -4068,7 +4071,7 @@ let test_root_cleanup_plan_contract () =
     let closed = step selected Capture_closed in
     require (owned closed = [a;b]) "Close changed owned attachments";
     let opened = step closed Capture_opened in
-    let next, plan = R.step opened Capture_discarded in
+    let next, plan = R.step_with_cleanup opened Capture_discarded in
     expect [a;b] plan;
     require (R.capture next = None) "Discard kept Capture";
     let reopened = step next Capture_opened in
@@ -4076,33 +4079,33 @@ let test_root_cleanup_plan_contract () =
       "Discard reused old input session");
   check "stale completion same-state carries cleanup without dedup" (fun () ->
     let state = fresh () in
-    let next, plan = R.step state (Capture_assets_picked ([c;c],Some 99,None)) in
+    let next, plan = R.step_with_cleanup state (Capture_assets_picked ([c;c],Some 99,None)) in
     require (next == state) "stale completion changed model identity";
     expect [c;c] plan);
   check "same path replay owns by path rather than token" (fun () ->
     let selected = select (fresh ()) [a] in
     let replay = multiselect_staged 9 (Journal_asset_import.staged_path a) "different-source" in
-    let next, plan = R.step selected (Capture_asset_picked (replay,Some 99)) in
+    let next, plan = R.step_with_cleanup selected (Capture_asset_picked (replay,Some 99)) in
     require (next == selected && owned next = [a]) "replay changed current owner";
     expect [] plan);
   check "duplicate source independent copy retires only copy" (fun () ->
     let selected = select (fresh ()) [a] in
     let armed = step selected (Capture_picker_requested Files) in
     let duplicate = pick 3 "files:a" in
-    let next, plan = R.step armed (Capture_asset_picked (duplicate,Some 2)) in
+    let next, plan = R.step_with_cleanup armed (Capture_asset_picked (duplicate,Some 2)) in
     require (owned next = [a]) "duplicate replaced original";
     expect [duplicate] plan);
   check "batch ownership updates before subsequent replay" (fun () ->
     let state = step (fresh ()) (Capture_picker_requested Files) in
     let duplicate = pick 3 "files:a" in
-    let next, plan = R.step state (Capture_assets_picked ([a;a;duplicate;b],Some 1,None)) in
+    let next, plan = R.step_with_cleanup state (Capture_assets_picked ([a;a;duplicate;b],Some 1,None)) in
     require (owned next = [a;b]) "ordered accepted siblings changed";
     expect [duplicate] plan);
   check "capacity emits ordered overflow only" (fun () ->
     let state = step (fresh ()) (Capture_picker_requested Files) in
     let items = List.init (Journal_capture.attachment_limit+2)
       (fun i -> pick i ("files:" ^ string_of_int i)) in
-    let next, plan = R.step state (Capture_assets_picked (items,Some 1,None)) in
+    let next, plan = R.step_with_cleanup state (Capture_assets_picked (items,Some 1,None)) in
     require (List.length (owned next) = Journal_capture.attachment_limit) "capacity changed";
     expect (List.filteri (fun i _ -> i >= Journal_capture.attachment_limit) items) plan);
   check "Saving rejects orphan but keeps current path" (fun () ->
@@ -4114,7 +4117,7 @@ let test_root_cleanup_plan_contract () =
       ~calendar_generation:1L ~creation_time:(creation_time 1) in
     require (Option.is_some request) "saving fixture not admitted";
     let admitted = step selected (Capture_admitted saving) in
-    let next, plan = R.step admitted (Capture_assets_picked ([a;c],Some 1,None)) in
+    let next, plan = R.step_with_cleanup admitted (Capture_assets_picked ([a;c],Some 1,None)) in
     require (next == admitted && R.capture next = Some saving) "Saving accepted async pick";
     expect [c] plan;
     let unchanged = step admitted Capture_discarded in
@@ -4126,44 +4129,69 @@ let test_root_cleanup_plan_contract () =
       |> fun s -> own (step s Capture_opened) [a] in
     let two = switch one 2 2 |> fun s -> own (step s Capture_opened) [b] in
     let three = switch two 3 3 |> fun s -> own (step s Capture_opened) [c] in
-    let next, plan = R.step three Account_cleared in
+    let next, plan = R.step_with_cleanup three Account_cleared in
     expect [a;b;c] plan;
     require (R.capture next = None) "account retained active draft";
     let returned = switch next 1 4 in
     require (R.capture returned = None) "account retained prior graph draft");
   check "unnamed graph replacement retires active draft" (fun () ->
     let selected = select (fresh ()) [a;b] in
-    let next, plan = R.step selected (Graph_replaced {graph_id=Some (graph 1);generation=2}) in
+    let next, plan = R.step_with_cleanup selected (Graph_replaced {graph_id=Some (graph 1);generation=2}) in
     expect [a;b] plan;
     require (R.capture next = None) "anonymous draft gained named ownership");
   check "local delete keeps other retained graph owner" (fun () ->
     let one = switch (R.create ~graph_generation:1) 1 1
       |> fun s -> own (step s Capture_opened) [a] in
     let two = switch one 2 2 |> fun s -> own (step s Capture_opened) [b] in
-    let deleted, plan = R.step two Local_copy_deleted in
+    let deleted, plan = R.step_with_cleanup two Local_copy_deleted in
     expect [b] plan;
     let returned = switch deleted 1 3 in
     require (owned returned = [a]) "local deletion erased another graph owner";
-    let _, plan = R.step returned Account_cleared in expect [a] plan);
+    let _, plan = R.step_with_cleanup returned Account_cleared in expect [a] plan);
   check "public reducer defers actual unlink until adapter" (fun () ->
     let path = Filename.temp_file "journal-import-cleanup-" ".png" in
     Fun.protect ~finally:(fun () -> if Sys.file_exists path then Sys.remove path)
       (fun () ->
         let staged = multiselect_staged 50 path "files:purity-boundary" in
         let state = select (fresh ()) [staged] in
-        let next, plan = R.step state Capture_discarded in
+        let next, plan = R.step_with_cleanup state Capture_discarded in
         require (R.capture next = None) "Discard did not change state";
         require (Sys.file_exists path) "public reducer performed unlink before adapter";
         expect [staged] plan;
-        Rrbvec.iter (function Application.Discard_staged_file item ->
+        List.iter (function Application.Discard_staged_file item ->
           Journal_asset_import.discard_staged_file item) plan;
         require (not (Sys.file_exists path)) "adapter did not apply returned plan"));
   check "ordinary no-op has empty plan and stable identity" (fun () ->
     let state = R.create ~graph_generation:1 in
-    let next, plan = R.step state Capture_closed in
+    let next, plan = R.step_with_cleanup state Capture_closed in
     require (next == state) "closed no-op changed state";
     expect [] plan);
   require (!failures = []) "%d cleanup contract cases failed" (List.length !failures)
+;;
+
+let test_root_navigation_properties () =
+  let module Root = Application.Root_navigation in
+  let module Test = Root.Test in
+  QCheck.Test.make ~name:"root navigation preserves draft and staging ownership" ~count:120
+    (QCheck.int_range 0 1_000_000)
+    (fun seed ->
+      let rand = Random.State.make [| seed |] in
+      let config = if seed mod 2 = 0 then Root.Startup else Root.Graph_generation 1 in
+      let rec run remaining state =
+        if remaining = 0 then true
+        else
+          let event = QCheck.Gen.generate1 ~rand (QCheck.gen (Test.arb_input_event state)) in
+          let fail property =
+            QCheck.Test.fail_reportf "%s at turn %d: %s / %s"
+              property (49 - remaining) (Test.show state) (Test.show_input_event event)
+          in
+          if not (Test.precond state event) then fail "generator precondition";
+          let transition = Test.step state event in
+          if not (Test.postcond state event transition) then fail "transition postcondition";
+          run (remaining - 1) transition.next
+      in
+      run 48 (Result.get_ok (Test.initial config)))
+  |> QCheck.Test.check_exn ~rand:(Random.State.make [| 710 |])
 ;;
 
 let test_staged_file_adapter_guard_and_failures () =
@@ -5165,6 +5193,7 @@ let tests =
   ; "Retained child status preserves its admitted owner",test_retained_child_status_keeps_frozen_attempt
   ; "Child choice retained/retry pure generated traces",test_child_choice_traces
   ; "pure Root cleanup plan contract", test_root_cleanup_plan_contract
+  ; "pure Root navigation properties", test_root_navigation_properties
   ; "staging adapter guard and failures", test_staged_file_adapter_guard_and_failures
   ; "Page append exact page ownership", test_page_detail_append_matches_exact_page
   ; ( "Initial staging refresh and delete review regressions"
@@ -5628,7 +5657,7 @@ let test_pending_capture_buffer_traces () =
     List.iteri(fun index action->
       let before= !state and snapshot=Marshal.to_string !state []in
       let current=Option.get(R.capture before)in
-      let event:R.event=match action mod 5 with
+      let event : R.input_event = match action mod 5 with
         |0|1->let text=if action land 8=0 then original else Printf.sprintf "Buffer 中文 %d"index in
           expected:=text;
           let offset=Ui.Text_editing.Utf16.length text in
