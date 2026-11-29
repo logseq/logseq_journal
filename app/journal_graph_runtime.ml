@@ -3317,6 +3317,8 @@ let fail_request ?error t (request : Graph.Uuid.t) ~message =
 let abandon t (request : Graph.Uuid.t) =
   let key = Graph.Uuid.to_string request in
   (match Hashtbl.find_opt t.pending key with
+   | Some { operation = Favorite_read read; _ } ->
+     ignore (step_favorites t (Favorites.Abandoned read))
    | Some { operation = (Reference_read value | Creator_read value) as operation; source_epoch; _ } ->
      let plan, _, _ = reference_plan t operation in
      Reference.abandon plan ~source_epoch value

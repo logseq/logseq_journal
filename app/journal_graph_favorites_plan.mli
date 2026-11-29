@@ -25,6 +25,7 @@ type notification =
 type input_event =
   | Reset
   | Load of Journal_graph_request.favorites_request
+  | Abandoned of read
   | Changes of
       { blocks : Graph.Uuid.t list
       ; pages : Graph.Uuid.t list
@@ -87,7 +88,10 @@ include Stm_spec.S
     corresponding typed worker query and return it only for that read's
     completion. Reset or a successful first list page retires prior
     dependency and membership reads. A change during a pending target read
-    causes a replacement before the held snapshot can be used. *)
+    causes a replacement before the held snapshot can be used. Pass
+    [Abandoned read] when the runtime retires a request without a completion.
+    Only the read currently holding that dependency or membership slot can
+    release it. Later dependency changes can then schedule a new read. *)
 
 val current : t -> read -> bool
 val accepts_list : read -> bool

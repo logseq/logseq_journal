@@ -29,6 +29,7 @@ type read =
   | List_favorites of Journal_graph_request.favorites_request
   | Favorite_dependency of
       { epoch : int64
+      ; sequence : int64
       ; uuid : Graph.Uuid.t
       ; seen : string list
       ; page : bool
@@ -36,6 +37,7 @@ type read =
   | Favorite_page_candidate of Graph.Uuid.t
   | Favorite_memberships of
       { epoch : int64
+      ; sequence : int64
       ; page : Graph.Uuid.t
       ; consumed : int
       ; seen : Data.child_member Worker.continuation list
@@ -57,6 +59,7 @@ type notification =
 type input_event =
   | Reset
   | Load of Journal_graph_request.favorites_request
+  | Abandoned of read
   | Changes of
       { blocks : Graph.Uuid.t list
       ; pages : Graph.Uuid.t list
@@ -90,6 +93,7 @@ type output_instruction =
 
 type t =
   { epoch : int64
+  ; next_read : int64
   ; initialized : bool
   ; favorites_page : Graph.Uuid.t option
   ; dependencies : unit Index.t
@@ -113,6 +117,7 @@ type transition =
 
 let fresh epoch =
   { epoch
+  ; next_read = 0L
   ; initialized = false
   ; favorites_page = None
   ; dependencies = Index.empty
@@ -136,8 +141,25 @@ let reject message = Respond (Rejected (Projection_rejection message))
 let key = Graph.Uuid.to_string
 let membership_key uuid = "memberships:" ^ key uuid
 
+let pending_read t id = By_key.find_opt id t.pending.entries
+
+(* Retries can have identical query parameters within one epoch. *)
+let same_slot_read left right =
+  match left, right with
+  | Favorite_dependency left, Favorite_dependency right ->
+    left.epoch = right.epoch && left.sequence = right.sequence
+  | Favorite_memberships left, Favorite_memberships right ->
+    left.epoch = right.epoch && left.sequence = right.sequence
+  | _ -> false
+;;
+
+let owns_slot t id read = Option.exists (same_slot_read read) (pending_read t id)
+
 let current t = function
-  | Favorite_dependency { epoch; _ } | Favorite_memberships { epoch; _ } -> epoch = t.epoch
+  | Favorite_dependency { epoch; uuid; _ } as read ->
+    epoch = t.epoch && owns_slot t (key uuid) read
+  | Favorite_memberships { epoch; page; _ } as read ->
+    epoch = t.epoch && owns_slot t (membership_key page) read
   | List_favorites _ | Favorite_page_candidate _ -> true
 ;;
 
@@ -196,39 +218,62 @@ let dependency_read ?(refresh = false) t ~page ~seen uuid =
     else if t.pending.size >= maximum_reference_targets
     then Error (t, "Favorite pending reads exceed the bounded read limit.")
     else
-      let operation = Favorite_dependency { epoch = t.epoch; uuid; seen; page } in
+      let operation =
+        Favorite_dependency { epoch = t.epoch; sequence = t.next_read; uuid; seen; page }
+      in
       let instruction =
         if page
         then read Background 1 operation (Worker.Page { uuid; revision = None })
         else read Background 1 operation (Worker.Outline_block { uuid; revision = None })
       in
-      Ok ({ t with pending = Index.add id operation t.pending }, Some instruction)
+      let t =
+        { t with next_read = Int64.succ t.next_read; pending = Index.add id operation t.pending }
+      in
+      Ok (t, Some instruction)
 ;;
 
 let memberships_read t ~page ~consumed ~seen ~after =
-  let operation = Favorite_memberships { epoch = t.epoch; page; consumed; seen; after } in
-  let t = { t with pending = Index.add (membership_key page) operation t.pending } in
+  let operation =
+    Favorite_memberships { epoch = t.epoch; sequence = t.next_read; page; consumed; seen; after }
+  in
+  let t =
+    { t with
+      next_read = Int64.succ t.next_read
+    ; pending = Index.add (membership_key page) operation t.pending
+    }
+  in
   t, read Background 200 operation (Worker.Child_members { parent = page; revision = None; after })
 ;;
 
+let release_slot t id =
+  { t with pending = Index.remove id t.pending; dirty = Keys.remove id t.dirty }
+;;
+
+let clear_loading_changes t =
+  { t with loading_changes = Index.empty; changes_overflow = false }
+;;
+
 let complete t id effects =
-  let t =
-    { t with
-      pending = Index.remove id t.pending
-    ; dirty = Keys.remove id t.dirty
-    ; resolved = Keys.add id t.resolved
-    }
-  in
+  let t = release_slot t id in
+  let t = { t with resolved = Keys.add id t.resolved } in
   if t.pending.size = 0
   then
     let effects = if t.changes_overflow then invalidated :: effects else effects in
-    transition { t with loading_changes = Index.empty; changes_overflow = false } effects
+    transition (clear_loading_changes t) effects
   else transition t effects
+;;
+
+let abandon_slot t id read =
+  if not (owns_slot t id read)
+  then unchanged t
+  else
+    let t = release_slot t id in
+    unchanged (if t.pending.size = 0 then clear_loading_changes t else t)
 ;;
 
 let recheck_dirty t ~uuid ~seen ~page =
   let id = key uuid in
-  let t = { t with dirty = Keys.remove id t.dirty; pending = Index.remove id t.pending } in
+  let t = release_slot t id in
   (* Retire the slot holding the old snapshot before reserving its replacement. *)
   match dependency_read ~refresh:true t ~page ~seen uuid with
   | Ok (t, instruction) -> transition t (Option.to_list instruction)
@@ -469,6 +514,9 @@ let fail t operation ~request_id ~code ~message ~error =
 
 let step t = function
   | Reset -> unchanged (fresh (Int64.succ t.epoch))
+  | Abandoned (Favorite_dependency { uuid; _ } as read) -> abandon_slot t (key uuid) read
+  | Abandoned (Favorite_memberships { page; _ } as read) -> abandon_slot t (membership_key page) read
+  | Abandoned _ -> unchanged t
   | Load request ->
     transition t [ read Foreground request.limit (List_favorites request) (Worker.Favorites request.cursor) ]
   | Changes { blocks; pages; structures } -> changes t ~blocks ~pages ~structures
@@ -484,6 +532,7 @@ let step t = function
 
 let show_input_event = function
   | Reset -> "Reset"
+  | Abandoned _ -> "Abandoned"
   | Load _ -> "Load"
   | Changes _ -> "Changes"
   | List_completed _ -> "List_completed"
@@ -511,33 +560,30 @@ module Test = struct
   let show = show
   let show_input_event = show_input_event
 
-  let pending t id = By_key.find_opt id t.pending.entries
-
-  let owns_read t id read = Option.exists (( == ) read) (pending t id)
-
-  let known_completion t read id = not (current t read) || owns_read t id read
-
-  let precond t = function
-    | Reset | Load _ | Changes _ -> true
+  let precond _ = function
+    | Reset | Load _ | Changes _ | Abandoned _ -> true
     | List_completed (read, _) -> accepts_list read
-    | Page_completed ((Favorite_dependency { uuid; page = true; _ } as read), _)
-    | Block_completed ((Favorite_dependency { uuid; page = false; _ } as read), _) ->
-      known_completion t read (key uuid)
-    | Page_completed ((Favorite_page_candidate _), _) -> true
-    | Memberships_completed ((Favorite_memberships { page; _ } as read), _, _) ->
-      known_completion t read (membership_key page)
-    | Read_failed { read = (Favorite_dependency { uuid; _ } as read); _ } ->
-      known_completion t read (key uuid)
-    | Read_failed { read = (Favorite_memberships { page; _ } as read); _ } ->
-      known_completion t read (membership_key page)
+    | Page_completed ((Favorite_dependency { page = true; _ } | Favorite_page_candidate _), _)
+    | Block_completed (Favorite_dependency { page = false; _ }, _)
+    | Memberships_completed (Favorite_memberships _, _, _)
     | Read_failed _ -> true
     | Page_completed _ | Block_completed _ | Memberships_completed _ -> false
   ;;
 
   let postcond t event { next; effects } =
     let stable = next == t && effects = [] in
-    let finished id = next.epoch = t.epoch && Option.is_none (pending next id)
+    let finished id = next.epoch = t.epoch && Option.is_none (pending_read next id)
       && Keys.mem id next.resolved && not (Keys.mem id next.dirty) in
+    let released id read =
+      match pending_read t id with
+      | Some active when same_slot_read active read ->
+        effects = [] && next.epoch = t.epoch && next.resolved == t.resolved
+        && next.dependencies == t.dependencies && next.pending.size = t.pending.size - 1
+        && next.next_read = t.next_read
+        && not (Keys.mem id next.dirty)
+        && By_key.equal same_slot_read next.pending.entries (By_key.remove id t.pending.entries)
+      | _ -> stable
+    in
     let has_invalidation = List.exists (function Respond Favorites_invalidated -> true | _ -> false) effects in
     let retry uuid page seen =
       let id = key uuid in
@@ -547,9 +593,10 @@ module Test = struct
         && not (Keys.mem id next.dirty)
         && next.pending.size = t.pending.size
         && next.pages == t.pages && next.blocks == t.blocks
-        && (match pending next id, operation with
+        && (match pending_read next id, operation with
             | Some active, Favorite_dependency retry ->
-              active == operation && retry.epoch = t.epoch && retry.page = page
+              same_slot_read active operation && not (owns_slot t id operation)
+              && retry.epoch = t.epoch && retry.page = page
               && retry.seen = seen && Graph.Uuid.equal retry.uuid uuid
             | _ -> false)
       in
@@ -564,6 +611,9 @@ module Test = struct
     in
     let last = List.nth_opt (List.rev effects) 0 in
     match event with
+    | Abandoned (Favorite_dependency { uuid; _ } as read) -> released (key uuid) read
+    | Abandoned (Favorite_memberships { page; _ } as read) -> released (membership_key page) read
+    | Abandoned _ -> stable
     | Reset ->
       next.epoch = Int64.succ t.epoch && not next.initialized && next.favorites_page = None
       && next.dependencies.size = 0 && next.pending.size = 0 && next.loading_changes.size = 0
@@ -633,7 +683,7 @@ module Test = struct
                                query = Worker.Child_members { parent; after = Some actual; _ };
                                operation; _ } :: _ ->
          expected == actual && Graph.Uuid.equal parent page
-         && owns_read next (membership_key page) operation
+         && owns_slot next (membership_key page) operation
        | _ -> finished (membership_key page))
     | Read_failed { read; request_id; code; message; error } ->
       (match read, List.rev effects with
@@ -661,14 +711,16 @@ module Test = struct
            match operation with
            | Favorite_dependency { uuid; page = true; _ } ->
              Page_completed (operation, Data.V2_missing_page { uuid; revision = "synthetic" })
-             :: Changes { blocks = []; pages = [ uuid ]; structures = [] } :: events
+             :: Changes { blocks = []; pages = [ uuid ]; structures = [] }
+             :: Abandoned operation :: events
            | Favorite_dependency { uuid; page = false; _ } ->
              Block_completed (operation, Data.V2_missing_block { uuid; revision = "synthetic" })
-             :: Changes { blocks = [ uuid ]; pages = []; structures = [] } :: events
+             :: Changes { blocks = [ uuid ]; pages = []; structures = [] }
+             :: Abandoned operation :: events
            | Favorite_memberships { page; _ } ->
              Memberships_completed (operation, [], None)
              :: Changes { blocks = []; pages = []; structures = [ Data.V2_children_interest page ] }
-             :: events
+             :: Abandoned operation :: events
            | List_favorites _ | Favorite_page_candidate _ -> events)
         t.pending.entries [ Reset; load ]
     in
