@@ -2585,34 +2585,213 @@ end
 
 module Orphan_cleanup = struct
   type resource = { scope : Logseq_sync_pure_reducer.Core.graph_scope; handle : string }
-  module Resources=Map.Make(struct type t=resource let compare=Stdlib.compare end)
-  module Queue=Map.Make(Int64)
-  type work={resource:resource;attempt:int64;failures:int}
-  type entry={attempt:int64 option;failures:int}
-  type t={resources:entry Resources.t;ready:resource Queue.t;serial:int64}
-  let empty={resources=Resources.empty;ready=Queue.empty;serial=0L}
-  let count t=Resources.cardinal t.resources
-  let acquisition_open t=Resources.is_empty t.resources
-  let resource work=work.resource
-  let first_attempt (work:work)=work.failures=0
-  let retry_delay (work:work)=if work.failures=0 then 0. else min 1. (0.05 *. (2. ** float_of_int(work.failures-1)))
-  let track t resource=
-    if Resources.mem resource t.resources then t else
-    {resources=Resources.add resource {attempt=None;failures=0} t.resources;
-      ready=Queue.add t.serial resource t.ready;serial=Int64.succ t.serial}
-  let next t=match Queue.min_binding_opt t.ready with
-    | None->t,None
-    | Some(attempt,resource)->
-      let entry=Resources.find resource t.resources in
-      {t with ready=Queue.remove attempt t.ready;
-        resources=Resources.add resource {entry with attempt=Some attempt}t.resources},Some{resource;attempt;failures=entry.failures}
-  let completed t work result=match Resources.find_opt work.resource t.resources with
-    | Some entry when entry.attempt=Some work.attempt->
-      (match result with
-       | Ok()->{t with resources=Resources.remove work.resource t.resources}
-       | Error _->{resources=Resources.add work.resource {attempt=None;failures=min 6(entry.failures+1)}t.resources;
-           ready=Queue.add t.serial work.resource t.ready;serial=Int64.succ t.serial})
-    | _->t
+
+  module Resources = Map.Make (struct
+      type t = resource
+
+      let compare = Stdlib.compare
+    end)
+
+  module Queue = Map.Make (Int64)
+
+  type attempt = int64
+
+  type release =
+    { resource : resource
+    ; attempt : attempt
+    ; report_failure : bool
+    ; retry_delay : float
+    }
+
+  module Machine = struct
+    type entry = Queued of int | In_flight of attempt * int
+
+    type t =
+      { resources : entry Resources.t
+      ; ready : resource Queue.t
+      ; serial : attempt
+      }
+
+    type input_event =
+      | Track of resource
+      | Request_release
+      | Release_completed of resource * attempt * (unit, string) result
+
+    type output_instruction = Release of release
+    type transition = { next : t; effects : output_instruction list }
+    type config = unit
+    type init_error = |
+
+    let initial () = Ok { resources = Resources.empty; ready = Queue.empty; serial = 0L }
+    let count t = Resources.cardinal t.resources
+    let acquisition_open t = Resources.is_empty t.resources
+
+    let show_input_event = function
+      | Track resource -> Printf.sprintf "Track(graph generation %d)" resource.scope.graph_generation
+      | Request_release -> "Request_release"
+      | Release_completed (resource, attempt, result) ->
+        Printf.sprintf
+          "Release_completed(graph generation %d, attempt %Ld, %s)"
+          resource.scope.graph_generation
+          attempt
+          (if Result.is_ok result then "ok" else "error")
+    ;;
+
+    let show t = Printf.sprintf "Orphan_cleanup(retained=%d, queued=%d)" (count t) (Queue.cardinal t.ready)
+
+    let enqueue t resource failures =
+      { resources = Resources.add resource (Queued failures) t.resources
+      ; ready = Queue.add t.serial resource t.ready
+      ; serial = Int64.succ t.serial
+      }
+    ;;
+
+    let retry_delay failures =
+      if failures = 0 then 0. else min 1. (0.05 *. (2. ** float_of_int (failures - 1)))
+    ;;
+
+    let step t event =
+      let silent next = { next; effects = [] } in
+      match event with
+      | Track resource ->
+        silent (if Resources.mem resource t.resources then t else enqueue t resource 0)
+      | Request_release ->
+        (match Queue.min_binding_opt t.ready with
+         | None -> silent t
+         | Some (attempt, resource) ->
+           let failures =
+             match Resources.find resource t.resources with
+             | Queued failures -> failures
+             | In_flight _ -> assert false
+           in
+           { next =
+               { t with
+                 ready = Queue.remove attempt t.ready
+               ; resources = Resources.add resource (In_flight (attempt, failures)) t.resources
+               }
+           ; effects =
+               [ Release { resource; attempt; report_failure = failures = 0; retry_delay = retry_delay failures } ]
+           })
+      | Release_completed (resource, attempt, result) ->
+        (match Resources.find_opt resource t.resources with
+         | Some (In_flight (current, failures)) when current = attempt ->
+           (match result with
+            | Ok () -> silent { t with resources = Resources.remove resource t.resources }
+            | Error _ -> silent (enqueue t resource (min 6 (failures + 1))))
+         | _ -> silent t)
+    ;;
+  end
+
+  include Machine
+
+  module Test = struct
+    include Machine
+
+    (* Duplicate and late inputs are part of the protocol. *)
+    let precond _ _ = true
+
+    let delays = [| 0.; 0.05; 0.1; 0.2; 0.4; 0.8; 1. |]
+
+    let postcond t event { next; effects } =
+      let queue = Queue.bindings t.ready in
+      let next_queue = Queue.bindings next.ready in
+      let same_entries = Resources.equal ( = ) in
+      let unchanged () =
+        effects = [] && same_entries next.resources t.resources && next_queue = queue && next.serial = t.serial
+      in
+      let only_changed resource expected =
+        Resources.find_opt resource next.resources = expected
+        && same_entries (Resources.remove resource next.resources) (Resources.remove resource t.resources)
+      in
+      let enqueued resource failures =
+        effects = []
+        && only_changed resource (Some (Queued failures))
+        && next_queue = queue @ [ t.serial, resource ]
+        && next.serial = Int64.succ t.serial
+      in
+      match event with
+      | Track resource ->
+        if Resources.mem resource t.resources then unchanged () else enqueued resource 0
+      | Request_release ->
+        (match queue, effects with
+         | [], _ -> unchanged ()
+         | (attempt, resource) :: tail, [ Release release ] ->
+           (match Resources.find_opt resource t.resources with
+            | Some (Queued failures) ->
+              only_changed resource (Some (In_flight (attempt, failures)))
+              && next_queue = tail
+              && next.serial = t.serial
+              && release.resource = resource
+              && release.attempt = attempt
+              && release.report_failure = (failures = 0)
+              && Float.abs (release.retry_delay -. delays.(failures)) < 1e-9
+            | _ -> false)
+         | _ -> false)
+      | Release_completed (resource, attempt, result) ->
+        (match Resources.find_opt resource t.resources with
+         | Some (In_flight (current, failures)) when attempt = current ->
+           (match result with
+            | Ok () ->
+              effects = [] && only_changed resource None && next_queue = queue && next.serial = t.serial
+            | Error _ -> enqueued resource (if failures < 6 then failures + 1 else 6))
+         | _ -> unchanged ())
+    ;;
+
+    let sample_graph_id =
+      Logseq_db_types.Graph_types.Uuid.of_string "10000000-0000-4000-8000-000000000001"
+      |> Result.get_ok
+    ;;
+
+    let sample_account : Logseq_sync_pure_reducer.Core.account_scope =
+      { managed_sync_origin = Uri.of_string "https://example.test"
+      ; user_id = "orphan-cleanup-test"
+      ; account_generation = 1
+      ; presentation_generation = 1
+      ; lifecycle_generation = 1L
+      }
+    ;;
+
+    let arb_input_event t =
+      let open QCheck.Gen in
+      let sample_track =
+        map2
+          (fun handle graph_generation ->
+            let scope = { Logseq_sync_pure_reducer.Core.graph_id = sample_graph_id; graph_generation; account = sample_account } in
+            Track { handle = string_of_int handle; scope })
+          (int_range 0 4)
+          (int_range 1 2)
+      in
+      let tracked = Resources.bindings t.resources in
+      let tracked_events =
+        match tracked with
+        | [] -> []
+        | _ ->
+          let resource = map fst (oneof_list tracked) in
+          [ 3, map (fun resource -> Track resource) resource
+          ; 2, map (fun resource -> Release_completed (resource, t.serial, Ok ())) resource
+          ]
+      in
+      let in_flight =
+        List.filter_map
+          (function resource, In_flight (attempt, _) -> Some (resource, attempt) | _, Queued _ -> None)
+          tracked
+      in
+      let completion_events =
+        match in_flight with
+        | [] -> []
+        | _ ->
+          [ 6,
+            map2
+              (fun (resource, attempt) succeeded ->
+                Release_completed (resource, attempt, if succeeded then Ok () else Error "release failed"))
+              (oneof_list in_flight)
+              bool
+          ]
+      in
+      QCheck.make ~print:show_input_event
+        (oneof_weighted ([ 3, sample_track; 4, return Request_release ] @ tracked_events @ completion_events))
+    ;;
+  end
 end
 
 module Demand_registry = struct

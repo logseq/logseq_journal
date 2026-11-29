@@ -6,6 +6,7 @@ let report_warning message =
 
 module Upload = Logseq_db_worker_pure_reducer.Asset_upload
 module Core = Logseq_db_worker_pure_reducer.Core
+module Orphan_cleanup = Core.Orphan_cleanup
 module Database = Logseq_overlay_db.Database
 module Overlay = Logseq_overlay_db.Types
 module Graph = Logseq_db_types.Graph_types
@@ -463,6 +464,11 @@ let dependencies ~runtime ~config ~overlay ~sync_runner ~publish =
 ;;
 
 let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_current =
+  let orphan_cleanup =
+    match Orphan_cleanup.initial () with
+    | Ok state -> state
+    | Error _ -> .
+  in
   Ok
     { sw
     ; dependencies
@@ -481,7 +487,7 @@ let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_curre
     ; local_imports = Hashtbl.create 32
     ; observation_slots = Hashtbl.create 32
     ; observation_registry = Core.Observation_registry.empty
-    ; orphan_cleanup = Core.Orphan_cleanup.empty
+    ; orphan_cleanup
     ; orphan_cleanup_running = false
     ; next_asset_cleanup = 0L
     ; next_asset_barrier = 0L
@@ -3426,19 +3432,31 @@ let release_asset_file_result t ~scope ~handle ~report_failure =
 ;;
 let release_asset_file_checked t ~scope ~handle=release_asset_file_result t ~scope ~handle ~report_failure:true
 
-let unsettled_orphan_retains t=Core.Orphan_cleanup.count t.orphan_cleanup
+let unsettled_orphan_retains t = Orphan_cleanup.count t.orphan_cleanup
 
-let release_orphan_work t work =
-  let resource=Core.Orphan_cleanup.resource work in
+let step_orphan_cleanup t event =
+  let transition = Orphan_cleanup.step t.orphan_cleanup event in
+  t.orphan_cleanup <- transition.next;
+  transition.effects
+;;
+
+let request_orphan_release t release =
+  let effects = step_orphan_cleanup t Request_release in
+  List.iter (fun (Orphan_cleanup.Release work) -> release work) effects;
+  effects <> []
+;;
+
+let release_orphan_work t (work : Orphan_cleanup.release) =
+  let resource = work.resource in
   let result=try Eio.Cancel.protect(fun()->
     release_asset_file_result t ~scope:resource.scope ~handle:resource.handle
-      ~report_failure:(Core.Orphan_cleanup.first_attempt work))
+      ~report_failure:work.report_failure)
     with error ->
       let detail=exception_failure ~operation:"assetRelease" ~reason:"cleanupFailed" error in
-      if Core.Orphan_cleanup.first_attempt work then
+      if work.report_failure then
         publish_failure (report_current_graph t resource.scope) detail;
       Error (Logseq_db_types.Failure_diagnostic.message detail) in
-  t.orphan_cleanup<-Core.Orphan_cleanup.completed t.orphan_cleanup work result;
+  ignore (step_orphan_cleanup t (Release_completed (resource, work.attempt, result)));
   let key=resource.scope,resource.handle in
   let waiters=Option.value(Hashtbl.find_opt t.resource_release_waiters key)~default:[] in
   Hashtbl.remove t.resource_release_waiters key;
@@ -3454,22 +3472,18 @@ let abandon_asset_file_internal ?cleanup_job t ~scope ~handle =
       (resolve::Option.value(Hashtbl.find_opt t.resource_release_waiters key)~default:[]);
     finished)cleanup_job in
   Option.iter(fun job->Hashtbl.replace t.resource_cleanup_owners(scope,handle)job)cleanup_job;
-  t.orphan_cleanup<-Core.Orphan_cleanup.track t.orphan_cleanup {scope;handle};
+  ignore (step_orphan_cleanup t (Track { scope; handle }));
   if not t.orphan_cleanup_running && not t.stopped then (
     t.orphan_cleanup_running<-true;
-    let next,work=Core.Orphan_cleanup.next t.orphan_cleanup in
-    t.orphan_cleanup<-next;
-    Option.iter(release_orphan_work t)work;
+    ignore (request_orphan_release t (release_orphan_work t));
     if unsettled_orphan_retains t=0 then t.orphan_cleanup_running<-false else
       t.dependencies.runtime.fork ~sw:t.sw (fun()->
         Fun.protect ~finally:(fun()->t.orphan_cleanup_running<-false)(fun()->
-          let rec retry ()=
-            if not t.stopped then (
-              let next,work=Core.Orphan_cleanup.next t.orphan_cleanup in
-              t.orphan_cleanup<-next;
-              match work with None->()|Some work->
-                t.dependencies.runtime.sleep(Core.Orphan_cleanup.retry_delay work);
-                if not t.stopped then (release_orphan_work t work;retry())) in
+          let release_after_delay (work : Orphan_cleanup.release) =
+            t.dependencies.runtime.sleep work.retry_delay;
+            if not t.stopped then release_orphan_work t work in
+          let rec retry () =
+            if not t.stopped && request_orphan_release t release_after_delay then retry () in
           retry())));
   (* A second release can queue behind an in-flight release. Its cleanup job
      ends after its own real first attempt, so a host fence cannot mistake
