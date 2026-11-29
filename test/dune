@@ -272,6 +272,12 @@
   logseq_db_worker.typed_data logseq_journal.worker_coordination qcheck-core))
 
 (test
+ (name journal_task_catalog_test)
+ (modules journal_task_catalog_test)
+ (libraries app alcotest coordination_test_fixture logseq_db_worker.typed_read
+  qcheck-core rrbvec))
+
+(test
  (name journal_graph_feed_plan_test)
  (modules journal_graph_feed_plan_test)
  (libraries app alcotest qcheck-core coordination_test_fixture

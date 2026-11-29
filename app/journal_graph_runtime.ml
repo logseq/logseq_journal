@@ -3,6 +3,7 @@ module Error = Logseq_db_worker.Error
 module Projection = Journal_graph_projection
 module Reference = Journal_graph_reference_plan
 module Favorites = Journal_graph_favorites_plan
+module Task_catalog = Journal_task_catalog
 module Feed = Journal_graph_feed_plan
 module Confirmation = Journal_graph_mutation_confirmation
 module Child = Journal_graph_mutation_confirmation.Pure_insertion
@@ -188,12 +189,7 @@ type operation =
   | Reference_read of Reference.read
   | Creator_read of Reference.read
   | Favorite_read of Favorites.read
-  | Task_catalog of
-      { epoch : int64
-      ; seen : string Rrbvec.t
-      ; after : Graph.task_status_definition Worker.continuation option
-      }
-  | Task_definitions of Graph.Uuid.t list
+  | Task_catalog of Task_catalog.read
   | Graph_info
   | Admission_info of Journal_graph_request.admission_request
   | Pull_changes of
@@ -332,15 +328,7 @@ type t =
   ; creator_queue : Graph.Uuid.t Queue.t
   ; hydration_active : (string, bool) Hashtbl.t
   ; mutable next_request : int64
-  ; task_definitions : (string, int64 * Graph.task_status_definition option) Hashtbl.t
-  ; task_lookup_epochs : (string, int64) Hashtbl.t
-  ; task_catalog_deletions : (string, int64) Hashtbl.t
-  ; mutable task_catalog_loading : bool
-  ; mutable task_catalog_epoch : int64
-  ; mutable task_catalog_started : bool
-  ; mutable task_catalog_complete : bool
-  ; mutable task_property : Graph.Uuid.t option
-  ; mutable default_task_status : Graph.Uuid.t option
+  ; mutable task_catalog : Task_catalog.t
   ; mutable change_generation : string option
   ; mutable change_cursor : string option
   ; block_revisions : (string, string) Hashtbl.t
@@ -401,15 +389,10 @@ let create ?(on_change=fun _->()) ?(on_projection_changes=fun _->()) ?(localtime
   ; creator_queue = Queue.create ()
   ; hydration_active = Hashtbl.create 5
   ; next_request = 1L
-  ; task_definitions = Hashtbl.create 32
-  ; task_lookup_epochs = Hashtbl.create 32
-  ; task_catalog_deletions = Hashtbl.create 32
-  ; task_catalog_loading = false
-  ; task_catalog_epoch = 0L
-  ; task_catalog_started = false
-  ; task_catalog_complete = false
-  ; task_property = None
-  ; default_task_status = None
+  ; task_catalog =
+      Task_catalog.limits ~page_size:Worker_pure_data.maximum_page_size ~max_deletions:10000
+      |> Task_catalog.initial
+      |> Result.get_ok
   ; change_generation = None
   ; change_cursor = None
   ; block_revisions = Hashtbl.create 64
@@ -441,6 +424,12 @@ let feed_transition ?host t command =
   t.feed <- transition.next;
   transition.effects
 
+let advance_task_catalog t event =
+  let { Task_catalog.next; effects } = Task_catalog.step t.task_catalog event in
+  t.task_catalog <- next;
+  effects
+;;
+
 let reset t =
   Option.iter(fun token->t.on_change(Coordination.Change_application_retired token)) t.latest_application;
   t.latest_application<-None;t.latest_change_batch<-None;t.application_context<-None;
@@ -450,15 +439,7 @@ let reset t =
   Queue.clear t.hydration_queue;
   Queue.clear t.creator_queue;
   Hashtbl.clear t.hydration_active;
-  Hashtbl.clear t.task_definitions;
-  Hashtbl.clear t.task_catalog_deletions;
-  t.task_catalog_loading <- false;
-  Hashtbl.clear t.task_lookup_epochs;
-  t.task_catalog_epoch <- t.next_request;
-  t.task_catalog_started <- false;
-  t.task_catalog_complete <- false;
-  t.task_property <- None;
-  t.default_task_status <- None;
+  ignore (advance_task_catalog t Reset);
   t.change_generation <- None;
   t.change_cursor <- None;
   Hashtbl.clear t.block_revisions;
@@ -530,11 +511,6 @@ let make_request ?source_epoch ?(background = false) t operation planned =
   (match operation with
    | Changed_block { block_id; _ } | Changed_detail_block { block_id; _ } ->
      Hashtbl.replace t.changed_point_epochs block_id source_epoch
-   | Task_definitions ids ->
-     List.iter
-       (fun uuid ->
-          Hashtbl.replace t.task_lookup_epochs (Graph.Uuid.to_string uuid) source_epoch)
-       ids
    | _ -> ());
   let participates =
     match operation with
@@ -599,36 +575,54 @@ let issue_request t (request : Graph.Uuid.t) =
   request
 ;;
 
-let task_catalog_response ?error t =
-  let items =
-    Hashtbl.to_seq_values t.task_definitions |> Seq.filter_map snd |> Array.of_seq
-  in
-  Array.sort
-    (fun (a : Graph.task_status_definition) b ->
-       let c = String.compare a.order b.order in
-       if c = 0 then Graph.Uuid.compare a.uuid b.uuid else c)
-    items;
-  let items = Array.to_seq items |> Seq.fold_left Rrbvec.push_back Rrbvec.empty in
-  response
-    (Task_statuses_changed
-       { items
-       ; default_status = t.default_task_status
-       ; complete = t.task_catalog_complete
-       ; error
-       })
+let task_read_name = function
+  | Task_catalog.Catalog_page _ -> "listTaskStatuses"
+  | Task_catalog.Definitions _ -> "readTaskStatuses"
 ;;
 
-let request_task_catalog t =
-  t.task_catalog_started <- true;
-  t.task_catalog_loading <- true;
-  t.task_catalog_complete <- false;
-  Hashtbl.clear t.task_catalog_deletions;
-  let epoch = t.next_request in
-  t.task_catalog_epoch <- epoch;
-  read
-    t
-    (Task_catalog { epoch; seen = Rrbvec.empty; after = None })
-    ~maximum_items:Worker_pure_data.maximum_page_size (Worker.Task_statuses None)
+let dispatch_task_catalog t event =
+  let publication ?error ({ items; default_status; complete } : Task_catalog.snapshot) =
+    response (Task_statuses_changed { items; default_status; complete; error })
+  in
+  let requests, responses =
+    List.fold_left
+      (fun (requests, responses) -> function
+         | Task_catalog.Read_page (page, after) ->
+           let request =
+             read t (Task_catalog (Catalog_page page))
+               ~maximum_items:Worker_pure_data.maximum_page_size (Worker.Task_statuses after)
+           in
+           request :: requests, responses
+         | Read_definitions definitions ->
+           (* Allocate and register from the tail first, as the original
+              change application did, then return requests in UUID order. *)
+           let ordered =
+             List.fold_left
+               (fun requests ({ Task_catalog.epoch; ids } as definitions) ->
+                  let request =
+                    read ~source_epoch:epoch t (Task_catalog (Definitions definitions))
+                      ~maximum_items:(List.length ids) (Worker.Task_status_definitions ids)
+                  in
+                  request :: requests)
+               []
+               (List.rev definitions)
+           in
+           List.rev_append ordered requests, responses
+         | Publish snapshot -> requests, publication snapshot :: responses
+         | Publish_failure (snapshot, failure) ->
+           let diagnostic =
+             response
+               (Diagnostic
+                  { operation = task_read_name failure.read
+                  ; request_id = failure.request_id
+                  ; error = failure.error
+                  })
+           in
+           requests, diagnostic :: publication ~error:failure.message snapshot :: responses)
+      ([], [])
+      (advance_task_catalog t event)
+  in
+  { requests = List.rev requests; responses = List.rev responses }
 ;;
 
 let start t = issue_request t (read t Graph_info Worker.Graph_info)
@@ -740,11 +734,11 @@ let task_status_uuid t = function
   | Journal_model.No_status -> Ok None
   | Status value ->
     Result.bind (parse_uuid "status UUID" value) (fun uuid ->
-      if t.task_catalog_complete && not (Hashtbl.mem t.task_definitions value)
+      if not (Task_catalog.status_available t.task_catalog value)
       then Error "This task status is unavailable. Choose another status before saving."
       else Ok (Some uuid))
   | Default_status ->
-    (match t.default_task_status with
+    (match Task_catalog.default_status t.task_catalog with
      | Some uuid -> Ok (Some uuid)
      | None -> Error "Choose a task status; this graph has no available default.")
   | Invalid_status _ -> Error "Choose a valid task status before saving."
@@ -1078,7 +1072,7 @@ let take_insertion_recoveries t =
 
 let submit_unowned t (request : Journal_graph_request.t) =
   match request with
-  | Load_task_statuses -> requests [ request_task_catalog t ]
+  | Load_task_statuses -> dispatch_task_catalog t (Reload t.next_request)
   | Load_favorites request -> step_favorites t (Favorites.Load request)
   | Inspect_admission request ->
     requests [ read t (Admission_info request) Worker.Admission ]
@@ -1726,12 +1720,7 @@ let rehydrate_current_interests t ~request_generation ~generation =
   Hashtbl.clear t.changed_point_epochs;
   t.change_generation <- Some generation;
   t.change_cursor <- None;
-  t.task_catalog_started <- false;
-  t.task_catalog_loading <- false;
-  Hashtbl.clear t.task_catalog_deletions;
-  t.task_catalog_complete <- false;
-  t.task_catalog_epoch <- t.next_request;
-  Hashtbl.clear t.task_lookup_epochs;
+  ignore (advance_task_catalog t Resync);
   let graph_info = read t Graph_info Worker.Graph_info in
   let timeline = feed t (Validate_retained {request_generation;refresh=true}) in
   let timeline = if Feed.has_retained t.feed then
@@ -1998,8 +1987,7 @@ let operation_name = function
   | Reference_read _ -> "readUuidReference"
   | Creator_read _ -> "readTimelineCreator"
   | Favorite_read value -> Favorites.operation_name value
-  | Task_catalog _ -> "listTaskStatuses"
-  | Task_definitions _ -> "readTaskStatuses"
+  | Task_catalog value -> task_read_name value
   | Graph_info -> "graphInfo"
   | Admission_info _ -> "inspectAdmission"
   | Pull_changes _ -> "pullChanges"
@@ -2040,23 +2028,7 @@ let failure_output
     | None -> worker_error code request_id message in
   let worker_failure = { operation = operation_name operation; request_id; error } in
   match operation with
-  | Task_catalog { epoch; _ } when epoch <> t.task_catalog_epoch -> empty
-  | Task_catalog _ ->
-    t.task_catalog_loading <- false;
-    Hashtbl.clear t.task_catalog_deletions;
-    responses [ task_catalog_response ~error:message t; response(Diagnostic worker_failure) ]
-  | Task_definitions ids ->
-    let current = ref false in
-    List.iter
-      (fun uuid ->
-         let id = Graph.Uuid.to_string uuid in
-         if Hashtbl.find_opt t.task_lookup_epochs id = Some source_epoch
-         then (
-           current := true;
-           Hashtbl.remove t.task_lookup_epochs id))
-      ids;
-    if !current then responses [ task_catalog_response ~error:message t;
-      response(Diagnostic worker_failure) ] else empty
+  | Task_catalog read -> dispatch_task_catalog t (Failed { read; request_id; error; message })
   | Favorite_read read ->
     step_favorites t (Favorites.Read_failed { read; request_id; code; message; error })
   | Feed_read operation ->
@@ -2231,73 +2203,18 @@ let receive_result t ~origin ~request_id result =
         | Graph_info ->
           if t.change_generation<>Some generation then t.change_cursor<-None;
           t.change_generation<-Some generation;
-          let catalog =
-            if t.task_catalog_started then [] else [ request_task_catalog t ]
-          in
-          { requests = catalog; responses = [ response Graph_ready ] }
+          let catalog = dispatch_task_catalog t (Graph_ready t.next_request) in
+          { catalog with responses = response Graph_ready :: catalog.responses }
         | _ -> failure_output t operation request_id "Unexpected graph-info response.")
      | Query_result (Worker.Task_statuses _, catalog) ->
-       let property_uuid=catalog.Worker.property_uuid and default_status=catalog.default_status
-       and items=catalog.items and next_cursor=catalog.next in
        (match operation with
-        | Task_catalog { epoch; _ } when epoch <> t.task_catalog_epoch -> empty
-        | Task_catalog { epoch; seen; _ } ->
-              t.task_property <- property_uuid;
-              t.default_task_status <- default_status;
-              let seen =
-                List.fold_left
-                  (fun seen (definition : Graph.task_status_definition) ->
-                     let id = Graph.Uuid.to_string definition.uuid in
-                     (match
-                        ( Hashtbl.find_opt t.task_catalog_deletions id
-                        , Hashtbl.find_opt t.task_definitions id )
-                      with
-                      | Some deleted, _ when deleted > epoch -> ()
-                      | _, Some (previous, _) when previous > epoch -> ()
-                      | _ -> Hashtbl.replace t.task_definitions id (epoch, Some definition));
-                     Rrbvec.push_back seen id)
-                  seen
-                  items
-              in
-              let requests =
-                match next_cursor with
-                | Some cursor ->
-                  [ read
-                      t
-                      (Task_catalog { epoch; seen; after = Some cursor })
-                      ~maximum_items:Worker_pure_data.maximum_page_size (Worker.Task_statuses (Some cursor))
-                  ]
-                | None ->
-                  let seen =
-                    Rrbvec.to_seq seen |> Seq.map (fun id -> id, ()) |> Hashtbl.of_seq
-                  in
-                  Hashtbl.filter_map_inplace
-                    (fun id (previous, value) ->
-                       if previous <= epoch && not (Hashtbl.mem seen id)
-                       then None
-                       else Some (previous, value))
-                    t.task_definitions;
-                  t.task_catalog_complete <- true;
-                  t.task_catalog_loading <- false;
-                  Hashtbl.clear t.task_catalog_deletions;
-                  Hashtbl.filter_map_inplace
-                    (fun _ lookup_epoch ->
-                       if lookup_epoch < epoch then None else Some lookup_epoch)
-                    t.task_lookup_epochs;
-                  (match t.default_task_status with
-                   | Some uuid
-                     when not (Hashtbl.mem t.task_definitions (Graph.Uuid.to_string uuid)) ->
-                     t.default_task_status <- None
-                   | _ -> ());
-                  []
-              in
-              { requests
-              ; responses = (if next_cursor = None then [ task_catalog_response t ] else [])
-              }
+        | Task_catalog (Catalog_page page) ->
+          let { Worker.property_uuid; default_status; items; next } = catalog in
+          dispatch_task_catalog t (Page_received (page, { property_uuid; default_status; items; next }))
         | _ -> failure_output t operation request_id "Unexpected status catalog response.")
      | Query_result (Worker.Task_status_definitions _, definitions) ->
        (match operation with
-        | Task_definitions ids
+        | Task_catalog (Definitions { epoch; ids })
           when List.length ids = List.length definitions
                && List.for_all2
                     (fun id ->
@@ -2307,51 +2224,8 @@ let receive_result t ~origin ~request_id result =
                            Graph.Uuid.equal id d.uuid))
                     ids
                     definitions ->
-          let changed = ref false in
-          let restart_catalog = ref false in
-          List.iter2
-            (fun uuid definition ->
-               let id = Graph.Uuid.to_string uuid in
-               if Hashtbl.find_opt t.task_lookup_epochs id = Some source_epoch
-               then (
-                 Hashtbl.remove t.task_lookup_epochs id;
-                 let previous = Hashtbl.find_opt t.task_definitions id in
-                 if
-                   not
-                     (Option.fold
-                        ~none:false
-                        ~some:(fun (epoch, _) -> epoch > source_epoch)
-                        previous)
-                 then (
-                   if Option.bind previous snd <> definition then changed := true;
-                   match definition with
-                   | None ->
-                     Hashtbl.remove t.task_definitions id;
-                     if t.task_catalog_loading
-                     then
-                       if
-                         Hashtbl.length t.task_catalog_deletions < 10000
-                         || Hashtbl.mem t.task_catalog_deletions id
-                       then Hashtbl.replace t.task_catalog_deletions id source_epoch
-                       else restart_catalog := true
-                   | Some _ ->
-                     Hashtbl.replace t.task_definitions id (source_epoch, definition))))
-            ids
-            definitions;
-          (match t.default_task_status with
-           | Some uuid
-             when List.exists (Graph.Uuid.equal uuid) ids
-                  && not
-                       (Option.fold
-                          ~none:false
-                          ~some:(fun (_, d) -> Option.is_some d)
-                          (Hashtbl.find_opt
-                             t.task_definitions
-                             (Graph.Uuid.to_string uuid))) ->
-             t.default_task_status <- None
-           | _ -> ());
-          let requests = if !restart_catalog then [ request_task_catalog t ] else [] in
-          { requests; responses = (if !changed then [ task_catalog_response t ] else []) }
+          let slots = List.combine ids definitions in
+          dispatch_task_catalog t (Definitions_received { epoch; slots; next_epoch = t.next_request })
         | _ -> failure_output t operation request_id "Unexpected status lookup response.")
      | Query_result (Worker.Admission, observation) ->
        (match operation with
@@ -2754,37 +2628,14 @@ let receive_result t ~origin ~request_id result =
             make_request t (Acknowledge_changes {batch=Some batch;continuation=Option.map(fun _->request_generation)next}) (Query(Acknowledge{batch}))
           in
           let hydration = hydration_for_changes t ~request_generation windows in
-          let catalog_requests =
-            if not t.task_catalog_started
-            then []
-            else (
-              let ids =
-                List.concat_map
-                  (fun (w : Worker_pure_data.change_window) -> w.block_uuids @ w.page_uuids)
-                  windows
-                |> List.sort_uniq Graph.Uuid.compare
-              in
-              if
-                Option.fold
-                  ~none:false
-                  ~some:(fun property -> List.exists (Graph.Uuid.equal property) ids)
-                  t.task_property
-              then [ request_task_catalog t ]
-              else (
-                let rec batches = function
-                  | [] -> []
-                  | ids ->
-                    let batch = List.take Worker_pure_data.maximum_page_size ids in
-                    read
-                      t
-                      (Task_definitions batch)
-                      ~maximum_items:(max 1 (List.length batch)) (Worker.Task_status_definitions batch)
-                    :: batches (List.drop (List.length batch) ids)
-                in
-                batches ids))
+          let ids =
+            List.concat_map
+              (fun (w : Worker_pure_data.change_window) -> w.block_uuids @ w.page_uuids)
+              windows
           in
-          { requests = (acknowledgement :: hydration.requests) @ catalog_requests
-          ; responses = response (Projection_changes windows) :: hydration.responses
+          let catalog = dispatch_task_catalog t (Changes { first_epoch = t.next_request; ids }) in
+          { requests = (acknowledgement :: hydration.requests) @ catalog.requests
+          ; responses = response (Projection_changes windows) :: (hydration.responses @ catalog.responses)
           }
         | _ -> failure_output t operation request_id "Unexpected changes response.")
      | Changes_acknowledged ack ->
@@ -3409,17 +3260,8 @@ let abandon t (request : Graph.Uuid.t) =
      ignore (feed_transition t (Abandon operation))
    | Some { operation = (Reference_read read | Creator_read read) as operation; source_epoch; _ } ->
      ignore (reference_step ~creator:(is_creator_read operation) t (Abandoned { source_epoch; read }))
-   | Some { operation = Task_catalog { epoch; _ }; _ } when epoch = t.task_catalog_epoch
-     ->
-     t.task_catalog_loading <- false;
-     Hashtbl.clear t.task_catalog_deletions
-   | Some { operation = Task_definitions ids; source_epoch; _ } ->
-     List.iter
-       (fun uuid ->
-          let id = Graph.Uuid.to_string uuid in
-          if Hashtbl.find_opt t.task_lookup_epochs id = Some source_epoch
-          then Hashtbl.remove t.task_lookup_epochs id)
-       ids
+   | Some { operation = Task_catalog read; _ } ->
+     ignore (advance_task_catalog t (Abandoned read))
    | _ -> ());
   Hashtbl.remove t.pending key;
   Hashtbl.remove t.hydration_active key

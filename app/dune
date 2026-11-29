@@ -72,6 +72,7 @@
   journal_routes
   journal_row
   journal_startup
+  journal_task_catalog
   journal_title
   journal_timeline
   journal_timeline_state
