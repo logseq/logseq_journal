@@ -16,10 +16,10 @@ import SwiftUI
 
   private static let demos = [
     Demo(id: "fast-switch-graphs", title: "Fast switch graphs",
-         summary: "Swipe right to switch between resident graphs.",
+         summary: "On iPhone, swipe right to switch between resident graphs.",
          symbol: "arrow.left.arrow.right", tint: .blue),
     Demo(id: "toggle-detail-mode", title: "Toggle Detail mode",
-         summary: "Swipe left to show or hide Timeline details.",
+         summary: "On iPhone, swipe left to show or hide Timeline details.",
          symbol: "list.bullet.rectangle", tint: .purple),
     Demo(id: "timeline-filters", title: "Timeline filters",
          summary: "Narrow your view by tag, status or date.",
