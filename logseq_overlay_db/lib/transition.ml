@@ -25,10 +25,7 @@ type terminal =
   | Terminal_proven_unexecuted
 
 type target =
-  | Submission of
-      { members : member list
-      ; queued_dependency_owners : (Graph.Uuid.t * Graph.Uuid.t list) list
-      }
+  | Submission of member list
   | Existing_batch of
       { id : Types.submission_batch_id
       ; members : member list
@@ -39,7 +36,7 @@ type config =
   { checkpoint : Types.server_cursor
   ; checkpoint_checksum : string
   ; maximum_wire_bytes : int
-  ; target : target
+  ; revision : int
   }
 
 type acceptance_position =
@@ -64,10 +61,48 @@ type plan =
   | Duplicate
 
 type instruction =
+  | Capture_evidence
+  | Check_dependencies
   | Apply of plan
   | Deny of Types.outbox_transition_error
+  | Validate_commit
+  | Write
+  | Complete_duplicate
+  | Publish_commit
+  | Roll_back of Types.outbox_transition_error
 
-type state = config
+type input_event =
+  | Begin of
+      { request : Types.outbox_transition
+      ; database_closed : bool
+      ; token_matches : bool
+      }
+  | Captured of target
+  | Dependencies_observed of Graph.Uuid.t option
+  | Commit_requested of
+      { owner_matches : bool
+      ; database_closed : bool
+      }
+  | Commit_checked of
+      { revision : int
+      ; validation : (unit, Types.outbox_transition_error) result
+      }
+  | Persistence_finished of (unit, string) result
+
+type prepared =
+  { revision : int
+  ; duplicate : bool
+  }
+
+type state =
+  | Awaiting_request of config
+  | Awaiting_evidence of config * Types.outbox_transition
+  | Awaiting_dependencies of config * member list
+  | Prepared of prepared
+  | Validating of prepared
+  | Writing
+  | Consumed
+  | Denied
 
 let invalid message = Deny (Types.Outbox_transition_invalid message)
 let uuid_member id ids = List.exists (Graph.Uuid.equal id) ids
@@ -112,58 +147,56 @@ let uuid_lists_equal left right =
   List.length left = List.length right && List.for_all2 Graph.Uuid.equal left right
 ;;
 
-let rec distinct_ids = function
-  | [] -> true
-  | id :: rest -> (not (uuid_member id rest)) && distinct_ids rest
-;;
-
 let rec ordered_after previous = function
   | [] -> true
   | member :: rest -> member.sequence > previous && ordered_after member.sequence rest
 ;;
 
-let submit state ids members queued_dependency_owners =
+let validate_submission_request ids =
   if ids = []
-  then invalid "empty submit group"
-  else if not (distinct_ids ids)
-  then invalid "duplicate submit member"
+  then Error "empty submit group"
   else (
-    let selected =
-      List.filter_map
+    let seen = Hashtbl.create (List.length ids) in
+    if
+      List.exists
         (fun id ->
-           List.find_opt (fun (member : member) -> Graph.Uuid.equal id member.id) members)
+           let key = Graph.Uuid.to_string id in
+           if Hashtbl.mem seen key
+           then true
+           else (
+             Hashtbl.add seen key ();
+             false))
         ids
-    in
-    if List.length selected <> List.length ids
-    then invalid "submit member is missing"
-    else if List.exists (fun member -> member.transport <> Types.Queued) selected
-    then invalid "submit member is not queued"
-    else if Result.is_error (advance_cursor state.checkpoint (List.length selected))
-    then invalid "server cursor interval overflows int64"
-    else if not (ordered_after 0 selected)
-    then invalid "submit members are reordered"
-    else (
-      let unselected_dependency =
-        List.find_opt
-          (fun id ->
-             List.assoc_opt id queued_dependency_owners
-             |> Option.exists (List.exists (fun owner -> not (uuid_member owner ids))))
-          ids
-      in
-      match unselected_dependency with
-      | Some id -> Deny (Types.Outbox_dependency_ineligible id)
-      | None ->
-        if
-          List.length selected > 1
-          && List.exists
-               (fun member -> member.operation = Types.Delete_blocks_operation)
-               selected
-        then Deny Types.Outbox_delete_requires_singleton
-        else if
-          List.fold_left (fun total member -> total + member.plaintext_bytes) 0 selected
-          > state.maximum_wire_bytes
-        then Deny Types.Outbox_limit_exceeded
-        else Apply (Submit ids)))
+    then Error "duplicate submit member"
+    else Ok ())
+;;
+
+let validate_submission_members config ids members =
+  if not (uuid_lists_equal (member_ids members) ids)
+  then Error "submit member is missing"
+  else if List.exists (fun member -> member.transport <> Types.Queued) members
+  then Error "submit member is not queued"
+  else if Result.is_error (advance_cursor config.checkpoint (List.length members))
+  then Error "server cursor interval overflows int64"
+  else if not (ordered_after 0 members)
+  then Error "submit members are reordered"
+  else Ok ()
+;;
+
+let submit config members = function
+  | Some id -> Deny (Types.Outbox_dependency_ineligible id)
+  | None ->
+    if
+      List.length members > 1
+      && List.exists
+           (fun member -> member.operation = Types.Delete_blocks_operation)
+           members
+    then Deny Types.Outbox_delete_requires_singleton
+    else if
+      List.fold_left (fun total member -> total + member.plaintext_bytes) 0 members
+      > config.maximum_wire_bytes
+    then Deny Types.Outbox_limit_exceeded
+    else Apply (Submit (member_ids members))
 ;;
 
 let has_submitted_wire member =
@@ -325,7 +358,7 @@ let reject state id (resolution : Types.rejection_resolution) members terminal =
 
 module Machine = struct
   type t = state
-  type input_event = Types.outbox_transition
+  type nonrec input_event = input_event
   type output_instruction = instruction
 
   type transition =
@@ -336,25 +369,77 @@ module Machine = struct
   type nonrec config = config
   type init_error = unit
 
-  let initial config = Ok config
+  let initial config = Ok (Awaiting_request config)
+  let emit next instruction = { next; effects = [ instruction ] }
+  let deny next error = emit next (Deny error)
 
-  let step state (event : input_event) =
-    let instruction =
-      match state.target, event with
-      | Submission { members; queued_dependency_owners }, Submit_group ids ->
-        submit state ids members queued_dependency_owners
-      | Existing_batch { id; members; _ }, Retry_group batch_id
-        when same_batch id batch_id -> retry id members
-      | Existing_batch { id; members; terminal }, Accept_group { batch_id; barrier }
-        when same_batch id batch_id -> accept state id barrier members terminal
-      | Existing_batch { id; members; terminal }, Reject_group { batch_id; resolution }
-        when same_batch id batch_id -> reject state id resolution members terminal
-      | _ -> invalid "outbox request does not match its captured target"
-    in
-    { next = state; effects = [ instruction ] }
+  let planned (config : config) = function
+    | Apply plan as instruction ->
+      emit
+        (Prepared { revision = config.revision; duplicate = plan = Duplicate })
+        instruction
+    | instruction -> emit Denied instruction
   ;;
 
-  let show_input_event = function
+  let step state event =
+    match state, event with
+    | Awaiting_request config, Begin { request; database_closed; token_matches } ->
+      if database_closed
+      then deny Denied Types.Outbox_database_closed
+      else if not token_matches
+      then deny Denied Types.Outbox_sync_token_conflict
+      else (
+        match request with
+        | Types.Submit_group ids ->
+          (match validate_submission_request ids with
+           | Error message -> emit Denied (invalid message)
+           | Ok () -> emit (Awaiting_evidence (config, request)) Capture_evidence)
+        | _ -> emit (Awaiting_evidence (config, request)) Capture_evidence)
+    | Awaiting_evidence (config, Submit_group ids), Captured (Submission members) ->
+      (match validate_submission_members config ids members with
+       | Error message -> emit Denied (invalid message)
+       | Ok () -> emit (Awaiting_dependencies (config, members)) Check_dependencies)
+    | Awaiting_evidence (config, request), Captured target ->
+      (match target, request with
+       | Existing_batch { id; members; _ }, Retry_group batch_id
+         when same_batch id batch_id -> planned config (retry id members)
+       | Existing_batch { id; members; terminal }, Accept_group { batch_id; barrier }
+         when same_batch id batch_id ->
+         planned config (accept config id barrier members terminal)
+       | Existing_batch { id; members; terminal }, Reject_group { batch_id; resolution }
+         when same_batch id batch_id ->
+         planned config (reject config id resolution members terminal)
+       | _ -> emit Denied (invalid "outbox request does not match its captured target"))
+    | Awaiting_dependencies (config, members), Dependencies_observed conflict ->
+      planned config (submit config members conflict)
+    | ( (Prepared _ | Writing | Consumed)
+      , Commit_requested { owner_matches; database_closed } ) ->
+      if not owner_matches
+      then deny state Types.Outbox_commit_generation_invalidated
+      else if database_closed
+      then deny state Types.Outbox_commit_database_closed
+      else (
+        match state with
+        | Prepared prepared -> emit (Validating prepared) Validate_commit
+        | _ -> deny state Types.Outbox_preparation_consumed)
+    | Validating prepared, Commit_checked { revision; validation } ->
+      (match validation with
+       | Error error -> deny (Prepared prepared) error
+       | Ok () when revision <> prepared.revision ->
+         deny (Prepared prepared) Types.Outbox_commit_token_conflict
+       | Ok () ->
+         if prepared.duplicate
+         then emit Consumed Complete_duplicate
+         else emit Writing Write)
+    | Writing, Persistence_finished result ->
+      (match result with
+       | Ok () -> emit Consumed Publish_commit
+       | Error message ->
+         emit Consumed (Roll_back (Types.Outbox_commit_persistence_failed message)))
+    | _ -> { next = state; effects = [] }
+  ;;
+
+  let show_request = function
     | Types.Submit_group ids ->
       "submit [" ^ String.concat ", " (List.map Graph.Uuid.to_string ids) ^ "]"
     | Retry_group id -> "retry " ^ Types.Submission_batch_id.to_string id
@@ -372,90 +457,92 @@ module Machine = struct
       "reject definitive " ^ Types.Submission_batch_id.to_string batch_id
   ;;
 
-  let show state =
-    let target, members =
-      match state.target with
-      | Submission { members; _ } -> "submission", members
-      | Existing_batch { id; members; _ } ->
-        Types.Submission_batch_id.to_string id, members
-    in
-    Printf.sprintf
-      "%s with %d members at checkpoint %Ld"
-      target
-      (List.length members)
-      (Cursor.to_int64 state.checkpoint)
+  let show_input_event = function
+    | Begin { request; database_closed; token_matches } ->
+      Printf.sprintf
+        "begin %s (closed=%b, current=%b)"
+        (show_request request)
+        database_closed
+        token_matches
+    | Captured (Submission _) -> "captured submission"
+    | Captured (Existing_batch _) -> "captured batch"
+    | Dependencies_observed None -> "dependencies eligible"
+    | Dependencies_observed (Some id) ->
+      "dependency conflict for " ^ Graph.Uuid.to_string id
+    | Commit_requested { owner_matches; database_closed } ->
+      Printf.sprintf
+        "commit requested (owner=%b, closed=%b)"
+        owner_matches
+        database_closed
+    | Commit_checked { revision; validation } ->
+      Printf.sprintf
+        "commit checked at revision %d (valid=%b)"
+        revision
+        (Result.is_ok validation)
+    | Persistence_finished (Ok ()) -> "persistence succeeded"
+    | Persistence_finished (Error message) -> "persistence failed: " ^ message
+  ;;
+
+  let show = function
+    | Awaiting_request _ -> "awaiting request"
+    | Awaiting_evidence (_, request) -> "awaiting evidence for " ^ show_request request
+    | Awaiting_dependencies _ -> "awaiting dependencies"
+    | Prepared { revision; _ } -> Printf.sprintf "prepared at revision %d" revision
+    | Validating { revision; _ } ->
+      Printf.sprintf "validating preparation at revision %d" revision
+    | Writing -> "writing"
+    | Consumed -> "consumed"
+    | Denied -> "denied"
   ;;
 end
 
 module Test = struct
   include Machine
 
-  let precond state (event : input_event) =
-    match state.target, event with
-    | Submission _, Submit_group _ -> true
-    | ( Existing_batch { id; _ }
-      , ( Retry_group batch_id
+  let matches request target =
+    match request, target with
+    | Types.Submit_group _, Submission _ -> true
+    | ( ( Retry_group batch_id
         | Accept_group { batch_id; _ }
-        | Reject_group { batch_id; _ } ) ) -> same_batch id batch_id
+        | Reject_group { batch_id; _ } )
+      , Existing_batch { id; _ } ) -> same_batch id batch_id
     | _ -> false
   ;;
 
-  let submit_contract state members queued_dependency_owners ids instruction =
-    let sorted = List.sort_uniq Graph.Uuid.compare ids in
-    let selected =
-      List.filter (fun member -> uuid_member member.id ids) members
-      |> List.sort_uniq (fun first second -> Graph.Uuid.compare first.id second.id)
-      |> List.sort (fun first second -> Int.compare first.sequence second.sequence)
-    in
-    let sequences = List.map (fun member -> member.sequence) selected in
-    let invalid_members =
-      ids = []
-      || List.length sorted <> List.length ids
-      || (not (uuid_lists_equal (member_ids selected) ids))
-      || (not
-            (List.for_all
-               (fun member -> member.transport = Types.Queued && member.sequence > 0)
-               selected))
-      || sequences <> List.sort_uniq Int.compare sequences
-      || Int64.of_int (List.length ids)
-         > Int64.sub Int64.max_int (Cursor.to_int64 state.checkpoint)
-    in
-    let excluded =
-      List.filter_map
-        (fun (id, owners) ->
-           if
-             uuid_member id ids
-             && List.exists (fun owner -> not (uuid_member owner sorted)) owners
-           then Some id
-           else None)
-        queued_dependency_owners
-    in
-    let dependency = List.find_opt (fun id -> uuid_member id excluded) ids in
+  let precond state (event : input_event) =
+    match state, event with
+    | Awaiting_request _, Begin _
+    | Denied, Commit_requested _
+    | (Prepared _ | Writing | Consumed), Commit_requested _
+    | Validating _, Commit_checked _
+    | Writing, Persistence_finished _ -> true
+    | Awaiting_evidence (_, request), Captured target -> matches request target
+    | Awaiting_dependencies (_, members), Dependencies_observed conflict ->
+      Option.fold
+        ~none:true
+        ~some:(fun id -> uuid_member id (member_ids members))
+        conflict
+    | _ -> false
+  ;;
+
+  let submit_contract state members dependency instruction =
     let includes_delete =
-      List.exists
-        (fun member -> member.operation = Types.Delete_blocks_operation)
-        selected
+      List.exists (fun member -> member.operation = Types.Delete_blocks_operation) members
     in
+    let count = List.length members in
     let bytes =
-      List.fold_left (fun sum member -> sum + member.plaintext_bytes) 0 selected
+      List.fold_left (fun sum member -> sum + member.plaintext_bytes) 0 members
     in
-    match instruction with
-    | Apply (Submit sent) ->
-      uuid_lists_equal ids sent
-      && (not invalid_members)
-      && dependency = None
-      && ((not includes_delete) || List.length ids = 1)
+    match dependency, instruction with
+    | Some id, Deny (Outbox_dependency_ineligible rejected) ->
+      Graph.Uuid.equal id rejected
+    | None, Apply (Submit sent) ->
+      uuid_lists_equal (member_ids members) sent
+      && ((not includes_delete) || count = 1)
       && bytes <= state.maximum_wire_bytes
-    | Deny (Outbox_transition_invalid _) -> invalid_members
-    | Deny (Outbox_dependency_ineligible id) ->
-      (not invalid_members) && Option.exists (Graph.Uuid.equal id) dependency
-    | Deny Outbox_delete_requires_singleton ->
-      (not invalid_members) && dependency = None && includes_delete && List.length ids > 1
-    | Deny Outbox_limit_exceeded ->
-      (not invalid_members)
-      && dependency = None
-      && ((not includes_delete) || List.length ids = 1)
-      && bytes > state.maximum_wire_bytes
+    | None, Deny Outbox_delete_requires_singleton -> includes_delete && count > 1
+    | None, Deny Outbox_limit_exceeded ->
+      ((not includes_delete) || count = 1) && bytes > state.maximum_wire_bytes
     | _ -> false
   ;;
 
@@ -623,15 +710,85 @@ module Test = struct
     | Submit_group _ -> false
   ;;
 
+  let check_plan (config : config) next = function
+    | [ Apply plan ] ->
+      next = Prepared { revision = config.revision; duplicate = plan = Duplicate }
+    | [ Deny _ ] -> next = Denied
+    | _ -> false
+  ;;
+
   let postcond state input { next; effects } =
-    state = next
-    && precond state input
+    let denied error = next = Denied && effects = [ Deny error ] in
+    let invalid reason = denied (Types.Outbox_transition_invalid reason) in
+    let rejected retained error = next = retained && effects = [ Deny error ] in
+    precond state input
     &&
-    match state.target, input, effects with
-    | Submission { members; queued_dependency_owners }, Submit_group ids, [ instruction ]
-      -> submit_contract state members queued_dependency_owners ids instruction
-    | Existing_batch { id; members; terminal }, event, [ instruction ] ->
-      batch_contract state id members terminal event instruction
+    match state, input with
+    | Awaiting_request config, Begin { request; database_closed; token_matches } ->
+      (match database_closed, token_matches, request with
+       | true, _, _ -> denied Outbox_database_closed
+       | false, false, _ -> denied Outbox_sync_token_conflict
+       | false, true, Submit_group [] -> invalid "empty submit group"
+       | false, true, Submit_group ids
+         when List.length ids <> List.length (List.sort_uniq Graph.Uuid.compare ids) ->
+         invalid "duplicate submit member"
+       | false, true, _ ->
+         next = Awaiting_evidence (config, request) && effects = [ Capture_evidence ])
+    | Awaiting_evidence (config, Submit_group ids), Captured (Submission members) ->
+      let sequences = List.map (fun member -> member.sequence) members in
+      if not (uuid_lists_equal ids (member_ids members))
+      then invalid "submit member is missing"
+      else if not (List.for_all (fun member -> member.transport = Types.Queued) members)
+      then invalid "submit member is not queued"
+      else if
+        Int64.of_int (List.length ids)
+        > Int64.sub Int64.max_int (Cursor.to_int64 config.checkpoint)
+      then invalid "server cursor interval overflows int64"
+      else if
+        sequences <> List.sort_uniq Int.compare sequences
+        || List.exists (fun sequence -> sequence <= 0) sequences
+      then invalid "submit members are reordered"
+      else
+        next = Awaiting_dependencies (config, members) && effects = [ Check_dependencies ]
+    | ( Awaiting_evidence (config, request)
+      , Captured (Existing_batch { id; members; terminal }) ) ->
+      check_plan config next effects
+      &&
+        (match effects with
+        | [ instruction ] -> batch_contract config id members terminal request instruction
+        | _ -> false)
+    | Awaiting_dependencies (config, members), Dependencies_observed conflict ->
+      check_plan config next effects
+      &&
+        (match effects with
+        | [ instruction ] -> submit_contract config members conflict instruction
+        | _ -> false)
+    | ( (Prepared _ | Writing | Consumed)
+      , Commit_requested { owner_matches; database_closed } ) ->
+      (match owner_matches, database_closed, state with
+       | false, _, _ -> rejected state Outbox_commit_generation_invalidated
+       | true, true, _ -> rejected state Outbox_commit_database_closed
+       | true, false, Prepared prepared ->
+         next = Validating prepared && effects = [ Validate_commit ]
+       | true, false, _ -> rejected state Outbox_preparation_consumed)
+    | Validating prepared, Commit_checked { revision; validation } ->
+      (match validation with
+       | Error error -> rejected (Prepared prepared) error
+       | Ok () ->
+         if revision = prepared.revision
+         then
+           if prepared.duplicate
+           then next = Consumed && effects = [ Complete_duplicate ]
+           else next = Writing && effects = [ Write ]
+         else rejected (Prepared prepared) Outbox_commit_token_conflict)
+    | Writing, Persistence_finished result ->
+      next = Consumed
+      &&
+        (match result with
+        | Ok () -> effects = [ Publish_commit ]
+        | Error message ->
+          effects = [ Roll_back (Outbox_commit_persistence_failed message) ])
+    | Denied, Commit_requested _ -> next = Denied && effects = []
     | _ -> false
   ;;
 
@@ -717,14 +874,15 @@ module Test = struct
     (Types.Retry_group id :: replies) @ partitions [] (member_ids members)
   ;;
 
-  let arb_input_event state =
+  let missing =
+    "ffffffff-ffff-4fff-8fff-ffffffffffff" |> Graph.Uuid.of_string |> Result.get_ok
+  ;;
+
+  let arb_request state target =
     let events =
-      match state.target with
-      | Submission { members; _ } ->
+      match target with
+      | Submission members ->
         let ids = member_ids members in
-        let missing =
-          "ffffffff-ffff-4fff-8fff-ffffffffffff" |> Graph.Uuid.of_string |> Result.get_ok
-        in
         List.map
           (fun ids -> Types.Submit_group ids)
           ([]
@@ -733,6 +891,66 @@ module Test = struct
            :: (ids @ [ missing ])
            :: List.concat_map (fun id -> [ [ id ]; [ id; id ] ]) ids)
       | Existing_batch { id; members; terminal } -> batch_events state id members terminal
+    in
+    QCheck.oneof_list ~print:show_request events
+  ;;
+
+  let commit_events =
+    [ Commit_requested { owner_matches = true; database_closed = false }
+    ; Commit_requested { owner_matches = false; database_closed = true }
+    ; Commit_requested { owner_matches = true; database_closed = true }
+    ]
+  ;;
+
+  let arb_input_event state =
+    let events =
+      match state with
+      | Awaiting_request _ ->
+        [ Begin
+            { request = Submit_group [ missing ]
+            ; database_closed = false
+            ; token_matches = true
+            }
+        ; Begin
+            { request = Submit_group []; database_closed = true; token_matches = false }
+        ; Begin
+            { request = Submit_group []; database_closed = false; token_matches = false }
+        ; Begin
+            { request = Submit_group []; database_closed = false; token_matches = true }
+        ; Begin
+            { request = Submit_group [ missing; missing ]
+            ; database_closed = false
+            ; token_matches = true
+            }
+        ]
+      | Awaiting_evidence (_, Submit_group _) -> [ Captured (Submission []) ]
+      | Awaiting_evidence
+          ( _
+          , ( Retry_group id
+            | Accept_group { batch_id = id; _ }
+            | Reject_group { batch_id = id; _ } ) ) ->
+        [ Captured (Existing_batch { id; members = []; terminal = Ok None })
+        ; Captured
+            (Existing_batch
+               { id; members = []; terminal = Ok (Some Terminal_proven_unexecuted) })
+        ]
+      | Awaiting_dependencies (_, members) ->
+        Dependencies_observed None
+        :: List.map (fun member -> Dependencies_observed (Some member.id)) members
+      | Prepared _ | Consumed -> commit_events
+      | Validating { revision; _ } ->
+        [ Commit_checked { revision; validation = Ok () }
+        ; Commit_checked { revision = revision + 1; validation = Ok () }
+        ; Commit_checked
+            { revision = revision + 1; validation = Error Outbox_crypto_required }
+        ]
+      | Writing ->
+        Persistence_finished (Ok ())
+        :: Persistence_finished (Error "write failed")
+        :: commit_events
+      | Denied ->
+        (* A denied request has no continuation. *)
+        [ Commit_requested { owner_matches = true; database_closed = false } ]
     in
     QCheck.oneof_list ~print:show_input_event events
   ;;

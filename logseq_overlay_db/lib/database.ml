@@ -278,7 +278,7 @@ type prepared_outbox_transition =
   ; transition : Types.outbox_transition
   ; plan : outbox_plan
   ; protection_request : protection_request option
-  ; mutable transition_consumed : bool
+  ; mutable transition_state : Transition.state
   }
 
 type authoritative_preparation =
@@ -7570,10 +7570,23 @@ let inspect_sync database =
            ~submissions:(List.map descriptor database.outbox)))
 ;;
 
-let find_outbox database id =
-  List.find_opt
-    (fun (record : outbox_record) -> Graph.Uuid.equal record.mutation_id id)
-    database.outbox
+let submission_records database ids =
+  let by_id = Hashtbl.create (List.length ids) in
+  let key = Graph.Uuid.to_string in
+  List.iter (fun id -> Hashtbl.add by_id (key id) None) ids;
+  let rec collect remaining = function
+    | [] -> ()
+    | _ when remaining = 0 -> ()
+    | (record : outbox_record) :: rest ->
+      let id = key record.mutation_id in
+      (match Hashtbl.find_opt by_id id with
+       | Some None ->
+         Hashtbl.replace by_id id (Some record);
+         collect (remaining - 1) rest
+       | _ -> collect remaining rest)
+  in
+  collect (Hashtbl.length by_id) database.outbox;
+  List.filter_map (fun id -> Hashtbl.find by_id (key id)) ids
 ;;
 
 let batch_records database id =
@@ -7613,24 +7626,43 @@ let mutation_required_uuids (record:outbox_record) = match record.mutation with
 ;;
 
 
-let submission_dependency_owners database selected =
-  List.map
+let first_submission_dependency_conflict database selected =
+  let selected_ids = Hashtbl.create (List.length selected) in
+  let key = Graph.Uuid.to_string in
+  List.iter
+    (fun (record : outbox_record) -> Hashtbl.add selected_ids (key record.mutation_id) ())
+    selected;
+  let owners = Hashtbl.create 16 in
+  (* The outbox is in increasing sequence order. Extend the index only through
+     the prefix earlier than the selected record under consideration. *)
+  let rec index_before sequence = function
+    | (record : outbox_record) :: rest when record.sequence < sequence ->
+      if record.transport_state = Types.Queued
+      then
+        List.iter
+          (fun introduced ->
+             let uuid = key introduced in
+             if not (Hashtbl.mem owners uuid)
+             then Hashtbl.add owners uuid record.mutation_id)
+          (mutation_introduced_uuids record);
+      index_before sequence rest
+    | rest -> rest
+  in
+  let remaining = ref database.outbox in
+  List.find_map
     (fun (record : outbox_record) ->
-       let owners =
-         mutation_required_uuids record
-         |> List.filter_map (fun required ->
-           database.outbox
-           |> List.find_map (fun (candidate : outbox_record) ->
-             if
-               candidate.sequence < record.sequence
-               && candidate.transport_state = Types.Queued
-               && List.exists
-                    (Graph.Uuid.equal required)
-                    (mutation_introduced_uuids candidate)
-             then Some candidate.mutation_id
-             else None))
-       in
-       record.mutation_id, owners)
+       match mutation_required_uuids record with
+       | [] -> None
+       | required ->
+         remaining := index_before record.sequence !remaining;
+         if
+           List.exists
+             (fun uuid ->
+                Hashtbl.find_opt owners (key uuid)
+                |> Option.exists (fun id -> not (Hashtbl.mem selected_ids (key id))))
+             required
+         then Some record.mutation_id
+         else None)
     selected
 ;;
 
@@ -7843,13 +7875,10 @@ let outbox_terminal_observation database id =
 let outbox_transition_evidence database (transition : Types.outbox_transition) =
   match transition with
   | Submit_group ids ->
-    let records = List.filter_map (find_outbox database) ids in
+    let records = submission_records database ids in
     ( records
     , Transition.Submission
-        { members =
-            List.map (outbox_transition_member ~include_dependencies:false) records
-        ; queued_dependency_owners = submission_dependency_owners database records
-        } )
+        (List.map (outbox_transition_member ~include_dependencies:false) records) )
   | Retry_group id | Accept_group { batch_id = id; _ } | Reject_group { batch_id = id; _ }
     ->
     let records = batch_records database id in
@@ -7872,20 +7901,35 @@ let outbox_transition_evidence database (transition : Types.outbox_transition) =
 
 let begin_outbox_transition database ~expected transition =
   Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
-    if database.closed
-    then Error Types.Outbox_database_closed
-    else if not (Types.sync_token_equal expected (sync_token database.sync_revision))
-    then Error Types.Outbox_sync_token_conflict
-    else (
+    let state =
+      Transition.Machine.initial
+        { checkpoint = database.checkpoint
+        ; checkpoint_checksum = database.checkpoint_metadata.checksum
+        ; maximum_wire_bytes = database.dependencies.limits.wire_batch_max_bytes
+        ; revision = database.sync_revision
+        }
+      |> Result.get_ok
+    in
+    let admission =
+      Transition.Machine.step state
+        (Begin
+           { request = transition
+           ; database_closed = database.closed
+           ; token_matches =
+               Types.sync_token_equal expected (sync_token database.sync_revision)
+           })
+    in
+    match admission.effects with
+    | [ Deny error ] -> Error error
+    | [ Capture_evidence ] ->
       let records, target = outbox_transition_evidence database transition in
-      let state =
-        Transition.Machine.initial
-          { checkpoint = database.checkpoint
-          ; checkpoint_checksum = database.checkpoint_metadata.checksum
-          ; maximum_wire_bytes = database.dependencies.limits.wire_batch_max_bytes
-          ; target
-          }
-        |> Result.get_ok
+      let captured = Transition.Machine.step admission.next (Captured target) in
+      let planned =
+        match captured.effects with
+        | [ Check_dependencies ] ->
+          let conflict = first_submission_dependency_conflict database records in
+          Transition.Machine.step captured.next (Dependencies_observed conflict)
+        | _ -> captured
       in
       let make plan protection_request =
         Ok
@@ -7894,14 +7938,13 @@ let begin_outbox_transition database ~expected transition =
             ; transition
             ; plan
             ; protection_request
-            ; transition_consumed = false
+            ; transition_state = planned.next
             }
           , protection_request )
       in
-      match (Transition.Machine.step state transition).effects with
+      (match planned.effects with
       | [ Deny error ] -> Error error
-      | [ Apply (Submit ids) ] ->
-        let records = records_for_ids records ids in
+      | [ Apply (Submit _) ] ->
         let items =
           records
           |> List.concat_map (fun (record : outbox_record) ->
@@ -7935,7 +7978,8 @@ let begin_outbox_transition database ~expected transition =
              })
           None
       | [ Apply Duplicate ] -> make Duplicate_plan None
-      | _ -> assert false))
+      | _ -> assert false)
+    | _ -> assert false)
 ;;
 
 let protection_plaintexts request = request.protection_items
@@ -9957,24 +10001,34 @@ let apply_outbox_transition database preparation ~encrypted =
   serialize_commit database (fun () ->
     let change, outcome =
       Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
-        if preparation.transition_owner != database
-        then None, Error Types.Outbox_commit_generation_invalidated
-        else if database.closed
-        then None, Error Types.Outbox_commit_database_closed
-        else if preparation.transition_consumed
-        then None, Error Types.Outbox_preparation_consumed
-        else (
-          match outbox_submission_batch preparation ~encrypted with
-          | Error error -> None, Error error
-          | Ok _ when database.sync_revision <> preparation.transition_revision ->
-            None, Error Types.Outbox_commit_token_conflict
-          | Ok submission_batch ->
-            preparation.transition_consumed <- true;
+        let admission =
+          Transition.Machine.step preparation.transition_state
+            (Commit_requested
+               { owner_matches = preparation.transition_owner == database
+               ; database_closed = database.closed
+               })
+        in
+        match admission.effects with
+        | [ Deny error ] -> None, Error error
+        | [ Validate_commit ] ->
+          let validated = outbox_submission_batch preparation ~encrypted in
+          let checked =
+            Transition.Machine.step admission.next
+              (Commit_checked
+                 { revision = database.sync_revision
+                 ; validation = Result.map (fun _ -> ()) validated
+                 })
+          in
+          preparation.transition_state <- checked.next;
+          let consume_protection () =
             Option.iter
               (fun request -> request.protection_consumed <- true)
-              preparation.protection_request;
-            if preparation.plan = Duplicate_plan
-            then (
+              preparation.protection_request
+          in
+          (match checked.effects with
+          | [ Deny error ] -> None, Error error
+          | [ Complete_duplicate ] ->
+              consume_protection ();
               let revision = projection_revision database.projection in
               ( None
               , Ok
@@ -9986,8 +10040,10 @@ let apply_outbox_transition database preparation ~encrypted =
                   ; activity = Logically_inactive
                   ; logical_change_summary = No_logical_change
                   ; submission_batch = None
-                  } ))
-            else (
+                  } )
+          | [ Write ] ->
+              consume_protection ();
+              let submission_batch = Result.get_ok validated in
               let previous_sync_revision = database.sync_revision in
               let previous_projection = database.projection in
               let logical_before =
@@ -10202,8 +10258,14 @@ let apply_outbox_transition database preparation ~encrypted =
                 | Reject_stale_plan _ | Duplicate_plan -> []
               in
               database.sync_revision <- database.sync_revision + 1;
-              match persist_outbox ~terminal_batches database with
-              | Error message ->
+              let persisted = persist_outbox ~terminal_batches database in
+              let completed =
+                Transition.Machine.step preparation.transition_state
+                  (Persistence_finished persisted)
+              in
+              preparation.transition_state <- completed.next;
+              (match completed.effects with
+              | [ Roll_back error ] ->
                 database.sync_revision <- previous_sync_revision;
                 database.projection <- previous_projection;
                 database.outbox <- previous_outbox;
@@ -10240,8 +10302,8 @@ let apply_outbox_transition database preparation ~encrypted =
                      <- stale_earliest_conflict_cursor;
                      record.stale_conflicts <- stale_conflicts)
                   previous_records;
-                None, Error (Types.Outbox_commit_persistence_failed message)
-              | Ok () ->
+                None, Error error
+              | [ Publish_commit ] ->
                 refresh_queryable_outbox database;
                 database.receipts <- [];
                 let before_projection_revision =
@@ -10265,7 +10327,10 @@ let apply_outbox_transition database preparation ~encrypted =
                     ; activity
                     ; logical_change_summary
                     ; submission_batch
-                    } ))))
+                    } )
+              | _ -> assert false)
+          | _ -> assert false)
+        | _ -> assert false)
     in
     change, outcome)
 ;;
