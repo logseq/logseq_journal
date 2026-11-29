@@ -345,7 +345,7 @@ type t =
   ; children_interests : (string, children_interest) Hashtbl.t
   ; detail_pages : (string, Graph.page) Hashtbl.t
   ; detail_children : (string, Projection.children_page) Hashtbl.t
-  ; favorites : Favorites.t
+  ; mutable favorites : Favorites.t
   ; changed_point_epochs : (string, int64) Hashtbl.t
   ; confirmations : Confirmation.t
   ; feed : Feed.t
@@ -408,7 +408,7 @@ let create ?(on_change=fun _->()) ?(on_projection_changes=fun _->()) ?(localtime
   ; children_interests = Hashtbl.create 32
   ; detail_pages = Hashtbl.create 32
   ; detail_children = Hashtbl.create 32
-  ; favorites = Favorites.create ()
+  ; favorites = Result.get_ok (Favorites.initial ())
   ; changed_point_epochs = Hashtbl.create 32
   ; confirmations = Confirmation.create ()
   ; feed = Feed.create ()
@@ -449,7 +449,7 @@ let reset t =
   Hashtbl.clear t.children_interests;
   Hashtbl.clear t.detail_pages;
   Hashtbl.clear t.detail_children;
-  Favorites.reset t.favorites;
+  t.favorites <- (Favorites.step t.favorites Favorites.Reset).next;
   Hashtbl.clear t.changed_point_epochs;
   Confirmation.reset t.confirmations;
   Feed.set_filter t.feed ~tags:[] ~statuses:[] ~days:None;
@@ -530,28 +530,36 @@ let point ?source_epoch ?background t operation ~page uuid =
   if page then read ?source_epoch ?background t operation (Worker.Page{uuid;revision=None})
   else read ?source_epoch ?background t operation (Worker.Outline_block{uuid;revision=None})
 let mutate = make_request
-let favorites_ports t =
-  Favorites.
-    { plan_read = (fun ~maximum_items value query -> read ~maximum_items t (Favorite_read value) query)
-    ; remember_page = (fun (page : Graph.page) ->
-        Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page)
-    }
+let favorites_response : Favorites.notification -> response = function
+  | Favorites_loaded (request, result) -> response (Favorites_loaded (request, result))
+  | Favorites_failed (request, stale, message) -> response (Favorites_failed (request, stale, message))
+  | Favorites_invalidated -> response Favorites_invalidated
+  | Rejected (Projection_rejection message) -> response (Rejected (Projection_failure message))
+  | Diagnostic { operation; request_id; error } ->
+    response (Diagnostic { operation; request_id; error })
+  | Rejected (Worker_rejection { operation; request_id; error }) ->
+    response (Rejected (Worker_failure { operation; request_id; error }))
 ;;
 
-let favorites_output (value : Favorites.output) =
-  { requests = Rrbvec.to_list value.requests
-  ; responses = Rrbvec.to_list (Rrbvec.map
-      (function
-        | Favorites.Favorites_loaded (request, result) -> response (Favorites_loaded (request, result))
-        | Favorites_failed (request, stale, message) -> response (Favorites_failed (request, stale, message))
-        | Favorites_invalidated -> response Favorites_invalidated
-        | Rejected (Projection_rejection message) -> response (Rejected (Projection_failure message))
-        | Diagnostic { operation; request_id; error } ->
-          response (Diagnostic { operation; request_id; error })
-        | Rejected (Worker_rejection { operation; request_id; error }) ->
-          response (Rejected (Worker_failure { operation; request_id; error })))
-      value.responses)
-  }
+let step_favorites t event =
+  let transition = Favorites.step t.favorites event in
+  t.favorites <- transition.next;
+  let requests, responses =
+    List.fold_left
+      (fun (requests, responses) -> function
+         | Favorites.Read { demand; maximum_items; operation; query } ->
+           let request =
+             read ~maximum_items ~background:(demand = Favorites.Background)
+               t (Favorite_read operation) query
+           in
+           request :: requests, responses
+         | Favorites.Remember_page page ->
+           Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
+           requests, responses
+         | Favorites.Respond value -> requests, favorites_response value :: responses)
+      ([], []) transition.effects
+  in
+  { requests = List.rev requests; responses = List.rev responses }
 ;;
 
 (* Only a public output boundary issues a demand. Internal completions never
@@ -1012,8 +1020,7 @@ let take_insertion_recoveries t =
 let submit_unowned t (request : Journal_graph_request.t) =
   match request with
   | Load_task_statuses -> requests [ request_task_catalog t ]
-  | Load_favorites request ->
-    requests [ Favorites.load ~ports:(favorites_ports t) request ]
+  | Load_favorites request -> step_favorites t (Favorites.Load request)
   | Inspect_admission request ->
     requests [ read t (Admission_info request) Worker.Admission ]
   | Load_feed { cursor; root_limit; day_limit; request_generation } ->
@@ -1502,11 +1509,7 @@ let reference_plan t = function
 
 let hydration_for_changes t ~request_generation windows =
   let blocks, pages, structures = changed_interests windows in
-  let favorites =
-    Favorites.changes t.favorites ~ports:(favorites_ports t)
-      ~blocks:(Rrbvec.of_list blocks) ~pages:(Rrbvec.of_list pages)
-      ~structures:(Rrbvec.of_list structures) |> favorites_output
-  in
+  let favorites = step_favorites t (Favorites.Changes { blocks; pages; structures }) in
   (* Fence old fragments before issuing the shared or dedicated point reads. *)
   List.iter (fun block -> Reference.fence t.references ~now:(fun () -> t.next_request) (Graph.Uuid.to_string block)) blocks;
   List.iter (fun page -> Reference.fence t.references ~now:(fun () -> t.next_request) (Graph.Uuid.to_string page)) pages;
@@ -1993,8 +1996,8 @@ let failure_output
       ids;
     if !current then responses [ task_catalog_response ~error:message t;
       response(Diagnostic worker_failure) ] else empty
-  | Favorite_read value ->
-    Favorites.fail t.favorites value ~request_id ~code ~message ~error |> favorites_output
+  | Favorite_read read ->
+    step_favorites t (Favorites.Read_failed { read; request_id; code; message; error })
   | Feed_read operation ->
     responses [response (match Feed.failure_scope operation with
       | Feed request_generation -> Feed_failed {request_generation;failure=Worker_failure worker_failure}
@@ -2136,8 +2139,7 @@ let receive_result t ~origin ~request_id result =
      | Query_result (Worker.Favorites _, result) ->
        (match operation with
         | Favorite_read read when Favorites.accepts_list read ->
-          Favorites.receive_list t.favorites ~ports:(favorites_ports t) read result
-          |> favorites_output |> background_demands t
+          step_favorites t (Favorites.List_completed (read, result))
         | _ -> failure_output t operation request_id "Unexpected favorites response.")
      | (Read_failed _ | Read_error _) as failed ->
        let code,message,error=match failed with
@@ -2323,10 +2325,8 @@ let receive_result t ~origin ~request_id result =
           remember_page_revision t page.uuid revision;
           Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
           finish_child_parent t ~root ~round ~summary (page_root_member page revision)
-        | _, Favorite_read value when Favorites.accepts_page t.favorites value ->
-          let planned = Favorites.receive_page t.favorites ~ports:(favorites_ports t) value lookup in
-          let output = favorites_output planned in
-          if planned.background then background_demands t output else output
+        | _, Favorite_read read when Favorites.accepts_page t.favorites read ->
+          step_favorites t (Favorites.Page_completed (read, lookup))
         | Worker_pure_data.V2_present_page { page; revision }, Changed_detail_page _ when not page.recycled ->
           Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
           remember_page_revision t page.uuid revision;
@@ -2511,10 +2511,8 @@ let receive_result t ~origin ~request_id result =
             value.tag_titles
         | Worker_pure_data.V2_missing_block _ -> ());
        (match lookup, operation with
-        | _, Favorite_read value when Favorites.accepts_block t.favorites value ->
-          let planned = Favorites.receive_block t.favorites ~ports:(favorites_ports t) value lookup in
-          let output = favorites_output planned in
-          if planned.background then background_demands t output else output
+        | _, Favorite_read read when Favorites.accepts_block t.favorites read ->
+          step_favorites t (Favorites.Block_completed (read, lookup))
         | ( Worker_pure_data.V2_present_block { value; revision }
           , Detail_block { generation; limit; after; _ } ) ->
           remember_block_revision t value.block.uuid revision;
@@ -2631,11 +2629,8 @@ let receive_result t ~origin ~request_id result =
                          ; failure = Projection_failure message
                          })
                   ]))
-        | Favorite_read value when Favorites.accepts_memberships value ->
-          let planned = Favorites.receive_memberships t.favorites ~ports:(favorites_ports t)
-              value items children.next in
-          let output = favorites_output planned in
-          if planned.background then background_demands t output else output
+        | Favorite_read read when Favorites.accepts_memberships read ->
+          step_favorites t (Favorites.Memberships_completed (read, items, children.next))
         | Changed_children { page; root; limit } ->
           let children = children_result items (Option.map (fun after -> ({Projection.after;maximum_items=limit}:Projection.child_cursor)) children.next) in
           let interest =
