@@ -76,6 +76,11 @@ type input_event =
   | Append_failed of string * string
   | Admit_child of child_admission
   | Retry_child
+  | Edit_child_source of string
+  | Edit_child of Ui.Event.Payload.text_edit
+  | Set_child_task of Journal_model.task_state
+  | Toggle_child_task of Journal_model.task_state
+  | Child_created of { child : Journal_model.t; parent : Journal_model.t }
 
 type output_instruction = Journal_graph_request.t
 
@@ -556,6 +561,101 @@ let start_child
   | _ -> no_effect t
 ;;
 
+let replace_child_source (t : t) source =
+  let capture =
+    match t.child_capture with
+    | None -> Journal_capture.create ~session_number:t.session_number ~source
+    | Some capture -> Journal_capture.update_source capture ~source
+  in
+  if t.pending <> None
+  then { t with child_capture = Some capture }
+  else { t with child_capture = Some capture; mode = Reading; child_error = None }
+;;
+
+let accept_child_edit t edit =
+  let initial =
+    match t.child_capture with
+    | Some capture -> capture
+    | None -> Journal_capture.create ~session_number:t.session_number ~source:""
+  in
+  let capture = Journal_capture.apply_text_edit initial edit in
+  if capture == initial
+  then t
+  else if t.pending <> None
+  then { t with child_capture = Some capture }
+  else { t with child_capture = Some capture; mode = Reading; child_error = None }
+;;
+
+let choose_child_task (t : t) task_state =
+  if t.mode = Saving_child
+  then t
+  else (
+    let t = if t.child_capture = None then replace_child_source t "" else t in
+    let child_capture =
+      Option.map
+        (fun capture -> Journal_capture.with_task_state capture task_state)
+        t.child_capture
+    in
+    if Option.fold ~none:false ~some:Journal_capture.retry_identity_locked child_capture
+    then (
+      let pending = pending_with_child_status t.pending task_state in
+      { t with child_capture; pending })
+    else { t with child_capture; mode = Reading; pending = None; child_error = None })
+;;
+
+let toggle_task (t : t) selected =
+  let current =
+    Option.map Journal_capture.task_state t.child_capture
+    |> Option.value ~default:Journal_model.No_status
+  in
+  choose_child_task
+    t
+    (match current with
+     | Journal_model.No_status -> selected
+     | Status _ | Default_status | Invalid_status _ -> No_status)
+;;
+
+let complete_child (t : t) ~child ~parent =
+  if matching_child t.pending ~root_id:t.root_id ~child ~parent
+  then (
+    let current = branch t t.root_id in
+    let id = Journal_model.id child in
+    invalidate_rows
+      { t with
+        blocks = add_blocks t.blocks [ child; parent ]
+      ; branches =
+          Blocks.add
+            t.root_id
+            { appended = id :: List.filter (( <> ) id) current.appended
+            ; children = List.filter (( <> ) id) current.children @ [ id ]
+            ; loaded =
+                current.loaded && current.continuation = None && current.pending = None
+            ; continuation = None
+            ; pending = None
+            ; pending_blocks = None
+            ; error = None
+            }
+            t.branches
+      ; mode = Reading
+      ; pending = None
+      ; automatic_reads = 0
+      ; materialized_blocks = 0
+      ; session_number =
+          Int64.succ
+            (Option.fold
+               ~none:t.session_number
+               ~some:(fun capture ->
+                 ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
+               t.child_capture)
+      ; child_capture = Option.bind t.child_capture Journal_capture.finish_submission
+      ; child_error = None
+      ; composer_revision = Int64.succ t.composer_revision
+      ; reveal_id = Some id
+      ; reveal_outcome = None
+      })
+  else t
+;;
+
 let step (t : t) = function
   | Observe_visible_range (first, last) ->
     let first = Int64.max 0L first in
@@ -563,6 +663,11 @@ let step (t : t) = function
     no_effect (if range = t.visible_range then t else { t with visible_range = range })
   | Append_failed (block_id, message) ->
     no_effect (if pending_child t.pending block_id then fail_child_attempt t message else t)
+  | Edit_child_source source -> no_effect (replace_child_source t source)
+  | Edit_child edit -> no_effect (accept_child_edit t edit)
+  | Set_child_task task_state -> no_effect (choose_child_task t task_state)
+  | Toggle_child_task selected -> no_effect (toggle_task t selected)
+  | Child_created { child; parent } -> no_effect (complete_child t ~child ~parent)
   | Admit_child admission -> start_child t admission
   | Retry_child ->
     (match t.mode, t.pending with
@@ -675,51 +780,10 @@ let row_key = function
   | More { parent_id; _ } -> "more:" ^ parent_id
 ;;
 
-let update_child_source (t : t) source =
-  let capture=match t.child_capture with
-    |None->Journal_capture.create ~session_number:t.session_number ~source
-    |Some capture->Journal_capture.update_source capture ~source in
-  if t.pending<>None then {t with child_capture=Some capture}
-  else {t with child_capture=Some capture;mode=Reading;child_error=None}
-;;
-
-let apply_child_edit t edit =
-  let initial=Option.value t.child_capture
-    ~default:(Journal_capture.create ~session_number:t.session_number ~source:"")in
-  let capture=Journal_capture.apply_text_edit initial edit in
-  if capture==initial then t
-  else if t.pending<>None then {t with child_capture=Some capture}
-  else {t with child_capture=Some capture;mode=Reading;child_error=None}
-;;
-
-let set_child_task (t : t) task_state =
-  if t.mode = Saving_child
-  then t
-  else (
-    let t = if t.child_capture = None then update_child_source t "" else t in
-    let child_capture =
-      Option.map
-        (fun capture -> Journal_capture.with_task_state capture task_state)
-        t.child_capture
-    in
-    if Option.fold ~none:false ~some:Journal_capture.retry_identity_locked child_capture
-    then (
-      let pending = pending_with_child_status t.pending task_state in
-      { t with child_capture; pending })
-    else { t with child_capture; mode = Reading; pending = None;child_error=None })
-;;
-
-let toggle_child_task (t : t) =
-  let current =
-    Option.map Journal_capture.task_state t.child_capture
-    |> Option.value ~default:Journal_model.No_status
-  in
-  set_child_task
-    t
-    (match current with
-     | Journal_model.No_status -> Journal_model.Default_status
-     | Status _ | Default_status | Invalid_status _ -> No_status)
-;;
+let update_child_source t source = (step t (Edit_child_source source)).next
+let apply_child_edit t edit = (step t (Edit_child edit)).next
+let set_child_task t task_state = (step t (Set_child_task task_state)).next
+let toggle_child_task t = (step t (Toggle_child_task Journal_model.Default_status)).next
 
 let admit_child
       (t : t)
@@ -844,46 +908,7 @@ let account_initial_update ~(previous : t) (t : t) =
   else t
 ;;
 
-let apply_child_created (t : t) ~child ~parent =
-  if matching_child t.pending ~root_id:t.root_id ~child ~parent
-  then (
-    let current = branch t t.root_id in
-    let id = Journal_model.id child in
-    invalidate_rows
-      { t with
-        blocks = add_blocks t.blocks [ child; parent ]
-      ; branches =
-          Blocks.add
-            t.root_id
-            { appended = id :: List.filter ((<>)id) current.appended
-            ; children = List.filter (( <> ) id) current.children @ [ id ]
-            ; loaded =
-                current.loaded && current.continuation = None && current.pending = None
-            ; continuation = None
-            ; pending = None
-            ; pending_blocks = None
-            ; error = None
-            }
-            t.branches
-      ; mode = Reading
-      ; pending = None
-      ; automatic_reads = 0
-      ; materialized_blocks = 0
-      ; session_number =
-          Int64.succ
-            (Option.fold
-               ~none:t.session_number
-               ~some:(fun capture ->
-                 ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
-               t.child_capture)
-      ; child_capture = Option.bind t.child_capture Journal_capture.finish_submission
-      ; child_error = None
-      ; composer_revision = Int64.succ t.composer_revision
-      ; reveal_id = Some id
-      ; reveal_outcome = None
-      })
-  else t
-;;
+let apply_child_created t ~child ~parent = (step t (Child_created { child; parent })).next
 
 let preview_child_created (t:t) ~command ~child ~parent ~error =
   if not(has_child_request t command) || not(matching_child t.pending ~root_id:t.root_id ~child ~parent)
@@ -1035,6 +1060,11 @@ let show_input_event = function
   | Append_failed _ -> "Append_failed"
   | Admit_child _ -> "Admit_child"
   | Retry_child -> "Retry_child"
+  | Edit_child_source _ -> "Edit_child_source"
+  | Edit_child _ -> "Edit_child"
+  | Set_child_task _ -> "Set_child_task"
+  | Toggle_child_task _ -> "Toggle_child_task"
+  | Child_created _ -> "Child_created"
 ;;
 
 let show (t : t) =
@@ -1078,7 +1108,9 @@ struct
     | Loaded (_, detail) -> List.length detail.children.blocks <= page_limit
     | Admit_child _ -> can_admit t
     | Retry_child -> can_retry t
-    | Observe_visible_range _ | Load_failed _ | Append_failed _ -> true
+    | Observe_visible_range _ | Load_failed _ | Append_failed _
+    | Edit_child_source _ | Edit_child _ | Set_child_task _ | Toggle_child_task _
+    | Child_created _ -> true
 
   let pending_page t =
     Blocks.fold
@@ -1193,10 +1225,123 @@ struct
          next.child_capture
     && same_outline t next
 
+  let draft_source t = Option.map Journal_capture.source t.child_capture
+
+  let draft_task t =
+    Option.fold ~none:Journal_model.No_status ~some:Journal_capture.task_state t.child_capture
+  ;;
+
+  let capture_edit_window t =
+    Option.fold t.child_capture
+      ~none:(session_id t, ID.Text_input.Local_revision.zero, ID.Text_input.Document_revision.zero)
+      ~some:(fun capture ->
+        ( Journal_capture.session_id capture
+        , Journal_capture.accepted_local_revision capture
+        , Journal_capture.document_revision capture ))
+  ;;
+
+  let check_edit t next =
+    t.pending = next.pending
+    && (t.pending = None || (next.mode = t.mode && next.child_error = t.child_error))
+    && draft_task t = draft_task next
+    && t.composer_revision = next.composer_revision
+    && same_outline t next
+  ;;
+
+  let can_change_text t =
+    t.pending <> None
+    || Option.fold ~none:true
+         ~some:(fun capture ->
+           Journal_capture.phase capture <> Saving
+           && not (Journal_capture.retry_identity_locked capture))
+         t.child_capture
+  ;;
+
+  let check_native_edit t next (edit : Ui.Event.Payload.text_edit) =
+    let session, last_local, document = capture_edit_window t in
+    let valid =
+      ID.Text_input.Session_id.equal edit.session_id session
+      && ID.Text_input.Local_revision.compare edit.local_revision last_local > 0
+      && ID.Text_input.Document_revision.compare edit.base_document_revision document <= 0
+    in
+    if not (valid && can_change_text t)
+    then next == t
+    else if next == t
+    then edit.text = Option.value ~default:"" (draft_source t)
+    else
+      Option.exists
+        (fun capture ->
+           Journal_capture.source capture = edit.text
+           && Journal_capture.accepted_local_revision capture = edit.local_revision)
+        next.child_capture
+      && check_edit t next
+  ;;
+
+  let check_task t next desired =
+    if t.mode = Saving_child
+    then next == t
+    else
+      draft_task next = desired
+      && draft_source next = Some (Option.value ~default:"" (draft_source t))
+      && (match t.pending with
+          | Some (Journal_graph_request.Create_child command) when command.task_state <> desired ->
+            let expected =
+              { command with
+                task_state = desired
+              ; status_confirmation = true
+              ; status_intent_revision = Int64.succ command.status_intent_revision
+              }
+            in
+            next.pending = Some (Journal_graph_request.Create_child expected)
+          | _ -> next.pending = t.pending)
+      && same_outline t next
+  ;;
+
+  let check_settled_draft t next =
+    let retained =
+      Option.fold next.child_capture ~none:true ~some:(fun capture ->
+        Some (Journal_capture.source capture) = draft_source t
+        && Journal_capture.phase capture = Editing
+        && not (Journal_capture.retry_identity_locked capture))
+    in
+    retained
+    && (match t.child_capture, t.pending with
+        | Some capture, Some (Journal_graph_request.Create_child command)
+          when Journal_capture.pending_attachments capture = [] ->
+          (next.child_capture <> None) = (Journal_capture.source capture <> command.source)
+        | _ -> true)
+  ;;
+
+  let check_completion t next ~child ~parent =
+    if not (matching_child t.pending ~root_id:t.root_id ~child ~parent)
+    then next == t
+    else
+      let child_id = Journal_model.id child in
+      let current = branch next t.root_id in
+      t.next_request = next.next_request
+      && next.mode = Reading
+      && next.pending = None
+      && current.pending = None
+      && current.continuation = None
+      && next.child_error = None
+      && next.reveal_id = Some child_id
+      && next.composer_revision = Int64.succ t.composer_revision
+      && next.session_number =
+         Int64.succ
+           (Option.fold ~none:t.session_number
+              ~some:(fun capture -> ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
+              t.child_capture)
+      && find_block next ~block_id:child_id = Some child
+      && root next = parent
+      && List.filter (( = ) child_id) current.children = [ child_id ]
+      && other_branches_unchanged t next t.root_id
+      && check_settled_draft t next
+  ;;
+
   let postcond t event { next; effects } =
     let unchanged = next == t && effects = [] in
     t.root_id = next.root_id
-    && t.session_number = next.session_number
+    && (match event with Child_created _ -> true | _ -> t.session_number = next.session_number)
     && (match event with Observe_visible_range _ -> true | _ -> t.visible_range = next.visible_range)
     && (match event with
         | Observe_visible_range (first, last) ->
@@ -1261,7 +1406,19 @@ struct
              effects = [request] && next.pending = t.pending
              && next.mode = Saving_child && next.child_error = None
              && next.child_capture == t.child_capture && same_outline t next
-           | _ -> unchanged))
+           | _ -> unchanged)
+        | Edit_child_source source ->
+          effects = []
+          && (if can_change_text t
+              then draft_source next = Some source
+              else draft_source next = draft_source t)
+          && check_edit t next
+        | Edit_child edit -> effects = [] && check_native_edit t next edit
+        | Set_child_task desired -> effects = [] && check_task t next desired
+        | Toggle_child_task selected ->
+          let desired = if draft_task t = No_status then selected else No_status in
+          effects = [] && check_task t next desired
+        | Child_created { child; parent } -> effects = [] && check_completion t next ~child ~parent)
 
   let generated_id serial = Printf.sprintf "65e15000-0000-4000-a000-%012d" serial
 
@@ -1292,6 +1449,33 @@ struct
       else None
     in
     { root = parent; children = { blocks; continuation } }
+
+  let generated_edit t serial =
+    let session_id, last_local, base_document_revision = capture_edit_window t in
+    let text = Printf.sprintf "Generated draft %d" serial in
+    let length = String.length text in
+    Edit_child
+      { session_id
+      ; local_revision = ID.Text_input.Local_revision.succ last_local
+      ; base_document_revision
+      ; text
+      ; selection = { start_utf16 = length; end_utf16 = length }
+      ; composing = None
+      }
+  ;;
+
+  let generated_completion t (command : Journal_graph_projection.create_child) =
+    let parent = root t in
+    let page_id = Journal_model.page_id parent in
+    let parent_id = if t.root_id = page_id then None else Some t.root_id in
+    Journal_model.create_on_page
+      ~id:command.block_id ~page_id ~journal_day:(Journal_model.journal_day_opt parent)
+      ~parent_id ~sibling_order:command.sibling_order ~source:command.source
+      ~task_state:command.task_state ~child_count:0 ~creation_time:command.creation_time
+      ~revision:"generated" ~last_mutation_id:command.mutation_id
+    |> Result.to_option
+    |> Option.map (fun child -> Child_created { child; parent })
+  ;;
 
   let arb_input_event t =
     let open QCheck.Gen in
@@ -1333,6 +1517,7 @@ struct
         [ return (Append_failed (command.block_id, "Generated append failure"))
         ; return (Append_failed (generated_id 1_000_000, "Generated late append failure"))
         ]
+        @ fixed (Option.to_list (generated_completion t command))
       | Failed _, Some _ -> [return Retry_child]
       | _ when can_admit t ->
         [map
@@ -1347,7 +1532,15 @@ struct
            (int_bound 999_999)]
       | _ -> []
     in
-    QCheck.make ~print:show_input_event (oneof (window :: fixed reads @ completions @ composer))
+    let inputs =
+      [ window
+      ; map (generated_edit t) (int_bound 999_999)
+      ; return (Edit_child_source "Generated replacement")
+      ; return (Set_child_task Default_status)
+      ; return (Toggle_child_task Default_status)
+      ]
+    in
+    QCheck.make ~print:show_input_event (oneof (inputs @ fixed reads @ completions @ composer))
 end
 
 module Pure_observation_machine = struct

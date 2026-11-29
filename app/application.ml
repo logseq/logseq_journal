@@ -6906,30 +6906,35 @@ let start
     if not state.graph_ready
     then None
     else (
+      let scope = Detail_outline.scope state.routes in
       match Journal_routes.initial_load state.routes with
-      | Some key -> Some (`Initial key)
+      | Some key -> Some (`Initial (scope, key))
       | None ->
         Option.bind (Journal_routes.detail state.routes) (fun detail ->
           Option.map
-            (fun block_id -> `Visible (Journal_detail.session_id detail, block_id))
+            (fun block_id -> `Visible (scope, Journal_detail.session_id detail, block_id))
             (Journal_detail.next_automatic_load detail)))
   in
   let prev_detail_drain_key = graph_ref (fun () -> (detail_drain_key initial_state)) in
   let detail_drain_callback = function
     | None -> Effect.ignore
-    | Some (`Initial key) ->
+    | Some (`Initial (scope, key)) ->
       set_state_and_effect (fun state ->
-        if state.graph_ready && Journal_routes.initial_load state.routes = Some key
+        if state.graph_ready
+           && Detail_outline.scope state.routes = scope
+           && Journal_routes.initial_load state.routes = Some key
         then (
           let { Journal_routes.next = routes; effects } =
             Journal_routes.step state.routes Load_initial
           in
           { state with routes }, send_route_requests effects)
         else state, Effect.ignore)
-    | Some (`Visible (session, block_id)) ->
+    | Some (`Visible (scope, session, block_id)) ->
       set_state_and_effect (fun state ->
         match Journal_routes.detail state.routes with
-        | Some detail when state.graph_ready && Journal_detail.session_id detail = session
+        | Some detail when state.graph_ready
+            && Detail_outline.scope state.routes = scope
+            && Journal_detail.session_id detail = session
             && Journal_detail.next_automatic_load detail = Some block_id ->
           let { Journal_detail.next = detail; effects = requests } =
             Journal_detail.step detail Load_next
@@ -7171,19 +7176,27 @@ let start
       | Some item -> open_block ~cancel_scroll:false (Journal_routes.favorite_block_id item)
       | None -> Effect.ignore
     in
+    let detail_scope = Detail_outline.scope snapshot.routes in
+    let detail_owner = Option.map owner_key (timeline_scope snapshot) in
+    let is_current_detail state =
+      Detail_outline.scope state.routes = detail_scope
+      && Option.map owner_key (timeline_scope state) = detail_owner
+      && Option.map owner_key !visible_owner = detail_owner
+    in
     let detail_event event =
-      match Journal_routes.detail snapshot.routes with
-      | None -> Effect.ignore
-      | Some previous ->
-        let { Journal_detail.next = detail; effects = requests } =
-          Journal_detail.step previous event
-        in
-        if detail == previous && requests = []
-        then Effect.ignore
-        else Effect.bind
-          (update (fun state ->
-             { state with routes = update_route_detail state.routes detail }))
-          ~f:(fun () -> Effect.many (List.map send requests))
+      (* A queued native action may run after navigation. Read the owner and
+         compute both the transition and its requests in the same update. *)
+      set_state_and_effect (fun state ->
+        match Journal_routes.active_entry_id state.routes, Journal_routes.detail state.routes with
+        | Some entry_id, Some previous when is_current_detail state ->
+          let { Journal_detail.next; effects } = Journal_detail.step previous event in
+          let state =
+            if next == previous
+            then state
+            else { state with routes = update_route_detail ~entry_id state.routes next }
+          in
+          state, Effect.many (List.map send effects)
+        | _ -> state, Effect.ignore)
     in
     let update_draft ~toggle source =
       if
@@ -7194,8 +7207,7 @@ let start
       else
         update (fun state ->
           match Journal_routes.detail state.routes with
-          | None -> state
-          | Some detail ->
+          | Some detail when is_current_detail state ->
             let detail = Journal_detail.update_child_source detail source in
             let selecting =
               toggle
@@ -7206,18 +7218,13 @@ let start
                    (Journal_detail.child_capture detail)
             in
             let detail =
-              if not toggle
-              then detail
-              else if selecting
-              then (
-                match state.task_catalog.default_status with
-                | Some uuid ->
-                  Journal_detail.set_child_task
-                    detail
-                    (Journal_model.Status
-                       (Logseq_db_types.Graph_types.Uuid.to_string uuid))
-                | None -> detail)
-              else Journal_detail.set_child_task detail Journal_model.No_status
+              match toggle, state.task_catalog.default_status with
+              | true, Some uuid ->
+                (Journal_detail.step detail
+                   (Toggle_child_task
+                      (Journal_model.Status (Logseq_db_types.Graph_types.Uuid.to_string uuid)))).next
+              | true, None when not selecting -> Journal_detail.toggle_child_task detail
+              | _ -> detail
             in
             { state with
               routes = update_route_detail state.routes detail
@@ -7225,7 +7232,8 @@ let start
                 (if selecting && state.task_catalog.default_status = None
                  then Status_sheet "append-draft"
                  else state.modal)
-            })
+            }
+          | _ -> state)
     in
     let admit_direct_capture source =
       match
@@ -8176,16 +8184,14 @@ let start
            })
        | Status_sheet "append-draft", true, None, None, Some task_state ->
          update (fun state ->
-           { state with
-             modal = Append_sheet
-           ; routes =
-               (match Journal_routes.detail state.routes with
-                | None -> state.routes
-                | Some detail ->
-                  update_route_detail
-                    state.routes
-                    (Journal_detail.set_child_task detail task_state))
-           })
+           match state.modal, Journal_routes.detail state.routes with
+           | Status_sheet "append-draft", Some detail when is_current_detail state ->
+             { state with
+               modal = Append_sheet
+             ; routes = update_route_detail
+                 state.routes (Journal_detail.set_child_task detail task_state)
+             }
+           | _ -> state)
        | Status_sheet block_id, true, None, None, Some task_state ->
          (match block_in_timeline snapshot.timeline block_id with
           | None -> update (fun state -> { state with modal = No_modal })
