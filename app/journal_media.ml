@@ -15,7 +15,7 @@ type presentation =
   | File of string
   | External of string
 
-type instruction =
+type output_instruction =
   | Demand of
       { graph_generation : int
       ; consumer : string
@@ -32,7 +32,7 @@ type instruction =
       ; asset : Logseq_db_types.Graph_types.Uuid.t
       }
 
-type event =
+type input_event =
   | Show of
       { graph_generation : int
       ; consumer : string
@@ -59,45 +59,77 @@ type lease =
   ; lease : Worker.file_lease
   }
 
-module Pins=Map.Make(String)
+module Pins = Map.Make (String)
+
+module Phase = struct
+  type t =
+    | Hidden
+    | Waiting of string
+    | Acquiring of ticket
+    | Held of lease
+    | Failed of string
+    | Network_failed of string
+    | External of string
+end
 
 type t =
   { selection : selection option
-  ; pending : ticket option
-  ; available : Worker.asset_file option
-  ; lease : lease option
   ; pins : lease Pins.t
   ; pressured : bool
   ; serial : int
-  ; status : presentation
+  ; phase : Phase.t
   }
+
+type config = unit
+type init_error = |
 
 let empty =
   { selection = None
-  ; pending = None
-  ; available = None
-  ; lease = None
   ; pins = Pins.empty
   ; pressured = false
   ; serial = 0
-  ; status = Hidden
+  ; phase = Hidden
   }
 ;;
 
-let presentation t = t.status
+let presentation t : presentation =
+  match t.phase with
+  | Hidden -> Hidden
+  | Waiting message -> Placeholder message
+  | Acquiring _ -> Placeholder "Loading"
+  | Held { lease; _ } -> File (Worker.file_path lease)
+  | Failed message -> Failed message
+  | Network_failed message -> Network_failed message
+  | External url -> External url
+;;
+
 let descriptor t = Option.map (fun selected -> selected.asset) t.selection
 
-let release_lease (item:lease)=Release_file item.lease
-let pinned t item=Pins.exists(fun _ held->held=item)t.pins
-let release_file t =
-  match t.lease with
-  |Some item when not(pinned t item)->[release_lease item]
-  |None|Some _->[]
+let renderer t =
+  match t.phase with
+  | Held item -> Some item
+  | _ -> None
 ;;
+
+let ticket_current t ticket =
+  match t.phase with
+  | Acquiring pending -> pending = ticket
+  | _ -> false
+;;
+
+let release_lease (item : lease) = Release_file item.lease
+let pinned t item = Pins.exists (fun _ held -> held = item) t.pins
+
+let release_file t =
+  match renderer t with
+  | Some item when not (pinned t item) -> [ release_lease item ]
+  | _ -> []
+;;
+
 let release_all_files t =
-  let held=Pins.fold(fun _ item held->item::held)t.pins(Option.to_list t.lease)
-    |> List.sort_uniq Stdlib.compare in
-  List.map release_lease held
+  Pins.fold (fun _ item held -> item :: held) t.pins (Option.to_list (renderer t))
+  |> List.sort_uniq Stdlib.compare
+  |> List.map release_lease
 ;;
 
 let managed (a : Asset.t) =
@@ -203,23 +235,24 @@ let external_http_url url =
         | Some port -> port >= 0 && port <= 65535))
 ;;
 
-let initial_status asset =
+let phase_for_selection asset : Phase.t =
   match asset.Asset.source with
   | External url ->
     if external_http_url url
     then External url
-    else Placeholder "External attachment is unavailable"
-  | Managed None -> Placeholder "Waiting for upload"
-  | Managed (Some _) -> Placeholder "Waiting for file"
+    else Waiting "External attachment is unavailable"
+  | Managed None -> Waiting "Waiting for upload"
+  | Managed (Some _) -> Waiting "Waiting for file"
 ;;
 
-let status = function
-  | Service.Asset.Queued -> Placeholder "Waiting for file"
-  | Downloading -> Placeholder "Downloading"
-  | Waiting_remote -> Placeholder "Waiting for upload"
-  | Waiting_network -> Placeholder "Available when online"
-  | Waiting_unlock -> Placeholder "Unlock graph to view file"
-  | Ready _ -> Placeholder "Loading"
+let phase_for_availability (availability : Service.Asset.availability) : Phase.t =
+  match availability with
+  | Queued -> Waiting "Waiting for file"
+  | Downloading -> Waiting "Downloading"
+  | Waiting_remote -> Waiting "Waiting for upload"
+  | Waiting_network -> Waiting "Available when online"
+  | Waiting_unlock -> Waiting "Unlock graph to view file"
+  | Ready _ -> Waiting "Loading"
   | Failed { failure; _ } ->
     (match failure with
      | Network -> Network_failed "Unable to download file"
@@ -231,110 +264,385 @@ let status = function
      | Invalid_content _ -> Failed "Unable to read file")
 ;;
 
-let step t = function
-  | Demand_backpressured ->
-    (match t.status with
-     | File _ | Failed _ | Network_failed _ -> t, []
-     | _ -> { t with pressured = true }, [])
-  | Demand_accepted -> { t with pressured = false }, []
-  | Capacity_available ->
-    (match t.selection with
-     | Some selected
-       when t.pressured
-            && managed selected.asset
-            &&
-            match t.status with
-            | File _ | Failed _ | Network_failed _ -> false
-            | _ -> true -> { t with pressured = false }, [ demand selected ]
-     | _ -> t, [])
-  | Show { graph_generation; consumer; asset } ->
-    let selected = { graph_generation; consumer; asset } in
-    (match t.selection with
-     | Some old
-       when old.graph_generation = graph_generation
-            && old.consumer = consumer
-            && old.asset.uuid = asset.uuid
-            && old.asset.source = asset.source
-            && old.asset.current_checksum = asset.current_checksum ->
-       { t with selection = Some selected }, []
-     | _ ->
-       let effects =
-         release_file t @ release t @ if managed asset then [ demand selected ] else []
-       in
-       ( { t with
-           selection = Some selected
-         ; pending = None
-         ; available = None
-         ; lease = None
-         ; pressured = false
-         ; status = initial_status asset
-         }
-       , effects ))
-  | Hide -> { empty with serial = t.serial }, release_all_files t @ release t
-  | Pin_preview owner->
-    (match t.lease with Some lease when not(Pins.mem owner t.pins)->{t with pins=Pins.add owner lease t.pins},[]
-     |None|Some _->t,[])
-  | Unpin_preview owner->
-    (match Pins.find_opt owner t.pins with
-     |None->t,[]
-     |Some held->let next={t with pins=Pins.remove owner t.pins} in
-       next,(if next.lease=Some held || pinned next held then []else[release_lease held]))
-  | Availability notice ->
-    (match Worker.asset_notice_data notice,t.selection with
-     | Service.Asset_availability{consumer;asset;descriptor;availability;_},Some selected
-       when selected.graph_generation=(Worker.asset_notice_scope notice).graph_generation
-         && selected.consumer=consumer && selected.asset.uuid=asset && managed selected.asset
-         && selected.asset.source=descriptor.source && selected.asset.current_checksum=descriptor.current_checksum ->
-       (match t.status,availability,Worker.ready_asset_file notice with
-        | File _,_,_->t,[]
-        | _,Service.Asset.Ready _,Some file ->
-          if (match t.lease with Some held->held.ticket.file=file|None->false)
-             || (match t.pending with Some pending->pending.file=file|None->false)
-          then t,[]
-          else let ticket={id=t.serial+1;file} in
-            {t with pending=Some ticket;available=Some file;lease=None;serial=ticket.id;status=Placeholder "Loading"},
-            release_file t@[Acquire ticket]
-        | _,_,_ ->
-          {t with pending=None;available=None;lease=None;pressured=false;status=status availability},release_file t)
-     |_->t,[])
-  | Acquired (ticket, result) ->
-    if t.pending = Some ticket
-    then (
-      match result with
-      | Some lease ->
-        { t with pending = None; lease = Some { ticket; lease }; status = File (Worker.file_path lease) }, []
-      | None -> { t with pending = None; status = Failed "Unable to open file" }, [])
-    else
-      ( t
-      , (match result with
-         | Some lease -> [ Release_file lease ]
-         | None -> []) )
-  | Retry_requested ->
-    (match t.selection with
-     | Some selected
-       when managed selected.asset
-            &&
-            match t.status with
-            | Network_failed _ -> true
-            | _ -> false ->
-       (match t.available with
-        | Some file ->
-          let ticket = { id = t.serial + 1; file } in
-          ( { t with
-              pending = Some ticket
-            ; lease = None
-            ; serial = ticket.id
-            ; status = Placeholder "Loading"
-            }
-          , release_file t @ [ Acquire ticket ] )
-        | None ->
-          ( { t with status = Placeholder "Waiting for file" }
-          , [ Retry
-                { graph_generation = selected.graph_generation
-                ; asset = selected.asset.uuid
-                }
-            ] ))
-     | _ -> t, [])
+let same_version (a : Asset.t) (b : Asset.t) =
+  a.source = b.source && a.current_checksum = b.current_checksum
 ;;
 
-let ticket_current t ticket = t.pending = Some ticket
+module Machine = struct
+  type nonrec t = t
+  type nonrec input_event = input_event
+  type nonrec output_instruction = output_instruction
+  type nonrec config = config
+  type nonrec init_error = init_error
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  let initial () = Ok empty
+  let transition ?(effects = []) next = { next; effects }
+
+  let show_selection t selected =
+    (match t.selection with
+     | Some old
+       when old.graph_generation = selected.graph_generation
+            && old.consumer = selected.consumer
+            && old.asset.uuid = selected.asset.uuid
+            && same_version old.asset selected.asset ->
+       transition { t with selection = Some selected }
+     | _ ->
+       let effects =
+         release_file t
+         @ release t
+         @ (if managed selected.asset then [ demand selected ] else [])
+       in
+       transition ~effects
+         { t with
+           selection = Some selected
+         ; pressured = false
+         ; phase = phase_for_selection selected.asset
+         })
+  ;;
+
+  let pin_preview t owner =
+    match renderer t with
+    | Some held when not (Pins.mem owner t.pins) ->
+      transition { t with pins = Pins.add owner held t.pins }
+    | _ -> transition t
+  ;;
+
+  let unpin_preview t owner =
+    match Pins.find_opt owner t.pins with
+    | None -> transition t
+    | Some held ->
+      let next = { t with pins = Pins.remove owner t.pins } in
+      let effects =
+        if renderer next = Some held || pinned next held then [] else [ release_lease held ]
+      in
+      transition ~effects next
+  ;;
+
+  let observe_availability t notice =
+    match t.selection, Worker.asset_notice_data notice with
+    | Some selected, Service.Asset_availability { consumer; asset; descriptor; availability }
+      when selected.graph_generation = (Worker.asset_notice_scope notice).graph_generation
+           && selected.consumer = consumer
+           && selected.asset.uuid = asset
+           && managed selected.asset
+           && same_version selected.asset descriptor ->
+      (match t.phase, availability, Worker.ready_asset_file notice with
+       | Held _, _, _ -> transition t
+       | Acquiring pending, Ready _, Some file when pending.file = file -> transition t
+       | _, Ready _, Some file ->
+         let ticket = { id = t.serial + 1; file } in
+         transition ~effects:[ Acquire ticket ]
+           { t with serial = ticket.id; phase = Acquiring ticket }
+       | _, _, _ ->
+         transition { t with pressured = false; phase = phase_for_availability availability })
+    | _ -> transition t
+  ;;
+
+  let finish_acquisition t ticket result =
+    if ticket_current t ticket
+    then (
+      match result with
+      | Some lease -> transition { t with phase = Held { ticket; lease } }
+      | None -> transition { t with phase = Failed "Unable to open file" })
+    else transition ~effects:(List.map (fun lease -> Release_file lease) (Option.to_list result)) t
+  ;;
+
+  let retry t =
+    match t.selection, t.phase with
+    | Some selected, Network_failed _ ->
+      transition
+        ~effects:[ Retry { graph_generation = selected.graph_generation; asset = selected.asset.uuid } ]
+        { t with phase = Waiting "Waiting for file" }
+    | _ -> transition t
+  ;;
+
+  let demand_can_resume t =
+    match t.phase with
+    | Held _ | Failed _ | Network_failed _ -> false
+    | _ -> true
+  ;;
+
+  let step t = function
+    | Show { graph_generation; consumer; asset } ->
+      show_selection t { graph_generation; consumer; asset }
+    | Hide ->
+      transition ~effects:(release_all_files t @ release t) { empty with serial = t.serial }
+    | Pin_preview owner -> pin_preview t owner
+    | Unpin_preview owner -> unpin_preview t owner
+    | Availability notice -> observe_availability t notice
+    | Acquired (ticket, result) -> finish_acquisition t ticket result
+    | Retry_requested -> retry t
+    | Demand_backpressured ->
+      transition (if demand_can_resume t then { t with pressured = true } else t)
+    | Demand_accepted -> transition { t with pressured = false }
+    | Capacity_available ->
+      (match t.selection with
+       | Some selected when t.pressured && managed selected.asset && demand_can_resume t ->
+         transition ~effects:[ demand selected ] { t with pressured = false }
+       | _ -> transition t)
+  ;;
+
+  let show_input_event = function
+    | Show _ -> "Show"
+    | Hide -> "Hide"
+    | Pin_preview _ -> "Pin_preview"
+    | Unpin_preview _ -> "Unpin_preview"
+    | Availability _ -> "Availability"
+    | Acquired (ticket, result) ->
+      Printf.sprintf "Acquired(ticket=%d, lease=%b)" ticket.id (Option.is_some result)
+    | Retry_requested -> "Retry_requested"
+    | Demand_backpressured -> "Demand_backpressured"
+    | Demand_accepted -> "Demand_accepted"
+    | Capacity_available -> "Capacity_available"
+  ;;
+
+  let show t =
+    let phase =
+      match t.phase with
+      | Hidden -> "Hidden"
+      | Waiting _ -> "Waiting"
+      | Acquiring _ -> "Acquiring"
+      | Held _ -> "Held"
+      | Failed _ -> "Failed"
+      | Network_failed _ -> "Network_failed"
+      | External _ -> "External"
+    in
+    Printf.sprintf "%s(serial=%d, pressured=%b, previews=%d)"
+      phase t.serial t.pressured (Pins.cardinal t.pins)
+  ;;
+end
+
+include
+  (Machine : Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+     and type transition = Machine.transition)
+
+module Test :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition = struct
+  include Machine
+
+  let owned t =
+    let previews = Pins.bindings t.pins |> List.map (fun (_, item) -> item.lease) in
+    previews @ List.map (fun item -> item.lease) (Option.to_list (renderer t))
+  ;;
+
+  let offered = function
+    | Acquired (_, Some lease) -> [ lease ]
+    | _ -> []
+  ;;
+
+  let precond t = function
+    | Acquired (ticket, result) ->
+      ticket.id > 0
+      && ticket.id <= t.serial
+      && Option.fold ~none:true ~some:(fun lease -> not (List.mem lease (owned t))) result
+    | _ -> true
+  ;;
+
+  let check_lease_accounting before event next file_releases =
+    let distinct = List.sort_uniq Stdlib.compare in
+    (* A lease may have multiple holders. On this turn it must remain owned or
+       be released exactly once, including a late acquisition's incoming lease. *)
+    distinct (owned before @ offered event)
+    = List.sort Stdlib.compare (distinct (owned next) @ file_releases)
+  ;;
+
+  let check_preview_owners before event next =
+    let expected =
+      match event with
+      | Hide -> Pins.empty
+      | Unpin_preview owner -> Pins.remove owner before.pins
+      | Pin_preview owner when not (Pins.mem owner before.pins) ->
+        Option.fold ~none:before.pins
+          ~some:(fun held -> Pins.add owner held before.pins) (renderer before)
+      | _ -> before.pins
+    in
+    Pins.equal ( = ) next.pins expected
+  ;;
+
+  let managed_selection selection =
+    match selection with
+    | Some ({ asset = { source = Managed _; _ }; _ } as selected) -> Some selected
+    | _ -> None
+  ;;
+
+  let check_show before selected next effects =
+    let content_key (item : selection) =
+      item.graph_generation, item.consumer, item.asset.uuid, item.asset.source,
+      item.asset.current_checksum
+    in
+    if Option.map content_key before.selection = Some (content_key selected)
+    then next.phase = before.phase && next.pressured = before.pressured && effects = []
+    else (
+      let expected_release =
+        Option.to_list (managed_selection before.selection)
+        |> List.map (fun old ->
+          Release { graph_generation = old.graph_generation; consumer = old.consumer })
+      in
+      let expected_demand =
+        Option.to_list (managed_selection (Some selected))
+        |> List.map (fun item ->
+          Demand { graph_generation = item.graph_generation; consumer = item.consumer; asset = item.asset })
+      in
+      let file_cleanup = List.filter (function Release_file _ -> true | _ -> false) effects in
+      effects = file_cleanup @ expected_release @ expected_demand
+      && not next.pressured
+      && (match next.phase, selected.asset.source with
+          | Waiting _, _ -> true
+          | External actual, Asset.External expected -> actual = expected
+          | _ -> false))
+  ;;
+
+  let check_availability before notice { next; effects } =
+    let unchanged () = next = before && effects = [] in
+    match managed_selection before.selection, Worker.asset_notice_data notice, presentation before with
+    | Some selected, Service.Asset_availability fact, (Placeholder _ | Failed _ | Network_failed _)
+      when fact.consumer = selected.consumer
+           && fact.asset = selected.asset.uuid
+           && fact.descriptor.source = selected.asset.source
+           && fact.descriptor.current_checksum = selected.asset.current_checksum
+           && (Worker.asset_notice_scope notice).graph_generation = selected.graph_generation ->
+      (match fact.availability, Worker.ready_asset_file notice with
+       | Service.Asset.Ready _, Some file ->
+         (match before.phase with
+          | Acquiring ticket when ticket.file = file -> unchanged ()
+          | _ ->
+            (match next.phase, effects with
+             | Acquiring ticket, [ Acquire requested ] ->
+               ticket = requested && ticket.file = file && next.pressured = before.pressured
+             | _ -> false))
+       | availability, _ ->
+         effects = [] && not next.pressured
+         && (match availability, next.phase with
+             | Failed { failure = Network; _ }, Network_failed _ -> true
+             | Failed { failure = Network; _ }, _ -> false
+             | Failed _, Failed _ -> true
+             | (Queued | Downloading | Waiting_remote | Waiting_network | Waiting_unlock | Ready _),
+               Waiting _ -> true
+             | _ -> false))
+    | _ -> unchanged ()
+  ;;
+
+  let postcond before event ({ next; effects } as transition) =
+    let selection =
+      match event with
+      | Show { graph_generation; consumer; asset } -> Some { graph_generation; consumer; asset }
+      | Hide -> None
+      | _ -> before.selection
+    in
+    let file_releases = List.filter_map (function Release_file lease -> Some lease | _ -> None) effects in
+    let unchanged () = next = before && effects = [] in
+    let can_resume =
+      match presentation before with File _ | Failed _ | Network_failed _ -> false | _ -> true
+    in
+    let expected_serial =
+      if List.exists (function Acquire _ -> true | _ -> false) effects
+      then before.serial + 1
+      else before.serial
+    in
+    next.selection = selection
+    && next.serial = expected_serial
+    && (match next.phase with Acquiring ticket -> ticket.id = next.serial | _ -> true)
+    && check_lease_accounting before event next file_releases
+    && check_preview_owners before event next
+    &&
+    (match event with
+     | Show _ -> check_show before (Option.get selection) next effects
+     | Hide ->
+       let consumer_cleanup =
+         Option.to_list (managed_selection before.selection)
+         |> List.map (fun item ->
+           Release { graph_generation = item.graph_generation; consumer = item.consumer })
+       in
+       next.phase = Hidden && not next.pressured
+       && effects = List.map (fun lease -> Release_file lease) file_releases @ consumer_cleanup
+     | Pin_preview _ -> next.phase = before.phase && next.pressured = before.pressured && effects = []
+     | Unpin_preview _ ->
+       next.phase = before.phase && next.pressured = before.pressured
+       && effects = List.map (fun lease -> Release_file lease) file_releases
+     | Availability notice -> check_availability before notice transition
+     | Acquired (ticket, result) ->
+       (match before.phase with
+        | Acquiring pending when ticket = pending ->
+          next.pressured = before.pressured && effects = []
+          && (match result, next.phase with
+              | None, Failed _ -> true
+              | Some lease, Held held -> held.ticket = pending && held.lease = lease
+              | _ -> false)
+        | _ ->
+          next = before && effects = List.map (fun lease -> Release_file lease) (Option.to_list result))
+     | Retry_requested ->
+       (match presentation before, managed_selection before.selection with
+        | Network_failed _, Some item ->
+          effects = [ Retry { graph_generation = item.graph_generation; asset = item.asset.uuid } ]
+          && next.pressured = before.pressured
+          && (match next.phase with Waiting _ -> true | _ -> false)
+        | _ -> unchanged ())
+     | Demand_backpressured ->
+       next.phase = before.phase && effects = [] && next.pressured = (can_resume || before.pressured)
+     | Demand_accepted -> next.phase = before.phase && effects = [] && not next.pressured
+     | Capacity_available ->
+       (match managed_selection before.selection with
+        | Some item when can_resume && before.pressured ->
+          next.phase = before.phase && not next.pressured
+          && effects =
+             [ Demand { graph_generation = item.graph_generation; consumer = item.consumer; asset = item.asset } ]
+        | _ -> unchanged ()))
+  ;;
+
+  let synthetic_assets =
+    let uuid =
+      Logseq_db_types.Graph_types.Uuid.of_string "88000000-0000-4000-8000-000000000001"
+      |> Result.get_ok
+    in
+    let managed checksum =
+      let version = Asset.version ~checksum:(String.make 64 checksum) ~file_type:"png" |> Result.get_ok in
+      Asset.Managed (Some version)
+    in
+    [ managed 'a'; managed 'b'; External "https://example.com/media.png" ]
+    |> List.map (fun source ->
+      Asset.create ~uuid ~source ~current_checksum:None ~size:None ~dimensions:None |> Result.get_ok)
+  ;;
+
+  let arb_input_event t =
+    let show_other_assets graph_generation consumer =
+      List.map (fun asset -> Show { graph_generation; consumer; asset }) synthetic_assets
+    in
+    let visibility =
+      match t.selection with
+      | None -> show_other_assets 1 "visible"
+      | Some { graph_generation; consumer; asset } ->
+        Hide
+        :: Show { graph_generation; consumer; asset }
+        :: show_other_assets graph_generation consumer
+    in
+    let previews =
+      List.map (fun (owner, _) -> Unpin_preview owner) (Pins.bindings t.pins)
+    in
+    let actions =
+      match t.phase with
+      | Acquiring ticket -> [ Acquired (ticket, None); Demand_backpressured; Capacity_available ]
+      | Held _ -> [ Pin_preview "preview-0"; Pin_preview "preview-1"; Retry_requested ]
+      | Network_failed _ -> [ Retry_requested ]
+      | Waiting _ when Option.is_some (managed_selection t.selection) ->
+        if t.pressured then [ Capacity_available; Demand_accepted ] else [ Demand_backpressured ]
+      | _ -> []
+    in
+    QCheck.oneof_list ~print:show_input_event (visibility @ previews @ actions)
+  ;;
+end

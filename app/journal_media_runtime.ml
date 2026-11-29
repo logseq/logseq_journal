@@ -414,9 +414,9 @@ let instructions t g c effects =
 ;;
 
 let dispatch t g c event =
-  let state, effects = P.step c.state event in
-  c.state <- state;
-  instructions t g c effects
+  let transition = P.step c.state event in
+  c.state <- transition.next;
+  instructions t g c transition.effects
 ;;
 
 let release_import t local =
@@ -1247,9 +1247,12 @@ let receive_listing t ~root ~epoch ~request_id listing =
                  c
                | None ->
                  t.serial <- t.serial + 1;
+                 let state =
+                   match P.initial () with Ok state -> state | Error _ -> .
+                 in
                  { asset
                  ; consumer = Printf.sprintf "media:%d:%d" epoch t.serial
-                 ; state = P.empty
+                 ; state
                  ; shown = false
                  ; owners = Owners.empty
                  })
