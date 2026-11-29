@@ -7,11 +7,11 @@
     callbacks queue exact completion events for a later serialized turn. No DB,
     network, clock or callback I/O occurs in this reducer.
 
-    The runner GADT and dependent instruction/event families remain below.
-    These are accurate entry-point excerpts, not additional declarations:
+    The [Stm_spec.S] contract uses [t], [input_event], [output_instruction] and
+    [init_error] as aliases for [state], [event], [instruction] and [create_error].
     {[
-      val initial : config -> (state, create_error) result
-      val step : state -> event -> transition
+      val initial : config -> (t, init_error) result
+      val step : t -> input_event -> transition
       val view : state -> view
     ]}
     Cleanup admission is not a physical ACK. Scope/attempt identity must still be
@@ -185,7 +185,6 @@ val equal_view : view -> view -> bool
 type state
 type create_error = Invalid_create of string
 
-val initial : config -> (state, create_error) result
 val view : state -> view
 
 type event =
@@ -224,12 +223,12 @@ type event =
   | Runner_completed of runner_completion
   | Shutdown
 
-type transition =
-  { next : state
-  ; effects : instruction list
-  }
-
-val step : state -> event -> transition
+include Stm_spec.S
+  with type t = state
+   and type input_event = event
+   and type output_instruction = instruction
+   and type config := config
+   and type init_error = create_error
 
 val complete_execute
   :  runner_effect
@@ -543,3 +542,16 @@ end
 
 val host_fence_blocks : state -> Logseq_db_types.Graph_types.Uuid.t -> bool
 val host_fence_active : state -> Logseq_sync_pure_reducer.Core.host_fence option
+
+(** Check the Worker-owned read-completion, cleanup barrier and shutdown
+    contracts. Pending read completions are generated from current Worker tickets,
+    including hidden resident graphs. Late or duplicate read completions remain
+    admissible observations and must not publish a second reply. *)
+module Test :
+  Stm_spec.TEST
+    with type t = state
+     and type input_event = event
+     and type output_instruction = instruction
+     and type config = config
+     and type init_error = create_error
+     and type transition = transition
