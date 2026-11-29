@@ -98,6 +98,7 @@
   angstrom
   logseq_db_worker.pure_reducer
   stm_spec
+  qcheck-core
   mtime
   uri
   logseq_db_worker.typed_data)

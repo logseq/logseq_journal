@@ -84,3 +84,19 @@ val phase : t -> phase
 val pending : t -> bool
 val challenge_ready : t -> bool
 val error : t -> string option
+
+(** Supply representative manager updates using opaque evidence from the sync
+    reducer. The generator also uses the current phase to exercise repeated
+    challenges, duplicate submissions, rejection and late running updates.
+    The contract checks observable state and requested effects without
+    interpreting the effects. *)
+module Test (_ : sig
+  val manager_updates : (scope * Unlock.unlock_phase) list
+end) :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error

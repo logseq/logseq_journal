@@ -55,114 +55,10 @@ let changed_generation = { owner with graph_generation = owner.graph_generation 
 let different_graph = { owner with selected_graph = Some other_graph }
 let wrong_password = "Wrong fixture password."
 let preparation_failed = "Fixture preparation failed."
-let rejected = "Unable to unlock the graph. Try again."
 
-let scope_contains (scope : Machine.scope) (graph : Core.graph_scope) =
-  scope.account_generation = graph.account.account_generation
-  && scope.graph_generation = graph.graph_generation
-  && scope.selected_graph = Some graph.graph_id
-;;
-
-module Contract :
-  Stm_spec.TEST
-    with type t = Machine.t
-     and type input_event = Machine.input_event
-     and type output_instruction = Machine.output_instruction
-     and type config = Machine.config
-     and type init_error = Machine.init_error
-     and type transition = Machine.transition = struct
-  include Machine
-
-  let precond _ = function
-    | Submission_rejected scope -> Option.is_some scope.selected_graph
-    | Manager_updated _ | Password_submitted _ | Worker_terminated -> true
-  ;;
-
-  let unchanged state next =
-    scope state = scope next
-    && challenge_ready state = challenge_ready next
-    && phase state = phase next
-  ;;
-
-  let check_rejection state next =
-    if pending state
-    then scope next = scope state && challenge_ready next = challenge_ready state
-         && not (pending next) && error next = Some rejected
-    else unchanged state next
-  ;;
-
-  let pending_for state challenge =
-    match phase state with
-    | Queued pending -> Core.equal_unlock_challenge challenge pending
-    | Active pending ->
-      Core.equal_unlock_challenge challenge (Core.unlock_submission_challenge pending)
-    | _ -> false
-  ;;
-
-  let check_manager state next owner update =
-    let belongs challenge = scope_contains owner (Core.unlock_challenge_scope challenge) in
-    let advertised = Option.bind (Core.unlock_challenge update)
-      (fun challenge -> if belongs challenge then Some challenge else None) in
-    let expected_scope = scope next = Some owner in
-    let expected_readiness = challenge_ready next = Option.is_some advertised in
-    expected_scope && expected_readiness
-    && (match update, phase next with
-        | Unlock_challenge offered, _ when belongs offered ->
-          if scope state = Some owner && pending_for state offered
-          then phase next = phase state
-          else (match phase next with
-                | Waiting actual -> Core.equal_unlock_challenge offered actual
-                | _ -> false)
-        | Unlock_running running, Active actual ->
-          belongs (Core.unlock_submission_challenge running)
-          && Core.equal_unlock_submission running actual
-          && (match phase state with
-              | Complete receipt when scope state = Some owner ->
-                not (Core.equal_unlock_submission running (Core.unlock_attached_submission receipt))
-              | _ -> true)
-        | Unlock_running running, Complete receipt ->
-          phase next = phase state && scope state = Some owner
-          && Core.equal_unlock_submission running (Core.unlock_attached_submission receipt)
-        | Unlock_bootstrapping running, Downloading actual ->
-          belongs (Core.unlock_submission_challenge running)
-          && Core.equal_unlock_submission running actual
-        | Unlock_presentable receipt, Complete actual ->
-          scope_contains owner (Core.unlock_attached_scope receipt) && receipt = actual
-        | Unlock_failed (Retry_password (offered, message)), Retry (actual, error) ->
-          belongs offered && Core.equal_unlock_challenge offered actual && message = error
-        | Unlock_failed (Retry_preparation message), Preparation_error error -> message = error
-        | (Unlock_inactive | Unlock_cancelled _), Idle -> true
-        | (Unlock_challenge offered | Unlock_failed (Retry_password (offered, _))), Idle ->
-          not (belongs offered)
-        | (Unlock_running running | Unlock_bootstrapping running), Idle ->
-          not (belongs (Core.unlock_submission_challenge running))
-        | Unlock_presentable receipt, Idle -> not (scope_contains owner (Core.unlock_attached_scope receipt))
-        | _ -> false)
-  ;;
-
-  let postcond state event { next; effects } =
-    match event, effects with
-    | Password_submitted password, [ Send_password (sent_challenge, sent_password) ] ->
-      challenge_ready state && not (pending state) && String.trim password <> ""
-      && scope next = scope state && pending next && error next = None
-      && sent_password = password
-      && (match phase state, phase next with
-          | (Waiting offered | Retry (offered, _)), Queued queued ->
-            Core.equal_unlock_challenge offered queued
-            && Core.equal_unlock_challenge offered sent_challenge
-          | _ -> false)
-    | Password_submitted password, [] ->
-      (not (challenge_ready state) || pending state || String.trim password = "")
-      && unchanged state next
-    | Submission_rejected owner, [] ->
-      if scope state = Some owner then check_rejection state next else unchanged state next
-    | Worker_terminated, [] -> check_rejection state next
-    | Manager_updated (owner, update), [] -> check_manager state next owner update
-    | _ -> false
-  ;;
-
-  let arb_input_event state =
-    let updates =
+module Contract = Machine.Test (struct
+  let manager_updates =
+    List.map (fun update -> owner, update)
       [ Core.Unlock_challenge challenge
       ; Unlock_running submission
       ; Unlock_bootstrapping submission
@@ -172,20 +68,11 @@ module Contract :
       ; Unlock_cancelled submission
       ; Unlock_inactive
       ]
-      |> List.map (fun update -> Manager_updated (owner, update))
-    in
-    let stale_updates = [ changed_account; changed_generation; different_graph ]
-      |> List.map (fun scope -> Manager_updated (scope, Unlock_challenge challenge)) in
-    let rejection = Option.map (fun scope -> Submission_rejected scope) (scope state) in
-    QCheck.oneof_list ~print:show_input_event
-      (Option.to_list rejection @ updates @ stale_updates
-       @ [ Password_submitted " synthetic password "
-         ; Password_submitted " \t"
-         ; Submission_rejected different_graph
-         ; Worker_terminated
-         ])
+    @ List.map
+        (fun scope -> scope, Core.Unlock_challenge challenge)
+        [ changed_account; changed_generation; different_graph ]
   ;;
-end
+end)
 
 let check_step state event =
   let transition = Contract.step state event in
