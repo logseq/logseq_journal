@@ -22,7 +22,7 @@ import SwiftUI
          summary: "On iPhone, swipe left to show or hide Timeline details.",
          symbol: "list.bullet.rectangle", tint: .purple),
     Demo(id: "timeline-filters", title: "Timeline filters",
-         summary: "Narrow your view by tag, status or date.",
+         summary: "Save filters and switch between them from Timeline.",
          symbol: "line.3.horizontal.decrease", tint: .teal),
   ]
 
