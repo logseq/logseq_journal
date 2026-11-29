@@ -1652,6 +1652,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     @Environment(\.journalContainerBottomInset) private var containerBottomInset
     @ScaledMetric(relativeTo: .body) private var captureIcon = 28.0
     private let height: CGFloat = 60.7
+    private let tabTopRoom: CGFloat = 28
     private let controlScale: CGFloat = 0.9
     private let captureLift: CGFloat = 22
     private let verticalPadding: CGFloat = 8
@@ -1710,10 +1711,13 @@ struct JournalSheetDismissButton: SwiftUI.View {
     }
 
     private var controls: some SwiftUI.View {
-      HStack(spacing: 0) {
+      // The native tab bar can draw above its host when it includes the bottom
+      // safe area. Give it room for hit testing while keeping its bottom fixed.
+      let tabHeight = height + (composerOpen ? 0 : tabTopRoom)
+      return HStack(alignment: .bottom, spacing: 0) {
         NativeTabs(selection: favorites ? .favorites : .journals, send: send)
-          .frame(width: 190, height: height)
-          .scaleEffect(controlScale, anchor: UnitPoint(x: 0, y: (height - captureLift) / height))
+          .frame(width: 190, height: tabHeight)
+          .scaleEffect(controlScale, anchor: UnitPoint(x: 0, y: (tabHeight - captureLift) / tabHeight))
         Spacer(minLength: 0)
         if !favorites {
           Button { send("capture") } label: {
