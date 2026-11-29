@@ -67,6 +67,22 @@ let () =
     failwith
       (Printf.sprintf "finished confirmation emitted instructions (repeated summary: %d, late stale cursor: %d)"
          (List.length repeated.effects) (List.length late_retry.effects));
+  let message = "Worker could not read the target." in
+  let failed = check state (Confirmation.Read_failed { read = separate_retry; message }) in
+  (match failed.effects with
+   | [Confirmation.Failed actual] when actual = message -> ()
+   | _ -> failwith "ordinary read failure lost the original message");
+  let late_summary =
+    check failed.next (Confirmation.Summary { read = separate_retry; value = missing; stamp = 7L })
+  in
+  let late_cursor = check failed.next (retry separate_retry 7L) in
+  if late_summary.effects <> [] || late_cursor.effects <> []
+     || Confirmation.awaiting failed.next separate_retry
+     || not (Confirmation.current failed.next separate_retry)
+  then
+    failwith
+      (Printf.sprintf "failed read did not finish (late summary: %d, late stale cursor: %d)"
+         (List.length late_summary.effects) (List.length late_cursor.effects));
   let state = (check terminal.next Reset).next in
   expect_superseded state separate_retry 7L;
   let random = Random.State.make [| 0x5a17 |] in

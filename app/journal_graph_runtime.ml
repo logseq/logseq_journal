@@ -2196,6 +2196,11 @@ let receive_result t ~observe_favorite ~origin ~request_id result =
            | [Retry_exhausted] -> failure_output ~code ?error t operation request_id message
            | [Failed message] -> failure_output t operation request_id message
            | _ -> assert false)
+        | Target_summary summary ->
+          (match step_confirmation t (Confirmation.Read_failed { read = summary; message }) with
+           | [] -> empty
+           | [Failed message] -> failure_output ~code ?error t operation request_id message
+           | _ -> assert false)
         | Delete_mutation command when code = Error.Conflict ->
           request_delete_summary t command.block_id
         | _ -> failure_output ~code ?error t operation request_id message)

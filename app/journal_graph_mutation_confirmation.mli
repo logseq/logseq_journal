@@ -32,6 +32,7 @@ type input_event =
   | Reset
   | Start of { purpose : purpose; stamp : int64 }
   | Stale_cursor of { read : read; stamp : int64 }
+  | Read_failed of { read : read; message : string }
   | Summary of { read : read; stamp : int64; value : Worker.block_summary }
 
 type output_instruction =
@@ -57,7 +58,8 @@ include Stm_spec.S
     ]}
     For each [Read_summary], the interpreter schedules [worker_query read]
     with the indicated source epoch. A later serialized turn sends [Summary]
-    or [Stale_cursor] with that exact [read] and a fresh candidate stamp. *)
+    or [Stale_cursor] with that exact [read] and a fresh candidate stamp.
+    Other Worker read failures send [Read_failed] with the read and its message. *)
 
 (** {1 Lifecycle and recovery}
 
@@ -65,8 +67,9 @@ include Stm_spec.S
     belongs to that exact read and must stay unique across resets. A stale
     cursor or change in snapshot revisions can restart an awaiting chain at
     most twice. A terminal decision finishes the read and keeps its stamp for
-    synchronous publication. Replayed [Summary] and [Stale_cursor] events for
-    a finished read emit no instructions. [Reset] invalidates every issued read. *)
+    synchronous publication. [Read_failed] finishes the read and emits [Failed]
+    with the Worker message. Replayed results for a finished read emit no
+    instructions. [Reset] invalidates every issued read. *)
 
 (** Whether the latest read still accepts a result. *)
 val awaiting : t -> read -> bool

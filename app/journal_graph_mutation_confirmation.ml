@@ -51,6 +51,7 @@ module Machine = struct
     | Reset
     | Start of { purpose : purpose; stamp : int64 }
     | Stale_cursor of { read : read; stamp : int64 }
+    | Read_failed of { read : read; message : string }
     | Summary of { read : read; stamp : int64; value : Worker.block_summary }
 
   type output_instruction =
@@ -144,11 +145,13 @@ module Machine = struct
   let step t = function
     | Reset -> { next = Latest.empty; effects = [] }
     | Start { purpose; stamp } -> start t ~stamp purpose
-    | (Stale_cursor { read; _ } | Summary { read; _ }) when not (awaiting t read) ->
+    | (Stale_cursor { read; _ } | Read_failed { read; _ } | Summary { read; _ })
+      when not (awaiting t read) ->
       if current t read
       then { next = t; effects = [] }
       else emit t (Failed "The target confirmation was superseded.")
     | Stale_cursor { read; stamp } -> retry t ~stamp read Retry_exhausted
+    | Read_failed { read; message } -> finish t read (Failed message)
     | Summary { read; stamp; value } -> receive_summary t ~stamp read value
   ;;
 
@@ -157,6 +160,7 @@ module Machine = struct
     | Start { purpose; stamp } -> Printf.sprintf "Start(%s, %Ld)" (target_id purpose) stamp
     | Stale_cursor { read; stamp } ->
       Printf.sprintf "Stale_cursor(%s, %Ld -> %Ld)" read.block_id read.stamp stamp
+    | Read_failed { read; _ } -> Printf.sprintf "Read_failed(%s, %Ld)" read.block_id read.stamp
     | Summary { read; stamp; _ } ->
       Printf.sprintf "Summary(%s, %Ld -> %Ld)" read.block_id read.stamp stamp
   ;;
@@ -174,7 +178,7 @@ module Test = struct
   ;;
 
   let precond state = function
-    | Reset -> true
+    | Reset | Read_failed _ -> true
     | Start { stamp; _ } | Stale_cursor { stamp; _ } | Summary { stamp; _ } ->
       stamp > last_stamp state
   ;;
@@ -262,14 +266,18 @@ module Test = struct
         ~children:[] ~source_epoch read
     | Start { purpose; _ }, [Failed _] ->
       Result.is_error (Graph.Uuid.of_string (target_id purpose)) && unchanged before next
-    | (Stale_cursor { read; _ } | Summary { read; _ }), _ when is_finished before read ->
+    | (Stale_cursor { read; _ } | Read_failed { read; _ } | Summary { read; _ }), _
+      when is_finished before read ->
       effects = [] && unchanged before next
-    | (Stale_cursor { read; _ } | Summary { read; _ }), _ when not (current before read) ->
+    | (Stale_cursor { read; _ } | Read_failed { read; _ } | Summary { read; _ }), _
+      when not (current before read) ->
       effects = [Failed "The target confirmation was superseded."] && unchanged before next
     | Stale_cursor { read; stamp }, [Read_summary { source_epoch; read = next_read }] ->
       read.retries < 2 && restarted before next ~stamp read ~source_epoch next_read
     | Stale_cursor { read; _ }, [Retry_exhausted] ->
       read.retries >= 2 && finished before next read
+    | Read_failed { read; message }, [Failed reason] ->
+      String.equal reason message && finished before next read
     | Summary { read; stamp; value }, _ -> check_summary before next ~stamp read value effects
     | _ -> false
   ;;
