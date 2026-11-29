@@ -1,5 +1,51 @@
 module W = Journal_worker_coordination.Worker_api
-module C = Journal_worker_coordination.Worker_pure_coordinator
+module C = struct
+  include Journal_worker_coordination.Worker_pure_coordinator
+
+  let step = Test.step
+
+  (* Scenario assertions observe both event results and typed plans through the
+     same record shape. The production admission plan remains private. *)
+  let observe_plan (plan : transition) : Test.transition =
+    { next = plan.next; effects = plan.instructions }
+  ;;
+
+  let observe_ticket_plan (ticket, plan) = ticket, observe_plan plan
+
+  let request state session operation =
+    Result.map observe_ticket_plan (request state session operation)
+  ;;
+
+  let plan_query state ~owner ~maximum_items ~maximum_bytes query =
+    Result.map observe_ticket_plan (plan_query state ~owner ~maximum_items ~maximum_bytes query)
+  ;;
+
+  let plan_query_when_available state ~owner ~maximum_items ~maximum_bytes query =
+    Result.map observe_ticket_plan
+      (plan_query_when_available state ~owner ~maximum_items ~maximum_bytes query)
+  ;;
+
+  let reconcile_mutation state ~presentation intent =
+    Result.map observe_ticket_plan (reconcile_mutation state ~presentation intent)
+  ;;
+
+  let settle_applied_mutation state ~presentation ~applied_presentation intent =
+    Result.map observe_ticket_plan
+      (settle_applied_mutation state ~presentation ~applied_presentation intent)
+  ;;
+
+  let begin_change_application state batch ~root =
+    Result.map observe_ticket_plan (begin_change_application state batch ~root)
+  ;;
+
+  let prepare_host_change ?legacy_pending state change =
+    Result.map observe_ticket_plan (prepare_host_change ?legacy_pending state change)
+  ;;
+
+  let authorize_host_change state receipt =
+    Result.map observe_plan (authorize_host_change state receipt)
+  ;;
+end
 module S = Logseq_db_worker_lui.Logseq_db_worker_lui_service
 module Id = Journal_worker_ids
 module Sync = Logseq_sync_pure_reducer.Core
@@ -26,7 +72,8 @@ let changes_ack_answer session request_id batch =
     result=Ok(F.change_ack ~ack_owner:session ~generation:batch.W.generation ~through:batch.through)}
 
 let ready binding projection =
-  let state = (C.step (C.initial ~client_id:client) (C.Worker_bound binding)).next in
+  let initial = Result.get_ok (C.Test.initial client) in
+  let state = (C.step initial (C.Worker_bound binding)).next in
   (C.step state (C.Bootstrap_received (binding, W.Ready projection))).next
 ;;
 
@@ -190,19 +237,19 @@ let test_asset_cleanup_ack_and_shutdown_retry () =
   let created=(C.step admitted(C.Completed(creator,W.Answered(Ok demand)))).next in
   let created=(C.step created(C.Forget creator)).next in
   let waiter,releasing=C.request created session(W.Release_asset_demand demand) |> Result.get_ok in
-  let cleanup=List.hd(asset_release_tickets releasing.instructions) in
+  let cleanup=List.hd(asset_release_tickets releasing.effects) in
   let forged=(C.step releasing.next(C.Completed(waiter,W.Answered(Ok())))).next in
   check(C.reply(C.view forged)waiter=None) "public release waiter accepted a fabricated transport ACK";
   let full=C.step forged(C.Admission_refused(cleanup,W.Full)) in
   check(C.reply(C.view full.next)waiter=None) "Full lost the actual release waiter";
-  check(asset_release_tickets(C.step full.next C.Drain).instructions=[]) "Full cleanup spun without capacity";
+  check(asset_release_tickets(C.step full.next C.Drain).effects=[]) "Full cleanup spun without capacity";
   let retry=C.step full.next C.Capacity_available in
-  let cleanup=List.hd(asset_release_tickets retry.instructions) in
+  let cleanup=List.hd(asset_release_tickets retry.effects) in
   let early=(C.step retry.next(C.Completed(cleanup,W.Answered(Ok())))).next in
   check(C.reply(C.view early)waiter=None) "early physical reply escaped admission ordering";
   let finalized=C.step early(C.Admitted(cleanup,Id.Worker.Request_id.one)) in
   check(C.reply(C.view finalized.next)waiter=None) "physical release bypassed registry finalization";
-  let finalizer=List.hd(asset_finalize_tickets finalized.instructions) in
+  let finalizer=List.hd(asset_finalize_tickets finalized.effects) in
   let done_state=complete_unit finalized.next finalizer in
   check(C.reply(C.view done_state)waiter=Some(W.Answered(Ok()))) "actual release ACK did not settle waiter";
   check(C.validate_session initial session=Ok()) "cleanup mutated a preceding pure state";
@@ -211,7 +258,7 @@ let test_asset_cleanup_ack_and_shutdown_retry () =
   let admitted=(C.step planned.next(C.Admitted(creator,Id.Worker.Request_id.one))).next in
   let created=(C.step admitted(C.Completed(creator,W.Answered(Ok demand)))).next in
   let stopping=C.step (C.step created(C.Forget creator)).next C.Shutdown_requested in
-  let cleanup=List.hd(asset_release_tickets stopping.instructions) in
+  let cleanup=List.hd(asset_release_tickets stopping.effects) in
   let admitted=(C.step stopping.next(C.Admitted(cleanup,Id.Worker.Request_id.of_int64 2L))).next in
   let failed=(C.step admitted(C.Completed(cleanup,W.Answered(Error(W.Service_failed "synthetic physical failure"))))).next in
   check((match C.shutdown_state(C.view failed)with C.Shutdown_failed _->true|_->false)) "physical release failure was hidden";
@@ -221,9 +268,9 @@ let test_asset_cleanup_ack_and_shutdown_retry () =
   let late=(C.step aggregate(C.Completed(cleanup,W.Answered(Error(W.Service_failed "duplicate old cleanup"))))).next in
   check(C.shutdown_state(C.view late)=C.Stopped) "old cleanup error revived an aggregate-settled obligation";
   let wake=C.step failed C.Capacity_available in
-  check(asset_release_tickets wake.instructions=[]) "failed physical release retried automatically on every callback";
+  check(asset_release_tickets wake.effects=[]) "failed physical release retried automatically on every callback";
   let retried=C.step wake.next C.Shutdown_requested in
-  check(List.length(asset_release_tickets retried.instructions)=1) "explicit shutdown retry stranded the failed resource obligation"
+  check(List.length(asset_release_tickets retried.effects)=1) "explicit shutdown retry stranded the failed resource obligation"
 ;;
 
 let test_unconfirmed_asset_registration_cleanup () =
@@ -236,19 +283,19 @@ let test_unconfirmed_asset_registration_cleanup () =
     let demand=checked_demand issuer session ticket consumer [] in
     let pending=if mode=1 then C.step planned.next(C.Cancel ticket)
       else if mode=2 then C.step planned.next(C.Forget ticket) else planned in
-    if mode=1 || mode=2 then check(asset_release_tickets pending.instructions=[])
+    if mode=1 || mode=2 then check(asset_release_tickets pending.effects=[])
       "pending creator was physically released before terminal completion";
     let admitted=(C.step pending.next(C.Admitted(ticket,Id.Worker.Request_id.one))).next in
     let completed=C.step admitted(C.Completed(ticket,
       if mode=0 then W.Answered(Error(W.Service_failed "accepted demand lost its ACK"))
       else W.Answered(Ok demand))) in
-    let releases=asset_release_tickets completed.instructions in
+    let releases=asset_release_tickets completed.effects in
     check(releases<>[]) "failed or canceled registration did not plan exact physical cleanup";
     let release=List.hd releases in
     check(List.exists(function C.Release_asset_demand_registration(actual,registration)->
       W.equal_request_id(C.ticket_id actual)(C.ticket_id release)
       && W.equal_request_id registration.round(C.ticket_id ticket)
-      && W.equal_asset_consumer registration.consumer consumer|_->false)completed.instructions)
+      && W.equal_asset_consumer registration.consumer consumer|_->false)completed.effects)
       "unconfirmed cleanup retargeted another round";
     check(C.asset_notices(C.view completed.next)demand=[])
       "unconfirmed retired demand retained data authority";
@@ -260,7 +307,7 @@ let test_unconfirmed_asset_registration_cleanup () =
     let canceled=(C.step forgotten(C.Cancel ticket)).next in
     let admitted=(C.step canceled(C.Admitted(release,Id.Worker.Request_id.of_int64 2L))).next in
     let released=C.step admitted(C.Completed(release,W.Answered(Ok()))) in
-    let finalizer=List.hd(asset_finalize_tickets released.instructions) in
+    let finalizer=List.hd(asset_finalize_tickets released.effects) in
     ignore(complete_unit released.next finalizer)) [0;1;2];
   let issuer,_,projection,session=fixture 889L in
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
@@ -268,11 +315,11 @@ let test_unconfirmed_asset_registration_cleanup () =
   let initial=ready I.binding projection in
   let ticket,planned=C.request initial session(W.Replace_asset_demand(consumer,W.Foreground,[])) |> Result.get_ok in
   let refused=C.step planned.next(C.Admission_refused(ticket,W.Full)) in
-  check(asset_release_tickets refused.instructions=[])
+  check(asset_release_tickets refused.effects=[])
     "never-admitted demand fabricated a physical cleanup";
   let retried=C.request (C.step refused.next(C.Forget ticket)).next session
     (W.Replace_asset_demand(consumer,W.Foreground,[])) |> Result.get_ok in
-  check(asset_release_tickets(snd retried).instructions=[])
+  check(asset_release_tickets(snd retried).effects=[])
     "never-created demand persisted an unnecessary release obligation"
 ;;
 
@@ -287,13 +334,13 @@ let test_asset_cleanup_round_properties () =
     let first_state=(C.step admitted(C.Completed(first,W.Answered(Ok first_demand)))).next in
     let first_state=(C.step first_state(C.Forget first)).next in
     let second,two=C.request first_state session(W.Replace_asset_demand(consumer,W.Foreground,[])) |> Result.get_ok in
-    let old=List.hd(asset_release_tickets two.instructions) in
+    let old=List.hd(asset_release_tickets two.effects) in
     let demand=checked_demand issuer session second consumer [] in
     let admitted=(C.step two.next(C.Admitted(second,Id.Worker.Request_id.one))).next in
     let created=(C.step admitted(C.Completed(second,W.Answered(Ok demand)))).next in
     let created=(C.step created(C.Forget second)).next in
     let waiter,release=C.request created session(W.Release_asset_demand demand) |> Result.get_ok in
-    let current=List.hd(asset_release_tickets release.instructions) in
+    let current=List.hd(asset_release_tickets release.effects) in
     let state=ref release.next in
     let admitted=Array.make 4 false and answered=Array.make 4 false in
     let tickets=Array.make 4 None in tickets.(0)<-Some old;tickets.(1)<-Some current;
@@ -301,7 +348,7 @@ let test_asset_cleanup_round_properties () =
       let tr=C.step !state event in state:=tr.next;
       List.iter(function C.Finalize_asset_demand(ticket,registration)->
         let which=if W.equal_request_id registration.round (C.ticket_id first) then 2 else 3 in
-        tickets.(which)<-Some ticket |_->())tr.instructions in
+        tickets.(which)<-Some ticket |_->())tr.effects in
     (* Four genuine flights: two old/current physical releases, then their
        metadata finalizers. Callbacks may arrive before admission, once each. *)
     List.iter(fun action->
@@ -391,7 +438,7 @@ let test_import_source_recovery_owner_cursor_and_ack () =
   let capacity=C.step full.next C.Capacity_available in
   check(List.exists(function C.Send(ticket,_,W.Confirm_import_source original)->
     W.equal_request_id(C.ticket_id ticket)(C.ticket_id confirmation)
-    && W.encode_asset_import_intent original=W.encode_asset_import_intent intent|_->false)capacity.instructions)
+    && W.encode_asset_import_intent original=W.encode_asset_import_intent intent|_->false)capacity.effects)
     "source read did not keep its original ticket for actual capacity";
   let response input=S.Coordination_import_input_confirmed{registration=raw.registration;owner=scope;
     request_id=raw_id confirmation(W.Confirm_import_source intent);input} in
@@ -514,21 +561,21 @@ let test_import_preview_late_result_is_cleanup_owned () =
   let done_state=C.step retired(C.Completed(ticket,reply)) in
   check(C.reply(C.view done_state.next)ticket=None) "forgotten import revived its public callback";
   check(List.exists(function C.Send(_,_,W.Release_file lease)->
-    W.file_path lease="/tmp/synthetic-owned-preview-888.png"|_->false)done_state.instructions)
+    W.file_path lease="/tmp/synthetic-owned-preview-888.png"|_->false)done_state.effects)
     "late published Import preview disappeared without an actual release instruction";
   check(C.import_progress(C.view done_state.next)intent<>None) "accepted forgotten import lost its durable operation fact";
   let lease=match reply with W.Answered(Ok(W.Imported imported))->W.import_preview imported |> Option.get|_->failwith "expected sealed imported preview" in
   let release_ticket instructions=
     let find : C.instruction -> unit C.ticket option=function C.Send(ticket,_,W.Release_file _)->Some ticket|_->None in
     List.find_map find instructions |> Option.get in
-  let physical=release_ticket done_state.instructions in
+  let physical=release_ticket done_state.effects in
   let waiter,waiting=C.request done_state.next session(W.Release_file lease) |> Result.get_ok in
   check(C.reply(C.view waiting.next)waiter=None) "lease release returned admission as physical ACK";
   let admitted=(C.step waiting.next(C.Admitted(physical,Id.Worker.Request_id.of_int64 4L))).next in
   let failed=C.step admitted(C.Completed(physical,W.Answered(Error(W.Service_failed "synthetic file release failure")))) in
   check((match C.reply(C.view failed.next)waiter with Some(W.Answered(Error _))->true|_->false)) "lease release failure disappeared";
   let retry_waiter,retry=C.request failed.next session(W.Release_file lease) |> Result.get_ok in
-  let retry_physical=release_ticket retry.instructions in
+  let retry_physical=release_ticket retry.effects in
   let old=(C.step retry.next(C.Completed(physical,W.Answered(Ok())))).next in
   check(C.reply(C.view old)retry_waiter=None) "old failed lease attempt settled a new release waiter";
   let admitted=(C.step old(C.Admitted(retry_physical,Id.Worker.Request_id.of_int64 5L))).next in
@@ -560,7 +607,7 @@ let test_import_cancelled_preview_properties () =
     let apply event=
       let transition=C.step !state event in state:=transition.next;
       let release : C.instruction -> unit C.ticket option=function C.Send(ticket,_,W.Release_file _)->Some ticket|_->None in
-      releases:= !releases @ List.filter_map release transition.instructions in
+      releases:= !releases @ List.filter_map release transition.effects in
     List.iter(fun action->
       (match action mod 10 with
        |0->admitted:=true;apply(C.Admitted(ticket,Id.Worker.Request_id.one))
@@ -851,7 +898,7 @@ let test_host_prepare_waits_for_exact_legacy_owner () =
   let initial=ready I.binding projection in
   let id,waiting=C.prepare_host_change ~legacy_pending:true initial
       (W.Graph_will_close(W.graph_id session)) |> Result.get_ok in
-  let sent transition=List.exists(function C.Quiesce _->true|_->false)transition.C.instructions in
+  let sent transition=List.exists(function C.Quiesce _->true|_->false)transition.C.Test.effects in
   check(not(sent waiting))"legacy retirement was skipped before actual Worker quiescence";
   let owner:S.timeline_scope={startup={account_generation=(Option.get raw.baseline.state.sync.account).account_generation;
     presentation_generation=1};graph_id=W.graph_id session;graph_generation=(List.hd raw.baseline.state.residents |> fst).graph_generation} in
@@ -865,7 +912,7 @@ let test_host_prepare_waits_for_exact_legacy_owner () =
     |W.Ready value->value|_->assert false in
   let advanced=(C.step wrong.next(C.Projection_received latest)).next in
   let released=C.step advanced(C.Legacy_handoff_completed(id,Ok())) in
-  let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)released.instructions |> Option.get in
+  let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)released.effects |> Option.get in
   let request=match I.handoff_request plan |> Result.get_ok with S.Coordination_prepare_host_change value->value|_->assert false in
   check(request.version=2L)"coordinator ignored the serialized metadata baseline while joining legacy IO";
   check(W.matches_asset_scope session(Rrbvec.nth request.expected 0))"legacy join retargeted the execution owner";
@@ -895,7 +942,7 @@ let test_host_consumption_keeps_old_execution_retired () =
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
   let initial=ready I.binding projection in
   let id,prepared=C.prepare_host_change initial(W.Graph_will_close(W.graph_id session)) |> Result.get_ok in
-  let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)prepared.instructions |> Option.get in
+  let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)prepared.effects |> Option.get in
   let request=match I.handoff_request plan |> Result.get_ok with
     |S.Coordination_prepare_host_change value->value|_->assert false in
   let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
@@ -915,19 +962,19 @@ let test_host_consumption_keeps_old_execution_retired () =
   let safe=(C.step prepared.next(C.Handoff_completed(id,W.Safe_to_proceed receipt))).next in
   let consuming=C.authorize_host_change safe receipt |> Result.get_ok in
   check(Result.is_error(C.authorize_host_change consuming.next receipt))"same permission planned a second consume";
-  let attempt=List.find_map(function C.Consume_handoff(_,attempt)->Some attempt|_->None)consuming.instructions |> Option.get in
+  let attempt=List.find_map(function C.Consume_handoff(_,attempt)->Some attempt|_->None)consuming.effects |> Option.get in
   let full=(C.step consuming.next(C.Handoff_apply_not_admitted(id,attempt,W.Full))).next in
   let retiring=(C.step full C.Shutdown_requested).next in
   let after_capacity=C.step retiring C.Capacity_available in
-  check(not(List.exists(function C.Consume_handoff _->true|_->false)after_capacity.instructions))
+  check(not(List.exists(function C.Consume_handoff _->true|_->false)after_capacity.effects))
     "unadmitted host action retried after retirement";
   let retry=C.step full C.Capacity_available in
-  let retry_attempt=List.find_map(function C.Consume_handoff(_,attempt)->Some attempt|_->None)retry.instructions |> Option.get in
+  let retry_attempt=List.find_map(function C.Consume_handoff(_,attempt)->Some attempt|_->None)retry.effects |> Option.get in
   check(W.compare_request_id attempt retry_attempt<>0)"Full retry reused the old admission attempt";
   let retry_mailbox=Id.Worker.Request_id.of_int64 9874L in
   let admitted_retry=(C.step retry.next(C.Handoff_apply_admitted(id,retry_attempt,retry_mailbox))).next in
   let old_full=(C.step admitted_retry(C.Handoff_apply_not_admitted(id,attempt,W.Full))).next in
-  check(not(List.exists(function C.Consume_handoff _->true|_->false)(C.step old_full C.Capacity_available).instructions))
+  check(not(List.exists(function C.Consume_handoff _->true|_->false)(C.step old_full C.Capacity_available).effects))
     "old Full retargeted an already accepted newer consume attempt";
   let early=(C.step retry.next(C.Handoff_applied(id,retry_attempt,retry_mailbox,Ok()))).next in
   check(match C.handoff(C.view early)id with Some(W.Applying_host_change _)->true|_->false)
@@ -969,11 +1016,11 @@ let test_repeated_graph_close_reopen_does_not_exhaust_handoff_history () =
   for round=0 to 95 do
     let id,prepared=match C.prepare_host_change !state(W.Graph_will_close(W.graph_id session)) with
       |Ok value->value|Error _->failwith(Printf.sprintf "ordinary close/reopen refused at round %d" round) in
-    let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)prepared.instructions |> Option.get in
+    let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)prepared.effects |> Option.get in
     let receipt=pure_host_receipt_fixture issuer plan in
     let safe=(C.step prepared.next(C.Handoff_completed(id,W.Safe_to_proceed receipt))).next in
     let consuming=C.authorize_host_change safe receipt |> Result.get_ok in
-    let attempt=List.find_map(function C.Consume_handoff(_,attempt)->Some attempt|_->None)consuming.instructions |> Option.get in
+    let attempt=List.find_map(function C.Consume_handoff(_,attempt)->Some attempt|_->None)consuming.effects |> Option.get in
     let mailbox=Id.Worker.Request_id.of_int64(Int64.of_int(10000+round)) in
     let admitted=(C.step consuming.next(C.Handoff_apply_admitted(id,attempt,mailbox))).next in
     let applied=(C.step admitted(C.Handoff_applied(id,attempt,mailbox,Ok()))).next in
@@ -1024,18 +1071,18 @@ let test_determined_failed_handoff_retires_when_user_retries () =
     check(C.prepare_host_change stopped change=Error error)
       "terminal registration without Ready admitted an unfinishable host handoff";
     let id,waiting=C.prepare_host_change ~legacy_pending:true bound change |> Result.get_ok in
-    check(not(List.exists(function C.Quiesce _->true|_->false)waiting.instructions))
+    check(not(List.exists(function C.Quiesce _->true|_->false)waiting.effects))
       "Awaiting registration fabricated an authoritative host plan";
     let failed=C.step waiting.next(C.Bootstrap_received(I.binding,terminal)) in
     check(C.handoff(C.view failed.next)id=Some(W.Handoff_failed(change,error)))
       "registration terminal left an existing quit handoff Quiescing forever";
-    check(not(List.exists(function C.Quiesce _|Consume_handoff _->true|_->false)failed.instructions))
+    check(not(List.exists(function C.Quiesce _|Consume_handoff _->true|_->false)failed.effects))
       "registration failure fabricated a cleanup ACK or host permission")
     [W.Bootstrap_failed error;W.Binding_revoked error];
   let id,waiting=C.prepare_host_change bound change |> Result.get_ok in
   let resumed=C.step waiting.next(C.Bootstrap_received(I.binding,W.Ready projection)) in
   check(C.handoff(C.view resumed.next)id=Some(W.Quiescing change)
-    && List.exists(function C.Quiesce _->true|_->false)resumed.instructions)
+    && List.exists(function C.Quiesce _->true|_->false)resumed.effects)
     "a healthy delayed first baseline could not complete its original handoff plan"
 
 ;;
@@ -1046,7 +1093,7 @@ let test_account_host_unknown_requires_original_consumption_readback () =
   let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
   List.iter(fun change->
     let id,prepared=C.prepare_host_change(ready I.binding projection)change |> Result.get_ok in
-    let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)prepared.instructions |> Option.get in
+    let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)prepared.effects |> Option.get in
     let request=match I.handoff_request plan |> Result.get_ok with
       |S.Coordination_prepare_host_change value->value|_->assert false in
     let facts:H.facts={authenticated=true;version=request.version;registration=Some request.registration;
@@ -1059,16 +1106,16 @@ let test_account_host_unknown_requires_original_consumption_readback () =
     let receipt=I.handoff_receipt plan(S.Coordination_host_prepared actual) |> Result.get_ok in
     let safe=(C.step prepared.next(C.Handoff_completed(id,W.Safe_to_proceed receipt))).next in
     let consuming=C.authorize_host_change safe receipt |> Result.get_ok in
-    let attempt=List.find_map(function C.Consume_handoff(_,attempt)->Some attempt|_->None)consuming.instructions |> Option.get in
+    let attempt=List.find_map(function C.Consume_handoff(_,attempt)->Some attempt|_->None)consuming.effects |> Option.get in
     let mailbox=Id.Worker.Request_id.of_int64 9878L in
     let admitted=(C.step consuming.next(C.Handoff_apply_admitted(id,attempt,mailbox))).next in
     let unknown=C.step admitted(C.Handoff_applied(id,attempt,mailbox,Error(W.Service_failed "transport outcome unknown"))) in
     check(match C.handoff(C.view unknown.next)id with Some(W.Applying_host_change _)->true|_->false)
       "unknown accepted account/stop action ended before authoritative consumption readback";
-    check(not(List.exists(function C.Consume_handoff _->true|_->false)unknown.instructions))
+    check(not(List.exists(function C.Consume_handoff _->true|_->false)unknown.effects))
       "accepted unknown host action replayed its permission";
     let original,confirmation=List.find_map(function C.Confirm_handoff(receipt,attempt)->Some(receipt,attempt)|_->None)
-      unknown.instructions |> Option.get in
+      unknown.effects |> Option.get in
     check(original=receipt)"readback lost the exact original opaque receipt";
     let readback=Id.Worker.Request_id.of_int64 9879L in
     let confirmed=(C.step unknown.next(C.Handoff_confirm_admitted(id,confirmation,readback))).next in
@@ -1088,13 +1135,13 @@ let test_account_host_unknown_requires_original_consumption_readback () =
     check(not(C.handoff_restartable(C.view unavailable)id))"unavailable readback was treated as absence";
     let same,retry=C.prepare_host_change unavailable change |> Result.get_ok in
     check(W.equal_handoff_id id same)"unknown readback retry minted a different permission round";
-    check(List.exists(function C.Confirm_handoff(actual,_)->actual=receipt|_->false)retry.instructions)
+    check(List.exists(function C.Confirm_handoff(actual,_)->actual=receipt|_->false)retry.effects)
       "unknown retry did not query the exact original receipt";
-    check(not(List.exists(function C.Quiesce _|Consume_handoff _->true|_->false)retry.instructions))
+    check(not(List.exists(function C.Quiesce _|Consume_handoff _->true|_->false)retry.effects))
       "unknown host retry prepared or consumed another permission";
     let full=(C.step unknown.next(C.Handoff_confirm_not_admitted(id,confirmation,W.Full))).next in
     let retry=C.step full C.Capacity_available in
-    let newer=List.find_map(function C.Confirm_handoff(_,attempt)->Some attempt|_->None)retry.instructions |> Option.get in
+    let newer=List.find_map(function C.Confirm_handoff(_,attempt)->Some attempt|_->None)retry.effects |> Option.get in
     check(W.compare_request_id newer confirmation<>0)"readback capacity retry reused its old attempt";
     let stale=(C.step retry.next(C.Handoff_confirmed(id,confirmation,Some readback,Ok false))).next in
     check(not(C.handoff_restartable(C.view stale)id))"old false readback overrode a newer pending attempt")
@@ -1280,8 +1327,10 @@ type action =
   | Refuse of int
   | Retry
   | Old_baseline
+  | Foreign_callback
   | Stop
   | Release_ack
+  | Generate of int
 
 let show = function
   | Plan -> "plan"
@@ -1292,8 +1341,10 @@ let show = function
   | Refuse n -> "refuse" ^ string_of_int n
   | Retry -> "retry"
   | Old_baseline -> "old"
+  | Foreign_callback -> "foreign-callback"
   | Stop -> "stop"
   | Release_ack -> "release-ack"
+  | Generate sample -> "generate" ^ string_of_int sample
 ;;
 
 let remove_chunk values start count =
@@ -1320,11 +1371,19 @@ let shrink fails trace =
 let test_pure_properties () =
   let issuer, _, projection, session = fixture 400L in
   let module I = (val issuer : Worker_effect_authority.ISSUER) in
+  let foreign_issuer, _, foreign_projection, _ = fixture 401L in
+  let module Foreign = (val foreign_issuer : Worker_effect_authority.ISSUER) in
   let budget =
     W.read_budget session ~maximum_items:10 ~maximum_bytes:65536 |> Result.get_ok
   in
+  let foreign_ticket =
+    let initial = Result.get_ok (C.Test.initial graph) in
+    let bound = C.Test.step initial (C.Worker_bound I.binding) in
+    let active = C.Test.step bound.next (C.Bootstrap_received (I.binding, W.Ready projection)) in
+    C.request active.next session (W.Query (budget, W.Graph_info)) |> Result.get_ok |> fst
+  in
   let run trace =
-    let state = ref (ready I.binding projection)
+    let state = ref (Result.get_ok (C.Test.initial client))
     and tickets = ref [] in
     let step event =
       let before = C.view !state in
@@ -1334,9 +1393,16 @@ let test_pure_properties () =
         (C.equal_view (C.view a.next) (C.view b.next))
         "same pure input produced different state";
       check (C.equal_view before (C.view !state)) "step mutated its input snapshot";
-      check (List.length a.instructions < 1000) "unbounded instruction batch";
+      check (List.length a.effects < 1000) "unbounded instruction batch";
+      if C.Test.precond !state event then
+        check
+          (C.Test.postcond !state event a)
+          (Printf.sprintf "%s violates the pure contract in %s"
+             (C.Test.show_input_event event) (C.Test.show !state));
       state := a.next
     in
+    step (C.Worker_bound I.binding);
+    step (C.Bootstrap_received (I.binding, W.Ready projection));
     let with_ticket n f =
       match List.nth_opt !tickets (n mod 8) with
       | None -> ()
@@ -1385,12 +1451,21 @@ let test_pure_properties () =
             check
               (C.projection (C.view !state) = None)
               "old baseline revived draining session"
+        | Foreign_callback ->
+          step (C.Bootstrap_received (Foreign.binding, W.Ready foreign_projection));
+          step (C.Completed (foreign_ticket, W.Interrupted W.Cancelled))
         | Stop ->
           step C.Shutdown_requested;
           check
             (Result.is_error (C.request !state session (W.Query (budget, W.Graph_info))))
             "shutdown retained admission"
-        | Release_ack -> step (C.Binding_release_completed (I.binding, Ok ())))
+        | Release_ack -> step (C.Binding_release_completed (I.binding, Ok ()))
+        | Generate sample ->
+          let arbitrary = C.Test.arb_input_event !state in
+          let rand = Random.State.make [| 0x51ec; sample |] in
+          let event = QCheck.Gen.generate1 ~rand arbitrary.gen in
+          check (C.Test.precond !state event) "generator emitted an inadmissible event";
+          step event)
       trace
   in
   let fails trace =
@@ -1403,7 +1478,7 @@ let test_pure_properties () =
   (* Prefixes exercise valid admission, reversed delivery and cancellation races.
      The suffix generator also injects duplicate/foreign/obsolete orderings. *)
   let prefixes =
-    [ [ Plan; Admit 0; Answer 0 ]
+    [ [ Plan; Foreign_callback; Admit 0; Answer 0 ]
     ; [ Plan; Answer 0; Admit 0 ]
     ; [ Plan; Cancel 0; Admit 0; Answer 0 ]
     ; [ Plan; Forget 0; Admit 0; Answer 0; Stop; Release_ack ]
@@ -1415,7 +1490,7 @@ let test_pure_properties () =
     let random = Random.State.make [| 0x51ec; seed |] in
     let pick () =
       let n = Random.State.int random 8 in
-      match Random.State.int random 11 with
+      match Random.State.int random 13 with
       | 0 -> Plan
       | 1 -> Admit n
       | 2 -> Answer n
@@ -1426,6 +1501,7 @@ let test_pure_properties () =
       | 7 -> Old_baseline
       | 8 -> Stop
       | 9 -> Release_ack
+      | 10 | 11 -> Generate (Random.State.bits random)
       | _ -> Plan
     in
     let trace =
@@ -1434,11 +1510,13 @@ let test_pure_properties () =
     if fails trace
     then (
       let reduced = shrink fails trace in
+      let reason = try run reduced; assert false with error -> Printexc.to_string error in
       failwith
         (Printf.sprintf
-           "property seed=%d minimal=[%s]"
+           "property seed=%d minimal=[%s]: %s"
            seed
-           (String.concat ";" (List.map show reduced))))
+           (String.concat ";" (List.map show reduced))
+           reason))
   done
 ;;
 
@@ -1450,13 +1528,13 @@ let test_retry_binding_release_error_is_observable () =
   let failed=C.step retry(C.Binding_release_completed(I.binding,Error error)) in
   check(C.bootstrap(C.view failed.next)=W.Bootstrap_failed error)
     "retry binding cleanup failure remained silently Awaiting_baseline";
-  check(not(List.exists(function C.Bind_replacement->true|_->false)failed.instructions))
+  check(not(List.exists(function C.Bind_replacement->true|_->false)failed.effects))
     "failed physical cleanup fabricated a replacement binding";
   let explicit=C.step failed.next C.Retry_bootstrap in
-  check(List.exists(function C.Release_binding binding->W.equal_binding binding I.binding|_->false)explicit.instructions)
+  check(List.exists(function C.Release_binding binding->W.equal_binding binding I.binding|_->false)explicit.effects)
     "explicit retry lost the original binding cleanup obligation";
   let acknowledged=C.step explicit.next(C.Binding_release_completed(I.binding,Ok())) in
-  check(List.exists(function C.Bind_replacement->true|_->false)acknowledged.instructions)
+  check(List.exists(function C.Bind_replacement->true|_->false)acknowledged.effects)
     "actual original cleanup ACK did not allow a fresh binding"
 ;;
 
@@ -1529,13 +1607,13 @@ let test_reads_wait_for_verified_baseline () =
       0
       instructions
   in
-  check (sends waiting.instructions = 0) "query sent before verified baseline";
+  check (sends waiting.effects = 0) "query sent before verified baseline";
   let opened =
     C.step waiting.next (C.Bootstrap_received (I.binding, W.Ready projection))
   in
-  check (sends opened.instructions = 1) "verified Open did not dispatch queued query";
+  check (sends opened.effects = 1) "verified Open did not dispatch queued query";
   let duplicate = C.step opened.next (C.Projection_received projection) in
-  check (sends duplicate.instructions = 0) "duplicate baseline dispatched query twice";
+  check (sends duplicate.effects = 0) "duplicate baseline dispatched query twice";
   (* Host messages may run while a newer baseline is only queued. Absence
      from the old snapshot is not evidence that the new generation retired. *)
   let future_owner = { owner with graph_generation = owner.graph_generation + 1 } in
@@ -1553,7 +1631,7 @@ let test_reads_wait_for_verified_baseline () =
     "future owner was rejected by stale baseline";
   let drained = C.step future_waiting.next C.Drain in
   check
-    (sends drained.instructions = 0 && C.reply (C.view drained.next) future = None)
+    (sends drained.effects = 0 && C.reply (C.view drained.next) future = None)
     "a queued future owner either sent early or was falsely retired";
   let update_scope (scope : S.asset_scope) =
     { scope with graph_generation = future_owner.graph_generation }
@@ -1591,7 +1669,7 @@ let test_reads_wait_for_verified_baseline () =
   in
   let arrived = C.step drained.next (C.Projection_received future_projection) in
   check
-    (sends arrived.instructions = 1)
+    (sends arrived.effects = 1)
     "future owner did not send after matching baseline";
   let cancelled = C.step waiting.next (C.Cancel ticket) in
   check
@@ -1600,7 +1678,7 @@ let test_reads_wait_for_verified_baseline () =
   let late =
     C.step cancelled.next (C.Bootstrap_received (I.binding, W.Ready projection))
   in
-  check (sends late.instructions = 0) "cancelled waiting query was resurrected";
+  check (sends late.effects = 0) "cancelled waiting query was resurrected";
   let wrong = { owner with graph_generation = owner.graph_generation - 1 } in
   let stale, waiting =
     C.plan_query bound ~owner:wrong ~maximum_items:1 ~maximum_bytes:65536 W.Graph_info
@@ -1609,7 +1687,7 @@ let test_reads_wait_for_verified_baseline () =
   let opened =
     C.step waiting.next (C.Bootstrap_received (I.binding, W.Ready projection))
   in
-  check (sends opened.instructions = 0) "stale host identity minted a session";
+  check (sends opened.effects = 0) "stale host identity minted a session";
   check
     (C.reply (C.view opened.next) stale = Some (W.Answered (Error W.Revoked_session)))
     "replaced scope left queued read waiting forever";
@@ -1626,7 +1704,7 @@ let test_reads_wait_for_verified_baseline () =
   check
     (C.shutdown_state (C.view stopped.next) = C.Stopped)
     "unsent query prevented registration cleanup";
-  check (sends stopped.instructions = 0) "shutdown sent a queued query"
+  check (sends stopped.effects = 0) "shutdown sent a queued query"
 ;;
 
 let test_opening_query_retires_on_removal () =
@@ -1743,7 +1821,7 @@ let test_queued_query_properties () =
     and expected = Hashtbl.create 128
     and sends = Hashtbl.create 128
     and forbidden = Hashtbl.create 128 in
-    let apply (transition : C.transition) =
+    let apply (transition : C.Test.transition) =
       List.iter
         (function
           | C.Send (ticket, session, operation) ->
@@ -1774,9 +1852,9 @@ let test_queued_query_properties () =
               "queued read bypassed verified Open session";
             Hashtbl.replace sends id ()
           | _ -> ())
-        transition.C.instructions;
+        transition.C.Test.effects;
       check
-        (List.length transition.instructions < 1000)
+        (List.length transition.effects < 1000)
         "queued read emitted unbounded batch";
       state := transition.next
     in
@@ -2224,7 +2302,7 @@ let test_committed_ack_requires_current_confirmation () =
   check(Result.is_error(C.request state session(W.Acknowledge_intent(W.Mutation_intent intent)))) "unconfirmed commit admitted ACK";
   let _,resumed=C.reconcile_mutation state ~presentation (W.Mutation_intent intent) |> Result.get_ok in
   check(List.exists(function C.Send(_,_,W.Confirm(actual,proof))->
-    actual=presentation && W.receipt_revisions proof=W.receipt_revisions receipt|_->false)resumed.instructions)
+    actual=presentation && W.receipt_revisions proof=W.receipt_revisions receipt|_->false)resumed.effects)
     "reconciliation rewrote a known committed intent";
   check(C.intent_progress(C.view state)(W.Mutation_intent intent)=Some(W.Committed_pending_presentation receipt))
     "reconciliation mutated its previous state";
@@ -2255,7 +2333,7 @@ let test_committed_ack_requires_current_confirmation () =
   check(match C.settle_applied_mutation focused ~presentation:latest ~applied_presentation:presentation (W.Mutation_intent intent) with
     | Ok(C.Reconciliation _,transition)->List.exists(function
         C.Send(_,_,W.Confirm(actual,proof))->actual=latest && W.receipt_revisions proof=W.receipt_revisions receipt
-        | _->false)transition.instructions|_->false)
+        | _->false)transition.effects|_->false)
     "cleanup retry across focus did not re-confirm original proof";
   let next_confirmation=Coordination_test_fixture.confirmed_summary issuer session latest receipt (W.request_id request_id)
     ~lookup:(Worker_pure_data.V2_missing_block{uuid=graph;revision="block-state:v1:missing"})
@@ -2299,7 +2377,7 @@ let test_committed_ack_requires_current_confirmation () =
         | C.Acknowledgement _->same
         | C.Reconciliation _->not same && List.exists(function
           C.Send(_,_,W.Confirm(actual,proof))->actual=latest && W.receipt_revisions proof=W.receipt_revisions receipt
-          | _->false)(snd plan).instructions)
+          | _->false)(snd plan).effects)
         "applied cleanup invented a new write or reused old presentation";
       check(C.intent_progress(C.view !current)(W.Mutation_intent intent)=before) "planning mutated its input";
       check(C.revalidate_reply(C.view forgotten)confirm captured=captured) "trace mutated retained old state")trace in
@@ -2322,17 +2400,17 @@ let test_committed_ack_requires_current_confirmation () =
   let full=C.step planned.next(C.Admission_refused(ack,W.Full)) in
   check(C.reply(C.view full.next)ack=None) "durable ACK lost its obligation on pre-admission Full";
   let passive=C.step full.next C.Drain in
-  check(not(List.exists(function C.Send _->true|_->false)passive.instructions))
+  check(not(List.exists(function C.Send _->true|_->false)passive.effects))
     "durable ACK busy retried without capacity";
   let available=C.step full.next C.Capacity_available in
   check(List.exists(function C.Send(_,_,W.Acknowledge_intent actual)->
-    W.encode_durable_intent actual=W.encode_durable_intent(W.Mutation_intent intent)|_->false)available.instructions)
+    W.encode_durable_intent actual=W.encode_durable_intent(W.Mutation_intent intent)|_->false)available.effects)
     "real capacity did not retry the original durable ACK";
   let other_ack,other_plan=C.request full.next session(W.Acknowledge_intent(W.Mutation_intent intent)) |> Result.get_ok in
   let other_admitted=(C.step other_plan.next(C.Admitted(other_ack,Id.Worker.Request_id.of_int64 23L))).next in
   let other_done=(C.step other_admitted(C.Completed(other_ack,W.Answered(Ok())))).next in
   let old_retry=C.step other_done C.Capacity_available in
-  check(not(List.exists(function C.Send(_,_,W.Acknowledge_intent _)->true|_->false)old_retry.instructions))
+  check(not(List.exists(function C.Send(_,_,W.Acknowledge_intent _)->true|_->false)old_retry.effects))
     "capacity resent an ACK retired by a later settled lifecycle";
   let admitted=(C.step planned.next(C.Admitted(ack,Id.Worker.Request_id.of_int64 22L))).next in
   let retired=(C.step admitted C.Shutdown_requested).next in
@@ -2490,7 +2568,7 @@ let test_observation_planning_is_pure () =
          | C.Send (actual, _, W.Observe _) ->
            W.equal_request_id (C.ticket_id actual) (C.ticket_id ticket)
          | _ -> false)
-       planned.instructions)
+       planned.effects)
     "observation planning did not issue its exact typed ticket";
   check
     (C.equal_view (C.view state) (C.view (ready I.binding projection)))
@@ -2534,7 +2612,7 @@ let test_host_candidate_waits_for_own_observation_ack () =
   let admitted=(C.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.one))).next in
   let sampled=(C.step admitted(C.Completed(ticket,W.Answered(Ok observed)))).next in
   let id,preparing=C.prepare_host_change sampled(W.Graph_will_close(W.graph_id session)) |> Result.get_ok in
-  let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)preparing.instructions |> Option.get in
+  let plan=List.find_map(function C.Quiesce plan->Some plan|_->None)preparing.effects |> Option.get in
   let receipt=pure_host_receipt_fixture issuer plan in
   let candidate=(C.step preparing.next(C.Handoff_completed(id,W.Safe_to_proceed receipt))).next in
   check(match C.handoff(C.view candidate)id with Some(W.Quiescing _)->true|_->false)
@@ -2613,7 +2691,7 @@ let test_observation_cancel_requires_ack () =
          | C.Release_observation_registration (owner, id) ->
            W.equal_session owner session && W.equal_request_id id (C.ticket_id ticket)
          | _ -> false)
-       cancelled.instructions)
+       cancelled.effects)
     "Cancel did not plan exact resource cleanup";
   let duplicate = C.step cancelled.next (C.Cancel ticket) in
   check
@@ -2622,7 +2700,7 @@ let test_observation_cancel_requires_ack () =
           (function
             | C.Release_observation_registration _ -> true
             | _ -> false)
-          duplicate.instructions))
+          duplicate.effects))
     "Cancel duplicated an in-flight cleanup";
   let acknowledged =
     C.step
@@ -2771,7 +2849,7 @@ let test_observation_notice_plans_one_refresh () =
          | C.Send (_, _, W.Refresh _) -> n + 1
          | _ -> n)
       0
-      transition.C.instructions
+      transition.C.Test.effects
   in
   check (count invalidated = 1) "invalidation did not plan one scoped Refresh";
   List.iter
@@ -2812,9 +2890,9 @@ let test_observation_notice_plans_one_refresh () =
             let failed=C.step admitted.next(C.Completed(again,W.Answered(Error(W.Service_failed "still unavailable"))))in
             check(count failed=0 && count(C.step failed.next C.Capacity_available)=0)
               "persistent observation failure restarted an automatic loop"
-          |_->())transient.instructions
+          |_->())transient.effects
       | _ -> ())
-    invalidated.instructions;
+    invalidated.effects;
   let duplicate = C.step invalidated.next (C.Observation_notice (notice 1L)) in
   check (count duplicate = 0) "duplicate invalidation duplicated a Refresh";
   let newer = C.step duplicate.next (C.Observation_notice (notice 2L)) in
@@ -2861,7 +2939,7 @@ let test_observation_cleanup_failure_waits_for_explicit_retry () =
   in
   let admitted=C.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.one)) in
   let canceled=C.step admitted.next(C.Cancel ticket) in
-  check(not(List.exists(function C.Release_observation_registration _->true|_->false)canceled.instructions))
+  check(not(List.exists(function C.Release_observation_registration _->true|_->false)canceled.effects))
     "cleanup preceded its accepted creator's actual exit";
   let canceled=C.step canceled.next(C.Completed(ticket,W.Interrupted W.Cancelled)) in
   let refused =
@@ -2875,7 +2953,7 @@ let test_observation_cleanup_failure_waits_for_explicit_retry () =
           (function
             | C.Release_observation_registration _ -> true
             | _ -> false)
-          refused.instructions))
+          refused.effects))
     "Full cleanup immediately retried without a capacity wakeup";
   let capacity = C.step refused.next C.Capacity_available in
   check
@@ -2884,7 +2962,7 @@ let test_observation_cleanup_failure_waits_for_explicit_retry () =
           (function
             | C.Release_observation_registration _ -> true
             | _ -> false)
-          capacity.instructions)
+          capacity.effects)
      = 1)
     "capacity wakeup did not retry exactly one pending cleanup";
   let error = W.Service_failed "physical cleanup is unavailable" in
@@ -2900,7 +2978,7 @@ let test_observation_cleanup_failure_waits_for_explicit_retry () =
           (function
             | C.Release_observation_registration _ -> true
             | _ -> false)
-          capacity.instructions))
+          capacity.effects))
     "a failed cleanup busy-retried on the runner's own capacity notification";
   let retried = C.step capacity.next (C.Cancel ticket) in
   check
@@ -2908,7 +2986,7 @@ let test_observation_cleanup_failure_waits_for_explicit_retry () =
        (function
          | C.Release_observation_registration _ -> true
          | _ -> false)
-       retried.instructions)
+       retried.effects)
     "explicit cleanup retry did not resume the retained resource"
 ;;
 
@@ -2933,7 +3011,7 @@ let test_observation_full_batch_does_not_self_wake () =
          (function
            | C.Release_observation_registration _ -> true
            | _ -> false)
-         tr.C.instructions)
+         tr.C.Test.effects)
   in
   List.iter (fun ticket ->
     state := (C.step !state (C.Admitted(ticket,Id.Worker.Request_id.one))).next;
@@ -2964,7 +3042,7 @@ let test_observation_full_batch_does_not_self_wake () =
              (function
                | C.Schedule_drain -> true
                | _ -> false)
-             drain.instructions))
+             drain.effects))
     "internally scheduled Drain repeatedly retried a Full batch without capacity"
 ;;
 
@@ -3028,7 +3106,7 @@ let test_observation_focus_and_reopen_fences () =
          | C.Release_observation_registration (owner, id) ->
            W.equal_session owner session && W.equal_request_id id (C.ticket_id ticket)
          | _ -> false)
-       closed.instructions)
+       closed.effects)
     "close did not retain the exact old resource cleanup owner";
   let bump (scope : S.asset_scope) =
     { scope with graph_generation = scope.graph_generation + 1 }
@@ -3255,7 +3333,7 @@ let test_observation_properties () =
       | _ -> ()
     in
     let apply transition =
-      state := transition.C.next;
+      state := transition.C.Test.next;
       List.iter
         (function
           | C.Send (ticket, owner, operation) ->
@@ -3269,8 +3347,8 @@ let test_observation_properties () =
                     !interests)
               "cleanup adopted an unplanned/foreign observation"
           | _ -> ())
-        transition.instructions;
-      check (List.length transition.instructions < 1000) "observation batch overflow";
+        transition.effects;
+      check (List.length transition.effects < 1000) "observation batch overflow";
       verify ()
     in
     let step event =
@@ -3471,7 +3549,7 @@ let test_dependency_read_waits_for_capacity () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          drain.instructions))
+          drain.effects))
     "Full dependency self-retried on Drain";
   let capacity = C.step drain.next C.Capacity_available in
   check
@@ -3481,7 +3559,7 @@ let test_dependency_read_waits_for_capacity () =
            W.equal_request_id (C.ticket_id actual) (C.ticket_id ticket)
            && W.equal_session actual_session session
          | _ -> false)
-       capacity.instructions)
+       capacity.effects)
     "capacity did not retry the exact dependency ticket and session";
   let duplicate = C.step capacity.next C.Capacity_available in
   check
@@ -3490,7 +3568,7 @@ let test_dependency_read_waits_for_capacity () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          duplicate.instructions))
+          duplicate.effects))
     "capacity duplicated an active dependency read";
   let admitted = C.step duplicate.next (C.Admitted (ticket, Id.Worker.Request_id.one)) in
   let contradictory = C.step admitted.next (C.Admission_refused (ticket, W.Full)) in
@@ -3514,7 +3592,7 @@ let test_dependency_read_waits_for_capacity () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          capacity.instructions))
+          capacity.effects))
     "cancelled waiting dependency was resent";
   let unavailable = C.step planned.next (C.Admission_refused (ticket, W.Not_ready)) in
   check
@@ -3566,7 +3644,7 @@ let test_dependency_read_waits_for_capacity () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          capacity.instructions))
+          capacity.effects))
     "capacity retry borrowed a replacement lifecycle";
   check
     (C.reply (C.view capacity.next) ticket = Some (W.Answered (Error W.Revoked_session)))
@@ -3596,7 +3674,7 @@ let test_live_binding_invalidation_is_pure () =
        (function
          | C.Release_binding binding -> W.equal_binding binding Old.binding
          | _ -> false)
-       invalidated.instructions)
+       invalidated.effects)
     "live invalidation did not require actual old registration release";
   let released =
     C.step invalidated.next (C.Binding_release_completed (Old.binding, Ok ()))
@@ -3614,7 +3692,7 @@ let test_live_binding_invalidation_is_pure () =
           (function
             | C.Bind_replacement | C.Bootstrap -> true
             | _ -> false)
-          capacity.instructions))
+          capacity.effects))
     "replacement authority denial created an automatic registration loop";
   let run trace =
     let state = ref invalidated.next
@@ -3653,8 +3731,8 @@ let test_live_binding_invalidation_is_pure () =
            (if op = 5
             then (
               released := true;
-              tr.instructions)
-            else tr.instructions);
+              tr.effects)
+            else tr.effects);
          state := tr.next;
          check
            (C.validate_session !state old_session = Error W.Revoked_session)
@@ -3714,7 +3792,7 @@ let test_changefeed_planning_owns_its_typed_ticket () =
            W.equal_session owner session
            && W.equal_request_id (C.ticket_id actual) (C.ticket_id ticket)
          | _ -> false)
-       planned.instructions)
+       planned.effects)
     "Changes did not use its exact pure coordinator ticket";
   check (C.reply (C.view planned.next) ticket = None) "planned Changes fabricated a batch"
 ;;
@@ -3735,7 +3813,7 @@ let test_changes_serial_and_ack_capacity () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          queued.instructions))
+          queued.effects))
     "same-session Changes dispatched concurrently";
   let failed = C.step queued.next (C.Admission_refused (first, W.Full)) in
   let retry = C.step failed.next C.Capacity_available in
@@ -3745,7 +3823,7 @@ let test_changes_serial_and_ack_capacity () =
          | C.Send (ticket, _, W.Query (_, W.Changes _)) ->
            W.equal_request_id (C.ticket_id ticket) (C.ticket_id second)
          | _ -> false)
-       retry.instructions)
+       retry.effects)
     "queued Changes did not progress after the earlier request terminated";
   state := retry.next;
   let request_id =
@@ -3787,7 +3865,7 @@ let test_changes_serial_and_ack_capacity () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          drained.instructions))
+          drained.effects))
     "Full ACK self-retried without a capacity notification";
   let available = C.step drained.next C.Capacity_available in
   check
@@ -3796,7 +3874,7 @@ let test_changes_serial_and_ack_capacity () =
          | C.Send (ticket, _, W.Acknowledge_changes _) ->
            W.equal_request_id (C.ticket_id ticket) (C.ticket_id ack)
          | _ -> false)
-       available.instructions)
+       available.effects)
     "capacity did not retry the exact unapplied ACK";
   let duplicate = C.step available.next C.Capacity_available in
   check
@@ -3805,7 +3883,7 @@ let test_changes_serial_and_ack_capacity () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          duplicate.instructions))
+          duplicate.effects))
     "capacity duplicated an in-flight ACK";
   let admitted =
     C.step duplicate.next (C.Admitted (ack, Id.Worker.Request_id.of_int64 2L))
@@ -3826,7 +3904,7 @@ let test_changes_serial_and_ack_capacity () =
          | C.Send (ticket, _, W.Query (_, W.Changes _)) ->
            W.equal_request_id (C.ticket_id ticket) (C.ticket_id retry)
          | _ -> false)
-       planned.instructions)
+       planned.effects)
     "later refresh could not reread the exact failed ACK chain"
 ;;
 
@@ -3883,7 +3961,7 @@ let test_changefeed_ack_requires_owned_delivered_batch () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          pending_plan.instructions))
+          pending_plan.effects))
     "Changes ACK was sent before its consumer root was applied";
   let child = uuid "98000000-0000-4000-8000-000000007322" in
   let early =
@@ -3895,7 +3973,7 @@ let test_changefeed_ack_requires_owned_delivered_batch () =
           (function
             | C.Send _ -> true
             | _ -> false)
-          early.instructions))
+          early.effects))
     "UI completion ACKed before the full causal work set was sealed";
   let root_applied =
     C.step
@@ -3939,7 +4017,7 @@ let test_changefeed_ack_requires_owned_delivered_batch () =
          | C.Send (actual, _, W.Acknowledge_changes _) ->
            W.equal_request_id (C.ticket_id actual) (C.ticket_id pending_ack)
          | _ -> false)
-       applied.instructions)
+       applied.effects)
     "queued ACK did not wait for the actual consumer application barrier";
   let forgotten = applied in
   let ack, ack_plan =
@@ -4010,7 +4088,7 @@ let test_empty_change_batch_ack_retires_old_reads () =
   let budget =
     W.read_budget session ~maximum_items:32 ~maximum_bytes:65536 |> Result.get_ok
   in
-  let apply tr = state := tr.C.next in
+  let apply tr = state := tr.C.Test.next in
   let step event = apply (C.step !state event) in
   let pull after through windows =
     let operation = W.Query (budget, W.Changes { generation = "g"; after }) in
@@ -4327,7 +4405,7 @@ let test_change_application_properties () =
     in
     let apply tr =
       check
-        (List.length tr.C.instructions < 1000)
+        (List.length tr.C.Test.effects < 1000)
         "unbounded change application instruction batch";
       List.iter
         (function
@@ -4336,7 +4414,7 @@ let test_change_application_properties () =
               (!live && ready ())
               "ACK sent before every consumer expanded and applied/retired"
           | _ -> ())
-        tr.instructions;
+        tr.effects;
       state := tr.next;
       verify ()
     in
@@ -4345,7 +4423,7 @@ let test_change_application_properties () =
       let a = C.step !state event
       and b = C.step !state event in
       check
-        (C.equal_view (C.view a.next) (C.view b.next) && a.instructions = b.instructions)
+        (C.equal_view (C.view a.next) (C.view b.next) && a.effects = b.effects)
         "change application step is nondeterministic";
       check
         (C.equal_view before (C.view !state))
@@ -4375,7 +4453,7 @@ let test_change_application_properties () =
               in
               check
                 (token = fst again
-                 && tr.instructions = (snd again).instructions
+                 && tr.effects = (snd again).effects
                  && C.equal_view (C.view tr.next) (C.view (snd again).next))
                 "application planning is nondeterministic";
               incr serial;
@@ -4514,7 +4592,7 @@ let test_atomic_append_intent_and_admission () =
     W.equal_request_id(C.ticket_id sent)(C.ticket_id ticket) && W.equal_session owner session
     && (match I.request owner ~request_id:(C.ticket_id sent)operation with
       |Ok(S.Coordination_mutation{intent=encoded;_})->W.encode_durable_intent encoded=bytes
-      |_->false)|_->false)planned.instructions)
+      |_->false)|_->false)planned.effects)
     "Append bypassed the existing durable Service channel"
 ;;
 
@@ -4546,7 +4624,7 @@ let test_host_handoff_properties () =
         let mailbox=Id.Worker.Request_id.of_int64(Int64.of_int(10000+List.length !attempts)) in
         attempts:=(W.handoff_receipt_id receipt,attempt,mailbox)::!attempts
       |_->())instructions in
-    let event value=let transition=C.step !state value in state:=transition.next;consume transition.instructions in
+    let event value=let transition=C.step !state value in state:=transition.next;consume transition.effects in
     let pick values n=if values=[]then None else Some(List.nth values(n mod List.length values)) in
     let equal_attempt a b=W.compare_request_id a b=0 in
     List.iteri(fun index action->
@@ -4558,10 +4636,10 @@ let test_host_handoff_properties () =
            if action mod 15=1 then legacy_waiting:=id::!legacy_waiting;
            (match C.projection before_view with None->()|Some projection->
              retired:=List.map(fun resident->resident.W.session)(W.residents projection) @ !retired);
-           state:=transition.next;consume transition.instructions)
+           state:=transition.next;consume transition.effects)
        |2->(match pick !preparations(action/15)with Some(id,receipt)->event(C.Handoff_completed(id,W.Safe_to_proceed receipt))|_->())
        |3->(match pick !receipts(action/15)with Some receipt->
-         (match C.authorize_host_change !state receipt with Error _->()|Ok transition->state:=transition.next;consume transition.instructions)|_->())
+         (match C.authorize_host_change !state receipt with Error _->()|Ok transition->state:=transition.next;consume transition.effects)|_->())
        |4->(match pick !attempts(action/15)with Some(id,attempt,_)->
          if not(List.exists(fun(_,actual,_)->equal_attempt actual attempt)!accepted)then rejected:=attempt::!rejected;
          event(C.Handoff_apply_not_admitted(id,attempt,W.Full))|_->())
@@ -4613,7 +4691,7 @@ let test_returned_observations_reuse_capacity () =
   let budget=W.read_budget session ~maximum_items:1 ~maximum_bytes:65536 |> Result.get_ok in
   let operation=W.Observe(budget,W.Graph_info) in
   let state=ref(ready I.binding projection) in
-  let step event=let transition=C.step !state event in state:=transition.next;transition.instructions in
+  let step event=let transition=C.step !state event in state:=transition.next;transition.effects in
   for n=1 to 8200 do
     let ticket,planned=match C.request !state session operation with Ok x->x
       |Error _->failwith(Printf.sprintf "returned Detail capacity exhausted after %d views" n) in
@@ -4650,7 +4728,7 @@ let test_resource_return_finalization_properties () =
     let budget=W.read_budget session ~maximum_items:1 ~maximum_bytes:65536 |> Result.get_ok in
     let operation=W.Observe(budget,W.Graph_info) in
     let state=ref(ready I.binding projection) in
-    let step event=let tr=C.step !state event in state:=tr.next;tr.instructions in
+    let step event=let tr=C.step !state event in state:=tr.next;tr.effects in
     let releases xs=List.filter(function C.Release_observation_registration _->true|_->false)xs in
     let finalizers xs=List.filter(function C.Finalize_observation_registration _->true|_->false)xs in
     List.iteri(fun n scenario->
@@ -4721,7 +4799,7 @@ let test_returned_files_reuse_capacity () =
   let issuer,_,projection,session=fixture 732L in
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
   let state=ref(ready I.binding projection) in
-  let step event=let t=C.step !state event in state:=t.next;t.instructions in
+  let step event=let t=C.step !state event in state:=t.next;t.effects in
   let consumer=W.asset_consumer session ~name:"ordinary-visible-image" |> Result.get_ok in
   let asset=Logseq_db_types.Asset_descriptor.create ~uuid:graph ~source:(Managed None)
     ~current_checksum:None ~size:None ~dimensions:None |> Result.get_ok in
@@ -4747,7 +4825,7 @@ let test_returned_files_reuse_capacity () =
     let lease=match reply with W.Answered(Ok(Some x))->x|_->assert false in
     ignore(step(C.Completed(ticket,reply)));ignore(step(C.Forget ticket));
     let waiter,planned=C.request !state session(W.Release_file lease) |> Result.get_ok in state:=planned.next;
-    let cleanup=physical planned.instructions in
+    let cleanup=physical planned.effects in
     if n mod 2=0 then ignore(step(C.File_lease_returned lease));
     ignore(step(C.Admitted(cleanup,Id.Worker.Request_id.of_int64(Int64.of_int(n*3+1)))));
     ignore(step(C.Completed(cleanup,W.Answered(Ok()))));ignore(step(C.Forget waiter));
@@ -4778,10 +4856,10 @@ let test_live_binding_replans_ordinary_reads () =
       "holding a read revived its old execution";
     let released=C.step invalidated.next(C.Binding_release_completed(Old.binding,Ok())) in
     let settled=if mode=1 then released else (
-      check(not(List.exists(function C.Bind_replacement->true|_->false)released.instructions))
+      check(not(List.exists(function C.Bind_replacement->true|_->false)released.effects))
         "binding replaced before old read actually settled";
       C.step released.next(if mode=2 then C.Admitted(ticket,first) else C.Completed(ticket,old_failure))) in
-    check(List.exists(function C.Bind_replacement->true|_->false)settled.instructions)
+    check(List.exists(function C.Bind_replacement->true|_->false)settled.effects)
       "settled read obligation blocked actual replacement";
     let bound=C.step settled.next(C.Worker_bound Next.binding) in
     check(C.reply(C.view bound.next)ticket=None) "read completed without a fresh baseline";
@@ -4790,7 +4868,7 @@ let test_live_binding_replans_ordinary_reads () =
       |Some(actual,budget)->W.equal_session actual next_session
         && W.validate_request actual(W.Query(budget,W.Graph_info))=Ok()
       |None->false) "ordinary read was not resampled from the replacement's exact session and budget";
-    let read_event (make : W.graph_info C.ticket -> C.event) = resumed.instructions |> List.find_map(function
+    let read_event (make : W.graph_info C.ticket -> C.event) = resumed.effects |> List.find_map(function
       |C.Send(actual,_,W.Query(_,W.Graph_info))->Some(make actual)
       |_->None) |> Option.get in
     let admitted_event=read_event(fun actual->C.Admitted(actual,Id.Worker.Request_id.of_int64 2L)) in
@@ -4833,7 +4911,7 @@ let test_live_binding_read_owner_and_cancellation_fences () =
       (C.Binding_release_completed(Old.binding,Ok())) in
     let bound=C.step settled.next(C.Worker_bound Next.binding) in
     let fresh=C.step bound.next(C.Bootstrap_received(Next.binding,W.Ready next_projection)) in
-    check(not(List.exists(function C.Send(_,_,W.Query _)->true|_->false)fresh.instructions))
+    check(not(List.exists(function C.Send(_,_,W.Query _)->true|_->false)fresh.effects))
       "foreign graph incarnation or canceled/forgotten owner replayed a read";
     if mode=0 then check(C.reply(C.view fresh.next)ticket=Some(W.Answered(Error W.Revoked_session)))
       "replacement graph incarnation failed to terminate the old business request") [0;1;2];
@@ -4860,14 +4938,14 @@ let test_binding_rebind_queued_read_and_failure () =
   let invalidated=C.step queued(C.Binding_invalidated Old.binding) in
   check(C.reply(C.view invalidated.next)ticket=None) "queued dependency read was discarded at handover";
   let released=C.step invalidated.next(C.Binding_release_completed(Old.binding,Ok())) in
-  check(List.exists(function C.Bind_replacement->true|_->false)released.instructions)
+  check(List.exists(function C.Bind_replacement->true|_->false)released.effects)
     "logical waiting prevented physical binding settlement";
   let bound=(C.step released.next(C.Worker_bound Next.binding)).next in
   let failed=(C.step bound(C.Bootstrap_received(Next.binding,W.Bootstrap_failed(W.Service_failed "fresh bootstrap failed")))).next in
   check(C.reply(C.view failed)ticket=Some(W.Answered(Error(W.Service_failed "fresh bootstrap failed"))))
     "replacement bootstrap failure left retained read silently waiting";
   let ready=C.step bound(C.Bootstrap_received(Next.binding,W.Ready next_projection)) in
-  check(List.exists(function C.Send(_,_,W.Query _)->true|_->false)ready.instructions)
+  check(List.exists(function C.Send(_,_,W.Query _)->true|_->false)ready.effects)
     "fresh baseline did not resume queued dependency read"
 ;;
 
@@ -4910,13 +4988,13 @@ let test_binding_handover_retires_embedded_continuations () =
       let resumed=C.step bound.next(C.Bootstrap_received(Next.binding,W.Ready next_projection)) in
       check(match C.reply(C.view resumed.next)ticket with Some(W.Answered(Error(W.Stale_read _)))->true|_->false)
         (name^": expired continuation must request a fresh business read, not report invalid input");
-      check(not(List.exists(function C.Send(_,_,W.Query _)->true|_->false)resumed.instructions))
+      check(not(List.exists(function C.Send(_,_,W.Query _)->true|_->false)resumed.effects))
         (name^": expired continuation reached the replacement worker");
       let late,late_plan=C.plan_query resumed.next ~owner ~maximum_items:7 ~maximum_bytes:65536 read |> Result.get_ok in
       check(match C.reply(C.view late_plan.next)late with Some(W.Answered(Error(W.Stale_read _)))->true|_->false)
         (name^": continuation submitted after handover lost stale classification");
       let fresh,fresh_plan=C.plan_query late_plan.next ~owner ~maximum_items:7 ~maximum_bytes:65536 (query None) |> Result.get_ok in
-      check(C.reply(C.view fresh_plan.next)fresh=None && List.exists(function C.Send _->true|_->false)fresh_plan.instructions)
+      check(C.reply(C.view fresh_plan.next)fresh=None && List.exists(function C.Send _->true|_->false)fresh_plan.effects)
         (name^": fresh unpaged restart was blocked")) [false;true]) (continuation_cases())
 ;;
 

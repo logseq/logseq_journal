@@ -103,20 +103,24 @@ type client = {
   save:bytes -> unit; render:rendering -> unit;
   time_context:Projection.time_context;
 }
-let apply t (transition:C.transition) =
-  t.core <- transition.next;
-  Option.iter (fun runner -> List.iter (R.submit runner) transition.instructions) t.runner
+let apply t next instructions =
+  t.core <- next;
+  Option.iter (fun runner -> List.iter (R.submit runner) instructions) t.runner
+
+let apply_event t event =
+  let transition = C.Machine.step t.core event in
+  apply t transition.next transition.effects
 let plan (type a) t session (operation:a W.request) (stage:a C.ticket -> pending) =
   match C.request t.core session operation with
   | Error _ -> t.pending <- Finished
-  | Ok(ticket,transition) -> t.pending <- stage ticket; apply t transition
+  | Ok(ticket,transition) -> t.pending <- stage ticket; apply t transition.next transition.instructions
 let release t session =
   match t.observation with
   | None -> t.pending <- Finished
   | Some handle -> plan t session (W.Release handle) (fun ticket -> Releasing ticket)
 let observe t session budget = plan t session (W.Observe(budget,W.Journal t.day))
     (fun ticket -> Observe ticket)
-let forget t ticket = apply t (C.step t.core (C.Forget ticket))
+let forget t ticket = apply_event t (C.Forget ticket)
 let advance t =
   let view = C.view t.core in
   match t.active,t.pending with
@@ -200,7 +204,7 @@ let start client managed_origin user_id client_id day mutation_id block_id save 
        ~publish:(fun _ -> ()))
 let turn t =
   if not(Queue.is_empty t.events) then (
-    let event=Queue.take t.events in apply t (C.step t.core event); advance t)
+    let event=Queue.take t.events in apply_event t event; advance t)
 let incoming t event = match t.runner with
   | None -> None | Some runner -> Some(R.on_event runner event)
 let stop t = Option.map R.shutdown t.runner

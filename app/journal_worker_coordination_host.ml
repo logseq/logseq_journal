@@ -135,9 +135,18 @@ type t =
   ; source_reads : Pure_source_recovery.t ref
   }
 
-let apply state runner transition =
-  state := transition.Core.next;
-  List.iter (Runner.submit runner) transition.instructions
+let apply_effects state runner next effects =
+  state := next;
+  List.iter (Runner.submit runner) effects
+;;
+
+let apply state runner (plan : Core.transition) =
+  apply_effects state runner plan.next plan.instructions
+;;
+
+let apply_event state runner event =
+  let transition = Core.Machine.step !state event in
+  apply_effects state runner transition.next transition.effects
 ;;
 
 let flush host =
@@ -151,8 +160,7 @@ let flush host =
           | Some result ->
             let origin=Core.query_origin view ticket in
             reads := Rrbvec.push_back !reads (fun () ->
-              apply host.state host.runner
-                (Core.step !(host.state)(Core.Forget ticket));
+              apply_event host.state host.runner (Core.Forget ticket);
               callback origin (Core.revalidate_reply (Core.view !(host.state)) ticket result));
             retained)
        Rrbvec.empty
@@ -170,12 +178,17 @@ let flush host =
 ;;
 
 let create ~client ~client_id ~managed_origin ~user_id ~enqueue ~changed =
-  let state = ref (Core.initial ~client_id)
+  let initial =
+    match Core.Machine.initial client_id with
+    | Ok state -> state
+    | Error _ -> .
+  in
+  let state = ref initial
   and runner = ref None
   and host = ref None in
   let post event =
     enqueue (fun () ->
-      Option.iter (fun runner -> apply state runner (Core.step !state event)) !runner)
+      Option.iter (fun runner -> apply_event state runner event) !runner)
   in
   Runner.create ~client ~managed_origin ~user_id ~post ~publish:(fun view ->
     enqueue (fun () ->
@@ -217,7 +230,7 @@ let begin_change_application host batch ~root =
 ;;
 
 let post host event =
-  host.enqueue (fun () -> apply host.state host.runner (Core.step !(host.state) event))
+  host.enqueue (fun () -> apply_event host.state host.runner event)
 ;;
 
 let on_event host event = Runner.on_event host.runner event
