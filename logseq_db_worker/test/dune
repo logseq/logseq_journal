@@ -165,6 +165,11 @@
  (libraries alcotest logseq_db_worker.lui qcheck-core))
 
 (test
+ (name test_worker_client_lifecycle)
+ (modules test_worker_client_lifecycle)
+ (libraries logseq_db_worker.lui qcheck-core))
+
+(test
  (name test_asset_protocol)
  (modules test_asset_protocol)
  (libraries alcotest logseq_db_worker logseq_db_worker.contract logseq_db_worker.typed_read logseq_db_worker.typed_data logseq_db_worker.identity logseq_db_types logseq_sync.pure_reducer uri yojson))

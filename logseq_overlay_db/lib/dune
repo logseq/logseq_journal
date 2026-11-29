@@ -37,8 +37,7 @@
   query_cursor
   queryable_outbox
   snapshot_parser
-  sync_tx_codec
-  transition)
+  sync_tx_codec)
  (libraries
   stm_spec
   qcheck-core

@@ -49,6 +49,7 @@
   melange-transit-core
   melange-transit-native
   persistent_sorted_set_ocaml
+  qcheck-core
   rrbvec
   sqlite3
   unix

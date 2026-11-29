@@ -47,20 +47,20 @@ let config size : I.config =
 
 let intent = get (I.initial (config 4L))
 
-module T = I.Test
+module Checkpoint_test = I.Test
 
 let checked_checkpoint_step state event =
-  let transition = T.step state event in
-  if not (T.precond state event && T.postcond state event transition)
+  let transition = Checkpoint_test.step state event in
+  if not (Checkpoint_test.precond state event && Checkpoint_test.postcond state event transition)
   then Alcotest.failf "checkpoint contract failed for %s at %s"
-    (T.show_input_event event) (T.show state);
+    (Checkpoint_test.show_input_event event) (Checkpoint_test.show state);
   transition
 ;;
 
 let durable_size_boundary () =
   let maximum = 209715200L in
   let prepared =
-    match T.initial (config maximum) with
+    match Checkpoint_test.initial (config maximum) with
     | Ok prepared -> prepared
     | Error message -> Alcotest.fail message
   in
@@ -70,7 +70,7 @@ let durable_size_boundary () =
   Alcotest.(check bool) "exact ceiling survives recovery" true
     (I.Pure_codec.decode encoded = Ok uploading);
   Alcotest.(check bool) "prepare rejects ceiling plus one" true
-    (Result.is_error (T.initial (config (Int64.succ maximum))));
+    (Result.is_error (Checkpoint_test.initial (config (Int64.succ maximum))));
   let oversized =
     let rec replace index =
       if index + 9 > String.length encoded then Alcotest.fail "missing size"
@@ -86,12 +86,12 @@ let durable_size_boundary () =
 ;;
 
 let durable_transition_contract () =
-  let initial = get (T.initial (config 4L)) in
+  let initial = get (Checkpoint_test.initial (config 4L)) in
   let random = Random.State.make [|0xA55E7|] in
   let rec walk state remaining =
     if remaining > 0
     then (
-      let event = QCheck.Gen.generate1 ~rand:random (T.arb_input_event state).gen in
+      let event = QCheck.Gen.generate1 ~rand:random (Checkpoint_test.arb_input_event state).gen in
       walk (checked_checkpoint_step state event).next (remaining - 1))
   in
   for _ = 1 to 64 do

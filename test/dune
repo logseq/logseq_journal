@@ -178,6 +178,7 @@
  (modules journal_timeline_state_test)
  (libraries app datascript-ocaml-native unix
   logseq_db_types
+  qcheck-core
   journal_app_business))
 
 (test
@@ -241,6 +242,7 @@
   logseq_db_types
   logseq_db_worker
   logseq_db_worker.lui
+  qcheck-core
   uri
   logseq_db_worker.typed_data))
 
@@ -257,6 +259,31 @@
  (modules journal_graph_favorites_plan_test)
  (libraries app coordination_test_fixture journal_app_business
   logseq_db_worker.typed_data logseq_journal.worker_coordination qcheck-core))
+
+(test
+ (name journal_graph_feed_plan_test)
+ (modules journal_graph_feed_plan_test)
+ (libraries app alcotest qcheck-core coordination_test_fixture
+  logseq_db_worker.typed_read logseq_db_worker.typed_data rrbvec unix))
+
+(test
+ (name journal_graph_reference_plan_test)
+ (modules journal_graph_reference_plan_test)
+ (libraries app alcotest qcheck-core coordination_test_fixture
+  journal_app_business logseq_db_types logseq_db_worker.typed_data
+  logseq_db_worker.typed_read logseq_journal.worker_coordination rrbvec))
+
+(test
+ (name journal_graph_mutation_confirmation_test)
+ (modules journal_graph_mutation_confirmation_test)
+ (libraries app alcotest qcheck-core coordination_test_fixture
+  journal_app_business logseq_db_types logseq_db_worker.typed_data
+  logseq_db_worker.typed_read logseq_journal.worker_coordination rrbvec))
+
+(test
+ (name journal_action_dispatch_test)
+ (modules journal_action_dispatch_test)
+ (libraries app qcheck-core))
 
 (test
  (name journal_media_runtime_test)
@@ -368,4 +395,4 @@
 (test
  (name macos_mutation_input_diagnostics_pure_reducer_test)
  (modules macos_mutation_input_diagnostics_pure_reducer_test)
- (libraries app journal_app_business lui logseq_db_worker.identity logseq_db_worker.typed_data))
+ (libraries app journal_app_business lui logseq_db_worker.identity logseq_db_worker.typed_data qcheck-core))
