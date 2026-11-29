@@ -1580,14 +1580,16 @@ let test_changefeed_owner_properties () =
   let registration = 71L in
   let read, batch = delivery registration ~after:None ~through:"w1" in
   let retry, _ = delivery registration ~after:None ~through:"w1" in
-  let _, foreign = delivery 72L ~after:None ~through:"w1" in
+  let foreign_read, foreign = delivery 72L ~after:None ~through:"w1" in
   let later, second = delivery registration ~after:(Some "w1") ~through:"w2" in
   let first_ack = { registration; generation = "g"; through = "w1" } in
   let next_ack = { first_ack with through = "w2" } in
   let run events = ignore (List.fold_left checked initial events) in
   run
     [ Claim registration; Claim 72L; Pull { registration; read }
-    ; Remember { registration; read; batch = foreign }; Remember { registration; read; batch }
+    ; Remember { registration; read; batch = foreign }
+    ; Remember { registration; read = foreign_read; batch = foreign }
+    ; Remember { registration; read; batch }
     ; Pull { registration; read = retry }; Pull { registration; read = later }
     ; Check_ack first_ack; Retain_window 20; Retain_window 30
     ; Release_windows { count = 1; encoded_bytes = 20 }; Acknowledged first_ack

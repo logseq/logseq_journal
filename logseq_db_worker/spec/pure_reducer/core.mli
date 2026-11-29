@@ -449,8 +449,10 @@ module Changefeed_owner : sig
 
       The effect runner owns physical history and I/O. This pure reducer admits
       one registration at a time, retains an unapplied batch for exact query
-      retries and accepts ACKs backed by that owner's delivery. Apply [step]
-      serially and install the next state before interpreting instructions. *)
+      retries and accepts ACKs backed by that owner's delivery. A [Pull] or
+      [Remember] must carry a query budget bound to the event's registration.
+      Apply [step] serially and install the next state before interpreting
+      instructions. *)
 
   type t
 
@@ -537,8 +539,9 @@ module Changefeed_owner : sig
 
   val may_ack : t -> registration:int64 -> generation:string -> through:string -> bool
 
-  (** Apply after the runner has settled the physical ACK. A duplicate ACK
-      preserves any newer pending batch. *)
+  (** Apply after the runner has settled the physical ACK. A pending batch
+      is cleared only when both its generation and cursor match the ACK.
+      This includes an empty batch that reuses the previous cursor. *)
   val acknowledged
     :  t
     -> registration:int64

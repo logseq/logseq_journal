@@ -2180,17 +2180,19 @@ module Changefeed_owner = struct
     let owns state registration = state.owner = Registered registration
 
     let decide_pull state ~registration ~read =
+      let module F = Read.For_worker in
       let Read.Read_query (budget, query) = read in
       match query with
       | Read.Changes _ when owns state registration ->
-        (match
-           Read.validate_query (Read.For_worker.read_budget_owner budget) budget query,
-           state.pending
-         with
-         | Ok (), None -> Read
-         | Ok (), Some retained when Read.equal_packed_query read retained.read ->
-           Cached retained.batch
-         | _ -> Refused)
+        let owner = F.read_budget_owner budget in
+        if F.binding_serial (F.session_binding owner) <> registration
+        then Refused
+        else
+          (match Read.validate_query owner budget query, state.pending with
+           | Ok (), None -> Read
+           | Ok (), Some retained when Read.equal_packed_query read retained.read ->
+             Cached retained.batch
+           | _ -> Refused)
       | _ -> Refused
     ;;
 
@@ -2226,6 +2228,8 @@ module Changefeed_owner = struct
         Printf.sprintf "%s(%Ld, %S, %S)" name ack.registration ack.generation ack.through
       in
       let show_read name registration (Read.Read_query (budget, query)) =
+        let module F = Read.For_worker in
+        let binding = F.session_binding (F.read_budget_owner budget) in
         let query =
           match query with
           | Read.Changes { generation; after } ->
@@ -2233,8 +2237,8 @@ module Changefeed_owner = struct
               (Option.fold ~none:"none" ~some:(Printf.sprintf "%S") after)
           | _ -> "non-change query"
         in
-        Printf.sprintf "%s(%Ld, %s, budget=%d)" name registration query
-          (Read.For_worker.read_budget_maximum_bytes budget)
+        Printf.sprintf "%s(%Ld, binding=%Ld, %s, budget=%d)" name registration
+          (F.binding_serial binding) query (F.read_budget_maximum_bytes budget)
       in
       function
       | Claim registration -> Printf.sprintf "claim(%Ld)" registration
@@ -2371,7 +2375,7 @@ module Changefeed_owner = struct
   module Test = struct
     include Machine
 
-    (* Stale events and invalid accounting are observable rejections. *)
+    (* Stale events, foreign deliveries and invalid accounting are observable rejections. *)
     let precond _ _ = true
 
     let postcond state event { next; effects } =
@@ -2382,10 +2386,13 @@ module Changefeed_owner = struct
           { state with pending = None; acknowledged = None; resync = true; windows = 0; bytes = 0 }
           instructions
       in
-      let valid_change_query (Read.Read_query (budget, query)) =
+      let valid_change_query registration (Read.Read_query (budget, query)) =
+        let module F = Read.For_worker in
+        let owner = F.read_budget_owner budget in
         match query with
         | Read.Changes _ ->
-          Result.is_ok (Read.validate_query (Read.For_worker.read_budget_owner budget) budget query)
+          F.binding_serial (F.session_binding owner) = registration
+          && Result.is_ok (Read.validate_query owner budget query)
         | _ -> false
       in
       let ack_evidence ack =
@@ -2400,7 +2407,12 @@ module Changefeed_owner = struct
         in
         cursor, matches_delivery, admitted
       in
-      match event with
+      let observations state =
+        unclaimed state = (match state.owner with Unclaimed -> true | _ -> false)
+        && needs_resync state = state.resync
+      in
+      observations state && observations next
+      && match event with
       | Claim registration ->
         let admitted owner = exact owner [ Claim_result true ] in
         (match state.owner with
@@ -2415,7 +2427,7 @@ module Changefeed_owner = struct
          | _ -> unchanged [ Claim_result false ])
       | Pull { registration; read } ->
         let decision =
-          if state.owner <> Registered registration || not (valid_change_query read)
+          if state.owner <> Registered registration || not (valid_change_query registration read)
           then Refused
           else
             match state.pending with
@@ -2434,7 +2446,7 @@ module Changefeed_owner = struct
         in
         let expected =
           state.owner = Registered registration && state.pending = None
-          && valid_change_query read && response_valid
+          && valid_change_query registration read && response_valid
         in
         (match effects with
          | [ Remember_result (Ok ()) ] ->
@@ -2534,10 +2546,12 @@ module Changefeed_owner = struct
           current, (if current = Int64.max_int then 71L else Int64.succ current)
       in
       let budget = fixture_budget registration in
+      let foreign_budget = fixture_budget competitor in
       let generation = "g" in
       let after = Option.map snd state.acknowledged in
       let through = if after = Some "w1" then "w2" else "w1" in
-      let read = Read.For_worker.pack_query budget (Read.Changes { generation; after }) in
+      let query = Read.Changes { generation; after } in
+      let read = Read.For_worker.pack_query budget query in
       let batch budget =
         let window : Worker_pure_data.change_window =
           { id = through; predecessor = "p0"; successor = "p1"; block_uuids = []
@@ -2547,6 +2561,7 @@ module Changefeed_owner = struct
         Read.For_worker.change_batch ~change_owner:(Read.For_worker.read_budget_owner budget)
           ~generation ~from_exclusive:after ~through ~windows:[ window ] ~next:None
       in
+      let foreign_batch = batch foreign_budget in
       let wrong_ack = { registration; generation; through = "unknown" } in
       let ack_events (generation, through) =
         let ack = { registration; generation; through } in
@@ -2568,7 +2583,12 @@ module Changefeed_owner = struct
         ; Pull { registration; read }; Pull { registration = competitor; read }
         ; Pull { registration; read = Read.For_worker.pack_query budget Read.Graph_info }
         ; Remember { registration; read; batch = batch budget }
-        ; Remember { registration; read; batch = batch (fixture_budget competitor) }
+        ; Remember { registration; read; batch = foreign_batch }
+        ; Remember
+            { registration
+            ; read = Read.For_worker.pack_query foreign_budget query
+            ; batch = foreign_batch
+            }
         ; Check_ack wrong_ack; Acknowledged wrong_ack
         ; Retain_window 1; Retain_window byte_room; Retain_window (byte_room + 1)
         ; Release_windows { count = state.windows; encoded_bytes = state.bytes }
