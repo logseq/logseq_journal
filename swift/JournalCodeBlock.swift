@@ -2,6 +2,7 @@ import SwiftUI
 
 extension EnvironmentValues {
   @Entry fileprivate var openJournalCode: ((JournalCodeBlock.Source) -> Void)? = nil
+  @Entry var openJournalCodeBlockDetail: (() -> Void)? = nil
 }
 
 enum JournalCodeBlock {
@@ -38,19 +39,35 @@ enum JournalCodeBlock {
     private static let lineLimit = 8
     let source: Source
     @Environment(\.openJournalCode) private var openCode
+    @Environment(\.openJournalCodeBlockDetail) private var openBlockDetail
     @State private var copiedAt: ContinuousClock.Instant?
     @State private var copyFailed = false
+
+    @ViewBuilder private var languageLabel: some View {
+      let label = Text(source.language ?? "Code")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.leading, 12)
+      if let openBlockDetail {
+        Button(action: openBlockDetail) {
+          label
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Open block")
+      } else {
+        label
+      }
+    }
 
     var body: some View {
       let expandable = source.lines.count > Self.lineLimit && openCode != nil
       let preview = source.lines.prefix(Self.lineLimit)
       VStack(alignment: .leading, spacing: 0) {
         HStack(spacing: 0) {
-          Text(source.language ?? "Code")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .padding(.leading, 12)
+          languageLabel
           Spacer(minLength: 4)
           if expandable {
             Button {

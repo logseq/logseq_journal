@@ -1883,9 +1883,9 @@ struct JournalSheetDismissButton: SwiftUI.View {
     @ViewBuilder private func timelineRowContent(enabled: Bool?) -> some SwiftUI.View {
       if enabled == true && context.isUserInteractionEnabled {
         child(0)
+          .environment(\.openJournalCodeBlockDetail, { openTimelineBlock() })
           .contentShape(Rectangle())
           .onTapGesture { openTimelineBlock() }
-          .accessibilityAction(named: Text("Open block")) { openTimelineBlock() }
       } else {
         child(0).disabled(enabled == false)
       }
