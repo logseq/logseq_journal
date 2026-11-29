@@ -27,6 +27,7 @@
   logseq_db_worker
   logseq_db_worker.lui
   logseq_sync.pure_reducer
+  qcheck-core
   logseq_db_worker.typed_data))
 
 (test
@@ -123,6 +124,7 @@
   logseq_db_worker.contract
   logseq_db_worker.lui
   logseq_journal.worker_coordination
+  qcheck-core
   rrbvec
   unix
   yojson
@@ -146,6 +148,7 @@
   logseq_sync.pure_reducer
   lui
   mtime.clock
+  qcheck-core
   rrbvec
   threads
   unix
@@ -291,6 +294,8 @@
    python3 -B %{dep:worker_coordination_contract_test.py}
    --ocamlc %{ocamlc}
    --cmi %{cmi:../app/impl/worker_coordination/worker_effect_authority}
+   --cmi %{lib:stm_spec:stm_spec.cmi}
+   --cmi %{lib:qcheck-core:qCheck.cmi}
    --cmi %{lib:rrbvec:rrbvec.cmi}
    --cmi %{lib:logseq_db_worker.typed_data:worker_pure_data.cmi}
    --cmi %{lib:logseq_journal.worker_coordination:journal_worker_coordination.cmi}
