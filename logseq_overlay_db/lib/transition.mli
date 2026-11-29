@@ -1,22 +1,27 @@
 (** {1 TLDR}
 
-    Decide how an outbox request can proceed from a snapshot of durable
-    transport evidence. The database holds the lock while capturing the
-    evidence and interpreting the plan. The reducer issues instructions for a
-    separate commit. Preparation leaves the durable state unchanged. *)
+    Govern one outbox request from preparation through durable completion.
+    The database serializes events, captures evidence and executes instructions
+    under its lock. Each successful preparation carries its reducer state into
+    a later commit call. *)
 
 (** {1 Minimal usage example}
 
-    With a captured [config] and a [Types.outbox_transition] [request]:
+    The caller supplies [config], [request], the database status and an
+    [interpret] callback. The callback captures evidence or performs the
+    requested work and feeds its result back through [dispatch].
     {[
-      let state = Result.get_ok (Machine.initial config) in
-      match (Machine.step state request).effects with
-      | [ Apply plan ] -> prepare_for_commit plan
-      | [ Deny error ] -> Error error
-      | _ -> assert false
+      let state = ref (Result.get_ok (Machine.initial config)) in
+      let rec dispatch event =
+        let { Machine.next; effects } = Machine.step !state event in
+        state := next;
+        List.iter (interpret dispatch) effects
+      in
+      dispatch (Begin { request; database_closed; token_matches });
+      (* On the later commit call for a successful preparation. *)
+      dispatch (Commit_requested { owner_matches; database_closed })
     ]}
-    The database revalidates the preparation's generation and sync revision
-    before writing its plan. *)
+    The runner installs each next state before interpreting its instructions. *)
 
 (** {1 Construction and validation} *)
 
@@ -46,19 +51,14 @@ type terminal =
   | Terminal_proven_unexecuted
 
 type target =
-  | Submission of
-      { members : member list
-      ; queued_dependency_owners : (Graph.Uuid.t * Graph.Uuid.t list) list
-      }
+  | Submission of member list
   | Existing_batch of
       { id : Types.submission_batch_id
       ; members : member list
       ; terminal : (terminal option, string) result
       }
 
-(** [Submission] captures the requested members that exist. For each member,
-    [queued_dependency_owners] gives the earlier queued mutation owning each
-    required local UUID with such an owner.
+(** [Submission] captures the requested members that exist in request order.
     [Existing_batch] captures members owned by the specified batch in outbox
     order. Its terminal observation is used for accept and reject events.
     [requires] and [introduces] are needed when partitioning a definitive
@@ -68,7 +68,7 @@ type config =
   { checkpoint : Types.server_cursor
   ; checkpoint_checksum : string
   ; maximum_wire_bytes : int
-  ; target : target
+  ; revision : int
   }
 
 (** {1 Capability details} *)
@@ -95,35 +95,75 @@ type plan = private
   | Duplicate
 
 type instruction = private
+  | Capture_evidence
+  | Check_dependencies
   | Apply of plan
   | Deny of Types.outbox_transition_error
+  | Validate_commit
+  | Write
+  | Complete_duplicate
+  | Publish_commit
+  | Roll_back of Types.outbox_transition_error
+
+type input_event =
+  | Begin of
+      { request : Types.outbox_transition
+      ; database_closed : bool
+      ; token_matches : bool
+      }
+  | Captured of target
+  | Dependencies_observed of Graph.Uuid.t option
+  | Commit_requested of
+      { owner_matches : bool
+      ; database_closed : bool
+      }
+  | Commit_checked of
+      { revision : int
+      ; validation : (unit, Types.outbox_transition_error) result
+      }
+  | Persistence_finished of (unit, string) result
 
 type state
 
 module Machine :
   Stm_spec.S
   with type t = state
-   and type input_event = Types.outbox_transition
+   and type input_event = input_event
    and type output_instruction = instruction
    and type config = config
    and type init_error = unit
 
-module Test :
-  Stm_spec.TEST
-  with type t = Machine.t
-   and type input_event = Machine.input_event
-   and type output_instruction = Machine.output_instruction
-   and type transition = Machine.transition
-   and type config = Machine.config
-   and type init_error = Machine.init_error
+module Test : sig
+  include
+    Stm_spec.TEST
+    with type t = Machine.t
+     and type input_event = Machine.input_event
+     and type output_instruction = Machine.output_instruction
+     and type transition = Machine.transition
+     and type config = Machine.config
+     and type init_error = Machine.init_error
+
+  (** Generate requests against a supplied evidence fixture. *)
+  val arb_request : config -> target -> Types.outbox_transition QCheck.arbitrary
+end
 
 (** {1 Lifecycle and recovery}
 
-    [Machine.step] leaves the captured state unchanged and returns exactly one
-    instruction. [Duplicate] requests no durable write. A covered acceptance
-    requires durable origin evidence for every member. A matching terminal or
-    pending Stale reply may be a duplicate. Interpret any other plan only while
-    its capture revision is current. *)
+    [Capture_evidence] follows request admission. [Check_dependencies] follows
+    member validation and asks for the first requested member with an
+    unselected earlier queued owner, if any. [Apply] creates a preparation.
+
+    Commit checks the owner and closed status before checking consumption.
+    [Validate_commit] asks for the checked wire result. Validation errors take
+    precedence over stale revisions. Both leave the preparation available.
+    [Write] and [Complete_duplicate] consume the preparation and its protection
+    request before effects run. [Persistence_finished] settles a write.
+    [Roll_back] requires restoring the runner's tentative changes. A failed
+    write requires a new preparation from restored durable state.
+    [Publish_commit] allows publishing the settled change.
+
+    A covered acceptance requires durable origin evidence for every member.
+    A matching terminal or pending Stale reply may be a duplicate. *)
 
 (** {1 Observation and helpers} *)
 
