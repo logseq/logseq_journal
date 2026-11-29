@@ -32,6 +32,7 @@ let journalIconNames: [String] = [
     "paperclip",
     "person.crop.circle",
     "photo",
+    "play.rectangle",
     "plus",
     "plus.circle",
     "questionmark.folder",
