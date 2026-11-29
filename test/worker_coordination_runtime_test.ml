@@ -989,52 +989,36 @@ let test_client_to_typed_read () =
        smaller test budget exercises continuation; production uses the protocol
        default budget. No write UI is switched by this read-path test. *)
     let module Confirmation = Journal_graph_mutation_confirmation in
-    let owner = Confirmation.create () in
-    let planned = ref None
-    and clock = ref 800L in
-    let ports : Confirmation.ports =
-      { now =
-          (fun () ->
-            clock := Int64.succ !clock;
-            !clock)
-      ; plan_read =
-          (fun ~source_epoch:_ read query ->
-            let original=uuid (Printf.sprintf "9c000000-0000-4000-8000-%012Ld" !clock) in
-            planned := Some (read,query);
-            original)
-      }
+    let owner = ref (Confirmation.initial () |> Result.get_ok) in
+    let step event =
+      let transition = Confirmation.step !owner event in
+      owner := transition.next;
+      transition.effects
     in
-    ignore
-      (Confirmation.start
-         owner
-         ~ports
-         (Update_conflict_refresh
-            { block_id = W.Uuid.to_string Test_support.authoritative_block_uuid })
-       |> Result.get_ok);
-    let rec summary_page count =
+    let start =
+      step
+        (Confirmation.Start
+           { purpose = Update_conflict_refresh
+               { block_id = W.Uuid.to_string Test_support.authoritative_block_uuid }
+           ; stamp = 800L })
+    in
+    let first_read =
+      match start with
+      | [Read_summary { read; _ }] -> read
+      | _ -> failwith "production summary planner did not schedule a read"
+    in
+    let rec summary_page count read =
       require (count < 10) "real summary cursor did not terminate";
-      let read, query = Option.get !planned in
-      let _, reply = request (W.Query (budget, query)) in
+      let _, reply = request (W.Query (budget, Confirmation.worker_query read)) in
       match reply with
       | W.Answered (Ok value) ->
         let more = Option.is_some value.next in
-        (match
-           Confirmation.receive_summary
-             owner
-             ~ports
-             read
-             ~lookup:value.lookup
-             ~page:value.page
-             ~items:value.items
-             ~next_cursor:value.next
-             ~scope_revision:value.scope_revision
-             ~generation:value.generation
-             ~projection_revision:value.projection_revision
-         with
-         | Continue (Ok _) ->
+        let stamp = Int64.of_int (801 + count) in
+        (match step (Confirmation.Summary { read; stamp; value }) with
+         | [Read_summary { read; _ }] ->
            require more "planner continued exhausted real summary";
-           summary_page (count + 1)
-         | Confirmed value ->
+           summary_page (count + 1) read
+         | [Confirmed value] ->
            require ((not more) && count >= 1) "summary completed before all real pages";
            require (Rrbvec.length value.children = 2) "summary lost exact child cardinality";
            List.iter
@@ -1049,7 +1033,7 @@ let test_client_to_typed_read () =
          | _ -> failwith "production summary planner rejected actual Service DTO")
       | _ -> failwith "real summary planner query failed"
     in
-    summary_page 0;
+    summary_page 0 first_read;
     let baseline =
       List.find_map
         (fun (event, _) ->
