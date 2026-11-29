@@ -21,6 +21,7 @@ val view
   -> ?scroll_target_signal:(int64 * string * string) option Signal.signal
   -> ?on_sync:Ui.Event.Handler.t
   -> ?empty_state:Ui.View.t
+  -> ?link_rows:bool
   -> on_scroll_completed:Ui.Event.Handler.t
   -> actions_enabled:bool
   -> on_visible_range:Ui.Event.Handler.t
@@ -41,4 +42,16 @@ val view
       view ~key ~test_id ~rows ~children ~scroll_target ~empty_state ~on_scroll_completed
         ~actions_enabled ~on_visible_range ~on_open ~on_status ~on_delete
         ~on_copy ()
-    ]} *)
+    ]}
+
+    {1 Capability details}
+
+    By default [view] wraps each block row with {!open_link}. Set [link_rows]
+    to [false] when the supplied children provide their own navigation. *)
+
+val open_link
+  :  enabled:bool
+  -> on_open:Ui.Event.Handler.t
+  -> id:string
+  -> Ui.View.t
+  -> Ui.View.t

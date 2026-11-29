@@ -212,8 +212,9 @@ let view
           in
           let text =
             if property_value then field ~key:id (Option.value property_name ~default:"Property") source
-            else Journal_header.detail_text ~title:(render_title source)
-              ~id ~depth source
+            else match Journal_header.code_block ~id source with
+              | Some card -> card
+              | None -> Journal_header.detail_text ~title:(render_title source) ~id ~depth source
           in
           let fields = List.map (fun (name, value) ->
             field ~key:("detail-property:" ^ Journal_model.id block ^ ":" ^ name) name value) named_sources in

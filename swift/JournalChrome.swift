@@ -252,6 +252,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     case bottomBar = "bottom-bar"
     case capturePresentation = "capture-presentation"
     case detailText = "detail-text"
+    case codeBlock = "code-block"
     case boundedText = "bounded-text"
     case filterOverlay = "filter-overlay"
     case filterTrigger = "filter-trigger"
@@ -383,6 +384,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let pending: Bool?
     let error: String?
     let text: String?
+    let code: JournalCodeBlock.Source?
     let creator: TimelineCreator?
     let tags: [String]?
     let runs: [TitleRun]?
@@ -1957,6 +1959,21 @@ struct JournalSheetDismissButton: SwiftUI.View {
       return context.content(for: context.childIDs[index])
     }
 
+    @ViewBuilder private func timelineRowContent(enabled: Bool?) -> some SwiftUI.View {
+      if enabled == true && context.isUserInteractionEnabled {
+        child(0)
+          .environment(\.openJournalCodeBlockDetail, { openTimelineBlock() })
+          .contentShape(Rectangle())
+          .onTapGesture { openTimelineBlock() }
+      } else {
+        child(0).disabled(enabled == false)
+      }
+    }
+
+    private func openTimelineBlock() {
+      JournalExtensions.emit(context: context, payload: Data("open-block".utf8))
+    }
+
     var body: some SwiftUI.View {
       let properties = self.properties
       switch properties?.mode {
@@ -1982,27 +1999,31 @@ struct JournalSheetDismissButton: SwiftUI.View {
           child(0).environment(\.journalTimelineDetails, $showsTimelineDetails)
         }
       case .timelineInteraction:
-        if let details = timelineDetails, context.childIDs.count == 1 {
-          let enabled = context.isUserInteractionEnabled
-          child(0)
-            #if os(iOS)
-            .gesture(TimelineLeftPan(enabled: enabled) { details.wrappedValue.toggle() })
-            #endif
-            .accessibilityActions {
-              if enabled {
-                Button(details.wrappedValue ? "Hide block metadata" : "Show block metadata") {
-                  details.wrappedValue.toggle()
+        if context.childIDs.count == 1 {
+          JournalCodeBlock.Navigation {
+            if let details = timelineDetails {
+              let enabled = context.isUserInteractionEnabled
+              child(0)
+                #if os(iOS)
+                .gesture(TimelineLeftPan(enabled: enabled) { details.wrappedValue.toggle() })
+                #endif
+                .accessibilityActions {
+                  if enabled {
+                    Button(details.wrappedValue ? "Hide block metadata" : "Show block metadata") {
+                      details.wrappedValue.toggle()
+                    }
+                  }
                 }
-              }
+            } else {
+              child(0)
             }
-        } else {
-          child(0)
+          }
         }
       case .timelineRow:
         if let details = timelineDetails, let time = properties?.text, context.childIDs.count == 1 {
           let detailed = details.wrappedValue
           TimelineRowLayout(detailProgress: detailed ? 1 : 0) {
-            child(0)
+            timelineRowContent(enabled: properties?.enabled)
             TimelineMetadata(time: time, creator: properties?.creator, tags: properties?.tags ?? [])
               // Reveal the portion of the rail that the body has made room for.
               .mask {
@@ -2014,7 +2035,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           }
           .animation(timelineModeAnimation, value: detailed)
         } else {
-          child(0)
+          timelineRowContent(enabled: properties?.enabled)
         }
       case .filterOverlay:
         #if os(iOS)
@@ -2115,8 +2136,10 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
       case .detail:
         if let title = properties?.title, context.childIDs.count == 2 {
-          GeometryReader { bounds in
-            child(0).frame(width: bounds.size.width, height: bounds.size.height)
+          JournalCodeBlock.Navigation {
+            GeometryReader { bounds in
+              child(0).frame(width: bounds.size.width, height: bounds.size.height)
+            }
           }
           #if os(iOS)
           .toolbar(.visible, for: .navigationBar)
@@ -2160,6 +2183,10 @@ struct JournalSheetDismissButton: SwiftUI.View {
           } else {
             DetailText(text: JournalChrome.attributed(properties.runs, fallback: text), id: id, level: level)
           }
+        }
+      case .codeBlock:
+        if let code = properties?.code, context.childIDs.isEmpty {
+          JournalCodeBlock.Preview(source: code)
         }
       case .bottomBar:
         #if os(iOS)

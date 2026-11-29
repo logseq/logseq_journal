@@ -137,6 +137,62 @@ let bounded_text ~child title =
     title
 ;;
 
+(* Match a fence spanning the whole block and pass its body through verbatim.
+   A single source range keeps long blocks out of intermediate line lists. *)
+let parse_code_block source =
+  let size = String.length source in
+  let line_end start = Option.value (String.index_from_opt source start '\n') ~default:size in
+  let slice start stop = String.sub source start (stop - start) in
+  let space = function ' ' | '\t' | '\r' | '\n' -> true | _ -> false in
+  let rec skip accepts i stop =
+    if i < stop && accepts source.[i] then skip accepts (i + 1) stop else i
+  in
+  let fence_start start stop = skip (( = ) ' ') start stop in
+  let blank start stop = skip space start stop = stop in
+  let rec closing ~marker ~length start =
+    if start >= size then None
+    else
+      let stop = line_end start in
+      let fence = fence_start start stop in
+      let after = skip (( = ) marker) fence stop in
+      if fence - start <= 3 && after - fence >= length && blank after stop
+      then if blank stop size then Some start else None
+      else closing ~marker ~length (stop + 1)
+  in
+  let rec opening start =
+    if start >= size then None
+    else
+      let stop = line_end start in
+      if blank start stop then opening (stop + 1)
+      else (
+        let fence = fence_start start stop in
+        let marker = source.[fence] in
+        let after = skip (( = ) marker) fence stop in
+        let length = after - fence in
+        if fence - start > 3 || length < 3 || (marker <> '`' && marker <> '~')
+           || (marker = '`' && skip (( <> ) '`') after stop <> stop)
+        then None
+        else
+          let info = skip space after stop in
+          let name_end = skip (fun c -> not (space c)) info stop in
+          let language = if name_end = info then None else Some (slice info name_end) in
+          let body = stop + 1 in
+          Option.map (fun last -> language, slice body last) (closing ~marker ~length body))
+  in
+  opening 0
+;;
+
+let code_block ~id source =
+  Option.map (fun (language, text) ->
+    let code = `Assoc
+        [ "language", Option.fold ~none:`Null ~some:(fun name -> `String name) language
+        ; "text", `String text ] in
+    let payload = Yojson.Safe.to_string (`Assoc [ "mode", `String "code-block"; "code", code ]) in
+    V.of_lui (Journal_lui_native.mount ~key:("code-block:" ^ id) ~payload ~children:[]
+      Journal_lui_native.chrome_identifier))
+    (parse_code_block source)
+;;
+
 let detail_row ~depth body =
   let depth = max 0 (min 9 depth) in
   (* Keep real depth visible, reducing each step so deep text retains width.

@@ -252,6 +252,7 @@ let view
   =
   let slots = Timeline.fold_slots (fun acc slot -> slot :: acc) [] state |> List.rev in
   let empty_state = if slots = [] then empty_state else None in
+  let actions_enabled = delete_enabled && actions_enabled in
   let today = Timeline.today state in
   let current_day = Option.value current_day ~default:today in
   let metadata index slot : Journal_native_collection.row =
@@ -294,6 +295,8 @@ let view
               | _ -> None)
             ~render_source
             ?render_title
+            ~on_open:on_open_block
+            ~actions_enabled
             ~render_media entry
         in
         (match store with
@@ -389,8 +392,9 @@ let view
     ?scroll_target_signal
     ?on_sync
     ?empty_state
+    ~link_rows:false
     ~on_scroll_completed
-    ~actions_enabled:(delete_enabled && actions_enabled)
+    ~actions_enabled
     ~on_visible_range
     ~on_open:on_open_block
     ~on_status

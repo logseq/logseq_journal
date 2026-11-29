@@ -6,6 +6,20 @@ import UIKit
 import AppKit
 #endif
 
+@MainActor enum JournalClipboard {
+  static func write(_ text: String) -> Bool {
+    #if os(iOS)
+    UIPasteboard.general.string = text
+    return true
+    #elseif os(macOS)
+    NSPasteboard.general.clearContents()
+    return NSPasteboard.general.setString(text, forType: .string)
+    #else
+    return false
+    #endif
+  }
+}
+
 /// Terminal prepare-to-terminate exchange, mirroring `BonsaiApplicationShutdown`:
 /// the host pushes the event, then completes once OCaml's termination-ready
 /// request has been answered, the timeout elapses, or the exchange is cancelled.
@@ -221,14 +235,7 @@ import AppKit
     switch request {
     case .copyText(let text):
       guard connected, connection == identity else { return nil }
-      #if os(iOS)
-      UIPasteboard.general.string = text
-      #elseif os(macOS)
-      NSPasteboard.general.clearContents()
-      guard NSPasteboard.general.setString(text, forType: .string) else { return failed(.clipboardUnavailable) }
-      #else
-      return failed(.clipboardUnavailable)
-      #endif
+      guard JournalClipboard.write(text) else { return failed(.clipboardUnavailable) }
       do { return try JournalPlatformWire.encodeResponse(.textCopied) }
       catch { return failed(.responseEncode) }
     default:
