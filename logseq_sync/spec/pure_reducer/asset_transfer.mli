@@ -6,48 +6,58 @@
     discovers graph assets. {!availability} reports per-consumer progress;
     successful file handles still require release through emitted instructions.
 
-    The dependent event and instruction variants appear below; these are excerpts
-    of the actual entry points, not additional declarations:
+    The event and instruction variants appear below, together with the
+    [Stm_spec.S] entry points summarized here:
     {[
-      val create : config -> scope:Core.graph_scope -> online:bool -> unlocked:bool -> t
-      val step : t -> event -> t * instruction list
+      val initial : config -> (t, init_error) result
+      val step : t -> event -> transition
       val availability : t -> consumer:string
         -> (Logseq_db_types.Graph_types.Uuid.t * availability) list
     ]} *)
 
-module Asset = Logseq_db_types.Asset_descriptor
-
-type config
-
-val config
-  :  active:int
-  -> foreground_reserved:int
-  -> pending:int
-  -> retries:int
-  -> (config, string) result
-
 type t
-
-val create : config -> scope:Core.graph_scope -> online:bool -> unlocked:bool -> t
 
 (** {1 Minimal usage example}
 
-    The caller supplies validated [config], current [scope], connectivity flags,
-    an explicit [consumer] and [assets], plus [interpret]:
+    The caller supplies [config], an explicit [consumer] and [assets], plus
+    [interpret]:
     {[
-      let state = ref (create config ~scope ~online ~unlocked) in
-      let next, instructions =
-        step !state (Replace { consumer; priority = Foreground; assets })
-      in
-      state := next;
-      List.iter interpret instructions;
-      availability !state ~consumer
+      match initial config with
+      | Error error -> Error error
+      | Ok initial_state ->
+        let state = ref initial_state in
+        let transition =
+          step !state (Replace { consumer; priority = Foreground; assets })
+        in
+        state := transition.next;
+        List.iter interpret transition.effects;
+        Ok (availability !state ~consumer)
     ]}
     [interpret] queues cache/download/timer completions for later serialized turns.
     On retirement, feed [Release consumer] (or [Shutdown] for the whole owner),
     install its next state and interpret every cleanup instruction the same way. *)
 
+(** {1 Construction and validation} *)
+
+type config =
+  { active : int
+  ; foreground_reserved : int
+  ; pending : int
+  ; retries : int
+  ; scope : Core.graph_scope
+  ; online : bool
+  ; unlocked : bool
+  }
+
+type init_error = string
+
+(** [initial] requires [active >= 1], [0 <= foreground_reserved < active],
+    [pending >= active] and [0 <= retries <= 10]. The initial state has no
+    demand for the supplied graph scope. *)
+
 (** {1 Capability details} *)
+
+module Asset = Logseq_db_types.Asset_descriptor
 
 type priority =
   | Foreground
@@ -145,6 +155,14 @@ type event =
   | Unlock_changed of bool
   | Shutdown
 
+include
+  Stm_spec.S
+    with type t := t
+     and type input_event = event
+     and type output_instruction = instruction
+     and type config := config
+     and type init_error := init_error
+
 (** {1 Observation and helpers} *)
 
 val availability
@@ -153,5 +171,16 @@ val availability
   -> (Logseq_db_types.Graph_types.Uuid.t * availability) list
 
 val pending_count : t -> int
-val step : t -> event -> t * instruction list
 val ticket_current : t -> ticket -> bool
+
+(** The pure test contract shares the reducer's real state and transition.
+    Its generator can exercise cache/download completions and retry timers
+    from the current state. *)
+module Test :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = event
+     and type output_instruction = instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition

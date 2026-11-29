@@ -755,16 +755,16 @@ let reconcile_assets state =
   match state.assets, asset_scope state with
   | None, _ -> state, []
   | Some (old, transfer), Some context when old.scope = context.scope ->
-    let transfer, network =
+    let { Transfer.next = transfer; effects = network } =
       Transfer.step transfer (Network_changed (asset_online state))
     in
-    let transfer, unlock =
+    let { Transfer.next = transfer; effects = unlock } =
       Transfer.step transfer (Unlock_changed (asset_unlocked context))
     in
     ( { state with assets = Some (context, transfer) }
     , asset_instructions context (network @ unlock) )
   | Some (context, transfer), _ ->
-    let _, instructions = Transfer.step transfer Shutdown in
+    let { Transfer.effects = instructions; _ } = Transfer.step transfer Shutdown in
     ( { state with assets = None }
     , asset_instructions context instructions @ [ Close_asset_scope context.scope ] )
 ;;
@@ -783,7 +783,7 @@ let asset_scope_current state scope =
 ;;
 
 let apply_asset state (context : Sync.asset_context) transfer event =
-  let transfer, instructions = Transfer.step transfer event in
+  let { Transfer.next = transfer; effects = instructions } = Transfer.step transfer event in
   let accepted =
     match event with
     | Transfer.Replace { consumer; _ }
@@ -812,12 +812,16 @@ let step state event =
         match state.assets with
         | Some (_, transfer) -> transfer
         | None ->
-          Transfer.create
-            (Transfer.config ~active:3 ~foreground_reserved:1 ~pending:128 ~retries:0
-             |> Result.get_ok)
-            ~scope:context.scope
-            ~online:(asset_online state)
-            ~unlocked:(asset_unlocked context)
+          Transfer.initial
+            { active = 3
+            ; foreground_reserved = 1
+            ; pending = 128
+            ; retries = 0
+            ; scope = context.scope
+            ; online = asset_online state
+            ; unlocked = asset_unlocked context
+            }
+          |> Result.get_ok
       in
       apply_asset state context transfer event
     | Asset_completed (scope, event), Some context when context.scope = scope ->
