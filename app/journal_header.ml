@@ -137,7 +137,19 @@ let bounded_text ?quoted ~child title =
 
 let code_block block =
   if Journal_model.has_tag block ~name:"code" then
-    let code = `Assoc [ "text", `String (Journal_model.source block) ] in
+    let language =
+      List.find_map
+        (fun (property : Logseq_db_types.Graph_types.property_summary) ->
+          match property.ident, property.values with
+          | "logseq.property.code/lang", [ String_value value ] ->
+            let value = String.trim value in
+            if value = "" then None else Some ("language", `String value)
+          | _ -> None)
+        (Journal_model.properties block)
+    in
+    let code =
+      `Assoc (("text", `String (Journal_model.source block)) :: Option.to_list language)
+    in
     let payload = Yojson.Safe.to_string (`Assoc
       [ "mode", `String "code-block"; "code", code
       ; "quoted", `Bool (Journal_model.has_tag block ~name:"quote") ]) in
