@@ -168,7 +168,7 @@ let reference_fragment (summary : read) ~target ~final_children =
     target
 ;;
 
-module Pure_insertion = struct
+module Insertion_machine = struct
   type choice =
     { revision : int64
     ; task_state : Journal_model.task_state
@@ -192,6 +192,14 @@ module Pure_insertion = struct
     }
   type phase = Writing of int | Canonical of int * bool | Parent | Applying | Acknowledging of int | Finished
   type recovery = {mutation_id:string;round:int64;delay:float}
+
+  type binding =
+    { index : int
+    ; round : int64
+    ; intent : Worker.durable_intent
+    ; presentation : Worker.presentation
+    }
+
   type t =
     { command : Journal_graph_projection.create_child
     ; page : Graph.page option
@@ -208,10 +216,39 @@ module Pure_insertion = struct
     ; origin : Worker.session option
     ; read_recovered : bool
     ; recovery : recovery option
-    ; recovery_armed : bool
     ; backoff : int
     }
-  type action =
+  type config =
+    | Create_child of
+        { command : Journal_graph_projection.create_child
+        ; page : Graph.page
+        ; resolved_status : Graph.Uuid.t option
+        ; insert : Worker.mutation_command
+        }
+    | Capture of
+        { command : Journal_graph_projection.capture
+        ; resolved_status : Graph.Uuid.t option
+        ; root : Worker_pure_data.append_node
+        }
+
+  type init_error = string
+
+  type input_event =
+    | Retarget_child of Journal_graph_projection.create_child * Graph.Uuid.t option
+    | Retarget_capture of Journal_graph_projection.capture * Graph.Uuid.t option
+    | Bind of binding
+    | Rebind_ack of binding
+    | Retry_requested
+    | Mutation_progress of int * int64 * Worker.mutation_progress
+    | Write_interrupted of int * int64 * string
+    | Child_read_finished of int64 * Worker.block_summary
+    | Read_failed of int64 * string
+    | Parent_projection_ready of int64
+    | Presentation_applied of int64 * Worker.presentation
+    | Acknowledgement_finished of int * int64 * (unit, string) result
+    | Recovery_elapsed of recovery
+
+  type output_instruction =
     | Write of int * int64
     | Read_child of int64
     | Read_parent of int64 * Worker.block_summary
@@ -220,6 +257,14 @@ module Pure_insertion = struct
     | Complete
     | Ignore
     | Wait of string
+    | Schedule_recovery of recovery
+    | Binding_refused of Worker.error
+    | Retarget_refused of string
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
 
   let command t = t.command
   let page t = Option.get t.page
@@ -257,7 +302,7 @@ module Pure_insertion = struct
   let writing t index =
     if t.round=Int64.max_int then t,Wait "Child attempt counter exhausted."
     else let round=Int64.succ t.round in
-      {t with phase=Writing index;round;recovery=None;recovery_armed=false},Write(index,round)
+      {t with phase=Writing index;round;recovery=None},Write(index,round)
   let choice_matches task_state resolved = match task_state,resolved with
     | Journal_model.No_status,None | Default_status,Some _ -> true
     | Status value,Some id -> String.lowercase_ascii value=Graph.Uuid.to_string id
@@ -270,7 +315,7 @@ module Pure_insertion = struct
     if command.status_intent_revision<0L || not(choice_matches command.task_state resolved_status)
     then Error "The initial child payload does not match its admitted business command."
     else Ok({command;page;append_day;capture=None;desired;stages=Rrbvec.singleton value;phase=Writing 0;round=1L;
-      canonical=None;failure=None;current=None;applied=None;origin=None;read_recovered=false;recovery=None;recovery_armed=false;backoff=0},Write(0,1L))
+      canonical=None;failure=None;current=None;applied=None;origin=None;read_recovered=false;recovery=None;backoff=0})
   let start ~(command:Journal_graph_projection.create_child) ~page ~resolved_status ~(insert:Worker.mutation_command) =
     let valid=match insert with
       |Worker.Insert_blocks{parent;roots=[root];_}->
@@ -302,13 +347,18 @@ module Pure_insertion = struct
     else Result.bind(Graph.Uuid.of_string command.mutation_id)(fun mutation_id->
       match Worker.journal_day day with
       |Error error->Error(Journal_worker_coordination_host.error_message error)
-      |Ok journal_day->Result.map(fun(t,action)->{t with capture=Some command},action)
+      |Ok journal_day->Result.map(fun t->{t with capture=Some command})
         (start_value ~command:(capture_command command) ~page:None ~resolved_status ~append_day:(Some day)
           (Append{mutation_id;day=journal_day;root})))
+  let initial = function
+    | Create_child {command;page;resolved_status;insert} ->
+      start ~command ~page ~resolved_status ~insert
+    | Capture {command;resolved_status;root} ->
+      start_capture ~command ~resolved_status ~root
   let insert_rejected t = Rrbvec.exists (fun stage -> stage.creation &&
     match stage.outcome with Some(Worker.Rejected _)->true|_->false) t.stages
   let terminal t = t.phase=Finished
-  let retarget t ~(command:Journal_graph_projection.create_child) ~resolved_status =
+  let choose_child t ~(command:Journal_graph_projection.create_child) ~resolved_status =
     let original=t.command in
     if terminal t then Error "This child operation is already settled."
     else if {command with task_state=original.task_state;status_intent_revision=original.status_intent_revision;
@@ -331,15 +381,15 @@ module Pure_insertion = struct
         status_confirmation=original.status_confirmation;
         status_intent_revision=original.status_intent_revision}=original
     | None->false
-  let retarget_capture t ~(command:Journal_graph_projection.capture) ~resolved_status =
+  let choose_capture t ~(command:Journal_graph_projection.capture) ~resolved_status =
     match t.capture with
     | Some original when {command with task_state=original.task_state;
         status_confirmation=original.status_confirmation;
         status_intent_revision=original.status_intent_revision}=original ->
       Result.map(fun t->{t with capture=Some command})
-        (retarget t ~command:(capture_command command) ~resolved_status)
+        (choose_child t ~command:(capture_command command) ~resolved_status)
     | _->Error "Capture retry does not belong to its frozen atomic payload."
-  let bind t ~index ~round ~intent ~presentation =
+  let bind_write t ~index ~round ~intent ~presentation =
     match t.phase with
     | Writing expected when expected=index && round=t.round ->
       let current=stage t index in
@@ -392,12 +442,12 @@ module Pure_insertion = struct
         failure=None;applied=None} 1
   let retry t = match t.phase with
     | Writing index->writing t index
-    | Finished when terminal t ->t,Ignore
+    | Finished ->t,Ignore
     | Canonical(index,next) ->
       if t.round=Int64.max_int then t,Wait "Child attempt counter exhausted."
       else let round=Int64.succ t.round in
-        {t with phase=Canonical(index,next);round;recovery=None;recovery_armed=false},Read_child round
-    | Parent|Applying|Acknowledging _|Finished->
+        {t with phase=Canonical(index,next);round;recovery=None},Read_child round
+    | Parent|Applying|Acknowledging _->
       let index=Rrbvec.length t.stages-1 in
       writing {t with applied=None} index
   let recover t message =
@@ -416,12 +466,9 @@ module Pure_insertion = struct
     |Some next->retry next
     |None when t.recovery<>None->t,Wait message
     |None->let delay=min 30.(0.5 *. (2. ** float_of_int t.backoff))in
-      {t with recovery=Some{mutation_id=t.command.mutation_id;round=t.round;delay};recovery_armed=false;backoff=min 6(t.backoff+1)},Wait message
-  let take_recovery t = match t.recovery,t.recovery_armed with
-    |Some recovery,false->{t with recovery_armed=true},Some recovery
-    |_->t,None
+      {t with recovery=Some{mutation_id=t.command.mutation_id;round=t.round;delay};backoff=min 6(t.backoff+1)},Wait message
   let resume_recovery t recovery =
-    if t.recovery=Some recovery && t.recovery_armed then retry t else t,Ignore
+    if t.recovery=Some recovery then retry t else t,Ignore
 
   let receive t ~index ~round progress =
     match t.phase with
@@ -514,10 +561,10 @@ module Pure_insertion = struct
        | Ok ()->settle_from (replace_stage t index {(stage t index)with acknowledged=true}) presentation (index+1))
     | _->t,Ignore
 
-  let rebind_ack t ~index ~round ~intent ~presentation =
+  let rebind_acknowledgement t ~index ~round ~intent ~presentation =
     match t.phase with
     | Acknowledging expected when expected=index && round=t.round ->
-      bind {t with phase=Writing index;applied=None} ~index ~round ~intent ~presentation
+      bind_write {t with phase=Writing index;applied=None} ~index ~round ~intent ~presentation
     | _ -> Error (Worker.Invalid_input "The child acknowledgement no longer owns this stage and round.")
 
   let resolved_status t = t.desired.resolved
@@ -532,4 +579,311 @@ module Pure_insertion = struct
     if t.round=round && (match t.phase with Parent|Canonical _|Writing _->true|_->false)
     then recover t message else t,Ignore
 
+  let step t event =
+    let reply refusal = function
+      | Ok next -> {next;effects=[]}
+      | Error error -> {next=t;effects=[refusal error]} in
+    let continue (next,instruction) =
+      let effects = match t.recovery,next.recovery with
+        | None,Some recovery -> [Schedule_recovery recovery;instruction]
+        | _ -> [instruction] in
+      {next;effects} in
+    match event with
+    | Retarget_child (command,resolved_status) ->
+      reply (fun message -> Retarget_refused message) (choose_child t ~command ~resolved_status)
+    | Retarget_capture (command,resolved_status) ->
+      reply (fun message -> Retarget_refused message) (choose_capture t ~command ~resolved_status)
+    | Bind {index;round;intent;presentation} ->
+      reply (fun error -> Binding_refused error) (bind_write t ~index ~round ~intent ~presentation)
+    | Rebind_ack {index;round;intent;presentation} ->
+      reply (fun error -> Binding_refused error) (rebind_acknowledgement t ~index ~round ~intent ~presentation)
+    | Retry_requested -> continue (retry t)
+    | Mutation_progress (index,round,progress) -> continue (receive t ~index ~round progress)
+    | Write_interrupted (index,round,message) -> continue (interrupted t ~index ~round message)
+    | Child_read_finished (round,summary) -> continue (read_child t ~round summary)
+    | Read_failed (round,message) -> continue (read_failed t ~round message)
+    | Parent_projection_ready round -> continue (projection_ready t ~round)
+    | Presentation_applied (round,presentation) -> continue (applied t ~round presentation)
+    | Acknowledgement_finished (index,round,result) -> continue (acknowledged t ~index ~round result)
+    | Recovery_elapsed recovery -> continue (resume_recovery t recovery)
+
+  let binding_response = function
+    | {next;effects=[]} -> Ok next
+    | {effects=[Binding_refused error];_} -> Error error
+    | _ -> assert false
+
+  let retarget_response = function
+    | {next;effects=[]} -> Ok next
+    | {effects=[Retarget_refused message];_} -> Error message
+    | _ -> assert false
+
+  let bind t ~index ~round ~intent ~presentation =
+    step t (Bind {index;round;intent;presentation}) |> binding_response
+
+  let rebind_ack t ~index ~round ~intent ~presentation =
+    step t (Rebind_ack {index;round;intent;presentation}) |> binding_response
+
+  let retarget t ~command ~resolved_status =
+    step t (Retarget_child (command,resolved_status)) |> retarget_response
+
+  let retarget_capture t ~command ~resolved_status =
+    step t (Retarget_capture (command,resolved_status)) |> retarget_response
+
+  let show t =
+    let phase = match t.phase with
+      | Writing _ -> "writing"
+      | Canonical _ -> "canonical"
+      | Parent -> "parent"
+      | Applying -> "applying"
+      | Acknowledging _ -> "acknowledging"
+      | Finished -> "finished" in
+    Printf.sprintf "%s (round %Ld)" phase t.round
+
+  let show_input_event = function
+    | Retarget_child _ -> "retarget child"
+    | Retarget_capture _ -> "retarget capture"
+    | Bind _ -> "bind write"
+    | Rebind_ack _ -> "rebind acknowledgement"
+    | Retry_requested -> "retry requested"
+    | Mutation_progress _ -> "mutation progress"
+    | Write_interrupted _ -> "write interrupted"
+    | Child_read_finished _ -> "child read finished"
+    | Read_failed _ -> "read failed"
+    | Parent_projection_ready _ -> "parent projection ready"
+    | Presentation_applied _ -> "presentation applied"
+    | Acknowledgement_finished _ -> "acknowledgement finished"
+    | Recovery_elapsed _ -> "recovery elapsed"
+
+end
+
+module Pure_insertion = struct
+  include Insertion_machine
+
+  module Test = struct
+    include Insertion_machine
+
+    let owns state phase round = state.phase=phase && state.round=round
+
+    let owns_ack state index round =
+      owns state (Acknowledging index) round && Option.is_some state.applied
+
+    let can_read state round =
+      round=state.round &&
+      match state.phase with Parent | Canonical _ | Writing _ -> true | _ -> false
+
+    let precond state = function
+      | Mutation_progress (index,round,_) ->
+        not (owns state (Writing index) round)
+        || Option.is_some (stage_binding (stage state index))
+      | _ -> true
+
+    let stale state = function
+      | Mutation_progress (index,round,_) -> not (owns state (Writing index) round)
+      | Write_interrupted (index,round,_) ->
+        not (owns state (Writing index) round || owns state (Acknowledging index) round)
+      | Child_read_finished (round,_) ->
+        (match state.phase with Canonical _ -> round<>state.round | _ -> true)
+      | Read_failed (round,_) -> not (can_read state round)
+      | Parent_projection_ready round -> not (owns state Parent round)
+      | Presentation_applied (round,presentation) ->
+        not (owns state Applying round) || state.current<>Some presentation
+      | Acknowledgement_finished (index,round,_) -> not (owns_ack state index round)
+      | Recovery_elapsed token -> state.recovery<>Some token
+      | Retry_requested -> state.phase=Finished
+      | Bind _ | Rebind_ack _ | Retarget_child _ | Retarget_capture _ -> false
+
+    let commit_proof = function
+      | Some (Worker.Confirmed proof) -> Some (Worker.confirmation_receipt proof)
+      | Some (Worker.Committed_pending_presentation receipt) -> Some receipt
+      | _ -> None
+
+    let preserves_bound_intent old current =
+      match stage_binding old,stage_binding current with
+      | None,_ -> true
+      | Some (original,_),Some (intent,_) ->
+        Worker.encode_durable_intent original=Worker.encode_durable_intent intent
+      | Some _,None -> false
+
+    let preserves_proof old current =
+      match commit_proof old.outcome,commit_proof current.outcome with
+      | None,_ -> true
+      | Some original,Some proof ->
+        Worker.receipt_revisions original=Worker.receipt_revisions proof
+        && Worker.encode_durable_intent (Worker.receipt_intent original)
+           =Worker.encode_durable_intent (Worker.receipt_intent proof)
+      | Some _,None -> false
+
+    let ack_is_authorized state index intent presentation =
+      let current=stage state index in
+      state.applied=Some presentation && not current.acknowledged
+      && (match stage_binding current,current.outcome with
+          | Some (bound,initiator),Some (Worker.Rejected _) ->
+            bound=intent && initiator=presentation
+          | Some (bound,_),Some (Worker.Confirmed proof) ->
+            bound=intent && Worker.confirmation_presentation proof=presentation
+          | _ -> false)
+      && Rrbvec.for_all Fun.id
+           (Rrbvec.mapi (fun i earlier -> i>=index || earlier.acknowledged) state.stages)
+
+    let settlement_is_authorized state =
+      let latest=stage state (Rrbvec.length state.stages-1) in
+      let choice_settled=match latest.choice with
+        | Some choice -> choice.revision=state.desired.revision
+        | None -> not state.desired.required && state.desired.resolved=None in
+      state.phase=Finished && Option.is_some state.applied
+      && (choice_settled || insert_rejected state)
+      && Rrbvec.for_all (fun stage ->
+        stage.acknowledged &&
+        match stage.outcome with Some (Worker.Confirmed _ | Worker.Rejected _) -> true | _ -> false)
+        state.stages
+
+    let instruction_holds before next = function
+      | Write (index,round) ->
+        owns next (Writing index) round && round=Int64.succ before.round
+        && next.recovery=None
+      | Read_child round ->
+        round=next.round &&
+        (match next.phase with Canonical _ -> true | _ -> false)
+      | Read_parent (round,summary) ->
+        owns next Parent round && next.append_day=None && next.canonical=Some summary
+      | Present round -> owns next Applying round && Option.is_some next.current
+      | Acknowledge (index,round,intent,presentation) ->
+        owns next (Acknowledging index) round && round=Int64.succ before.round
+        && ack_is_authorized next index intent presentation
+      | Complete -> settlement_is_authorized next
+      | Ignore | Binding_refused _ | Retarget_refused _ -> next=before
+      | Schedule_recovery token ->
+        next.recovery=Some token && before.recovery=None
+        && token.mutation_id=before.command.mutation_id && token.round=next.round
+        && token.delay=min 30. (0.5 *. (2. ** float_of_int before.backoff))
+      | Wait _ -> true
+
+    let ordered_effects before next effects =
+      match effects,before.recovery,next.recovery with
+      | [Schedule_recovery _;Wait _],None,Some _ -> true
+      | _,None,Some _ -> false
+      | [Schedule_recovery _],_,_ -> false
+      | ([] | [_]),_,_ -> true
+      | _ -> false
+
+    let confirmation_holds before next old current confirmation effects =
+      let receipt=Worker.confirmation_receipt confirmation in
+      let matches_binding=match stage_binding old with
+        | Some (intent,presentation) ->
+          Worker.confirmation_presentation confirmation=presentation
+          && Worker.encode_durable_intent (Worker.receipt_intent receipt)
+             =Worker.encode_durable_intent intent
+        | None -> false in
+      let matches_proof=match commit_proof old.outcome with
+        | Some original -> Worker.receipt_revisions original=Worker.receipt_revisions receipt
+        | None -> true in
+      if not (matches_binding && matches_proof) then
+        next=before && (match effects with [Wait _] -> true | _ -> false)
+      else
+        current.outcome=Some (Worker.Confirmed confirmation)
+        && match Worker.confirmation_primary confirmation,effects with
+        | Worker.Confirmed_block summary,[Read_parent (_,readback)] ->
+          readback=summary
+        | Worker.Confirmed_block summary,[Present _] ->
+          next.append_day<>None && next.canonical=Some summary
+        | _,[Wait _] -> next.round=before.round
+        | _ -> false
+
+    let progress_holds before next index progress effects =
+      let old=stage before index and current=stage next index in
+      preserves_bound_intent old current && preserves_proof old current &&
+      match stage_binding old,progress with
+      | None,_ -> next=before && (match effects with [Wait _] -> true | _ -> false)
+      | Some _,Worker.Rejected error when Option.is_none (commit_proof old.outcome) ->
+        current.outcome=Some progress && next.failure=Some error
+        && (if old.creation then effects=[Present before.round]
+            else effects=[Read_child before.round])
+      | Some _,Worker.Rejected _ -> next=before
+      | Some _,(Worker.Outcome_unknown | Worker.Outcome_unknown_with_cause _
+               | Worker.Committed_pending_presentation _) ->
+        (match commit_proof old.outcome with
+         | Some _ -> current.outcome=old.outcome
+         | None -> current.outcome=Some progress ||
+           (match old.outcome,progress with
+            | Some (Worker.Outcome_unknown_with_cause _),Worker.Outcome_unknown ->
+              current.outcome=old.outcome
+            | _ -> false))
+        && (match effects with [Write _] | [Wait _] | [Schedule_recovery _;Wait _] -> true | _ -> false)
+      | Some _,Worker.Confirmed confirmation ->
+        confirmation_holds before next old current confirmation effects
+
+    let binding_holds before next (binding:binding) phase effects =
+      match effects with
+      | [Binding_refused _] -> next=before
+      | [] ->
+        owns before phase binding.round && owns next (Writing binding.index) binding.round
+        && next.current=Some binding.presentation
+        && stage_binding (stage next binding.index)=Some (binding.intent,binding.presentation)
+        && preserves_bound_intent (stage before binding.index) (stage next binding.index)
+      | _ -> false
+
+    let postcond before event {next;effects} =
+      if stale before event then next=before && effects=[Ignore]
+      else
+        next.round>=before.round
+        && Rrbvec.length next.stages>=1 && Rrbvec.length next.stages<=2
+        && ordered_effects before next effects
+        && List.for_all (instruction_holds before next) effects
+        && match event with
+        | Mutation_progress (index,_,progress) -> progress_holds before next index progress effects
+        | Bind binding -> binding_holds before next binding (Writing binding.index) effects
+        | Rebind_ack binding ->
+          binding_holds before next binding (Acknowledging binding.index) effects
+        | Retarget_child _ | Retarget_capture _ ->
+          next.phase=before.phase && next.round=before.round && next.stages=before.stages
+          && next.desired.revision>=before.desired.revision
+          && (match effects with [] | [Retarget_refused _] -> true | _ -> false)
+        | Acknowledgement_finished (index,_,result) ->
+          let original=stage before index and current=stage next index in
+          current.acknowledged=Result.is_ok result
+          && current.outcome=original.outcome && preserves_bound_intent original current
+        | Recovery_elapsed _ when before.round<Int64.max_int && before.phase<>Finished ->
+          next.recovery=None && next.round=Int64.succ before.round
+        | _ -> true
+
+    let arb_input_event state =
+      let round=state.round in
+      let interrupted index=Write_interrupted (index,round,"Generated interruption") in
+      let read_failed=Read_failed (round,"Generated read failure") in
+      let active=match state.phase with
+        | Writing index ->
+          (match stage_binding (stage state index) with
+           | None ->
+             let bind_current presentation =
+               match stage_intent (Worker.presentation_session presentation) (stage state index) with
+               | Ok intent -> Some (Bind {index;round;intent;presentation})
+               | Error _ -> None in
+             interrupted index ::
+             Option.to_list (Option.bind state.current bind_current)
+           | Some (intent,presentation) ->
+             let binding={index;round;intent;presentation} in
+             let retained=match (stage state index).outcome with
+               | Some (Worker.Confirmed _ | Committed_pending_presentation _) as proof ->
+                 Option.map (fun progress -> Mutation_progress (index,round,progress)) proof
+               | _ -> None in
+             [Bind binding;interrupted index;
+              Mutation_progress (index,round,Worker.Outcome_unknown);
+              Mutation_progress (index,round,Worker.Rejected (Worker.Service_failed "Generated rejection"));
+              Mutation_progress (index,Int64.pred round,Worker.Outcome_unknown)]
+             @ Option.to_list retained)
+        | Canonical _ ->
+          read_failed :: Option.to_list (Option.map (fun summary ->
+            Child_read_finished (round,summary)) state.canonical)
+        | Parent -> [Parent_projection_ready round;read_failed]
+        | Applying ->
+          Option.to_list (Option.map (fun presentation ->
+            Presentation_applied (round,presentation)) state.current)
+        | Acknowledging index ->
+          [Acknowledgement_finished (index,round,Ok ());
+           Acknowledgement_finished (index,round,Error "Generated ACK failure");
+           Acknowledgement_finished (index,Int64.pred round,Ok ())]
+        | Finished -> [Parent_projection_ready round] in
+      let timer=Option.to_list (Option.map (fun token -> Recovery_elapsed token) state.recovery) in
+      QCheck.oneof_list ~print:show_input_event (Retry_requested :: (active @ timer))
+  end
 end

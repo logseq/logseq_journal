@@ -4613,12 +4613,72 @@ let test_detail_observation_failure_and_pending_cancel () =
 ;;
 
 module Child_chain_fixture = struct
-  module C = Journal_graph_mutation_confirmation.Pure_insertion
+  module C = struct
+    include Journal_graph_mutation_confirmation.Pure_insertion
+
+    let transition state event =
+      let result=Test.step state event in
+      require (Test.postcond state event result) "Insertion contract failed in %s for %s"
+        (Test.show state) (Test.show_input_event event);
+      result
+
+    let lifecycle_instruction = function
+      | [action] | [Schedule_recovery _; (Wait _ as action)] -> action
+      | _ -> fail "expected one insertion lifecycle instruction"
+
+    let continue state event =
+      let {next;effects}=transition state event in
+      next,lifecycle_instruction effects
+
+    let start ~command ~page ~resolved_status ~insert =
+      Test.initial (Create_child {command;page;resolved_status;insert})
+      |> Result.map (fun state -> state,Write (0,1L))
+
+    let start_capture ~command ~resolved_status ~root =
+      Test.initial (Capture {command;resolved_status;root})
+      |> Result.map (fun state -> state,Write (0,1L))
+
+    let bind state ~index ~round ~intent ~presentation =
+      match transition state (Bind {index;round;intent;presentation}) with
+      | {next;effects=[]} -> Ok next
+      | {effects=[Binding_refused error];_} -> Error error
+      | _ -> fail "unexpected binding instructions"
+
+    let rebind_ack state ~index ~round ~intent ~presentation =
+      match transition state (Rebind_ack {index;round;intent;presentation}) with
+      | {next;effects=[]} -> Ok next
+      | {effects=[Binding_refused error];_} -> Error error
+      | _ -> fail "unexpected acknowledgement binding instructions"
+
+    let retarget_choice state event =
+      match transition state event with
+      | {next;effects=[]} -> Ok next
+      | {effects=[Retarget_refused message];_} -> Error message
+      | _ -> fail "unexpected retargeting instructions"
+
+    let retarget state ~command ~resolved_status =
+      retarget_choice state (Retarget_child (command,resolved_status))
+
+    let retarget_capture state ~command ~resolved_status =
+      retarget_choice state (Retarget_capture (command,resolved_status))
+
+    let retry state = continue state Retry_requested
+    let receive state ~index ~round progress =
+      continue state (Mutation_progress (index,round,progress))
+    let interrupted state ~index ~round message =
+      continue state (Write_interrupted (index,round,message))
+    let read_child state ~round summary = continue state (Child_read_finished (round,summary))
+    let projection_ready state ~round = continue state (Parent_projection_ready round)
+    let applied state ~round presentation = continue state (Presentation_applied (round,presentation))
+    let acknowledged state ~index ~round result =
+      continue state (Acknowledgement_finished (index,round,result))
+    let resume_recovery state recovery = continue state (Recovery_elapsed recovery)
+  end
   module W = Journal_worker_coordination.Worker_api
   module G = Logseq_db_types.Graph_types
   type t =
     { initial : C.t
-    ; action : C.action
+    ; action : C.output_instruction
     ; command : Journal_graph_projection.create_child
     ; session : W.session
     ; presentation : W.presentation
@@ -4700,6 +4760,8 @@ module Child_chain_fixture = struct
       let state,action=C.read_child state ~round(Option.get(C.canonical state)) in flush_prefix fixture state action
     | Wait message ->fail "prefix settlement failed: %s" message
     | Ignore ->fail "prefix settlement ignored its current operation"
+    | Schedule_recovery _ | Binding_refused _ | Retarget_refused _ ->
+      fail "unexpected instruction while settling the insertion prefix"
 end
 
 (* Transport owns admission of Runtime's canonical follow-up; the pure insertion
@@ -5077,7 +5139,8 @@ let test_child_chain_sdk_capacity_progress () =
           | Confirmed_block value->value|_->assert false in
         let next,action=B.read_child state ~round summary in drain(fuel-1)next action
       | Wait message->fail "child prefix stopped instead of settling: %s" message
-      | Ignore|Complete->fail "pending newer child choice was discarded" in
+      | Ignore | Complete | Schedule_recovery _ | Binding_refused _ | Retarget_refused _ ->
+        fail "pending newer child choice was discarded" in
     let next,out=drain 16 next out in
     state:=next;action:=out
   done;
@@ -5134,6 +5197,15 @@ let test_child_chain_generated_traces ?(append=false) () =
         let before= !state in
         let same,out=C.applied before ~round:0L fixture.presentation in
         require(same==before && out=C.Ignore) "obsolete UI application changed lifecycle"
+      | 3 ->
+        let random=Random.State.make [|0x5A71;n|] in
+        let event=QCheck.Gen.generate1 ~rand:random (C.Test.arb_input_event !state).gen in
+        require (C.Test.precond !state event) "generated inadmissible insertion event";
+        let {C.next;effects}=C.transition !state event in
+        state:=next;
+        (match effects with
+         | [] | [C.Ignore] | [Binding_refused _] | [Retarget_refused _] -> ()
+         | effects -> action:=C.lifecycle_instruction effects)
       | _ -> match !action with
         | C.Write(index,round) ->
           let wire=F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage !state index) |> Result.get_ok) in
@@ -5156,6 +5228,8 @@ let test_child_chain_generated_traces ?(append=false) () =
           take(fun state->C.acknowledged state ~index ~round
             (if n mod 5=0 then Error "Generated ACK interruption" else Ok()))
         | Wait _ | Ignore ->take C.retry
+        | Schedule_recovery _ | Binding_refused _ | Retarget_refused _ ->
+          fail "unexpected insertion lifecycle instruction"
         | Complete ->
           let same,out=C.retry !state in
           require(same== !state && out=C.Ignore) "terminal child resurrected") actions in
@@ -5609,18 +5683,22 @@ let test_insertion_delayed_recovery_tokens () =
   let state,index,round,_=F.bind fixture fixture.initial fixture.action in
   let state,action=C.receive state ~index ~round F.W.Outcome_unknown in
   let state,index,round,_=F.bind fixture state action in
-  let state,wait=C.receive state ~index ~round F.W.Outcome_unknown in
-  require(match wait with C.Wait _->true|_->false) "exhausted immediate recovery replayed without a timer";
-  let current=ref state and previous=ref None and last_delay=ref 0. in
+  let schedule state index round =
+    let snapshot=Marshal.to_string state [] in
+    let {C.next;effects}=C.transition state (Mutation_progress (index,round,F.W.Outcome_unknown)) in
+    require(snapshot=Marshal.to_string state []) "scheduling recovery mutated its old snapshot";
+    match effects with
+    | [C.Schedule_recovery token; Wait _] -> next,token
+    | _ -> fail "exhausted immediate recovery did not schedule one timer before waiting" in
+  let state,recovery=schedule state index round in
+  let current=ref state and pending=ref recovery and previous=ref None and last_delay=ref 0. in
   for _=0 to 10 do
-    let snapshot=Marshal.to_string !current []in
-    let armed,recovery=C.take_recovery !current in
-    require(snapshot=Marshal.to_string !current []) "arming recovery mutated its old snapshot";
-    let recovery=Option.get recovery in
+    let armed= !current and recovery= !pending in
     require(recovery.delay>= !last_delay && recovery.delay<=30.) "recovery backoff is unbounded or decreasing";
     last_delay:=recovery.delay;
-    let duplicate,twice=C.take_recovery armed in
-    require(twice=None && duplicate==armed) "duplicate publish created a second recovery timer";
+    let {C.effects;_}=C.transition armed (Mutation_progress (0,recovery.round,F.W.Outcome_unknown)) in
+    require((match effects with [C.Wait _] -> true | _ -> false))
+      "duplicate completion created a second recovery timer";
     Option.iter(fun old->let same,ignored=C.resume_recovery armed old in
       require(same==armed && ignored=C.Ignore) "obsolete timer restarted a later attempt")!previous;
     let retrying,action=C.resume_recovery armed recovery in
@@ -5629,9 +5707,8 @@ let test_insertion_delayed_recovery_tokens () =
     let duplicate,ignored=C.resume_recovery retrying recovery in
     require(duplicate==retrying && ignored=C.Ignore) "timer fired the same attempt twice";
     let bound,index,round,_=F.bind fixture retrying action in
-    let failed,wait=C.receive bound ~index ~round F.W.Outcome_unknown in
-    require(match wait with C.Wait _->true|_->false) "persistent error caused an immediate retry loop";
-    previous:=Some recovery;current:=failed
+    let failed,token=schedule bound index round in
+    previous:=Some recovery;current:=failed;pending:=token
   done;
   require(!last_delay=30.) "background recovery never reached its capped interval"
 ;;
@@ -5719,8 +5796,10 @@ let test_delayed_recovery_cannot_borrow_another_submission () =
     let state,index,round,_=F.bind fixture state action in
     let state,action=C.receive state ~index ~round F.W.Outcome_unknown in
     let state,index,round,_=F.bind fixture state action in
-    let state,_=C.receive state ~index ~round F.W.Outcome_unknown in
-    let state,token=C.take_recovery state in state,Option.get token in
+    let {C.next;effects}=C.transition state (Mutation_progress (index,round,F.W.Outcome_unknown)) in
+    match effects with
+    | [C.Schedule_recovery token; Wait _] -> next,token
+    | _ -> fail "persistent unknown insertion did not schedule its recovery" in
   let _,old=arm fixture.initial fixture.action in
   let command={fixture.command with mutation_id="70000000-0000-4000-9000-000000005604";
     block_id="70000000-0000-4000-a000-000000005604"}in
