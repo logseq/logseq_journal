@@ -212,6 +212,7 @@
   yojson
   logseq_db_worker.typed_data
   journal_app_business
+  stm_spec
   worker_effect_authority))
 
 (rule
