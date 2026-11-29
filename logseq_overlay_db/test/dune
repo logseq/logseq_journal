@@ -63,3 +63,12 @@
  (modules test_asset_reads)
  (libraries alcotest eio eio_main datascript_ocaml.types logseq_db_types logseq_overlay_db logseq_overlay_db_test_support melange-transit-core melange-transit-native)
  (deps (source_tree fixtures) (source_tree ../../logseq_db_worker/test/fixtures/storage)))
+
+(test
+ (name test_outbox_transition)
+ (modules test_outbox_transition)
+ (libraries alcotest logseq_overlay_db.impl qcheck-core)
+ ; The pure test uses the private reducer's workspace interface.
+ (flags
+  (:standard
+   -I logseq_overlay_db/lib/.logseq_overlay_db_impl.objs/byte)))
