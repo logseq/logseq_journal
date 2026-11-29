@@ -64,6 +64,13 @@ let view
         V.Context_menu.create
           ~actions:
             [ V.Context_menu.action
+                ~key:(Ui.Key.string "activate")
+                ~enabled:actions_enabled
+                ~title:"Open block"
+                ~symbol:"arrow.up.right.square"
+                ~on_press:(action on_open id)
+                ()
+            ; V.Context_menu.action
                 ~key:(Ui.Key.string "status")
                 ~enabled:actions_enabled
                 ~title:"Change status"
@@ -88,18 +95,7 @@ let view
             ]
           ()
       in
-      V.Native_list.row
-        ~key:row_key
-        ~separator:Hidden
-        ~context_menu
-        (V.Navigation_link.create
-           ~key:(Ui.Key.string ("open:" ^ id))
-           ~activation_id:id
-           ~disclosure:false
-           ~enabled:actions_enabled
-           ~on_activate:(action on_open id)
-           ~label:child
-           ())
+      V.Native_list.row ~key:row_key ~separator:Hidden ~context_menu child
   in
   let sections =
     List.mapi

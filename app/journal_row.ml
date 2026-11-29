@@ -84,19 +84,19 @@ let view
   let render source = match render_title with
     | Some render -> render source
     | None -> Journal_model.Title.render (render_source source) in
-  let source =
-    if is_image_asset (Journal_model.asset_file_type block)
-    then []
-    else render (Journal_model.source block)
+  let source = Journal_model.source block in
+  let label =
+    if is_image_asset (Journal_model.asset_file_type block) then body []
+    else Journal_header.code_block ~id ~fallback:(fun () -> body (render source)) source
   in
   let content =
     V.column
       ~spacing:8.
       ~alignment:Leading
-      (body source :: metadata_row (status_badge ?status_name block))
+      (label :: metadata_row (status_badge ?status_name block))
   in
   let preview_labels =
-    [ render_media ~title:(Journal_model.source block) ~root:id ~image_children content ]
+    [ render_media ~title:source ~root:id ~image_children content ]
   in
   let preview_labels =
     preview_labels

@@ -252,7 +252,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     case bottomBar = "bottom-bar"
     case capturePresentation = "capture-presentation"
     case detailText = "detail-text"
-    case detailCode = "detail-code"
+    case codeBlock = "code-block"
     case boundedText = "bounded-text"
     case filterOverlay = "filter-overlay"
     case filterTrigger = "filter-trigger"
@@ -1905,21 +1905,25 @@ struct JournalSheetDismissButton: SwiftUI.View {
           child(0).environment(\.journalTimelineDetails, $showsTimelineDetails)
         }
       case .timelineInteraction:
-        if let details = timelineDetails, context.childIDs.count == 1 {
-          let enabled = context.isUserInteractionEnabled
-          child(0)
-            #if os(iOS)
-            .gesture(TimelineLeftPan(enabled: enabled) { details.wrappedValue.toggle() })
-            #endif
-            .accessibilityActions {
-              if enabled {
-                Button(details.wrappedValue ? "Hide block metadata" : "Show block metadata") {
-                  details.wrappedValue.toggle()
+        if context.childIDs.count == 1 {
+          JournalCodeBlock.Navigation {
+            if let details = timelineDetails {
+              let enabled = context.isUserInteractionEnabled
+              child(0)
+                #if os(iOS)
+                .gesture(TimelineLeftPan(enabled: enabled) { details.wrappedValue.toggle() })
+                #endif
+                .accessibilityActions {
+                  if enabled {
+                    Button(details.wrappedValue ? "Hide block metadata" : "Show block metadata") {
+                      details.wrappedValue.toggle()
+                    }
+                  }
                 }
-              }
+            } else {
+              child(0)
             }
-        } else {
-          child(0)
+          }
         }
       case .timelineRow:
         if let details = timelineDetails, let time = properties?.text, context.childIDs.count == 1 {
@@ -2073,7 +2077,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           let level = properties.level, context.childIDs.isEmpty {
           DetailText(text: JournalChrome.attributed(properties.runs, fallback: text), id: id, level: level)
         }
-      case .detailCode:
+      case .codeBlock:
         if let code = properties?.code, context.childIDs.isEmpty {
           JournalCodeBlock.Preview(source: code)
         }
