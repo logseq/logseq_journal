@@ -20,7 +20,7 @@ type t =
   ; mutation : Types.local_mutation
   ; normalized_transaction : string
   ; append_create : bool
-  ; append_creator : (Graph.Uuid.t * int64) option
+  ; append_creator : Graph.Uuid.t option
   ; mutable dependency_shadows : dependency_shadows
   ; effect_footprint : footprint
   ; delete_artifacts : delete_artifacts option
@@ -610,7 +610,7 @@ let acceptance_barrier_of_dto barrier =
 
 type outbox_record_v16 =
   { append_create : bool [@default false]
-  ; append_creator : (string * int64) option [@default None]
+  ; append_creator : string option [@default None]
   ; acceptance_barrier : acceptance_barrier_v16 option
   ; attempt_count : int
   ; blocked_prior_state : transport_state_wire option
@@ -654,8 +654,7 @@ let mutation_id = function
 
 let encode ~sync_revision (record : t) =
   ({ append_create=record.append_create
-   ; append_creator =
-       Option.map (fun (uuid, time_ms) -> Graph.Uuid.to_string uuid, time_ms) record.append_creator
+   ; append_creator = Option.map Graph.Uuid.to_string record.append_creator
    ; acceptance_barrier = Option.map acceptance_barrier_to_dto record.acceptance_barrier
    ; attempt_count = record.attempt_count
    ; blocked_prior_state = Option.map transport_state_to_wire record.blocked_prior_state
@@ -724,13 +723,7 @@ let decode source =
         | Some value -> Result.map Option.some (transport_state_of_wire value)
       in
       let* dependency_shadows = dependency_shadows_of_dto dto.dependency_shadows in
-      let* append_creator =
-        optional_token
-          (fun (uuid, time_ms) ->
-             let* uuid = Graph.Uuid.of_string uuid in
-             Ok (uuid, time_ms))
-          dto.append_creator
-      in
+      let* append_creator = optional_token Graph.Uuid.of_string dto.append_creator in
       let* effect_footprint = footprint_of_dto dto.effect_footprint in
       let* delete_artifacts =
         match dto.delete_artifacts with

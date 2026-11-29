@@ -78,7 +78,7 @@ type outbox_record = Persistence_outbox_v16.t =
   ; mutation : Types.local_mutation
   ; normalized_transaction : string
   ; append_create : bool
-  ; append_creator : (Graph.Uuid.t * int64) option
+  ; append_creator : Graph.Uuid.t option
   ; mutable dependency_shadows : dependency_shadows
   ; effect_footprint : footprint
   ; delete_artifacts : delete_artifacts option
@@ -2280,21 +2280,8 @@ let frozen_outbox (records : outbox_record list) =
 
 let page_projection_effects (record:outbox_record) =
   match record.mutation with
-  | Types.Append_journal _ ->
-    let journal = if record.append_create then record.effect_footprint.page_uuids else [] in
-    List.sort_uniq Graph.Uuid.compare
-      (journal @ Option.to_list (Option.map fst record.append_creator))
+  | Types.Append_journal _ when not record.append_create -> []
   | _ -> record.effect_footprint.page_uuids
-;;
-
-let record_change_footprint ?(creator_changed = fun _ -> true) (record : outbox_record) =
-  let footprint = record.effect_footprint in
-  match record.append_creator with
-  | Some (creator, _) when creator_changed creator ->
-    { footprint with
-      page_uuids = List.sort_uniq Graph.Uuid.compare (creator :: footprint.page_uuids)
-    }
-  | _ -> footprint
 ;;
 
 let queryable_outbox_root (records : outbox_record list) =
@@ -2681,33 +2668,6 @@ let block_record_of_shadow shadow =
     }
 ;;
 
-let projected_creator_page ?cache database uuid ~created_at_ms =
-  let title = Graph.Uuid.to_string uuid in
-  let page_class = entity_of_ident database "logseq.class/Page" in
-  let properties =
-    []
-    |> set_property_values ?cache database "block/uuid" [ Datascript.Uuid title ]
-    |> set_property_values ?cache database "block/name" [ Datascript.String title ]
-    |> set_property_values ?cache database "block/title" [ Datascript.String title ]
-    |> set_property_values ?cache database "block/created-at" [ Datascript.Int64 created_at_ms ]
-    |> set_property_values ?cache database "block/updated-at" [ Datascript.Int64 created_at_ms ]
-    |> set_property_values ?cache database "block/tags"
-         (Option.to_list (Option.map (fun entity -> Datascript.Ref entity) page_class))
-  in
-  { Types.page =
-      { uuid
-      ; name = title
-      ; title
-      ; kind = Graph.Ordinary_page
-      ; created_at_ms
-      ; updated_at_ms = created_at_ms
-      ; tags = Option.to_list (Option.bind page_class (uuid_of_entity database))
-      ; properties
-      ; recycled = false
-      }
-  }
-;;
-
 let logical_page_at ?cache ?initial (snapshot : snapshot) uuid =
   let authoritative = Option.get snapshot.authoritative_database in
   let effects =
@@ -2783,13 +2743,6 @@ let logical_page_at ?cache ?initial (snapshot : snapshot) uuid =
                      ; recycled = false
                      }
                }
-         | Types.Append_journal _ when Option.is_none current ->
-           (match record.append_creator with
-            | Some (creator, created_at_ms)
-              when Graph.Uuid.equal uuid creator
-                   && Option.is_none (entity_of_uuid authoritative uuid) ->
-              Some (projected_creator_page ?cache authoritative uuid ~created_at_ms)
-            | _ -> current)
          | Types.Create_journal_page { page; title; journal_day; _ }
            when Graph.Uuid.equal page uuid ->
            let properties =
@@ -3022,7 +2975,7 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                 let properties =
                   match record.append_creator with
                   | None -> properties
-                  | Some (creator, _) ->
+                  | Some creator ->
                     set_uuid_property_values ?cache authoritative created_by_ident [creator] properties
                 in
                 let tags =
@@ -4989,10 +4942,9 @@ let maintain_timeline_scopes database (before : snapshot) (after : snapshot) =
       Uuid_map.add (Graph.Uuid.to_string record.mutation_id) record map) Uuid_map.empty records in
     let old_records = index (Option.get before.outbox) and new_records = index (Option.get after.outbox) in
     let record_jobs (record : outbox_record) =
-      let footprint = record_change_footprint record in
       Seq.map (fun uuid -> uuid, false)
-        (Seq.append (List.to_seq footprint.block_uuids)
-           (List.to_seq footprint.page_uuids))
+        (Seq.append (List.to_seq record.effect_footprint.block_uuids)
+           (List.to_seq record.effect_footprint.page_uuids))
     in
     let raw_overlay_source = function
       | None -> None
@@ -5514,28 +5466,15 @@ let published_asset_matches descriptor version =
   | _ -> false
 ;;
 
-let append_creator_profile database ~now creator =
-  if Option.is_some (entity_of_uuid database creator) then uuid_lookup creator, []
-  else
-    (* Offline account bindings contain only the Cognito subject. Give the
-       reference a page with a stable title when there is no graph profile. *)
-    let uuid = Graph.Uuid.to_string creator in
-    let page = uuid_temp "overlay-creator" creator in
-    page,
-    Datascript.[
-      Add (page, "block/uuid", Uuid uuid);
-      Add (page, "block/title", String uuid);
-      Add (page, "block/name", String uuid);
-      Add (page, "block/tags", Ref_to (Ident "logseq.class/Page"));
-      Add (page, "block/created-at", Int64 now);
-      Add (page, "block/updated-at", Int64 now);
-    ]
+let existing_capture_creator database creator =
+  match page_of_database database creator with
+  | Some { page = { recycled = false; _ } } -> Some creator
+  | _ -> None
 ;;
 
 let rec local_operations
       ?(changes_task_tag = fun _ -> true)
       ?append_creator
-      ~authoritative
       ~append_create
       ~fingerprint:_
       ~intent_time_ms
@@ -5567,16 +5506,10 @@ let rec local_operations
       ]
     | Types.Append_journal{mutation_id;page=_;title;journal_day;root}->
       let page=List.hd effect_footprint.page_uuids in
-      let run mutation=local_operations ~authoritative ~append_create:false ~fingerprint:""
+      let run mutation=local_operations ~append_create:false ~fingerprint:""
         ~intent_time_ms ~next_tx ~orders ~effect_footprint ~delete_artifacts:None mutation in
       let creation=if append_create then run(Types.Create_journal_page{mutation_id;page;title;journal_day}) else [] in
-      let creator_ref, creator_profile =
-        match append_creator with
-        | None -> None, []
-        | Some (creator, created_at_ms) ->
-          let reference, profile = append_creator_profile authoritative ~now:created_at_ms creator in
-          Some reference, profile
-      in
+      let creator_ref = Option.map uuid_lookup append_creator in
       let rec add_tree parent_ref (node:Types.append_node) =
         let node_ref=Datascript.Temp_id (insert_temp_id node.uuid) in
         let fields=Datascript.[
@@ -5603,7 +5536,7 @@ let rec local_operations
           |None->Seq.empty
           |Some status->run(Types.Set_task_status{mutation_id;block=node.uuid;status=Types.Status_uuid status}) |> List.to_seq)
         |> List.of_seq in
-      let operations=creator_profile@creation@insertion@statuses in
+      let operations=creation@insertion@statuses in
       if not append_create then operations else
         let page_ref=uuid_temp "overlay-page" page in
         List.map(function
@@ -5733,11 +5666,10 @@ let rec local_operations
   operations
 ;;
 
-let record_operations ~authoritative (record : outbox_record) =
+let record_operations (record : outbox_record) =
   local_operations
     ~changes_task_tag:(record_changes_task_tag record)
     ?append_creator:record.append_creator
-    ~authoritative
     ~append_create:record.append_create
     ~fingerprint:record.fingerprint
     ~intent_time_ms:record.intent_time_ms
@@ -5764,7 +5696,6 @@ let normalized_transaction_in
   local_operations
     ?changes_task_tag
     ?append_creator
-    ~authoritative:authoritative_database
     ~append_create
     ~fingerprint
     ~intent_time_ms
@@ -7185,20 +7116,12 @@ let commit_local_with_intent ?intent database ~expected mutation =
                           let append_creator =
                             match mutation with
                             | Types.Append_journal _ ->
+                              let authoritative = authoritative_database database in
                               (match List.assoc_opt created_by_ident
-                                       (Datascript.schema (authoritative_database database)) with
+                                       (Datascript.schema authoritative) with
                                | Some { Datascript.value_type = Some RefType; _ } ->
-                                 Option.bind intent capture_account_uuid
-                                 |> Option.map (fun creator ->
-                                   (* Each wire can create the missing profile independently.
-                                      Share its timestamp so repeated upserts are idempotent. *)
-                                   let created_at_ms =
-                                     match read_page context creator with
-                                     | Some profile when profile.page.created_at_ms <> 0L ->
-                                       profile.page.created_at_ms
-                                     | _ -> intent_time_ms
-                                   in
-                                   creator, created_at_ms)
+                                 let creator = Option.bind intent capture_account_uuid in
+                                 Option.bind creator (existing_capture_creator authoritative)
                                | _ -> None)
                             | _ -> None
                           in
@@ -7225,14 +7148,8 @@ let commit_local_with_intent ?intent database ~expected mutation =
                             let applied = mutation_has_logical_effect context mutation in
                             let after = if applied then candidate_after else before in
                             database.projection <- after;
-                            let creator_changed creator =
-                              Option.is_none (read_page context creator)
-                              && Option.is_none
-                                   (entity_of_uuid (authoritative_database database) creator)
-                            in
                             let block_uuids, page_uuids, structure_interests =
-                              change_for_effect
-                                (record_change_footprint ~creator_changed candidate_record)
+                              change_for_effect effect_footprint
                             in
                             let summary =
                               if applied
@@ -7524,7 +7441,7 @@ let retry_blocked database ~expected ~mutation_id =
             database
             ~before:logical_before
             ~after:logical_after
-            [ record_change_footprint record ]
+            [ record.effect_footprint ]
         in
         let applied = logical_change_summary <> Types.No_logical_change in
         let after = if applied then candidate_after else before in
@@ -8030,7 +7947,7 @@ let begin_outbox_transition database ~expected transition =
                 let items =
                   records
                   |> List.concat_map (fun (record : outbox_record) ->
-                    record_operations ~authoritative:(authoritative_database database) record
+                    record_operations record
                     |> Sync_tx_codec.protected_plaintexts
                     |> Result.get_ok
                     |> List.map (fun value -> record.mutation_id, value))
@@ -8244,9 +8161,7 @@ let make_batch preparation encrypted =
           then List.rev reversed
           else invalid_arg "encrypted value count exceeds normalized transaction"
         | (record : outbox_record) :: rest ->
-          let operations =
-            record_operations ~authoritative:(authoritative_database preparation.transition_owner) record
-          in
+          let operations = record_operations record in
           let expected =
             operations
             |> Sync_tx_codec.protected_plaintexts
@@ -8536,8 +8451,8 @@ let split_prefix count values =
   loop count [] values
 ;;
 
-let synchronized_record_operations database (record : outbox_record) =
-  record_operations ~authoritative:database record
+let synchronized_record_operations (record : outbox_record) =
+  record_operations record
   |> Sync_tx_codec.synchronized_operations
 ;;
 
@@ -8593,7 +8508,7 @@ let expected_record_operations database (record : outbox_record) =
       (fun decrypted_values ->
          Sync_tx_codec.decode ~db:database ~decrypted_values submitted
          |> Result.map_error decode_error)
-  | _ -> Ok (synchronized_record_operations database record)
+  | _ -> Ok (synchronized_record_operations record)
 ;;
 
 let expected_record_transaction_data database record =
@@ -9995,12 +9910,15 @@ let replan_queued_ordinary database authoritative_database records =
                    Hashtbl.replace parent_tails key lower;lower in
                  insertion_orders ~append_parent:(parent,lower)(read_context snapshot)mutation
                | _->assigned_orders record in
+             let append_creator =
+               Option.bind record.append_creator (existing_capture_creator authoritative_database)
+             in
              let record =
                { record with
                  normalized_transaction =
                    normalized_transaction_in
                      ~changes_task_tag:(record_changes_task_tag record)
-                     ?append_creator:record.append_creator
+                     ?append_creator
                      authoritative_database
                      ~append_create
                       ~fingerprint:record.fingerprint
@@ -10011,6 +9929,7 @@ let replan_queued_ordinary database authoritative_database records =
                      ~delete_artifacts:None
                      mutation
                ; append_create
+               ; append_creator
                ; effect_footprint
                ; dependency_shadows = empty_dependency_shadows
                ; planned_tx
@@ -10446,7 +10365,9 @@ let apply_outbox_transition database preparation ~encrypted =
                     database
                     ~before
                     ~after
-                    (List.map (fun record -> record_change_footprint record) affected_records)
+                    (List.map
+                       (fun (record : outbox_record) -> record.effect_footprint)
+                       affected_records)
               in
               let logical_changed = logical_change_summary <> Types.No_logical_change in
               database.projection
@@ -11536,7 +11457,9 @@ let commit_authoritative_candidate database prepared =
                       ~authoritative_after
                       ~transaction_data:prepared.authoritative_expected_tx_data
                       ~outbox_effects:
-                        (List.map (fun record -> record_change_footprint record) transitioned_records)
+                        (List.map
+                           (fun (record : outbox_record) -> record.effect_footprint)
+                           transitioned_records)
                   in
                   let changed =
                     fanout_overflow
