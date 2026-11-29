@@ -11,4 +11,4 @@
 (test
  (name test_storage_session_machine)
  (modules test_storage_session_machine)
- (libraries alcotest logseq_db_storage logseq_db_types qcheck-core stm_spec))
+ (libraries alcotest logseq_db_storage logseq_db_types qcheck-core))
