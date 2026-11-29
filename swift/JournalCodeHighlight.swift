@@ -57,6 +57,8 @@ actor JournalCodeHighlight {
     case "mariadb sql", "ms sql", "mysql", "plsql", "postgresql", "sqlite": "sql"
     case "objective-c": "objectivec"
     case "shell": "bash"
+    case "typescript-jsx", "tsx": "typescript"
+    case "vb.net": "vbnet"
     case "webassembly": "wasm"
     case let language: language
     }
