@@ -252,6 +252,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     case bottomBar = "bottom-bar"
     case capturePresentation = "capture-presentation"
     case detailText = "detail-text"
+    case detailCode = "detail-code"
     case boundedText = "bounded-text"
     case filterOverlay = "filter-overlay"
     case filterTrigger = "filter-trigger"
@@ -383,6 +384,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let pending: Bool?
     let error: String?
     let text: String?
+    let code: JournalCodeBlock.Source?
     let creator: TimelineCreator?
     let tags: [String]?
     let runs: [TitleRun]?
@@ -2036,8 +2038,10 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
       case .detail:
         if let title = properties?.title, context.childIDs.count == 2 {
-          GeometryReader { bounds in
-            child(0).frame(width: bounds.size.width, height: bounds.size.height)
+          JournalCodeBlock.Navigation {
+            GeometryReader { bounds in
+              child(0).frame(width: bounds.size.width, height: bounds.size.height)
+            }
           }
           #if os(iOS)
           .toolbar(.visible, for: .navigationBar)
@@ -2068,6 +2072,10 @@ struct JournalSheetDismissButton: SwiftUI.View {
         if let properties, let text = properties.text, let id = properties.id,
           let level = properties.level, context.childIDs.isEmpty {
           DetailText(text: JournalChrome.attributed(properties.runs, fallback: text), id: id, level: level)
+        }
+      case .detailCode:
+        if let code = properties?.code, context.childIDs.isEmpty {
+          JournalCodeBlock.Preview(source: code)
         }
       case .bottomBar:
         #if os(iOS)

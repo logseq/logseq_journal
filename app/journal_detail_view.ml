@@ -40,6 +40,66 @@ let live_region_text value =
   |> V.semantics ~properties:(Ui.Semantics.create ~label:value ~live_region:true ())
 ;;
 
+module Code_block = struct
+  let fence_length marker line =
+    let rec count i =
+      if i < String.length line && line.[i] = marker then count (i + 1) else i
+    in
+    count 0
+  ;;
+
+  let without_cr line =
+    if String.ends_with ~suffix:"\r" line
+    then String.sub line 0 (String.length line - 1)
+    else line
+  ;;
+
+  (* Match a fence spanning the whole block. Keep the original body lines so
+     blanks, whitespace and shorter fences inside the code survive intact. *)
+  let parse source =
+    let source = String.trim source in
+    if not (String.starts_with ~prefix:"```" source || String.starts_with ~prefix:"~~~" source)
+    then None
+    else (
+      let marker = source.[0] in
+      match String.split_on_char '\n' source with
+      | [] -> None
+      | opening :: body ->
+        let length = fence_length marker opening in
+        let info = String.sub opening length (String.length opening - length) |> String.trim in
+        let language =
+          match String.split_on_char ' ' (String.map (function '\t' -> ' ' | c -> c) info) with
+          | "" :: _ | [] -> None
+          | name :: _ -> Some name
+        in
+        let rec scan lines = function
+          | [] -> None
+          | line :: rest ->
+            let trimmed = String.trim line in
+            let indent = fence_length ' ' line in
+            if String.length trimmed >= length && indent <= 3 && line.[indent] = marker
+               && String.for_all (( = ) marker) trimmed
+            then if List.for_all (fun line -> String.trim line = "") rest
+                 then Some (language, List.rev lines)
+                 else None
+            else scan (without_cr line :: lines) rest
+        in
+        if marker = '`' && String.contains info '`' then None else scan [] body)
+  ;;
+
+  let view ~id ~fallback source =
+    match parse source with
+    | None -> fallback ()
+    | Some (language, lines) ->
+      let code = `Assoc
+          [ "language", Option.fold ~none:`Null ~some:(fun name -> `String name) language
+          ; "lines", `List (List.map (fun line -> `String line) lines) ] in
+      let payload = Yojson.Safe.to_string (`Assoc [ "mode", `String "detail-code"; "code", code ]) in
+      V.of_lui (Journal_lui_native.mount ~key:("detail-code:" ^ id) ~payload ~children:[]
+        Journal_lui_native.chrome_identifier)
+  ;;
+end
+
 module Detail_list = struct
   let view
         ~key
@@ -212,8 +272,8 @@ let view
           in
           let text =
             if property_value then field ~key:id (Option.value property_name ~default:"Property") source
-            else Journal_header.detail_text ~title:(render_title source)
-              ~id ~depth source
+            else Code_block.view ~id source ~fallback:(fun () ->
+              Journal_header.detail_text ~title:(render_title source) ~id ~depth source)
           in
           let fields = List.map (fun (name, value) ->
             field ~key:("detail-property:" ^ Journal_model.id block ^ ":" ^ name) name value) named_sources in
