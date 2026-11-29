@@ -452,6 +452,16 @@ let cancel_filters state =
   else state
 ;;
 
+let route_state routes event =
+  let transition = Journal_routes.step routes event in
+  assert (transition.effects = []);
+  transition.next
+;;
+
+let update_route_detail ?entry_id routes detail =
+  route_state routes (Update_detail { entry_id; detail })
+;;
+
 let select_destination state destination =
   let state = cancel_filters state in
   if Journal_routes.destination state.routes = destination
@@ -466,7 +476,7 @@ let select_destination state destination =
     else state)
   else
     { state with
-      routes = Journal_routes.select_destination state.routes destination
+      routes = route_state state.routes (Select_destination destination)
     ; timeline = advance_timeline state.timeline Cancel_scroll
     }
     |> fun state ->
@@ -506,7 +516,7 @@ let root_startup_state =
   ; favorites = initial_favorites ~graph_generation:(-1)
   ; favorites_media_roots = Rrbvec.empty
   ; favorites_requests = []
-  ; routes = Journal_routes.create ()
+  ; routes = Result.get_ok (Journal_routes.initial ())
   ; filter_tag_picker = { sheet_epoch = 0; search_epoch = 0; prefix = ""; labels = []; page = Tag_loading }
   ; filters = initial_filters
   ; filter_error = None
@@ -614,10 +624,13 @@ let map_composer_capture state owner ~f =
   match owner with
   | Timeline_composer -> { state with direct_capture = Option.map f state.direct_capture }
   | Detail_composer (entry_id, request_generation) ->
-    let routes =
-      Journal_routes.map_child_capture_at state.routes ~entry_id ~request_generation ~f
-    in
-    if routes == state.routes then state else { state with routes }
+    if composer_saving state owner then state else
+    match composer_capture state owner with
+    | None -> state
+    | Some previous ->
+      let capture = f previous in
+      let routes = route_state state.routes (Update_child_capture { entry_id; request_generation; capture }) in
+      if routes == state.routes then state else { state with routes }
 ;;
 
 let composer_error state owner =
@@ -737,7 +750,7 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
       initial_favorites ~graph_generation:state.graph_state.generation
   ; favorites_media_roots = Rrbvec.empty
   ; favorites_requests = []
-  ; routes = Journal_routes.create ()
+  ; routes = Result.get_ok (Journal_routes.initial ())
   ; filter_tag_picker = { sheet_epoch = 0; search_epoch = 0; prefix = ""; labels = []; page = Tag_loading }
   ; filters = initial_filters
   ; filter_error = None
@@ -845,7 +858,7 @@ let switch_draft_graph ~discard state graph_id =
           (fun capture ->
              Journal_capture.rebind capture ~session_number:state.next_local_sequence)
           retained.capture_draft
-      , Journal_routes.restore_drafts state.routes retained.append_drafts )
+      , route_state state.routes (Restore_drafts retained.append_drafts) )
   in
   { state with draft_graph = graph_id; graph_drafts; direct_capture; routes }
   |> track_capture_session
@@ -996,7 +1009,7 @@ let block_in_timeline timeline block_id =
 
 let open_detail_state state detail request_generation =
   let routes =
-    Journal_routes.apply_detail_response state.routes ~request_generation detail
+    route_state state.routes (Detail_loaded (request_generation, detail))
   in
   if routes == state.routes then state else
     let accepted=Lui_navigation.Path.entries(Journal_routes.path routes) |> List.to_seq
@@ -1018,8 +1031,14 @@ let capture_failure_message = function
 ;;
 
 let commit_deleted ~discard state block_id =
-  let routes, released = Journal_routes.commit_delete state.routes ~block_id in
-  List.iter discard released;
+  let { Journal_routes.next = routes; effects } =
+    Journal_routes.step state.routes (Commit_delete block_id)
+  in
+  List.iter
+    (function
+      | Journal_routes.Discard_staged_attachment file -> discard file
+      | Send_graph_request _ -> assert false)
+    effects;
   favorites_event
     { state with
       routes
@@ -1030,7 +1049,7 @@ let commit_deleted ~discard state block_id =
 
 let terminal_graph_state state graph_error =
   { state with
-    routes = Journal_routes.graph_unavailable state.routes
+    routes = route_state state.routes Graph_unavailable
   ; write_enabled = false
   ; graph_ready = false
   ; feed_loaded = true
@@ -1288,7 +1307,7 @@ let report_app_response before after (response : Journal_graph_runtime.response)
 
 let back_state state =
   let detail_root = Option.map Journal_detail.root (Journal_routes.detail state.routes) in
-  let routes = Journal_routes.back state.routes in
+  let routes = route_state state.routes Back in
   let timeline =
     match detail_root, Journal_routes.route routes with
     | Some root, Journal_routes.Timeline when Journal_model.journal_day_opt root <> None
@@ -1353,26 +1372,26 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
       ~operation:"insertChild" ~phase:"presentation") failure in
       match result with
       | Child_created{child;parent;_}->
-        {state with routes=Journal_routes.preview_child_created state.routes ~command ~child ~parent
-          ~error:(Option.map coordinated_error_message failure)}
+        {state with routes=route_state state.routes (Preview_child_created
+          { command; child; parent; error = Option.map coordinated_error_message failure })}
       | Child_failed{failure;_}->
-        {state with routes=Journal_routes.preview_child_failure state.routes ~command
-          ~message:(failure_source_message failure)}
+        {state with routes=route_state state.routes (Preview_child_failed
+          { command; message = failure_source_message failure })}
       | _->state)
   | Child_not_admitted{command;message}->
-    {state with routes=Journal_routes.release_rejected_child state.routes ~command ~message}
+    {state with routes=route_state state.routes (Reject_child { command; message })}
   | Child_waiting{command;message}->
     if Journal_routes.has_child_request state.routes command then
       let state=report_unknown_outcome state ~operation:"insertChild" ~message in
-      {state with routes=Journal_routes.await_child_confirmation state.routes ~block_id:command.block_id}
+      {state with routes=route_state state.routes (Await_child_confirmation command.block_id)}
     else state
   | Child_projection_settled{command;result;failure;insert_rejected;_}->
     if not(Journal_routes.has_child_request state.routes command) then state
     else (match failure with
       | Some failure when insert_rejected ->
         let state=report_coordination_error state ~operation:"insertChild" ~phase:"mutation" failure in
-        {state with routes=Journal_routes.release_rejected_child state.routes ~command
-          ~message:(coordinated_error_message failure)}
+        {state with routes=route_state state.routes (Reject_child
+          { command; message = coordinated_error_message failure })}
       | Some failure ->
         let state=apply_worker_response ~settling:true ~discard state {payload=result}in
         report_coordination_error state ~operation:"childTaskStatus" ~phase:"mutation"
@@ -1588,13 +1607,10 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     open_detail_state state detail request_generation
   | Detail_failed { request_generation; block_id; missing; stale_cursor; failure } ->
     let routes =
-      Journal_routes.apply_detail_failure
-        state.routes
-        ~block_id
-        ~stale_cursor
-        ~request_generation
-        ~missing
-        ~message:(failure_source_message failure)
+      route_state state.routes (Detail_failed
+        { block_id = Some block_id; stale_cursor; request_generation; missing
+        ; message = failure_source_message failure
+        })
     in
     if routes == state.routes then state
     else
@@ -1687,8 +1703,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
       | None | Some _ -> state.pending_status, state.timeline_notice
     in
     let routes =
-      Journal_routes.map_details state.routes ~f:(fun detail ->
-        Journal_detail.apply_block detail block)
+      route_state state.routes (Block_updated block)
     in
     { state with
       routes
@@ -1726,14 +1741,12 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
       ~recovery:"Reopen this page. If it persists, reopen Journal."
   | Children_reconciled detail ->
     let routes =
-      Journal_routes.map_details state.routes ~f:(fun current ->
-        Journal_detail.reconcile_children current detail)
+      route_state state.routes (Children_reconciled detail)
     in
     { state with routes }
   | Update_conflict {block=latest;timeline_entry_update} ->
     let routes =
-      Journal_routes.map_details state.routes ~f:(fun detail ->
-        Journal_detail.apply_block detail latest)
+      route_state state.routes (Block_updated latest)
     in
     let state = { state with routes;
       timeline=Option.fold ~none:state.timeline
@@ -1751,10 +1764,8 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     let state = record_failure_source state failure in
     { state with
       routes =
-        Journal_routes.apply_child_failure
-          state.routes
-          ~block_id
-          ~message:(failure_source_message failure)
+        route_state state.routes (Child_failed
+          { block_id; message = failure_source_message failure })
     }
   | Child_created { child; parent; timeline_entry_update } ->
     let imports = Journal_routes.child_attachment_imports state.routes ~child ~parent in
@@ -1762,7 +1773,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
       Option.bind (Journal_routes.detail state.routes) Journal_detail.child_capture
       <> None
     in
-    let routes = Journal_routes.apply_child_created state.routes ~child ~parent in
+    let routes = route_state state.routes (Child_created { child; parent }) in
     let state =
       match state.capture_error_owner with
       | Some (Detail_composer _ as owner)
@@ -1822,8 +1833,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        let state =
          { state with
            routes =
-             Journal_routes.map_details state.routes ~f:(fun detail ->
-               Journal_detail.apply_block detail latest)
+             route_state state.routes (Block_updated latest)
          }
        in
        { state with
@@ -5079,7 +5089,7 @@ let start
          if next==capture then state else {state with direct_capture=Some next})
     | `Child(command,chain)->
       if not(Journal_routes.has_child_request state.routes command) then state else
-      let routes=Journal_routes.retain_child_chain state.routes ~command chain in
+      let routes=route_state state.routes (Retain_child_chain (command, chain)) in
       if routes==state.routes then state else {state with routes} in
   let retain_business_chains output =
     (* Capture immutable values now; queued updates never reread a reset Runtime. *)
@@ -5592,7 +5602,7 @@ let start
                Mutations.mem current.mutation_id candidates)in
              let state=match capture with None->state|Some(capture,_)->{state with direct_capture=Some capture}in
              let routes=Rrbvec.fold_left(fun routes((command:Journal_graph_projection.create_child),_)->
-               Journal_routes.await_child_confirmation routes ~block_id:command.Journal_graph_projection.block_id)state.routes children in
+               route_state routes (Await_child_confirmation command.Journal_graph_projection.block_id))state.routes children in
              let children_effect=Rrbvec.fold_left(fun accumulated(command,_)->
                Effect.bind accumulated ~f:(fun()->send(Journal_graph_request.Create_child command)))Effect.ignore children in
              {state with routes},Effect.many(children_effect::
@@ -5731,8 +5741,8 @@ let start
                (match sample.value with
                 | Worker_pure_data.V2_missing_block _->
                   Effect.run(set_state_and_effect(fun state->
-                    {state with routes=Journal_routes.observation_missing state.routes
-                      ~entry_id:context.entry_id ~request_generation:context.request_generation ~block_id},
+                    {state with routes=route_state state.routes (Observed_missing
+                      { entry_id = context.entry_id; request_generation = context.request_generation; block_id })},
                     Effect.of_thunk(fun()->forward context sample
                       (Journal_graph_runtime.plan_observed_block (!graph_runtime_cell) ~root:context.root))))
                 | Worker_pure_data.V2_present_block _->
@@ -5741,8 +5751,8 @@ let start
                    | Journal_routes.Detail->forward context sample
                      (Journal_graph_runtime.plan_observed_block (!graph_runtime_cell) ~root:context.root)
                    | _->Effect.run(set_state_and_effect(fun state->
-                     let routes=Journal_routes.observation_recover state.routes ~entry_id:context.entry_id
-                       ~request_generation:context.request_generation ~block_id in
+                     let routes=route_state state.routes (Observed_present
+                       { entry_id = context.entry_id; request_generation = context.request_generation; block_id }) in
                      favorites_event {state with routes} Invalidate,Effect.of_thunk(fun()->forward context sample
                        (Journal_graph_runtime.plan_observed_detail (!graph_runtime_cell)
                          ~generation:context.request_generation ~limit:context.maximum_children ~root:context.root)))))))
@@ -6884,6 +6894,14 @@ let start
                   }
                 | _ -> state)))
   in
+  let send_route_requests effects =
+    Effect.many
+      (List.map
+         (function
+           | Journal_routes.Send_graph_request request -> send request
+           | Discard_staged_attachment _ -> assert false)
+         effects)
+  in
   let detail_drain_key state =
     if not state.graph_ready
     then None
@@ -6903,8 +6921,10 @@ let start
       set_state_and_effect (fun state ->
         if state.graph_ready && Journal_routes.initial_load state.routes = Some key
         then (
-          let routes, requests = Journal_routes.load_initial state.routes in
-          { state with routes }, Effect.many (List.map send requests))
+          let { Journal_routes.next = routes; effects } =
+            Journal_routes.step state.routes Load_initial
+          in
+          { state with routes }, send_route_requests effects)
         else state, Effect.ignore)
     | Some (`Visible (session, block_id)) ->
       set_state_and_effect (fun state ->
@@ -6914,7 +6934,7 @@ let start
           let { Journal_detail.next = detail; effects = requests } =
             Journal_detail.step detail Load_next
           in
-          ( { state with routes = Journal_routes.update_detail state.routes detail }
+          ( { state with routes = update_route_detail state.routes detail }
           , Effect.many (List.map send requests) )
         | _ -> state, Effect.ignore)
   in
@@ -7039,8 +7059,8 @@ let start
         if state.graph_state.generation <> graph_generation then state
            else (
           let elapsed = Mtime.Span.to_float_ns (Mtime_clock.count started) *. 1e-9 in
-          let routes = Journal_routes.observe_loading_delay state.routes
-            ~entry_id ~request_generation ~elapsed in
+          let routes = route_state state.routes
+            (Observe_loading_delay { entry_id; request_generation; elapsed }) in
              if routes == state.routes then state else { state with routes }))))
   in
   let sync_error_timer_generation = graph_ref (fun () -> 0) in
@@ -7120,22 +7140,25 @@ let start
     let with_direct_request next request =
       set_state_and_effect(fun _ -> next,send request)
     in
-    let open_block block_id =
-      let generation = snapshot.next_request_generation in
-      let routes =
-        Journal_routes.open_detail
-          snapshot.routes
-          ~block_id
-          ~request_generation:generation
-      in
-      with_direct_request
-        { snapshot with
-          routes
-        ; timeline = advance_timeline snapshot.timeline Cancel_scroll
-        ; next_request_generation = Int64.succ generation
-        }
-        (Journal_graph_request.Load_detail
-           { block_id; after = None; limit = 128; request_generation = generation })
+    let open_block ~cancel_scroll block_id =
+      let target = Journal_routes.prepare_open snapshot.routes ~block_id in
+      set_state_and_effect (fun state ->
+        let generation = state.next_request_generation in
+        let { Journal_routes.next = routes; effects } =
+          Journal_routes.step state.routes (Open_detail (target, generation))
+        in
+        if effects = []
+        then state, Effect.ignore
+        else
+          ( { state with
+              routes
+            ; timeline =
+                (if cancel_scroll
+                 then advance_timeline state.timeline Cancel_scroll
+                 else state.timeline)
+            ; next_request_generation = Int64.succ generation
+            }
+          , send_route_requests effects ))
     in
     let open_favorite membership_id =
       match
@@ -7145,22 +7168,7 @@ let start
              = membership_id)
           (Journal_routes.Favorites.items snapshot.favorites)
       with
-      | Some item ->
-        let routes, request =
-          Journal_routes.open_favorite
-            snapshot.routes
-            ~request_generation:snapshot.next_request_generation
-            item
-        in
-        (match request with
-         | None -> Effect.ignore
-         | Some request ->
-           with_direct_request
-             { snapshot with
-               routes
-             ; next_request_generation = Int64.succ snapshot.next_request_generation
-             }
-             request)
+      | Some item -> open_block ~cancel_scroll:false (Journal_routes.favorite_block_id item)
       | None -> Effect.ignore
     in
     let detail_event event =
@@ -7174,7 +7182,7 @@ let start
         then Effect.ignore
         else Effect.bind
           (update (fun state ->
-             { state with routes = Journal_routes.update_detail state.routes detail }))
+             { state with routes = update_route_detail state.routes detail }))
           ~f:(fun () -> Effect.many (List.map send requests))
     in
     let update_draft ~toggle source =
@@ -7212,7 +7220,7 @@ let start
               else Journal_detail.set_child_task detail Journal_model.No_status
             in
             { state with
-              routes = Journal_routes.update_detail state.routes detail
+              routes = update_route_detail state.routes detail
             ; modal =
                 (if selecting && state.task_catalog.default_status = None
                  then Status_sheet "append-draft"
@@ -7405,7 +7413,7 @@ let start
              let next = Journal_detail.apply_child_edit detail edit in
              if next == detail
              then state
-             else { state with routes = Journal_routes.update_detail state.routes next })
+             else { state with routes = update_route_detail state.routes next })
         | _, Some { startup = { awaiting_e2ee_password = true; _ }; _ }
         | _, Some { startup = { failure = Some During_e2ee; _ }; _ }
           when not (unlock_pending state.unlock) ->
@@ -7798,7 +7806,7 @@ let start
           in
           { state with
             modal = Append_sheet
-          ; routes = Journal_routes.update_detail state.routes detail
+          ; routes = update_route_detail state.routes detail
           })
     | Close_status ->
       update (fun state ->
@@ -8024,7 +8032,7 @@ let start
        | Some day ->
          update (fun state ->
            { state with timeline = advance_timeline state.timeline (Retry_day { day }) }))
-    | Detail_open value -> open_block value
+    | Detail_open value -> open_block ~cancel_scroll:true value
     | Detail_visible_range (first, last) ->
       detail_event (Observe_visible_range (first, last))
     | Detail_more value -> detail_event (Load_more value)
@@ -8032,16 +8040,24 @@ let start
     | Detail_retry ->
       (match Journal_routes.detail snapshot.routes with
        | None ->
-         let generation = snapshot.next_request_generation in
-         let routes, request =
-           Journal_routes.retry_detail snapshot.routes ~request_generation:generation
-         in
-         (match request with
-          | None -> Effect.ignore
-          | Some request ->
-            with_direct_request
-              { snapshot with routes; next_request_generation = Int64.succ generation }
-              request)
+         let entry_id = Journal_routes.active_entry_id snapshot.routes in
+         let previous_generation = Journal_routes.detail_request_generation snapshot.routes in
+         set_state_and_effect (fun state ->
+           if entry_id <> Journal_routes.active_entry_id state.routes
+              || previous_generation <> Journal_routes.detail_request_generation state.routes
+              || Option.is_some (Journal_routes.detail state.routes)
+           then state, Effect.ignore
+           else
+             let generation = state.next_request_generation in
+             let { Journal_routes.next = routes; effects } =
+               Journal_routes.step state.routes
+                 (Retry_detail { entry_id; request_generation = generation })
+             in
+             if effects = []
+             then state, Effect.ignore
+             else
+               ( { state with routes; next_request_generation = Int64.succ generation }
+               , send_route_requests effects ))
        | Some detail ->
          let number = snapshot.next_local_sequence in
          let detail, request = Journal_detail.retry detail in
@@ -8050,7 +8066,7 @@ let start
           | Some request ->
             with_direct_request
               { snapshot with
-                routes = Journal_routes.update_detail snapshot.routes detail
+                routes = update_route_detail snapshot.routes detail
               ; next_local_sequence = Int64.succ number
               }
               request))
@@ -8108,12 +8124,12 @@ let start
                       ( Option.get (Journal_routes.active_entry_id state.routes)
                       , Journal_routes.detail_request_generation state.routes ))
                    (Some (Local_capture_failure message)))
-             | Ok (detail, None) -> update(fun state->{state with routes=Journal_routes.update_detail state.routes detail})
+             | Ok (detail, None) -> update(fun state->{state with routes=update_route_detail state.routes detail})
              | Ok (detail, Some request) ->
                with_direct_request
                  { snapshot with
                    calendar = Some calendar
-                 ; routes = Journal_routes.update_detail snapshot.routes detail
+                 ; routes = update_route_detail snapshot.routes detail
                  ; capture_error = None
                  ; capture_error_owner = None
                  ; next_local_sequence = Int64.succ number
@@ -8166,7 +8182,7 @@ let start
                (match Journal_routes.detail state.routes with
                 | None -> state.routes
                 | Some detail ->
-                  Journal_routes.update_detail
+                  update_route_detail
                     state.routes
                     (Journal_detail.set_child_task detail task_state))
            })
@@ -8262,7 +8278,7 @@ let start
           | Block id -> begin_copy id
           | Page _ -> Effect.ignore)
        | None -> Effect.ignore)
-    | Timeline_open_block value -> open_block value
+    | Timeline_open_block value -> open_block ~cancel_scroll:true value
     | Favorite_open_block value -> open_favorite value
     | _ -> Effect.ignore
   in
@@ -8506,7 +8522,7 @@ let start
       |Some recovered->
         {state with draft_graph=Some graph_id;
           direct_capture=(match state.direct_capture with Some _ as existing->existing|None->recovered.capture_draft);
-          routes=Journal_routes.restore_drafts state.routes recovered.append_drafts;
+          routes=route_state state.routes (Restore_drafts recovered.append_drafts);
           graph_drafts=Graph_drafts.remove key graph_drafts} in
   let draft_snapshot state =
     let add state saved = match state.graph_state.graph_id with
@@ -9078,7 +9094,7 @@ let start
                  if current.graph_state.generation <> state.graph_state.generation
                  then current
                  else (
-                   let routes = Journal_routes.accept_path current.routes path in
+                   let routes = route_state current.routes (Native_path_changed path) in
                    if routes == current.routes
                    then current
                    else { current with routes; modal = No_modal }))))
@@ -9136,7 +9152,7 @@ let start
                                      | Some detail ->
                                        { current with
                                          routes =
-                                           Journal_routes.update_detail_at
+                                           update_route_detail
                                              current.routes
                                              ~entry_id:entry.id
                                              (Journal_detail.complete_reveal

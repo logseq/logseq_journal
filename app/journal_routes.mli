@@ -1,17 +1,11 @@
 (** {1 TLDR}
-    Own native navigation and process-local per-parent composers. Retained drafts
-    keep content across graph switches; the application owns restart storage.
 
-    {1 Minimal usage example}
-    {[
-      let retained = retain_drafts ~interrupted:false routes in
-      let content = recovery_captures retained in
-      let restored = recover_captures content in
-      restore_drafts (create ()) restored
-    ]}
-    Restart callers persist only bounded content and bind its account and graph.
-
-    {1 Navigation capabilities} *)
+    Own the Journals and Favorites destination, native detail stack, staged
+    detail loads, and process-local per-parent composers. [step] computes the
+    next state and ordered graph requests or attachment cleanup without I/O.
+    Requests and callbacks carry their original entry or request generation.
+    Retained drafts can survive graph switches. The application owns restart
+    storage and binds retained content to its account and graph. *)
 
 type destination =
   | Journals
@@ -25,6 +19,86 @@ type route =
   | Failed_detail of string
 
 type t
+type detail_route = string
+type prepared_open
+type retained_drafts
+
+type input_event =
+  | Select_destination of destination
+  | Open_detail of prepared_open * int64
+  | Native_path_changed of detail_route Lui_navigation.Path.t
+  | Back
+  | Pop_to_root
+  | Retry_detail of { entry_id : string option; request_generation : int64 }
+  | Observe_loading_delay of { entry_id : string; request_generation : int64; elapsed : float }
+  | Load_initial
+  | Detail_loaded of int64 * Journal_graph_projection.detail
+  | Detail_failed of
+      { block_id : string option
+      ; request_generation : int64
+      ; stale_cursor : bool
+      ; missing : bool
+      ; message : string
+      }
+  | Observed_missing of { entry_id : string; request_generation : int64; block_id : string }
+  | Observed_present of { entry_id : string; request_generation : int64; block_id : string }
+  | Update_detail of { entry_id : string option; detail : Journal_detail.t }
+  | Block_updated of Journal_model.t
+  | Children_reconciled of Journal_graph_projection.detail
+  | Update_child_capture of { entry_id : string; request_generation : int64; capture : Journal_capture.t }
+  | Child_created of { child : Journal_model.t; parent : Journal_model.t }
+  | Child_failed of { block_id : string; message : string }
+  | Preview_child_created of
+      { command : Journal_graph_projection.create_child
+      ; child : Journal_model.t
+      ; parent : Journal_model.t
+      ; error : string option
+      }
+  | Preview_child_failed of { command : Journal_graph_projection.create_child; message : string }
+  | Reject_child of { command : Journal_graph_projection.create_child; message : string }
+  | Await_child_confirmation of string
+  | Retain_child_chain of
+      Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t
+  | Commit_delete of string
+  | Restore_drafts of retained_drafts
+  | Background
+  | Graph_unavailable
+  | Runtime_replaced
+
+type output_instruction =
+  | Send_graph_request of Journal_graph_request.t
+  | Discard_staged_attachment of Journal_asset_import.staged
+
+type config = unit
+type init_error = |
+
+include Stm_spec.S
+  with type t := t
+   and type input_event := input_event
+   and type output_instruction := output_instruction
+   and type config := config
+   and type init_error := init_error
+
+(** {1 Minimal usage example}
+
+    The UI scheduler owns [routes] and supplies the new [request_generation],
+    target [block_id], and [interpret] for instructions:
+    {[
+      let target = prepare_open !routes ~block_id in
+      let transition = step !routes (Open_detail (target, request_generation)) in
+      routes := transition.next;
+      List.iter interpret transition.effects
+    ]}
+    [interpret] enqueues completion events for later serialized turns.
+
+    {1 Navigation and lifecycle} *)
+
+(** Allocate a fresh process-local native entry ID on the UI scheduler, before
+    calling [step]. An open prepared against a changed stack or consumed entry
+    leaves the current state unchanged. *)
+val prepare_open : t -> block_id:string -> prepared_open
+
+val favorite_block_id : Worker_pure_data.favorite_item -> string
 
 val create : unit -> t
 
@@ -48,10 +122,8 @@ val open_detail : t -> block_id:string -> request_generation:int64 -> t
 val detail_block_id : t -> string option
 val detail_request_generation : t -> int64
 
-(** Typed presentation path. Each push allocates a distinct UI entry even for
-    the same block; mutable phase/detail state is owned separately. *)
-type detail_route = string
-
+(** Typed presentation path. Route entries and their changing detail states have
+    separate ownership. Native path changes can only shorten the current path. *)
 val path : t -> detail_route Lui_navigation.Path.t
 val active_entry_id : t -> string option
 
@@ -68,8 +140,6 @@ val retry_detail_at
   -> entry_id:string
   -> request_generation:int64
   -> t * Journal_graph_request.t option
-
-val map_details : t -> f:(Journal_detail.t -> Journal_detail.t) -> t
 
 val apply_detail_response
   :  t
@@ -107,13 +177,6 @@ val child_capture_at
   -> Journal_capture.t option
 
 val child_saving_at : t -> entry_id:string -> request_generation:int64 -> bool
-
-val map_child_capture_at
-  :  t
-  -> entry_id:string
-  -> request_generation:int64
-  -> f:(Journal_capture.t -> Journal_capture.t)
-  -> t
 
 (** Remove a committed subtree from all owned routes, retire its root drafts, and
     return their files to the application for cleanup. *)
@@ -215,9 +278,6 @@ module Favorites : sig
        and type transition = transition
 end
 
-(** Process-local composer storage; the application owns its graph identity. *)
-type retained_drafts
-
 (** Content-only restart boundary. The application binds the graph/account and
     enforces its persistence limits; details reload before a composer is shown. *)
 val recovery_captures : retained_drafts -> (string * Journal_capture.t) list
@@ -228,24 +288,24 @@ val retain_drafts : interrupted:bool -> t -> retained_drafts
 val restore_drafts : t -> retained_drafts -> t
 
 val has_child_request : t -> Journal_graph_projection.create_child -> bool
-val preview_child_created : t -> command:Journal_graph_projection.create_child
-  -> child:Journal_model.t -> parent:Journal_model.t -> error:string option -> t
-val preview_child_failure : t -> command:Journal_graph_projection.create_child -> message:string -> t
 val child_projection_applied : t -> command:Journal_graph_projection.create_child
   -> child:Journal_model.t -> parent:Journal_model.t -> error:string option -> bool
 val child_failure_applied : t -> command:Journal_graph_projection.create_child -> message:string -> bool
-val release_rejected_child : t -> command:Journal_graph_projection.create_child -> message:string -> t
 
 val child_chain : t -> command:Journal_graph_projection.create_child ->
   Journal_graph_mutation_confirmation.Pure_insertion.t option
-val retain_child_chain : t -> command:Journal_graph_projection.create_child ->
-  Journal_graph_mutation_confirmation.Pure_insertion.t -> t
-
-val observation_missing : t -> entry_id:string -> request_generation:int64 -> block_id:string -> t
-val observation_recover : t -> entry_id:string -> request_generation:int64 -> block_id:string -> t
-
-val await_child_confirmation : t -> block_id:string -> t
 
 (** Failed retained submissions only, deduplicated by original mutation and latest
     explicit status choice. The current editor text is not a submitted payload. *)
 val pending_child_submissions : t -> (Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t) Rrbvec.t
+
+(** {1 Property testing} *)
+
+module Test :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition

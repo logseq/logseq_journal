@@ -2339,70 +2339,104 @@ let path_ids routes =
   |> List.map (fun (entry : string Lui_navigation.entry) -> entry.id)
 ;;
 
+let check_route_step state input =
+  let module Contract = Journal_routes.Test in
+  if not (Contract.precond state input)
+  then QCheck.Test.fail_reportf "inadmissible %s in %s"
+      (Contract.show_input_event input) (Contract.show state);
+  let transition = Contract.step state input in
+  if not (Contract.postcond state input transition)
+  then QCheck.Test.fail_reportf "%s in %s produced %s"
+      (Contract.show_input_event input) (Contract.show state) (Contract.show transition.next);
+  transition
+;;
+
+let open_route state root generation =
+  let target = Journal_routes.prepare_open state ~block_id:(Journal_model.id root) in
+  (check_route_step state (Open_detail (target, generation))).next
+;;
+
+let test_generated_route_lifecycles () =
+  let module R = Journal_routes in
+  let property = QCheck.Test.make ~count:200 ~name:"route lifecycle commands" QCheck.int (fun seed ->
+    let rand = Random.State.make [| seed |] in
+    let parent = block () in
+    let nested = block ~id:"70000000-0000-4000-a000-000000000002" () in
+    let initial = Result.get_ok (R.Test.initial ()) in
+    let target = R.prepare_open initial ~block_id:(Journal_model.id parent) in
+    let pending = (check_route_step initial (Open_detail (target, 500L))).next in
+    let retired = (check_route_step pending Back).next in
+    let stale = check_route_step retired (Open_detail (target, 500L)) in
+    require (stale.next == retired && stale.effects = []) "retired native entry reopened";
+    let parent_state =
+      if seed mod 2 = 0 then pending
+      else (check_route_step pending (Detail_loaded (500L, detail ~root:parent ()))).next
+    in
+    let nested_state = open_route parent_state nested 600L in
+    let rec trace remaining state =
+      if remaining = 0 then true
+      else
+        let input = QCheck.Gen.generate1 ~rand (R.Test.arb_input_event state).gen in
+        trace (remaining - 1) (check_route_step state input).next
+    in
+    trace 32 nested_state)
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 20261129 |]) property
+;;
+
 let test_typed_path_prefix_and_loading_owners () =
   let module R = Journal_routes in
   let a = block ()
   and b = block ~id:"70000000-0000-4000-a000-000000000002" () in
-  let loading_a =
-    R.open_detail (R.create ()) ~block_id:(Journal_model.id a) ~request_generation:500L
-  in
+  let initial = Result.get_ok (R.Test.initial ()) in
+  let step routes input = (check_route_step routes input).next in
+  let loaded routes root generation = step routes (Detail_loaded (generation, detail ~root ())) in
+  let loading_a = open_route initial a 500L in
   let a_id = entry_id loading_a in
-  let loading_b =
-    R.open_detail loading_a ~block_id:(Journal_model.id b) ~request_generation:600L
-  in
+  let loading_b = open_route loading_a b 600L in
   let b_id = entry_id loading_b in
-  let loaded_a =
-    R.apply_detail_response loading_b ~request_generation:500L (detail ~root:a ())
-  in
+  let loaded_a = loaded loading_b a 500L in
   require (R.route loaded_a = Detail_loading) "covered success replaced top loading owner";
   require (R.route (entry loaded_a a_id) = Detail) "covered initial success was discarded";
   let failed_b =
-    R.apply_detail_failure
-      ~block_id:(Journal_model.id b)
-      loaded_a
-      ~request_generation:600L
-      ~missing:false
-      ~message:"Blocked"
+    step loaded_a (Detail_failed
+      { block_id = Some (Journal_model.id b); request_generation = 600L
+      ; stale_cursor = false; missing = false; message = "Blocked"
+      })
   in
   require
     (R.route failed_b = Failed_detail "Blocked")
     "matching top failure was discarded";
-  let retry, request = R.retry_detail failed_b ~request_generation:700L in
+  let { R.next = retry; effects } =
+    check_route_step failed_b (Retry_detail { entry_id = None; request_generation = 700L })
+  in
   require
     (path_ids retry = [ a_id; b_id ] && entry_id retry = b_id)
     "Retry changed presentation identity or path depth";
-  require (Option.is_some request) "Retry did not request the same entry";
-  let stale =
-    R.apply_detail_response retry ~request_generation:600L (detail ~root:b ())
-  in
+  require (List.length effects = 1) "Retry did not request the same entry";
+  let stale = loaded retry b 600L in
   require (stale == retry) "Retry accepted its obsolete initial response";
-  let retry =
-    R.apply_detail_response retry ~request_generation:700L (detail ~root:b ())
-  in
-  let foreign =
-    R.open_detail (R.create ()) ~block_id:(Journal_model.id a) ~request_generation:800L
-  in
+  let retry = loaded retry b 700L in
+  let foreign = open_route initial a 800L in
   require
-    (R.accept_path retry (R.path foreign) == retry)
+    (step retry (Native_path_changed (R.path foreign)) == retry)
     "native path accepted foreign entries";
   require
-    (R.accept_path retry (R.path retry) == retry)
+    (step retry (Native_path_changed (R.path retry)) == retry)
     "identical native path republished owner";
-  let shortened = R.accept_path retry (R.path loading_a) in
+  let shortened = step retry (Native_path_changed (R.path loading_a)) in
   require
     (path_ids shortened = [ a_id ]
      && R.detail_block_id shortened = Some (Journal_model.id a))
     "prefix pop lost covered presentation";
   require (R.at_entry shortened ~entry_id:b_id = None) "popped entry remained live";
-  let late =
-    R.apply_detail_response shortened ~request_generation:700L (detail ~root:b ())
-  in
+  let late = loaded shortened b 700L in
   require (late == shortened) "popped initial response recreated an entry";
-  let root = R.pop_to_root shortened in
+  let root = step shortened Pop_to_root in
   require
     (path_ids root = [] && R.route root = Timeline && R.active_entry_id root = None)
     "pop_to_root retained a presentation";
-  require (R.back root == root) "empty back republished owner"
+  require (step root Back == root) "empty back republished owner"
 ;;
 
 let test_typed_covered_failure_missing_and_branch () =
@@ -2564,7 +2598,7 @@ let test_typed_shared_data_delete_and_drafts () =
   let latest =
     block ~task_state:(Journal_model.Status "00000002-1827-5820-8200-000000000000") ()
   in
-  let shared = R.map_details second ~f:(fun d -> Journal_detail.apply_block d latest) in
+  let shared = (check_route_step second (Block_updated latest)).next in
   List.iter
     (fun id ->
        require
@@ -2900,12 +2934,13 @@ let test_retained_detail_picker_owner_and_terminal_delete () =
            ~file_type:"txt"
        in
        let detached = R.pop_to_root live in
+       let capture = R.child_capture_at detached ~entry_id:owner ~request_generation:980L
+         |> Option.get in
        let updated =
-         R.map_child_capture_at
-           detached
-           ~entry_id:owner
-           ~request_generation:980L
-           ~f:(fun capture -> Journal_capture.add_attachment capture pick)
+         (check_route_step detached (Update_child_capture
+            { entry_id = owner; request_generation = 980L
+            ; capture = Journal_capture.add_attachment capture pick
+            })).next
        in
        require
          (List.length
@@ -2915,15 +2950,8 @@ let test_retained_detail_picker_owner_and_terminal_delete () =
           = 1)
          "late picker lost the detached draft owner";
        require
-         (R.map_child_capture_at
-            updated
-            ~entry_id:owner
-            ~request_generation:979L
-            ~f:(fun capture ->
-              Journal_capture.remove_attachment
-                capture
-                ~token:(Journal_asset_import.staged_token pick))
-          == updated)
+         ((check_route_step updated (Update_child_capture
+             { entry_id = owner; request_generation = 979L; capture })).next == updated)
          "stale picker generation modified a retained draft";
        let reopened = load_parent updated root 990L in
        let committed, released =
@@ -3918,7 +3946,7 @@ let test_initial_staging_refresh_and_delete () =
     | _ -> fail "expected public initial admission"
   in
   let refresh t root blocks =
-    R.map_details t ~f:(fun d -> D.reconcile_children d (page root blocks))
+    (check_route_step t (Children_reconciled (page root blocks))).next
   in
   let ids t =
     D.rows (Option.get (R.detail t))
@@ -5430,6 +5458,7 @@ let tests =
   [ ( "retained picker and terminal delete"
     , test_retained_detail_picker_owner_and_terminal_delete )
   ; "typed path prefix and loading owners", test_typed_path_prefix_and_loading_owners
+  ; "generated route lifecycles", test_generated_route_lifecycles
   ; "multiselect batch boundary", test_multiselect_batch_boundary
     ; ( "multiselect order duplicates and readd"
       , test_multiselect_order_duplicates_and_readd )
