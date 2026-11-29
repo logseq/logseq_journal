@@ -2771,6 +2771,7 @@ type command =
   | Submit_e2ee_password
   | Request_local_cache_reset
   | Detail_retry
+  | Detail_retry_child of int64
   | Asset_settings of string
   | Import_asset of string
   | Select_graph of string
@@ -2781,7 +2782,7 @@ type command =
   | Detail_visible_range of int64 * int64
   | Detail_more of string
   | Detail_task_intent of string
-  | Detail_submit of string
+  | Detail_submit of int64
   | Timeline_status of string
   | Status_catalog_retry
   | Status_catalog_page of int
@@ -7192,6 +7193,19 @@ let start
           state, Effect.many (List.map send effects)
         | _ -> state, Effect.ignore)
     in
+    let with_live_detail_save revision f =
+      set_state_and_effect (fun state ->
+        match Journal_routes.active_entry_id state.routes, Journal_routes.detail state.routes with
+        | Some entry_id, Some detail
+          when is_current_detail state
+               && state.modal = Append_sheet
+               && state.write_enabled
+               && state.pending_delete = None
+               && state.pending_status = None
+               && Journal_detail.composer_revision detail = revision ->
+          f state entry_id detail
+        | _ -> state, Effect.ignore)
+    in
     let update_draft ~toggle source =
       if
         (not snapshot.write_enabled)
@@ -8042,104 +8056,78 @@ let start
     | Detail_more value -> detail_event (Load_more value)
     | Detail_task_intent value -> update_draft ~toggle:true value
     | Detail_retry ->
-      (match Journal_routes.detail snapshot.routes with
-       | None ->
-         let entry_id = Journal_routes.active_entry_id snapshot.routes in
-         let previous_generation = Journal_routes.detail_request_generation snapshot.routes in
-         set_state_and_effect (fun state ->
-           if entry_id <> Journal_routes.active_entry_id state.routes
-              || previous_generation <> Journal_routes.detail_request_generation state.routes
-              || Option.is_some (Journal_routes.detail state.routes)
-           then state, Effect.ignore
-           else
-             let generation = state.next_request_generation in
-             let { Journal_routes.next = routes; effects } =
-               Journal_routes.step state.routes
-                 (Retry_detail { entry_id; request_generation = generation })
-             in
-             if effects = []
-             then state, Effect.ignore
-             else
-               ( { state with routes; next_request_generation = Int64.succ generation }
-               , send_route_requests effects ))
-       | Some detail ->
-         let number = snapshot.next_local_sequence in
+      set_state_and_effect (fun state ->
+        if not (is_current_detail state) || Option.is_some (Journal_routes.detail state.routes)
+        then state, Effect.ignore
+        else
+          let entry_id = Journal_routes.active_entry_id state.routes in
+          let generation = state.next_request_generation in
+          let { Journal_routes.next = routes; effects } =
+            Journal_routes.step state.routes
+              (Retry_detail { entry_id; request_generation = generation })
+          in
+          if effects = []
+          then state, Effect.ignore
+          else
+            ( { state with routes; next_request_generation = Int64.succ generation }
+            , send_route_requests effects ))
+    | Detail_retry_child revision ->
+      with_live_detail_save revision (fun state entry_id detail ->
          let detail, request = Journal_detail.retry detail in
-         (match request with
-          | None -> Effect.ignore
-          | Some request ->
-            with_direct_request
-              { snapshot with
-                routes = update_route_detail snapshot.routes detail
+         match request with
+         | None -> state, Effect.ignore
+         | Some request ->
+           ( { state with
+               routes = update_route_detail ~entry_id state.routes detail
+             ; next_local_sequence = Int64.succ state.next_local_sequence
+             }
+           , send request ))
+    | Detail_submit revision ->
+      with_live_detail_save revision (fun state entry_id detail ->
+        match state.calendar, Journal_detail.child_capture detail with
+        | Some _, Some capture ->
+          let owner = Detail_composer (entry_id, Journal_routes.detail_request_generation state.routes) in
+          let fail message =
+            set_composer_error state owner (Some (Local_capture_failure message)), Effect.ignore
+          in
+          let detail = Journal_detail.update_child_source detail (Journal_capture.source capture) in
+          let number = state.next_local_sequence in
+          let install detail =
+            { state with routes = update_route_detail ~entry_id state.routes detail }
+          in
+          let send_admitted state request =
+            ( { state with
+                capture_error = None
+              ; capture_error_owner = None
               ; next_local_sequence = Int64.succ number
               }
-              request))
-    | Detail_submit value
-      when snapshot.write_enabled
-           && snapshot.pending_delete = None
-           && snapshot.pending_status = None ->
-      (match Journal_routes.detail snapshot.routes, snapshot.calendar with
-       | Some detail, Some _ ->
-         let detail = Journal_detail.update_child_source detail value in
-         (match Journal_calendar.Sampler.sample calendar_sampler with
-          | Error error ->
-            update (fun state ->
-              set_composer_error
-                state
-                (Detail_composer
-                   ( Option.get (Journal_routes.active_entry_id state.routes)
-                   , Journal_routes.detail_request_generation state.routes ))
-                (Some (Local_capture_failure (Journal_calendar.error_message error))))
-          | Ok calendar ->
-            Journal_graph_runtime.set_calendar (!graph_runtime_cell) calendar;
-            let creation_time = Journal_time.of_calendar calendar |> Result.get_ok in
-            let number = snapshot.next_local_sequence in
-            let admission =
-              with_block_identity
-                ~creation_time
-                ~f:(fun block_id ->
-                  if
-                    match Journal_detail.mode detail with
-                    | Failed _ -> true
-                    | _ -> false
-                  then (match Journal_detail.retry detail with
-                    | _,Some _ as retry->retry
-                    | _,None->Journal_detail.admit_child detail
+            , send request )
+          in
+          (match Journal_detail.retry detail with
+           | detail, Some request -> send_admitted (install detail) request
+           | detail, None ->
+             (match Journal_calendar.Sampler.sample calendar_sampler with
+              | Error error -> fail (Journal_calendar.error_message error)
+              | Ok calendar ->
+                let creation_time = Journal_time.of_calendar calendar |> Result.get_ok in
+                let admission =
+                  with_block_identity
+                    ~creation_time
+                    ~f:(fun block_id ->
+                      Journal_detail.admit_child detail
                         ~mutation_id:(fresh_identity ())
                         ~calendar_generation:(Journal_calendar.generation calendar)
                         ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string block_id)
-                        ~sibling_order:(sibling_order number) ~creation_time)
-                  else
-                    Journal_detail.admit_child
-                      detail
-                      ~mutation_id:(fresh_identity ())
-                      ~calendar_generation:(Journal_calendar.generation calendar)
-                      ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string block_id)
-                      ~sibling_order:(sibling_order number)
-                      ~creation_time)
-                ()
-            in
-            (match admission with
-             | Error message ->
-               update (fun state ->
-                 set_composer_error
-                   state
-                   (Detail_composer
-                      ( Option.get (Journal_routes.active_entry_id state.routes)
-                      , Journal_routes.detail_request_generation state.routes ))
-                   (Some (Local_capture_failure message)))
-             | Ok (detail, None) -> update(fun state->{state with routes=update_route_detail state.routes detail})
-             | Ok (detail, Some request) ->
-               with_direct_request
-                 { snapshot with
-                   calendar = Some calendar
-                 ; routes = update_route_detail snapshot.routes detail
-                 ; capture_error = None
-                 ; capture_error_owner = None
-                 ; next_local_sequence = Int64.succ number
-                 }
-                 request))
-       | None, _ | _, None -> Effect.ignore)
+                        ~sibling_order:(sibling_order number)
+                        ~creation_time)
+                    ()
+                in
+                (match admission with
+                 | Error message -> fail message
+                 | Ok (detail, None) -> install detail, Effect.ignore
+                 | Ok (detail, Some request) ->
+                   send_admitted { (install detail) with calendar = Some calendar } request)))
+        | _ -> state, Effect.ignore)
     | Timeline_status value ->
       let block_id = value in
       (match
@@ -8865,11 +8853,13 @@ let start
                ~on_save:
                  (bind_action
                     dispatch
-                    (Detail_action
+                   (Detail_action
                        ( Detail_outline.scope state.routes
-                       , match Journal_detail.mode detail with
-                         | Failed _ when snd(Journal_detail.retry detail)<>None -> Detail_retry
-                         | _ -> Detail_submit (Journal_capture.source capture) )))
+                       , let revision = Journal_detail.composer_revision detail in
+                         match Journal_detail.mode detail with
+                         | Failed _ when snd(Journal_detail.retry detail)<>None ->
+                           Detail_retry_child revision
+                         | _ -> Detail_submit revision )))
                ~error:
                  (match Journal_detail.mode detail with
                   | Failed message -> Some message
@@ -9904,7 +9894,6 @@ module For_testing = struct
       | Detail_action (_, Detail_delete id) -> on_action (Delete_block id)
       | Detail_action (_, Detail_more id) -> on_action (Load_more id)
       | Detail_action (_, Detail_retry) -> on_action Retry
-      | Detail_action (_, Detail_submit source) -> on_action (Submit source)
       | Detail_action (_, Detail_task_intent source) -> on_action (Task_intent source)
       | _ -> ()
     in
