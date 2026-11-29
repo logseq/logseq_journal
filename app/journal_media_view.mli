@@ -51,8 +51,10 @@ type event =
   ; slot : string
   }
 
-(** [known_images] can carry image or video identities and file types so
-    thumbnail space is reserved before the corresponding file is available. *)
+(** [known_images] reserves thumbnail space before its files are available.
+    [preview_roots] supplies the outline order for a full-screen preview of
+    the available media across detail rows. The row still renders its own
+    attachments and keeps their visibility independent. *)
 val view
   :  store:Store.t
   -> ?title:string
@@ -60,6 +62,7 @@ val view
   -> ?observed_roots:string list
   -> ?asset_root:(string -> string)
   -> ?known_images:(string * string) list
+  -> ?preview_roots:string list
   -> scope:string
   -> root:string
   -> on_event:(event -> unit)

@@ -7,13 +7,18 @@ import UIKit
 #endif
 
 /// The OCaml owner retains every URL until this presentation closes. The native
-/// iOS page controller owns selection within one immutable image snapshot.
+/// iOS page controller owns selection within one immutable media snapshot.
 @MainActor enum JournalImagePreview {
+  struct Media: Decodable {
+    let path: String
+    let video: Bool
+    var url: URL { URL(fileURLWithPath: path) }
+  }
+
   struct Properties: Decodable {
-    let paths: [String]
+    let items: [Media]
     let selected_index: Int
     let document: Bool?
-    let video: Bool?
     let title: String?
   }
 
@@ -25,7 +30,6 @@ import UIKit
     @State private var presented = false
     #if os(macOS)
     @State private var selectedURL: URL?
-    @State private var fallbackURL: URL?
     #endif
 
     private var properties: Properties? {
@@ -40,58 +44,34 @@ import UIKit
 
     var body: some SwiftUI.View {
       if let properties {
-        let urls = properties.paths.map { URL(fileURLWithPath: $0) }
+        let items = properties.items
         #if os(iOS)
         Color.clear
           .frame(width: 0, height: 0)
           .fullScreenCover(isPresented: $presented, onDismiss: dismissed) {
-            if properties.video == true, let url = urls.first {
-              JournalVideoAsset.Player(url: url, onClose: { presented = false }) {
-                Document(url: url, title: properties.title ?? "Attachment") {
-                  presented = false
-                }.ignoresSafeArea()
-              }
-            } else if properties.document == true, let url = urls.first {
-              Document(url: url, title: properties.title ?? "Attachment") {
+            if properties.document == true, let item = items.first {
+              Document(url: item.url, title: properties.title ?? "Attachment") {
                 presented = false
               }.ignoresSafeArea()
             } else {
-              Pager(urls: urls, selectedIndex: properties.selected_index) {
+              Pager(items: items, selectedIndex: properties.selected_index) {
                 presented = false
               }.ignoresSafeArea()
             }
           }
           .onAppear {
-            guard !opened, urls.indices.contains(properties.selected_index) else { return }
+            guard !opened, items.indices.contains(properties.selected_index) else { return }
             opened = true
             presented = true
           }
         #else
         Color.clear
           .frame(width: 0, height: 0)
-          .quickLookPreview($selectedURL, in: urls)
-          .sheet(isPresented: $presented, onDismiss: dismissed) {
-            if let url = urls.first {
-              JournalVideoAsset.Player(url: url, onClose: { presented = false }) {
-                VStack(spacing: 16) {
-                  Label("Video unavailable", systemImage: "video.slash")
-                  Button("Open Attachment") { fallbackURL = url }
-                  Button("Close") { presented = false }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .quickLookPreview($fallbackURL)
-              }
-              .frame(minWidth: 640, minHeight: 400)
-            }
-          }
+          .quickLookPreview($selectedURL, in: items.map(\.url))
           .onAppear {
-            guard !opened, urls.indices.contains(properties.selected_index) else { return }
+            guard !opened, items.indices.contains(properties.selected_index) else { return }
             opened = true
-            if properties.video == true {
-              presented = true
-            } else {
-              selectedURL = urls[properties.selected_index]
-            }
+            selectedURL = items[properties.selected_index].url
           }
           .onChange(of: selectedURL) { previous, current in
             if opened, previous != nil, current == nil { dismissed() }
@@ -136,11 +116,16 @@ import UIKit
       init(url: URL, title: String) { item = Item(url: url, title: title) }
       func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
       func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { item }
+
+      func makePreview() -> QLPreviewController {
+        let preview = QLPreviewController()
+        preview.dataSource = self
+        return preview
+      }
     }
     func makeCoordinator() -> Coordinator { Coordinator(url: url, title: title) }
     func makeUIViewController(context: Context) -> UINavigationController {
-      let preview = QLPreviewController()
-      preview.dataSource = context.coordinator
+      let preview = context.coordinator.makePreview()
       preview.navigationItem.leftBarButtonItem = JournalImagePreview.closeButton(
         identifier: "journal-document-close", onClose: onClose)
       return UINavigationController(rootViewController: preview)
@@ -149,12 +134,12 @@ import UIKit
   }
 
   struct Pager: UIViewControllerRepresentable {
-    let urls: [URL]
+    let items: [Media]
     let selectedIndex: Int
     let onClose: () -> Void
 
     func makeUIViewController(context: Context) -> UINavigationController {
-      let screen = Screen(preview: Gallery(urls: urls, selectedIndex: selectedIndex))
+      let screen = Screen(preview: Gallery(items: items, selectedIndex: selectedIndex))
       screen.onClose = { [weak screen] in
         screen?.save.close()
         onClose()
@@ -173,15 +158,14 @@ import UIKit
       if let screen = navigation.viewControllers.first as? Screen {
         screen.save.close()
         screen.onClose = nil
+        screen.preview.setVisible(false)
       }
     }
   }
 
-  final class ImagePage: UIViewController, UIScrollViewDelegate {
+  class Page: UIViewController {
     let index: Int
     let url: URL
-    private let scroll = UIScrollView()
-    private let image = UIImageView()
 
     init(index: Int, url: URL) {
       self.index = index
@@ -190,6 +174,12 @@ import UIKit
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+  }
+
+  final class ImagePage: Page, UIScrollViewDelegate {
+    private let scroll = UIScrollView()
+    private let image = UIImageView()
+    var isZoomed: Bool { scroll.zoomScale > scroll.minimumZoomScale }
 
     override func viewDidLoad() {
       super.viewDidLoad()
@@ -229,38 +219,59 @@ import UIKit
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
       // At fit size the outer page controller owns horizontal input. Once
       // zoomed, UIKit's image scroll view owns panning within the current page.
-      scrollView.panGestureRecognizer.isEnabled =
-        scrollView.zoomScale > scrollView.minimumZoomScale
+      scrollView.panGestureRecognizer.isEnabled = isZoomed
     }
   }
 
-  final class Gallery: UIPageViewController, UIPageViewControllerDataSource {
-    let urls: [URL]
+  final class Gallery: UIPageViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    private let items: [Media]
+    private weak var activeVideo: VideoPage?
+    private var visible = false
+    var onPageChanged: (() -> Void)?
 
-    init(urls: [URL], selectedIndex: Int) {
-      self.urls = urls
+    init(items: [Media], selectedIndex: Int) {
+      self.items = items
       super.init(transitionStyle: .scroll, navigationOrientation: .horizontal)
-      dataSource = urls.count > 1 ? self : nil
-      if !urls.isEmpty {
-        let index = urls.indices.contains(selectedIndex) ? selectedIndex : 0
-        setViewControllers(
-          [ImagePage(index: index, url: urls[index])], direction: .forward, animated: false)
+      dataSource = items.count > 1 ? self : nil
+      delegate = self
+      if items.indices.contains(selectedIndex) {
+        setViewControllers([page(at: selectedIndex)], direction: .forward, animated: false)
       }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-    var currentPage: ImagePage? { viewControllers?.first as? ImagePage }
+    var currentPage: Page? { viewControllers?.first as? Page }
 
     override func viewDidLoad() {
       super.viewDidLoad()
       view.accessibilityIdentifier = "journal-image-gallery"
     }
 
+    func setVisible(_ visible: Bool) {
+      self.visible = visible
+      updatePlayback()
+    }
+
+    private func updatePlayback() {
+      // The native pager loads neighboring controllers before a swipe finishes.
+      // Only a video on the settled, visible page is allowed to play.
+      let video = visible ? currentPage as? VideoPage : nil
+      guard activeVideo !== video else { return }
+      activeVideo?.setPlaying(false)
+      activeVideo = video
+      video?.setPlaying(true)
+    }
+
+    private func page(at index: Int) -> Page {
+      let item = items[index]
+      return item.video ? VideoPage(index: index, url: item.url) : ImagePage(index: index, url: item.url)
+    }
+
     private func adjacent(to controller: UIViewController, offset: Int) -> UIViewController? {
-      guard let page = controller as? ImagePage else { return nil }
+      guard let page = controller as? Page else { return nil }
       let index = page.index + offset
-      return urls.indices.contains(index) ? ImagePage(index: index, url: urls[index]) : nil
+      return items.indices.contains(index) ? self.page(at: index) : nil
     }
 
     func pageViewController(
@@ -276,11 +287,20 @@ import UIKit
     ) -> UIViewController? {
       adjacent(to: viewController, offset: 1)
     }
+
+    func pageViewController(
+      _ pageViewController: UIPageViewController, didFinishAnimating finished: Bool,
+      previousViewControllers: [UIViewController], transitionCompleted completed: Bool
+    ) {
+      guard completed else { return }
+      updatePlayback()
+      onPageChanged?()
+    }
   }
 
   /// Standard navigation keeps Save visible above native paging and zooming.
   /// Save and Share read the native current controller's URL on each tap.
-  final class Screen: UIViewController {
+  final class Screen: UIViewController, UIGestureRecognizerDelegate {
     let preview: Gallery
     var onClose: (() -> Void)?
     private static var chinese: Bool { Locale.current.language.languageCode?.identifier == "zh" }
@@ -295,6 +315,7 @@ import UIKit
 
     private lazy var shareButton = UIBarButtonItem(
       systemItem: .action, primaryAction: UIAction { [weak self] _ in self?.shareCurrent() })
+    private lazy var dismissPan = UIPanGestureRecognizer(target: self, action: #selector(dismissBySwipe))
 
     init(preview: Gallery) {
       self.preview = preview
@@ -311,7 +332,8 @@ import UIKit
       navigationItem.leftBarButtonItem = JournalImagePreview.closeButton(
         identifier: "journal-image-close", onClose: { [weak self] in self?.onClose?() })
       saveButton.accessibilityIdentifier = "journal-save-current-image"
-      navigationItem.rightBarButtonItems = [saveButton, shareButton]
+      preview.onPageChanged = { [weak self] in self?.updateActions() }
+      updateActions()
       save.onBusyChanged = { [weak self] busy in
         self?.saveButton.isEnabled = !busy
         self?.shareButton.isEnabled = !busy
@@ -328,11 +350,53 @@ import UIKit
         preview.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
       ])
       preview.didMove(toParent: self)
+      dismissPan.maximumNumberOfTouches = 1
+      dismissPan.delegate = self
+      preview.view.addGestureRecognizer(dismissPan)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+      super.viewDidAppear(animated)
+      preview.setVisible(true)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+      super.viewWillDisappear(animated)
+      preview.setVisible(false)
+    }
+
+    private func updateActions() {
+      navigationItem.rightBarButtonItems =
+        preview.currentPage is ImagePage ? [saveButton, shareButton] : [shareButton]
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+      if let image = preview.currentPage as? ImagePage, image.isZoomed { return false }
+      let velocity = dismissPan.velocity(in: preview.view)
+      return velocity.y > abs(velocity.x)
+    }
+
+    func gestureRecognizer(
+      _ gestureRecognizer: UIGestureRecognizer,
+      shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+      otherGestureRecognizer is UIPanGestureRecognizer
+    }
+
+    @objc private func dismissBySwipe() {
+      guard dismissPan.state == .ended else { return }
+      let distance = dismissPan.translation(in: preview.view)
+      let speed = dismissPan.velocity(in: preview.view)
+      if distance.y > abs(distance.x),
+         distance.y >= 80 || (distance.y >= 32 && speed.y >= 700) {
+        preview.setVisible(false)
+        onClose?()
+      }
     }
 
     @objc private func saveCurrent() {
-      guard let url = currentURL else { return }
-      save.save(url)
+      guard let image = preview.currentPage as? ImagePage else { return }
+      save.save(image.url)
     }
 
     private func shareCurrent() {
