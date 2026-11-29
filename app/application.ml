@@ -175,7 +175,13 @@ type feed_refresh =
 
 module Timeline_filter = Journal_timeline_filter.Timeline_filter
 
-let initial_filters = Timeline_filter.restore Timeline_filter.empty_preferences
+let initialize_filters preferences =
+  match Timeline_filter.initial preferences with
+  | Ok state -> state
+  | Error _ -> .
+;;
+
+let initial_filters = initialize_filters Timeline_filter.empty_preferences
 
 type modal =
   | No_modal
@@ -418,7 +424,7 @@ let cleanup_batches batches =
 
 let cancel_filters state =
   if state.modal = Filters_sheet
-  then { state with modal = No_modal; filters = Timeline_filter.cancel state.filters }
+  then { state with modal = No_modal; filters = (Timeline_filter.step state.filters Cancel).next }
   else state
 ;;
 
@@ -3635,7 +3641,7 @@ let start
       (match Timeline_filter_preferences.decode text with
        | Error message -> invalid message
        | Ok preferences ->
-         let filters = restore preferences in
+         let filters = initialize_filters preferences in
          (try ignore (Journal_filter_date.resolve_days (applied filters) ~today:(Journal_calendar.local_day calendar)); filters
           with Invalid_argument reason -> invalid reason))
     | Some _ -> invalid "Expected a text record" in
@@ -7043,7 +7049,7 @@ let start
           }
         | No_modal | Feature_demos -> state
         | Capture_sheet -> step_root state Capture_closed
-        | Filters_sheet -> { state with modal = No_modal; filters = Timeline_filter.cancel state.filters }
+        | Filters_sheet -> cancel_filters state
         | Append_sheet | Status_sheet _ | Error_info | Cache_reset_confirmation _ ->
           { state with modal = No_modal })
     | Media_range (owner, first, last)
@@ -7358,7 +7364,8 @@ let start
       set_state_and_effect (fun state ->
         if state.modal <> No_modal || not state.graph_ready || Journal_routes.destination state.routes <> Journals
         then state, Effect.ignore else
-        let filters = Timeline_filter.open_sheet (Timeline_filter.cancel state.filters) in
+        let closed = (Timeline_filter.step state.filters Cancel).next in
+        let filters = (Timeline_filter.step closed Open_sheet).next in
         incr filter_sheet_epoch;
         let sheet_epoch = !filter_sheet_epoch in
         let selected = Timeline_filter.tags (Timeline_filter.applied filters) in
@@ -7369,7 +7376,9 @@ let start
                     ; resolve_filter_tag_labels ~owner ~sheet_epoch selected ])
     | Edit_filters edit ->
       update (fun state ->
-        if state.modal = Filters_sheet then { state with filters = Timeline_filter.edit state.filters edit; filter_error = None } else state)
+        if state.modal = Filters_sheet then
+          { state with filters = (Timeline_filter.step state.filters (Edit edit)).next; filter_error = None }
+        else state)
     | (Edit_filter_tag_text _ | More_filter_tags | Retry_filter_tags) as action ->
       let owner = current_owner () in
       set_state_and_effect (fun state ->
@@ -7392,12 +7401,12 @@ let start
           let picker = state.filter_tag_picker in
           let labels = (tag.uuid, tag.title) :: List.remove_assoc tag.uuid picker.labels in
           { state with filter_tag_picker = { picker with labels };
-            filters = Timeline_filter.edit state.filters (Toggle_tag tag.uuid) }
+            filters = (Timeline_filter.step state.filters (Edit (Toggle_tag tag.uuid))).next }
         | _ -> state)
     | Close_filters sheet_epoch ->
       update (fun state ->
         if state.modal = Filters_sheet && state.filter_tag_picker.sheet_epoch = sheet_epoch
-        then { state with modal = No_modal; filters = Timeline_filter.cancel state.filters }
+        then cancel_filters state
         else state)
     | Reset_filter_error epoch ->
       update (fun state ->
@@ -7415,8 +7424,8 @@ let start
           if state.modal = Filters_sheet then
             { state with filter_error = Some message }
           else show_sync_error state (Non_worker_sync_failure message) in
-        match state.graph_state.graph_id, state.calendar, submit state.filters command with
-        | Some graph_id, Some calendar, Ok { next = filters; replacement } ->
+        match state.graph_state.graph_id, state.calendar, step state.filters (Submit command) with
+        | Some graph_id, Some calendar, { next = filters; effects = [Submitted (Ok replacement)] } ->
           let today = Journal_calendar.local_day calendar in
           (match Journal_filter_date.resolve_days (applied filters) ~today with
            | exception Invalid_argument reason -> report reason
@@ -7431,7 +7440,7 @@ let start
                ; timeline = Journal_timeline_state.empty ~today
                ; timeline_structure_revision = state.timeline_structure_revision + 1
                ; presented_feed_context = None })
-        | _, _, Error error ->
+        | _, _, { effects = [Submitted (Error error)]; _ } ->
           report (match error with
             | Invalid_time Invalid_count -> "Enter a valid positive count."
             | Invalid_preferences Empty_name -> "Enter a filter name."

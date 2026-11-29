@@ -51,7 +51,7 @@ let () =
   let entries, decoded_config = Preferences.unwrap_startup (frame "[]") in
   assert (decoded_config = config && List.mem_assoc "overflow" entries);
   assert (Preferences.commit ~persist:never_persist entries ~key record = None);
-  assert (Filter.applied (Filter.restore restored) = criteria months);
+  assert (Filter.applied (Result.get_ok (Filter.initial restored)) = criteria months);
   List.iter (fun (today, first) ->
     assert (Journal_filter_date.resolve_days (criteria months) ~today = Some (first, today)))
     [20240531, 20240229; 20230531, 20230228; 20250115, 20241015; 20241231, 20240930];
@@ -71,7 +71,7 @@ let () =
    | exception Invalid_argument message -> assert (message = "Filter range starts before year 1")
    | _ -> assert false);
   let persisted = {|{"version":2,"definitions":[{"name":"First week","tags":[],"statuses":[],"time":[1,"weeks"]}],"selected":"First week"}|} in
-  let applied = Filter.applied (Filter.restore (Result.get_ok (Preferences.decode persisted))) in
+  let applied = Filter.applied (Result.get_ok (Filter.initial (Result.get_ok (Preferences.decode persisted)))) in
   assert (Journal_filter_date.resolve_days applied ~today:10107 = Some (10101, 10107));
   (match Journal_filter_date.resolve_days applied ~today:10106 with
    | exception Invalid_argument _ -> ()
