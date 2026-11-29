@@ -551,12 +551,14 @@ let test_timeline_return_targets_presented_first_date () =
       { days = [ day future [ entry future 1 ]; day today (if today_nonempty then [ entry today 2 ] else []) ]
       ; slot_count = (if today_nonempty then 4 else 3); continuation = None; prioritized_day = None }
     in
-    let state = Timeline.empty ~today in
-    let state = Timeline.begin_request state ~generation:1L (Feed { cursor = None }) in
-    let state = Timeline.apply_feed state ~generation:1L feed in
+    let advance state event = (Timeline.Test.step state event).next in
+    let state = Timeline.Test.initial { today } |> Result.get_ok in
+    let state = advance state (Begin_request { generation = 1L; request = Feed { cursor = None } }) in
+    let state = advance state (Apply_feed { generation = 1L; feed }) in
     List.iter (fun capture ->
-      let state = if capture then Timeline.prepend_timeline_entry state (entry today 3)
-        else Timeline.request_top state in
+      let event : Timeline.input_event =
+        if capture then Prepend_timeline_entry (entry today 3) else Request_top in
+      let state = advance state event in
       let capture_target = Timeline.scroll_target state in
       let view = Journal_timeline.view ~render_source:Fun.id
         ~render_media:(fun ~title:_ ~root:_ ~image_children:_ child -> child)
@@ -1120,8 +1122,9 @@ let test_preloaded_timeline_creator_survives_presentation_reset () =
     ; values = [ Entity_value creator ]; values_truncated = false }
   in
   let block = Journal_model.with_properties (block ()) ~properties:[ owner_property ] in
-  let state = Timeline.prepend_timeline_entry (Timeline.empty ~today:20260809)
-    { Journal_graph_projection.block; child_summaries = [] }
+  let state =
+    let initial = Timeline.Test.initial { today = 20260809 } |> Result.get_ok in
+    (Timeline.Test.step initial (Prepend_timeline_entry { block; child_summaries = [] })).next
   in
   let store = Store.create () in
   Store.publish_creators store [ creator_id, Some "Lin" ];
