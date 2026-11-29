@@ -1944,7 +1944,13 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
       ~metadata_mutation:(uuid 6)
     |> Result.get_ok
   in
-  let state, instructions = U.step (U.create ~scope ~available:true) (Start intent) in
+  let initial ~available =
+    let (Ok state) = U.initial { scope; available } in
+    state
+  in
+  let { U.next = state; effects = instructions } =
+    U.step (initial ~available:true) (Start intent)
+  in
   let active_upload = ref state in
   let instruction = List.hd instructions in
   T.with_managed (fun fixture ->
@@ -2235,10 +2241,14 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
            the Worker must keep that reason while retaining Invalid_content. *)
         let uploading = I.advance prepared Local_committed |> Result.get_ok
           |> fun i -> I.advance i Uploading |> Result.get_ok in
-        let upload_state, observe = U.step (U.create ~scope ~available:true) (Restore uploading) in
+        let { U.next = upload_state; effects = observe } =
+          U.step (initial ~available:true) (Restore uploading)
+        in
         let observe = match observe with [U.Inspect (ticket, _)] -> ticket
           | _ -> Alcotest.fail "upload restore must inspect" in
-        let upload_state, put = U.step upload_state (Completed (observe, Inspected Local_present)) in
+        let { U.next = upload_state; effects = put } =
+          U.step upload_state (Completed (observe, Inspected Local_present))
+        in
         let put = match put with [U.Put _ as instruction] -> instruction
           | _ -> Alcotest.fail "upload restore must resume PUT" in
         active_upload := upload_state;
@@ -2263,8 +2273,10 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
               (List.exists (fun detail -> Logseq_db_types.Failure_diagnostic.operation detail = "assetUpload")
                 (failure_details !published)));
         let put_ticket = match put with U.Put (ticket, _) -> ticket | _ -> assert false in
-        let retry_state, _ = U.step upload_state (Completed (put_ticket, Failed Invalid_content)) in
-        let retry_state, retried = U.step retry_state Retry in
+        let { U.next = retry_state; _ } =
+          U.step upload_state (Completed (put_ticket, Failed Invalid_content))
+        in
+        let { U.next = retry_state; effects = retried } = U.step retry_state Retry in
         let retried = match retried with [U.Put _ as instruction] -> instruction
           | _ -> Alcotest.fail "PUT retry must remain PUT" in
         active_upload := retry_state;
@@ -2363,8 +2375,8 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
             "terminal checkpoint survives database reopen"
             true
             (terminal = complete);
-          let _, instructions =
-            U.step (U.create ~scope ~available:false) (Restore terminal)
+          let { U.effects = instructions; _ } =
+            U.step (initial ~available:false) (Restore terminal)
           in
           match instructions with
           | [ (U.Release_staging _ as instruction) ] -> instruction

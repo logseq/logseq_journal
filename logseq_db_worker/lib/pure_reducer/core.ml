@@ -879,7 +879,9 @@ let step state event =
   let cancellations =
     List.concat_map
       (fun ((context : Sync.asset_context), _, upload) ->
-         let _, instructions = Asset_upload.step upload Shutdown in
+         let { Asset_upload.effects = instructions; _ } =
+           Asset_upload.step upload Shutdown
+         in
          List.map (fun instruction -> Run_upload (context, instruction)) instructions)
       retired
   in
@@ -898,7 +900,7 @@ let step state event =
         List.fold_left
           (fun (uploads, effects) (_, operation, upload) ->
              let previous = upload in
-             let upload, instructions =
+             let { Asset_upload.next = upload; effects = instructions } =
                Asset_upload.step upload (Availability_changed available)
              in
              ( (context, operation, upload) :: uploads
@@ -915,7 +917,9 @@ let step state event =
   let state = { transition.next with uploads = retained } in
   let apply (context : Sync.asset_context) operation upload upload_event =
     let previous = upload in
-    let upload, instructions = Asset_upload.step upload upload_event in
+    let { Asset_upload.next = upload; effects = instructions } =
+      Asset_upload.step upload upload_event
+    in
     let remaining = List.filter (fun (_, id, _) -> id <> operation) state.uploads in
     let terminal =
       match Asset_upload.checkpoint upload with
@@ -957,13 +961,13 @@ let step state event =
               ; effects = [ Publish (Diagnostic "Upload queue capacity reached") ]
               }
             else
-              apply
-                context
-                operation
-                (Asset_upload.create
-                   ~scope:context.scope
-                   ~available:(asset_online state && asset_unlocked context))
-                event
+              let (Ok upload) =
+                Asset_upload.initial
+                  { scope = context.scope
+                  ; available = asset_online state && asset_unlocked context
+                  }
+              in
+              apply context operation upload event
           | _ -> no_effects state))
     | Upload_completed (ticket, completion), Some context
       when context.scope = ticket.scope ->
