@@ -3091,9 +3091,12 @@ let consume_completion core = function
              (match core.public_state.snapshot.unlock with
               | Unlock_running submission ->
                 let failed = fail core During_e2ee message in
+                (* Reuse the key material with a fresh challenge identity.
+                   The manager can coalesce running and failure snapshots. *)
+                let challenge = { submission.challenge with challenge_id = submission.operation_id } in
                 let next = set_snapshot { failed.next with bootstrap = core.bootstrap }
                   { failed.next.public_state.snapshot with
-                    unlock = Unlock_failed (Retry_password (submission.challenge, message)) } in
+                    unlock = Unlock_failed (Retry_password (challenge, message)) } in
                 { next; effects = [ publish next ] }
               | _ -> fail core During_e2ee message)
            | Fetch_e2ee_graph_key_kind

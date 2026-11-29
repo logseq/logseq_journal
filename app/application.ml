@@ -2241,7 +2241,7 @@ type command =
   | Graph_picker_visible of int64 * int64
   | Request_graph_local_cache_reset of string
   | Sign_out
-  | Submit_e2ee_password
+  | Submit_e2ee_password of Graph_service.Unlock.unlock_challenge * ID.Text_input.session_id
   | Request_local_cache_reset
   | Detail_retry
   | Asset_settings of string
@@ -3322,6 +3322,11 @@ let manager_props state dispatch : Journal_manager_view.props =
 
 let manager_page ?picker_signal state dispatch =
   let props = manager_props state dispatch in
+  let submit_password =
+    let editor = Journal_capture.session_id state.e2ee_password in
+    Option.map (fun challenge -> Submit_e2ee_password (challenge, editor))
+      (Unlock_presentation.advertised_challenge state.unlock)
+  in
   let on_action = function
     | Journal_manager_view.Startup_retry -> dispatch.send Startup_retry
     | Refresh_catalog -> dispatch.send Refresh_catalog
@@ -3336,7 +3341,7 @@ let manager_page ?picker_signal state dispatch =
     | Visible_range (first, last) -> dispatch.send (Graph_picker_visible (first, last))
     | Request_local_copy_reset id -> dispatch.send (Request_graph_local_cache_reset id)
     | Sign_out -> dispatch.send Sign_out
-    | Submit_password -> dispatch.send Submit_e2ee_password
+    | Submit_password -> Option.iter dispatch.send submit_password
     | Edit_password edit -> Ui.Event.Handler.Private.invoke dispatch.native (Ui.Event.Payload.Text_edit edit)
     | Diagnostics -> dispatch.send Open_diagnostics in
   match props, picker_signal with
@@ -7481,39 +7486,35 @@ let start
             {state with startup_presentation=Journal_startup.Presentation.step state.startup_presentation Signed_out}))
             ~f:(fun()->Effect.bind(send_manager(Graph_service.Reconcile_authenticated_user{user_id=None}))
               ~f:(fun()->shutdown_coordination();Effect.ignore)))
-    | Submit_e2ee_password ->
-      (match Unlock_presentation.advertised_challenge snapshot.unlock with
-       | None -> Effect.ignore
-       | Some challenge ->
-         let editor = Journal_capture.session_id snapshot.e2ee_password in
-         set_state_and_effect (fun state ->
-           if not (ID.Text_input.Session_id.equal editor (Journal_capture.session_id state.e2ee_password))
-           then state, Effect.ignore
-           else
-             let password = Journal_capture.source state.e2ee_password in
-             let submission =
-               Unlock_presentation.step state.unlock (Password_submitted (challenge, password)) in
-             let interpret = function
-               | Unlock_presentation.Send_password (challenge, password) ->
-                 Effect.of_thunk (fun () ->
-                   unlock_log "phase=submit pending=true challenge_advertised=%b failure=%s"
-                     (Option.exists
-                        (fun manager -> manager.Graph_service.startup.awaiting_e2ee_password)
-                        state.manager)
-                     (unlock_failure
-                        (Option.bind state.manager (fun manager -> manager.Graph_service.startup.failure)));
-                   Effect.run (send_manager (Graph_service.Submit_e2ee_password (challenge, password))))
-             in
-             match submission.effects with
-             | [] -> state, Effect.ignore
-             | effects ->
-               ( { state with
-                   unlock = submission.next
-                 ; e2ee_password =
-                     Journal_capture.create ~session_number:state.next_local_sequence ~source:""
-                 ; next_local_sequence = Int64.succ state.next_local_sequence
-                 }
-               , Effect.many (List.map interpret effects) )))
+    | Submit_e2ee_password (challenge, editor) ->
+      set_state_and_effect (fun state ->
+        if not (ID.Text_input.Session_id.equal editor (Journal_capture.session_id state.e2ee_password))
+        then state, Effect.ignore
+        else
+          let password = Journal_capture.source state.e2ee_password in
+          let submission =
+            Unlock_presentation.step state.unlock (Password_submitted (challenge, password)) in
+          let interpret = function
+            | Unlock_presentation.Send_password (challenge, password) ->
+              Effect.of_thunk (fun () ->
+                unlock_log "phase=submit pending=true challenge_advertised=%b failure=%s"
+                  (Option.exists
+                     (fun manager -> manager.Graph_service.startup.awaiting_e2ee_password)
+                     state.manager)
+                  (unlock_failure
+                     (Option.bind state.manager (fun manager -> manager.Graph_service.startup.failure)));
+                Effect.run (send_manager (Graph_service.Submit_e2ee_password (challenge, password))))
+          in
+          match submission.effects with
+          | [] -> state, Effect.ignore
+          | effects ->
+            ( { state with
+                unlock = submission.next
+              ; e2ee_password =
+                  Journal_capture.create ~session_number:state.next_local_sequence ~source:""
+              ; next_local_sequence = Int64.succ state.next_local_sequence
+              }
+            , Effect.many (List.map interpret effects) ))
     | Request_local_cache_reset ->
       update (fun state -> { state with graph_picker_open = true; modal = No_modal })
     | Timeline_retry value ->
@@ -8178,6 +8179,8 @@ let start
             && left.last_error_attention = right.last_error_attention
       | _ -> false
     else if (not left.graph_ready) || not right.graph_ready
+         || Unlock_presentation.challenge_ready left.unlock
+         || Unlock_presentation.challenge_ready right.unlock
     then left == right
     else
       Journal_startup.Presentation.equal_presentation left.startup_presentation right.startup_presentation
