@@ -1280,7 +1280,8 @@ let report_coordination_error state ~operation ~phase ?recovery error =
 let owns_capture state command =
   Option.bind state.direct_capture Journal_capture.pending_command=Some command
 ;;
-let rec apply_worker_response ?(settling=false) ~discard state (response : Journal_graph_runtime.response) =
+let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded state
+    (response : Journal_graph_runtime.response) =
   match response.payload with
   | Capture_projection_ready{command;result;failure;_} ->
     if not(owns_capture state command) then state else
@@ -1307,7 +1308,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     if not(owns_capture state command) then state else
     (match failure with
      | Some error when not insert_rejected->
-       let state=apply_worker_response ~settling:true ~discard state {payload=result}in
+       let state=apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result}in
        report_coordination_error state ~operation:"captureTaskStatus" ~phase:"mutation"
          ~recovery:"The stored entry is retained." error
      | Some error->let message=coordinated_error_message error in
@@ -1315,7 +1316,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        {state with direct_capture=Option.map(fun capture->
          Journal_capture.release_rejected_attempt capture)state.direct_capture;
          capture_error=Some(Local_capture_failure message);capture_error_owner=Some Timeline_composer}
-     | None->apply_worker_response ~settling:true ~discard state {payload=result})
+     | None->apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result})
   | Child_projection_ready {command;result;failure;_} ->
     if not(Journal_routes.has_child_request state.routes command) then state
     else (let state=Option.fold ~none:state ~some:(report_coordination_error state
@@ -1343,12 +1344,12 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
         {state with routes=Journal_routes.release_rejected_child state.routes ~command
           ~message:(coordinated_error_message failure)}
       | Some failure ->
-        let state=apply_worker_response ~settling:true ~discard state {payload=result}in
+        let state=apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result}in
         report_coordination_error state ~operation:"childTaskStatus" ~phase:"mutation"
           ~recovery:"The stored child and attachments are retained." failure
-      | None->apply_worker_response ~settling:true ~discard state {payload=result})
+      | None->apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result})
   | Mutation_settled(intent,presentation,payload)->
-    let next=apply_worker_response ~settling:true ~discard state {payload} in
+    let next=apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload} in
     (match state.pending_status with
      | Some pending when pending.mutation_id=Logseq_db_types.Graph_types.Uuid.to_string
          (Journal_worker_coordination.Worker_api.durable_intent_id intent)->
@@ -1474,19 +1475,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
                (Feed { cursor = None })
          in
          let next_feed_loaded = state.feed_loaded || complete in
-         if (not state.feed_loaded) && next_feed_loaded
-         then (
-           let day_count = List.length feed.Journal_graph_projection.days in
-           let entry_count =
-             List.fold_left
-               (fun acc (day : Journal_graph_projection.day_feed) -> acc + List.length day.entries)
-               0
-               feed.days
-           in
-           log_startup_stage
-             ~stage:"app.feed_loaded"
-             ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" day_count entry_count)
-             ());
+         if not state.feed_loaded && next_feed_loaded then record_feed_loaded feed;
          { state with
            timeline
          ; feed_loaded = next_feed_loaded
@@ -1517,19 +1506,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
              (Feed { cursor = None })
        in
        let next_feed_loaded = state.feed_loaded || (accepted_initial_feed && complete) in
-       if (not state.feed_loaded) && next_feed_loaded
-       then (
-         let day_count = List.length feed.Journal_graph_projection.days in
-         let entry_count =
-           List.fold_left
-             (fun acc (day : Journal_graph_projection.day_feed) -> acc + List.length day.entries)
-             0
-             feed.days
-         in
-         log_startup_stage
-           ~stage:"app.feed_loaded"
-           ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" day_count entry_count)
-           ());
+       if not state.feed_loaded && next_feed_loaded then record_feed_loaded feed;
        { state with
          timeline
        ; feed_loaded = next_feed_loaded
@@ -1903,6 +1880,8 @@ module Root_navigation_machine = struct
     | Capture_task_intent of bool
     | Capture_edited of string
     | Capture_admitted of Journal_capture.t
+    | Initial_feed_started of
+        { request_generation : int64; local_day : int option }
     | Completed of Journal_graph_runtime.response
     | Graph_focused of { generation : int; graph_id : Logseq_db_types.Graph_types.Uuid.t }
     | Graph_replaced of
@@ -1912,7 +1891,9 @@ module Root_navigation_machine = struct
     | Account_cleared
     | Local_copy_deleted
 
-  type output_instruction = cleanup
+  type output_instruction =
+    | Cleanup of cleanup
+    | Record_feed_loaded of { days : int; entries : int }
   type config = Startup | Graph_generation of int
   type init_error = |
   type transition = { next : t; effects : output_instruction list }
@@ -1979,7 +1960,7 @@ module Root_navigation_machine = struct
       Ok (replace_graph ~discard:(fun _ -> assert false) root_startup_state generation None)
   ;;
 
-  let step_transition ~discard state event =
+  let step_transition ~discard ~record_feed_loaded state event =
     let state =
       match event with
       | Select destination -> select_destination state destination
@@ -2150,7 +2131,25 @@ module Root_navigation_machine = struct
         (match state.direct_capture with
          | Some previous when previous == capture -> state
          | _ -> { state with direct_capture = Some capture })
-      | Completed response -> apply_worker_response ~discard state response
+      | Initial_feed_started { request_generation; local_day } ->
+        let state =
+          { state with
+            graph_ready = false
+          ; feed_loaded = false
+          ; presented_feed_context = None
+          ; feed_refresh = None
+          ; graph_error = None
+          }
+        in
+        (match local_day with
+         | None -> state
+         | Some today ->
+           { state with
+             timeline = Journal_timeline_state.begin_request (Journal_timeline_state.empty ~today)
+               ~generation:request_generation (Feed { cursor = None })
+           ; next_request_generation = Int64.succ request_generation
+           })
+      | Completed response -> apply_worker_response ~discard ~record_feed_loaded state response
       | Graph_focused { generation; graph_id } ->
         let key id generation=Logseq_db_types.Graph_types.Uuid.to_string id ^ ":" ^ string_of_int generation in
         let states=match state.graph_state.graph_id with
@@ -2180,8 +2179,15 @@ module Root_navigation_machine = struct
 
   let step state event =
     let reversed = ref [] in
-    let discard staged = reversed := Discard_staged_file staged :: !reversed in
-    let next = step_transition ~discard state event in
+    let emit instruction = reversed := instruction :: !reversed in
+    let discard staged = emit (Cleanup (Discard_staged_file staged)) in
+    let record_feed_loaded (feed : Journal_graph_projection.feed) =
+      let entries = List.fold_left
+        (fun count (day : Journal_graph_projection.day_feed) -> count + List.length day.entries)
+        0 feed.days in
+      emit (Record_feed_loaded { days = List.length feed.days; entries })
+    in
+    let next = step_transition ~discard ~record_feed_loaded state event in
     { next; effects = List.rev !reversed }
   ;;
 
@@ -2203,6 +2209,8 @@ module Root_navigation_machine = struct
     | Capture_task_intent _ -> "Capture_task_intent"
     | Capture_edited _ -> "Capture_edited"
     | Capture_admitted _ -> "Capture_admitted"
+    | Initial_feed_started _ -> "Initial_feed_started"
+    | Completed { payload = Feed_loaded _ } -> "Completed Feed_loaded"
     | Completed _ -> "Completed"
     | Graph_focused _ -> "Graph_focused"
     | Graph_replaced _ -> "Graph_replaced"
@@ -2258,6 +2266,12 @@ module Root_navigation = struct
         not (List.exists (same_identity item) owned) && fresh_batch (item :: owned) rest
     ;;
 
+    let pending_initial_feed state =
+      match Journal_timeline_state.pending_request state.timeline with
+      | Some (generation, Feed { cursor = None }) -> Some generation
+      | _ -> None
+    ;;
+
     let precond state = function
       | Select _ | Capture_opened | Capture_closed | Graph_replaced _
       | Account_cleared | Local_copy_deleted -> true
@@ -2278,11 +2292,16 @@ module Root_navigation = struct
                       = Journal_capture.attachment_limit))
              (composer_capture state owner)
         && fresh_batch (owned_by_picker state) items
+      | Initial_feed_started _ -> true
+      | Completed { payload = Feed_loaded _ } ->
+        state.feed_refresh = None
+        && (Journal_timeline_state.pending_request state.timeline = None
+            || Option.is_some (pending_initial_feed state))
       | Capture_asset_picked _ | Capture_native_edit _ | Capture_task_intent _
       | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _ -> false
     ;;
 
-    let cleanup items = List.map (fun item -> Discard_staged_file item) items
+    let cleanup items = List.map (fun item -> Cleanup (Discard_staged_file item)) items
 
     let cleanup_ends_with items effects =
       List.take (List.length items) (List.rev effects) = List.rev (cleanup items)
@@ -2361,6 +2380,33 @@ module Root_navigation = struct
         next.direct_capture = None && next.draft_graph = None
         && Option.for_all (fun id -> saved_draft next id = None) state.draft_graph
         && cleanup_ends_with (attachments state.direct_capture) effects
+      | Initial_feed_started { request_generation; local_day } ->
+        not next.feed_loaded && next.feed_refresh = None && effects = []
+        && next.presented_feed_context = None
+        && (match local_day with
+            | None -> next.timeline == state.timeline
+            | Some day ->
+              Journal_timeline_state.today next.timeline = day
+              && pending_initial_feed next = Some request_generation
+              && next.next_request_generation = Int64.succ request_generation)
+      | Completed { payload = Feed_loaded { request_generation; feed; complete } } ->
+        let matches = pending_initial_feed state = Some request_generation in
+        let reports_first_feed = matches && complete && not state.feed_loaded in
+        let expected =
+          if reports_first_feed then
+            [ Record_feed_loaded
+                { days = List.length feed.days
+                ; entries = List.length (List.concat_map
+                    (fun (day : Journal_graph_projection.day_feed) -> day.entries) feed.days)
+                } ]
+          else []
+        in
+        effects = expected
+        && next.feed_loaded = (state.feed_loaded || (matches && complete))
+        && (if matches then
+              pending_initial_feed next = (if complete then None else Some request_generation)
+            else next.timeline == state.timeline
+                 && next.presented_feed_context = state.presented_feed_context)
       | Capture_asset_picked _ | Capture_native_edit _ | Capture_task_intent _
       | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _ -> false
     ;;
@@ -2407,9 +2453,26 @@ module Root_navigation = struct
                     Some (state.capture_pick_request - 1), None)]
            else [])
       in
+      let feed_events =
+        let feed : Journal_graph_projection.feed =
+          { days = []; slot_count = 0; continuation = None; prioritized_day = None }
+        in
+        let completed request_generation complete =
+          Completed { payload = Feed_loaded { request_generation; feed; complete } }
+        in
+        match pending_initial_feed state with
+        | Some generation ->
+          [ completed generation false; completed generation true
+          ; completed (Int64.pred generation) true ]
+        | None ->
+          [ Initial_feed_started
+              { request_generation = state.next_request_generation; local_day = Some 20260809 }
+          ; completed state.next_request_generation true
+          ]
+      in
       [ Select Journals; Select Favorites; Capture_opened; Capture_closed; Capture_discarded
       ; Capture_picker_requested Files; Account_cleared; Local_copy_deleted
-      ] @ replacements @ active_batches @ stale_batches
+      ] @ replacements @ active_batches @ stale_batches @ feed_events
       |> List.filter (precond state)
       |> QCheck.oneof_list ~print:show_input_event
     ;;
@@ -2459,16 +2522,36 @@ let secondary_text value =
   V.text ~style:(Ui.Style.Text_style.create ~foreground:Secondary ()) value
 ;;
 
-(* App-only adapters interpret cleanup at the old transition boundary, before
-   Update publishes state_ref. Never suppress a plan when the state is unchanged. *)
-let step_root ?allow_discard state event =
+(* Staging cleanup uses the pre-install ownership guard. Telemetry is an Update
+   effect and runs only after the accepted state is installed in [state_ref]. *)
+let step_root_with_effects ?allow_discard state event =
   let { Root_navigation.next; effects } = Root_navigation.step state event in
-  List.iter (run_cleanup_instruction ?allow_discard) effects;
-  next
+  let after_install = List.filter_map (function
+    | Root_navigation.Cleanup cleanup ->
+      run_cleanup_instruction ?allow_discard cleanup;
+      None
+    | Record_feed_loaded { days; entries } ->
+      Some (Effect.of_thunk (fun () ->
+        log_startup_stage ~stage:"app.feed_loaded"
+          ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" days entries) ()))) effects
+  in
+  next, after_install
 ;;
 
-let worker_response_transition state response =
-  step_root state (Completed response)
+let step_root ?allow_discard state event =
+  match step_root_with_effects ?allow_discard state event with
+  | next, [] -> next
+  | _, _ :: _ -> assert false
+;;
+
+let step_root_delivery ~on_error state (delivery : Journal_graph_transport.delivery) =
+  let next, reversed =
+    List.fold_left (fun (state, reversed) response ->
+      let next, after_install = step_root_with_effects state (Completed response) in
+      next, List.rev_append after_install reversed) (state, []) delivery.responses
+  in
+  let next = Option.fold ~none:next ~some:(on_error next) delivery.error in
+  next, Effect.many (List.rev reversed)
 ;;
 
 let manager_state_transition ?allow_discard state (manager : Graph_service.state) =
@@ -5256,7 +5339,10 @@ let start
           | _ -> None in
         match completion with
         | None ->
-          let next = step_root state (Completed response) in
+          let next, after_install =
+            step_root_with_effects state (Completed response)
+          in
+          let effects = List.rev_append after_install effects in
           report_app_response state next response;
           let effects=match response.payload,!coordination_host with
             | Journal_graph_runtime.Capture_projection_ready{root;round;command;presentation;result;failure},Some _ ->
@@ -5333,24 +5419,13 @@ let start
     | _ -> Effect.ignore
   in
   let apply_delivery_responses state delivery =
-    let state =
-      List.fold_left
-        (fun state response -> worker_response_transition state response)
-        state
-        delivery.Journal_graph_transport.responses
-    in
-    match delivery.error with
-    | None -> state
-    | Some message -> fail_graph_transport state message
+    step_root_delivery ~on_error:fail_graph_transport state delivery
   in
   let send request =
     Effect.bind
       (Effect.of_thunk (fun () -> deliver_output (submit request)))
       ~f:(fun delivery ->
-        match !set_state_ref with
-        | None -> Effect.ignore
-        | Some set_state ->
-          set_state (fun state -> apply_delivery_responses state delivery))
+        set_state_and_effect (fun state -> apply_delivery_responses state delivery))
   in
   retained_insertions_changed:=(fun()->
     match current_owner(),!coordination_host with
@@ -5659,32 +5734,16 @@ let start
             set_state (fun state ->
               let state =
                 { state with
-                  favorites =
-                    Journal_routes.Favorites.create
-                      ~graph_generation:graph_state.generation
+                  favorites = Journal_routes.Favorites.create
+                    ~graph_generation:graph_state.generation
                 ; favorites_media_roots = Rrbvec.empty
                 ; favorites_requests = []
-                ; graph_ready = false
-                ; feed_loaded = false
-                ; presented_feed_context = None
-                ; feed_refresh = None
-                ; graph_error = None
                 }
               in
-              match state.calendar with
-              | None -> state
-              | Some calendar ->
-                let context = feed_projection_context calendar in
-                { state with
-                  timeline =
-                    (Journal_timeline_state.empty ~today:context.local_day
-                     |> fun timeline ->
-                     Journal_timeline_state.begin_request
-                       timeline
-                       ~generation:feed_generation
-                       (Feed { cursor = None }))
-                ; next_request_generation = Int64.succ feed_generation
-                })
+              step_root state (Initial_feed_started
+                { request_generation = feed_generation
+                ; local_day = Option.map Journal_calendar.local_day state.calendar
+                }))
           in
           Effect.bind prepare ~f:(fun () ->
             Effect.bind
@@ -5694,7 +5753,7 @@ let start
                    !state_ref.calendar;
                  deliver_output output))
               ~f:(fun delivery ->
-                set_state (fun state -> apply_delivery_responses state delivery))))
+                set_state_and_effect (fun state -> apply_delivery_responses state delivery))))
       | Graph_closed | Graph_opening | Graph_closing | Graph_failed ->
         retire_graph_scope ();
         started_graph_generation := None;
@@ -6185,13 +6244,8 @@ let start
                 Effect.bind
                   (Effect.of_thunk (fun () -> deliver_output output))
                   ~f:(fun delivery ->
-                    set_state (fun state ->
-                      let state =
-                        List.fold_left worker_response_transition state delivery.responses
-                      in
-                      match delivery.error with
-                      | Some message -> fail_feed_transport state message
-                      | None -> state)))
+                    set_state_and_effect (fun state ->
+                      step_root_delivery ~on_error:fail_feed_transport state delivery)))
             ]))
   in
   let handle_worker_event event =
@@ -6590,16 +6644,8 @@ let start
         Effect.bind
           (Effect.of_thunk (fun () -> deliver_output output))
           ~f:(fun delivery ->
-            set_state (fun state ->
-              let state =
-                List.fold_left
-                  (fun state response -> step_root state (Completed response))
-                  state
-                  delivery.responses
-              in
-              match delivery.error with
-              | Some message -> fail_feed_transport state message
-              | None -> state)))
+            set_state_and_effect (fun state ->
+              step_root_delivery ~on_error:fail_feed_transport state delivery)))
   in
   let timeline_presentation_key state =
     Option.map (fun m -> startup_scope state,m.Graph_service.startup.graph_generation,m.startup.network_phase) state.manager
@@ -6665,20 +6711,22 @@ let start
           Effect.bind
             (Effect.of_thunk (fun () -> deliver_output output))
             ~f:(fun delivery ->
-              set_state (fun state ->
-                let state = apply_delivery_responses state delivery in
-                match delivery.error, request with
-                | Some message, Journal_timeline_state.Day { day; _ } ->
-                  { state with
-                    timeline =
-                      Journal_timeline_state.fail_day_request
-                        state.timeline
-                        ~generation
-                        ~day
-                        ~stale_cursor:false
-                        ~message
-                  }
-                | _ -> state)))
+              set_state_and_effect (fun state ->
+                let state, after_install = apply_delivery_responses state delivery in
+                let state = match delivery.error, request with
+                  | Some message, Journal_timeline_state.Day { day; _ } ->
+                    { state with
+                      timeline =
+                        Journal_timeline_state.fail_day_request
+                          state.timeline
+                          ~generation
+                          ~day
+                          ~stale_cursor:false
+                          ~message
+                    }
+                  | _ -> state
+                in
+                state, after_install)))
   in
   let detail_drain_key state =
     if not state.graph_ready

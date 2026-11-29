@@ -105,10 +105,10 @@ type cleanup = Discard_staged_file of Journal_asset_import.staged
     {1 TLDR}
 
     [initial] prepares the root model. [step] computes its next state and ordered
-    staging cleanup without doing I/O. The application interprets every cleanup
-    instruction through its ownership guard inside the serialized update, then
-    publishes the returned state. A stale reply may require cleanup even when
-    state identity is unchanged. *)
+    instructions without doing I/O. The application applies staging cleanup
+    through its ownership guard, installs the next state, then records feed
+    telemetry. A stale picker reply may require cleanup even when state identity
+    is unchanged. *)
 module Root_navigation : sig
   type t
 
@@ -125,6 +125,8 @@ module Root_navigation : sig
     | Capture_task_intent of bool
     | Capture_edited of string
     | Capture_admitted of Journal_capture.t
+    | Initial_feed_started of
+        { request_generation : int64; local_day : int option }
     | Completed of Journal_graph_runtime.response
     | Graph_focused of { generation : int; graph_id : Logseq_db_types.Graph_types.Uuid.t }
     | Graph_replaced of
@@ -134,7 +136,9 @@ module Root_navigation : sig
     | Account_cleared
     | Local_copy_deleted
 
-  type output_instruction = cleanup
+  type output_instruction =
+    | Cleanup of cleanup
+    | Record_feed_loaded of { days : int; entries : int }
   type config = Startup | Graph_generation of int
   type init_error = |
 
@@ -147,12 +151,18 @@ module Root_navigation : sig
 
   (** {1 Minimal usage example}
 
-      The serialized caller supplies [state], [event], and an [interpret]
-      function that checks staging ownership before unlinking any file:
+      The serialized caller supplies [state], [event], [discard] for guarded
+      staging cleanup, and [record_feed] for startup telemetry:
       {[
         let transition = Root_navigation.step !state event in
-        List.iter interpret transition.effects;
-        state := transition.next
+        let telemetry =
+          List.filter_map (function
+            | Root_navigation.Cleanup cleanup -> discard cleanup; None
+            | Record_feed_loaded { days; entries } -> Some (days, entries))
+            transition.effects
+        in
+        state := transition.next;
+        List.iter (fun (days, entries) -> record_feed ~days ~entries) telemetry
       ]}
       Use [initial Startup] when starting the application. *)
 
@@ -162,7 +172,10 @@ module Root_navigation : sig
       An unowned stale reply returns cleanup only for paths the composer does
       not own. Closing Capture keeps its draft. A graph replacement retains
       drafts under named graphs and retires an anonymous draft. Account clearing
-      also retires retained drafts. *)
+      also retires retained drafts. [Initial_feed_started] retires the previous
+      presentation and records the first request when a local day is available.
+      Startup telemetry is requested on the first accepted complete feed result.
+      Partial results and stale or duplicate completions do not request telemetry. *)
 
   (** {1 Observation and helpers} *)
 
@@ -177,8 +190,8 @@ module Root_navigation : sig
   val capture : t -> Journal_capture.t option
   val favorites : t -> Journal_routes.Favorites.t
 
-  (** Pure properties for navigation, graph draft ownership, and picker
-      lifecycle. [precond] selects the event scenarios modeled by
+  (** Pure properties for navigation, graph draft ownership, picker lifecycle,
+      and initial feed acceptance. [precond] selects the event scenarios modeled by
       [arb_input_event] and [postcond]. *)
   module Test : Stm_spec.TEST
     with type t = t
