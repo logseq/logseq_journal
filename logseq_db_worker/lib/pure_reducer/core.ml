@@ -1234,8 +1234,10 @@ module Observation_registry = struct
   module G = Logseq_db_types.Graph_types
   module S = Logseq_sync_pure_reducer.Core
 
+  type key = int64 * G.Uuid.t
+
   module Entries = Map.Make (struct
-      type t = int64 * G.Uuid.t
+      type t = key
 
       let compare (registration, id) (other_registration, other_id) =
         let order = Int64.compare registration other_registration in
@@ -1278,7 +1280,75 @@ module Observation_registry = struct
     | Release_full
     | Wrong_owner
 
-  let empty = { entries = Entries.empty; finished=Entries.empty; closed=0L; active = 0; retained = 0 }
+  type input_event =
+    | Reserve_requested of key * S.graph_scope * Worker_pure_read.packed_query
+    | Release_requested of key * S.graph_scope
+    | Unallocated_release_requested of key * S.timeline_scope
+    | Physical_release_completed of key * S.graph_scope
+    | Advance_requested of key
+    | Creator_completed of key
+    | Finalize_requested of key * S.timeline_scope
+    | Registration_retired of int64
+
+  type output_instruction =
+    | Reserved of decision
+    | Release_decided of release
+    | Epoch_advanced of int64 option
+    | Finalized of (unit, string) result
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = unit
+  type init_error = |
+
+  let empty =
+    { entries = Entries.empty
+    ; finished = Entries.empty
+    ; closed = 0L
+    ; active = 0
+    ; retained = 0
+    }
+  ;;
+
+  let initial () = Ok empty
+
+  let show state =
+    Printf.sprintf
+      "observations(active=%d, retained=%d, retired_through=%Ld)"
+      state.active
+      state.retained
+      state.closed
+  ;;
+
+  let show_input_event =
+    let keyed event (registration, id) =
+      Printf.sprintf "%s(%Ld, %s)" event registration (G.Uuid.to_string id)
+    in
+    let scoped event key graph_id graph_generation =
+      Printf.sprintf
+        "%s graph=%s/%d"
+        (keyed event key)
+        (G.Uuid.to_string graph_id)
+        graph_generation
+    in
+    function
+    | Reserve_requested (key, scope, _) ->
+      scoped "reserve" key scope.graph_id scope.graph_generation
+    | Release_requested (key, scope) ->
+      scoped "release" key scope.graph_id scope.graph_generation
+    | Unallocated_release_requested (key, owner) ->
+      scoped "release unallocated" key owner.graph_id owner.graph_generation
+    | Physical_release_completed (key, scope) ->
+      scoped "physical release ACK" key scope.graph_id scope.graph_generation
+    | Advance_requested key -> keyed "advance" key
+    | Creator_completed key -> keyed "creator done" key
+    | Finalize_requested (key, owner) ->
+      scoped "finalize" key owner.graph_id owner.graph_generation
+    | Registration_retired registration -> Printf.sprintf "retire(%Ld)" registration
+  ;;
 
   let same_scope (a : S.graph_scope) (b : S.graph_scope) =
     G.Uuid.equal a.graph_id b.graph_id
@@ -1301,21 +1371,27 @@ module Observation_registry = struct
     && a.startup.account_generation = b.startup.account_generation
   ;;
 
-  let reserve state ~registration ~id ~scope ~read =
-    let Worker_pure_read.Read_query(budget,query)=read in
-    let owner=Worker_pure_read.For_worker.read_budget_owner budget in
-    let maximum_bytes=Worker_pure_read.For_worker.read_budget_maximum_bytes budget in
-    let key = registration, id in
-    if
-      registration <= 0L
-      || maximum_bytes <= 0
-      || maximum_bytes > Worker_pure_data.maximum_response_bytes
-      || not (Worker_pure_read.observable query)
-      || not (Worker_pure_read.matches_asset_scope owner scope)
-      || Worker_pure_read.For_worker.binding_serial(Worker_pure_read.For_worker.session_binding owner)<>registration
-      || Result.is_error(Worker_pure_read.validate_query owner budget query)
+  let valid_read registration scope read =
+    let (Worker_pure_read.Read_query (budget, query)) = read in
+    let owner = Worker_pure_read.For_worker.read_budget_owner budget in
+    let maximum_bytes = Worker_pure_read.For_worker.read_budget_maximum_bytes budget in
+    registration > 0L
+    && maximum_bytes > 0
+    && maximum_bytes <= Worker_pure_data.maximum_response_bytes
+    && Worker_pure_read.observable query
+    && Worker_pure_read.matches_asset_scope owner scope
+    && Worker_pure_read.For_worker.binding_serial
+         (Worker_pure_read.For_worker.session_binding owner)
+       = registration
+    && Result.is_ok (Worker_pure_read.validate_query owner budget query)
+  ;;
+
+  let reserve_read state ((registration, _) as key) scope read =
+    if not (valid_read registration scope read)
     then state, Invalid
-    else if registration<=state.closed then state,Retired else (
+    else if registration <= state.closed
+    then state, Retired
+    else (
       match Entries.find_opt key state.entries with
       | Some (Gone old | Closing old) ->
         state, if same_scope scope old then Retired else Mismatch
@@ -1328,22 +1404,18 @@ module Observation_registry = struct
             && Worker_pure_read.equal_packed_query old.read read
           then Existing
           else Mismatch )
-      | None when Entries.mem key state.finished -> state,Retired
+      | None when Entries.mem key state.finished -> state, Retired
       | None when state.active >= 256 || state.retained >= 8192 -> state, Full
       | None ->
-        ( { state with entries =
-              Entries.add
-                key
-                (Live { scope; read; epoch = 0L })
-                state.entries
+        ( { state with
+            entries = Entries.add key (Live { scope; read; epoch = 0L }) state.entries
           ; active = state.active + 1
           ; retained = state.retained + 1
           }
         , Start ))
   ;;
 
-  let release state ~registration ~id ~scope =
-    let key = registration, id in
+  let request_release state ((registration, _) as key) scope =
     match Entries.find_opt key state.entries with
     | Some (Live old) when same_scope scope old.scope ->
       { state with entries = Entries.add key (Closing old.scope) state.entries }, Release
@@ -1351,22 +1423,25 @@ module Observation_registry = struct
     | Some (Gone old) when same_scope scope old -> state, Already_released
     | Some (Gone_unallocated old) when same_owner scope old -> state, Already_released
     | Some _ -> state, Wrong_owner
-    | None when registration>0L && registration<=state.closed -> state,Unknown
+    | None when registration > 0L && registration <= state.closed -> state, Unknown
     | None when registration <= 0L || state.retained >= 8192 -> state, Release_full
     | None ->
       ( { state with
           entries = Entries.add key (Gone scope) state.entries
-        ; retained = state.retained + (if Entries.mem key state.finished then 0 else 1)
+        ; retained = (state.retained + if Entries.mem key state.finished then 0 else 1)
         }
       , Unknown )
   ;;
 
-  let release_unallocated state ~registration ~id ~(owner : S.timeline_scope) =
-    let key = registration, id in
+  let request_unallocated_release
+        state
+        ((registration, _) as key)
+        (owner : S.timeline_scope)
+    =
     match Entries.find_opt key state.entries with
     | Some (Gone_unallocated old) when equal_owner owner old -> state, Already_released
     | Some _ -> state, Wrong_owner
-    | None when registration>0L && registration<=state.closed -> state,Unknown
+    | None when registration > 0L && registration <= state.closed -> state, Unknown
     | None
       when registration <= 0L
            || owner.startup.account_generation < 0
@@ -1375,13 +1450,12 @@ module Observation_registry = struct
     | None ->
       ( { state with
           entries = Entries.add key (Gone_unallocated owner) state.entries
-        ; retained = state.retained + (if Entries.mem key state.finished then 0 else 1)
+        ; retained = (state.retained + if Entries.mem key state.finished then 0 else 1)
         }
       , Unknown )
   ;;
 
-  let released state ~registration ~id ~scope =
-    let key = registration, id in
+  let acknowledge_release state key scope =
     match Entries.find_opt key state.entries with
     | Some (Closing old) when same_scope old scope ->
       { state with
@@ -1391,8 +1465,7 @@ module Observation_registry = struct
     | _ -> state
   ;;
 
-  let advance state ~registration ~id =
-    let key = registration, id in
+  let advance_epoch state key =
     match Entries.find_opt key state.entries with
     | Some (Live old) when old.epoch < Int64.max_int ->
       let epoch = Int64.succ old.epoch in
@@ -1420,32 +1493,43 @@ module Observation_registry = struct
     | _ -> None
   ;;
 
-  let creator_finished state ~registration ~id =
-    let key=registration,id in
-    if registration<=0L || (registration<=state.closed && not(Entries.mem key state.entries))
-    then state else
-    let known=Entries.mem key state.entries || Entries.mem key state.finished in
-    {state with finished=Entries.add key () state.finished;
-      retained=state.retained+(if known then 0 else 1)}
+  let record_creator_completion state ((registration, _) as key) =
+    if
+      registration <= 0L
+      || (registration <= state.closed && not (Entries.mem key state.entries))
+    then state
+    else (
+      let known = Entries.mem key state.entries || Entries.mem key state.finished in
+      { state with
+        finished = Entries.add key () state.finished
+      ; retained = (state.retained + if known then 0 else 1)
+      })
   ;;
 
-  let finalize state ~registration ~id ~owner =
-    let key=registration,id in
-    let remove ()=
-      let known=Entries.mem key state.entries || Entries.mem key state.finished in
-      {state with entries=Entries.remove key state.entries;finished=Entries.remove key state.finished;
-        retained=state.retained-(if known then 1 else 0)},Ok() in
+  let finalize_released state key owner =
+    let remove () =
+      let known = Entries.mem key state.entries || Entries.mem key state.finished in
+      ( { state with
+          entries = Entries.remove key state.entries
+        ; finished = Entries.remove key state.finished
+        ; retained = (state.retained - if known then 1 else 0)
+        }
+      , Ok () )
+    in
     match Entries.find_opt key state.entries with
-    |None->remove()
-    |Some(Gone scope) when same_owner scope owner && Entries.mem key state.finished->remove()
-    |Some(Gone_unallocated actual) when equal_owner actual owner && Entries.mem key state.finished->remove()
-    |Some _->state,Error "Observation owner, creator or physical cleanup is not settled"
+    | None -> remove ()
+    | Some (Gone scope) when same_owner scope owner && Entries.mem key state.finished ->
+      remove ()
+    | Some (Gone_unallocated actual)
+      when equal_owner actual owner && Entries.mem key state.finished -> remove ()
+    | Some _ ->
+      state, Error "Observation owner, creator or physical cleanup is not settled"
   ;;
 
   let active state = state.active
   let retained state = state.retained
 
-  let retire_registration state ~registration =
+  let retire_binding state registration =
     let entries =
       Entries.filter (fun (binding, _) _ -> binding <> registration) state.entries
     in
@@ -1461,10 +1545,380 @@ module Observation_registry = struct
         entries
         (0, 0)
     in
-    let finished=Entries.filter(fun(binding,_) _->binding<>registration)state.finished in
-    let retained=Entries.fold(fun key () count->count+(if Entries.mem key entries then 0 else 1))finished retained in
-    { entries;finished;closed=max state.closed registration;active;retained }
+    let finished =
+      Entries.filter (fun (binding, _) _ -> binding <> registration) state.finished
+    in
+    let retained =
+      Entries.fold
+        (fun key () count -> count + if Entries.mem key entries then 0 else 1)
+        finished
+        retained
+    in
+    { entries; finished; closed = max state.closed registration; active; retained }
   ;;
+
+  let step state = function
+    | Reserve_requested (key, scope, read) ->
+      let next, decision = reserve_read state key scope read in
+      { next; effects = [ Reserved decision ] }
+    | Release_requested (key, scope) ->
+      let next, decision = request_release state key scope in
+      { next; effects = [ Release_decided decision ] }
+    | Unallocated_release_requested (key, owner) ->
+      let next, decision = request_unallocated_release state key owner in
+      { next; effects = [ Release_decided decision ] }
+    | Physical_release_completed (key, scope) ->
+      { next = acknowledge_release state key scope; effects = [] }
+    | Advance_requested key ->
+      let next, epoch = advance_epoch state key in
+      { next; effects = [ Epoch_advanced epoch ] }
+    | Creator_completed key ->
+      { next = record_creator_completion state key; effects = [] }
+    | Finalize_requested (key, owner) ->
+      let next, result = finalize_released state key owner in
+      { next; effects = [ Finalized result ] }
+    | Registration_retired registration ->
+      { next = retire_binding state registration; effects = [] }
+  ;;
+
+  let reserve state ~registration ~id ~scope ~read =
+    match step state (Reserve_requested ((registration, id), scope, read)) with
+    | { next; effects = [ Reserved decision ] } -> next, decision
+    | _ -> assert false
+  ;;
+
+  let release_decision state event =
+    match step state event with
+    | { next; effects = [ Release_decided decision ] } -> next, decision
+    | _ -> assert false
+  ;;
+
+  let release state ~registration ~id ~scope =
+    release_decision state (Release_requested ((registration, id), scope))
+  ;;
+
+  let release_unallocated state ~registration ~id ~owner =
+    release_decision state (Unallocated_release_requested ((registration, id), owner))
+  ;;
+
+  let released state ~registration ~id ~scope =
+    (step state (Physical_release_completed ((registration, id), scope))).next
+  ;;
+
+  let advance state ~registration ~id =
+    match step state (Advance_requested (registration, id)) with
+    | { next; effects = [ Epoch_advanced epoch ] } -> next, epoch
+    | _ -> assert false
+  ;;
+
+  let creator_finished state ~registration ~id =
+    (step state (Creator_completed (registration, id))).next
+  ;;
+
+  let finalize state ~registration ~id ~owner =
+    match step state (Finalize_requested ((registration, id), owner)) with
+    | { next; effects = [ Finalized result ] } -> next, result
+    | _ -> assert false
+  ;;
+
+  let retire_registration state ~registration =
+    (step state (Registration_retired registration)).next
+  ;;
+
+  module Test :
+    Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error = struct
+    type nonrec t = t
+    type nonrec input_event = input_event
+    type nonrec output_instruction = output_instruction
+
+    type nonrec transition = transition =
+      { next : t
+      ; effects : output_instruction list
+      }
+
+    type nonrec config = config
+    type nonrec init_error = init_error
+
+    let initial = initial
+    let step = step
+    let show_input_event = show_input_event
+    let show = show
+
+    (* Stale and malformed inputs are meaningful reducer inputs. *)
+    let precond _ _ = true
+
+    let entry_equal left right =
+      match left, right with
+      | Live a, Live b ->
+        a.scope = b.scope && a.epoch = b.epoch && Read.equal_packed_query a.read b.read
+      | Closing a, Closing b | Gone a, Gone b -> a = b
+      | Gone_unallocated a, Gone_unallocated b -> a = b
+      | _ -> false
+    ;;
+
+    let open_count = function
+      | Some (Live _ | Closing _) -> 1
+      | _ -> 0
+    ;;
+
+    let known_count entry finished = Bool.to_int (Option.is_some entry || finished)
+
+    let check_key state next key check =
+      let before = Entries.find_opt key state.entries in
+      let after = Entries.find_opt key next.entries in
+      let had_creator = Entries.mem key state.finished in
+      let has_creator = Entries.mem key next.finished in
+      check before after had_creator has_creator
+      && next.closed = state.closed
+      && next.active - state.active = open_count after - open_count before
+      && next.retained - state.retained
+         = known_count after has_creator - known_count before had_creator
+      && Entries.equal
+           entry_equal
+           (Entries.remove key state.entries)
+           (Entries.remove key next.entries)
+      && Entries.equal
+           ( = )
+           (Entries.remove key state.finished)
+           (Entries.remove key next.finished)
+    ;;
+
+    let check_entry state next key check =
+      check_key state next key (fun before after had_creator has_creator ->
+        had_creator = has_creator && check before after had_creator)
+    ;;
+
+    let unchanged = Option.equal entry_equal
+
+    let matching_graph scope = function
+      | Live { scope = stored; _ } | Closing stored | Gone stored ->
+        same_scope scope stored
+      | Gone_unallocated owner -> same_owner scope owner
+    ;;
+
+    let accounts_for_retirement state next registration =
+      let preserved old current eq =
+        Entries.for_all (fun (serial, _) _ -> serial <> registration) current
+        && Entries.for_all
+             (fun ((serial, _) as key) value ->
+                serial = registration
+                || Option.fold ~none:false ~some:(eq value) (Entries.find_opt key current))
+             old
+        && Entries.for_all (fun key _ -> Entries.mem key old) current
+      in
+      let old_active, old_retained =
+        Entries.fold
+          (fun binding entry (active, retained) ->
+             if fst binding = registration
+             then active + open_count (Some entry), retained + 1
+             else active, retained)
+          state.entries
+          (0, 0)
+      in
+      let finished_only =
+        Entries.fold
+          (fun binding () count ->
+             if fst binding = registration && not (Entries.mem binding state.entries)
+             then count + 1
+             else count)
+          state.finished
+          0
+      in
+      next.closed = max state.closed registration
+      && next.active = state.active - old_active
+      && next.retained = state.retained - old_retained - finished_only
+      && preserved state.entries next.entries entry_equal
+      && preserved state.finished next.finished ( = )
+    ;;
+
+    let postcond state input { next; effects } =
+      match input, effects with
+      | Reserve_requested (((registration, _) as key), scope, read), [ Reserved result ]
+        ->
+        check_entry state next key (fun before after creator_done ->
+          let valid = valid_read registration scope read in
+          let retired = registration <= state.closed in
+          let has_capacity = state.active < 256 && state.retained < 8192 in
+          match result with
+          | Start ->
+            valid
+            && (not retired)
+            && has_capacity
+            && (not creator_done)
+            && before = None
+            && unchanged after (Some (Live { scope; read; epoch = 0L }))
+          | Invalid -> (not valid) && unchanged before after
+          | Existing | Retired | Mismatch | Full ->
+            valid
+            && unchanged before after
+            &&
+            if retired
+            then result = Retired
+            else (
+              match before with
+              | None when creator_done -> result = Retired
+              | None -> (not has_capacity) && result = Full
+              | Some (Live old) ->
+                if same_scope scope old.scope && Read.equal_packed_query old.read read
+                then result = Existing
+                else result = Mismatch
+              | Some entry ->
+                if matching_graph scope entry then result = Retired else result = Mismatch))
+      | Release_requested (((registration, _) as key), scope), [ Release_decided result ]
+        ->
+        check_entry state next key (fun before after _ ->
+          match before with
+          | Some entry when not (matching_graph scope entry) ->
+            result = Wrong_owner && unchanged before after
+          | Some (Live old) ->
+            result = Release && unchanged after (Some (Closing old.scope))
+          | Some (Closing _) -> result = Release && unchanged before after
+          | Some (Gone _ | Gone_unallocated _) ->
+            result = Already_released && unchanged before after
+          | None ->
+            if registration > 0L && registration <= state.closed
+            then result = Unknown && after = None
+            else if registration <= 0L || state.retained >= 8192
+            then result = Release_full && after = None
+            else result = Unknown && unchanged after (Some (Gone scope)))
+      | ( Unallocated_release_requested (((registration, _) as key), owner)
+        , [ Release_decided result ] ) ->
+        check_entry state next key (fun before after _ ->
+          match before with
+          | Some (Gone_unallocated old) when equal_owner owner old ->
+            result = Already_released && unchanged before after
+          | Some _ -> result = Wrong_owner && unchanged before after
+          | None ->
+            if registration > 0L && registration <= state.closed
+            then result = Unknown && after = None
+            else if
+              registration <= 0L
+              || state.retained >= 8192
+              || owner.startup.account_generation < 0
+              || owner.graph_generation < 0
+            then result = Release_full && after = None
+            else result = Unknown && unchanged after (Some (Gone_unallocated owner)))
+      | Physical_release_completed (key, scope), [] ->
+        check_entry state next key (fun before after _ ->
+          match before with
+          | Some (Closing old) when same_scope old scope ->
+            unchanged after (Some (Gone old))
+          | _ -> unchanged before after)
+      | Advance_requested key, [ Epoch_advanced epoch ] ->
+        check_entry state next key (fun before after _ ->
+          match before, after, epoch with
+          | Some (Live old), Some (Live advanced), Some next_epoch ->
+            old.epoch < Int64.max_int
+            && next_epoch = Int64.succ old.epoch
+            && entry_equal (Live advanced) (Live { old with epoch = next_epoch })
+          | Some (Live old), _, None when old.epoch < Int64.max_int -> false
+          | _, _, None -> unchanged before after
+          | _ -> false)
+      | Creator_completed ((registration, _) as key), [] ->
+        check_key state next key (fun before after had_creator has_creator ->
+          unchanged before after
+          && has_creator
+             = (had_creator
+                || (registration > 0L && (registration > state.closed || before <> None))
+               ))
+      | Finalize_requested (key, owner), [ Finalized result ] ->
+        check_key state next key (fun before after had_creator has_creator ->
+          let may_forget =
+            match before with
+            | None -> true
+            | Some (Gone scope) -> had_creator && same_owner scope owner
+            | Some (Gone_unallocated old) -> had_creator && equal_owner old owner
+            | Some (Live _ | Closing _) -> false
+          in
+          if may_forget
+          then Result.is_ok result && after = None && not has_creator
+          else
+            Result.is_error result && unchanged before after && had_creator = has_creator)
+      | Registration_retired registration, [] ->
+        accounts_for_retirement state next registration
+      | _ -> false
+    ;;
+
+    let timeline (scope : S.graph_scope) : S.timeline_scope =
+      { graph_id = scope.graph_id
+      ; graph_generation = scope.graph_generation
+      ; startup =
+          { account_generation = scope.account.account_generation
+          ; presentation_generation = scope.account.presentation_generation
+          }
+      }
+    ;;
+
+    let arb_input_event state =
+      let open QCheck.Gen in
+      let fresh_id =
+        G.Uuid.of_string "10000000-0000-4000-8000-000000007099" |> Result.get_ok
+      in
+      let first_open =
+        if state.closed = Int64.max_int then state.closed else Int64.succ state.closed
+      in
+      let detached : S.timeline_scope =
+        { startup = { account_generation = 0; presentation_generation = 0 }
+        ; graph_id = fresh_id
+        ; graph_generation = 0
+        }
+      in
+      let for_owner ((serial, _) as key) (owner : S.timeline_scope) =
+        let foreign = { owner with graph_generation = owner.graph_generation lxor 1 } in
+        [ Advance_requested key
+        ; Creator_completed key
+        ; Finalize_requested (key, owner)
+        ; Finalize_requested (key, foreign)
+        ; Unallocated_release_requested (key, owner)
+        ; Registration_retired serial
+        ]
+      in
+      let for_scope key (scope : S.graph_scope) =
+        let foreign = { scope with graph_generation = scope.graph_generation lxor 1 } in
+        [ Release_requested (key, scope)
+        ; Release_requested (key, foreign)
+        ; Physical_release_completed (key, scope)
+        ; Physical_release_completed (key, foreign)
+        ]
+        @ for_owner key (timeline scope)
+      in
+      let for_entry (((serial, id) as key), entry) =
+        match entry with
+        | Live { scope; read; _ } ->
+          let different_id =
+            if G.Uuid.equal id fresh_id then scope.graph_id else fresh_id
+          in
+          [ Reserve_requested (key, scope, read)
+          ; Reserve_requested ((serial, different_id), scope, read)
+          ; Reserve_requested ((Int64.logxor serial 1L, id), scope, read)
+          ]
+          @ for_scope key scope
+        | Closing scope | Gone scope -> for_scope key scope
+        | Gone_unallocated owner -> for_owner key owner
+      in
+      let choose_from bindings events =
+        match bindings with
+        | [] -> []
+        | _ -> [ (5, oneof_list bindings >>= fun binding -> oneof_list (events binding)) ]
+      in
+      let idle =
+        oneof_list [ 0L; state.closed; first_open ]
+        >>= fun serial -> oneof_list (for_owner (serial, fresh_id) detached)
+      in
+      oneof_weighted
+        ((2, idle)
+         :: (choose_from (Entries.bindings state.entries) for_entry
+             @ choose_from (Entries.bindings state.finished) (fun (key, ()) ->
+               for_owner key detached)))
+      |> QCheck.make ~print:show_input_event
+    ;;
+  end
 end
 
 module Changefeed_owner = struct
