@@ -6,8 +6,19 @@ extension EnvironmentValues {
 
 enum JournalCodeBlock {
   struct Source: Decodable, Hashable {
+    private enum CodingKeys: String, CodingKey { case language, text }
+
     let language: String?
     let lines: [String]
+
+    init(from decoder: any Decoder) throws {
+      let props = try decoder.container(keyedBy: CodingKeys.self)
+      language = try props.decodeIfPresent(String.self, forKey: .language)
+      let text = try props.decode(String.self, forKey: .text)
+      // The fenced body ends with a source line terminator, even when its last line is blank.
+      lines = Array(text.replacingOccurrences(of: "\r\n", with: "\n")
+        .components(separatedBy: "\n").dropLast())
+    }
   }
 
   /// Owns the native destination outside the outline's virtualized rows.

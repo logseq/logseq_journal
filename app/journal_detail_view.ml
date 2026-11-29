@@ -41,59 +41,58 @@ let live_region_text value =
 ;;
 
 module Code_block = struct
-  let fence_length marker line =
-    let rec count i =
-      if i < String.length line && line.[i] = marker then count (i + 1) else i
-    in
-    count 0
-  ;;
-
-  let without_cr line =
-    if String.ends_with ~suffix:"\r" line
-    then String.sub line 0 (String.length line - 1)
-    else line
-  ;;
-
-  (* Match a fence spanning the whole block. Keep the original body lines so
-     blanks, whitespace and shorter fences inside the code survive intact. *)
+  (* Match a fence spanning the whole block and pass its body through verbatim.
+     A single source range keeps long blocks out of intermediate line lists. *)
   let parse source =
-    let source = String.trim source in
-    if not (String.starts_with ~prefix:"```" source || String.starts_with ~prefix:"~~~" source)
-    then None
-    else (
-      let marker = source.[0] in
-      match String.split_on_char '\n' source with
-      | [] -> None
-      | opening :: body ->
-        let length = fence_length marker opening in
-        let info = String.sub opening length (String.length opening - length) |> String.trim in
-        let language =
-          match String.split_on_char ' ' (String.map (function '\t' -> ' ' | c -> c) info) with
-          | "" :: _ | [] -> None
-          | name :: _ -> Some name
-        in
-        let rec scan lines = function
-          | [] -> None
-          | line :: rest ->
-            let trimmed = String.trim line in
-            let indent = fence_length ' ' line in
-            if String.length trimmed >= length && indent <= 3 && line.[indent] = marker
-               && String.for_all (( = ) marker) trimmed
-            then if List.for_all (fun line -> String.trim line = "") rest
-                 then Some (language, List.rev lines)
-                 else None
-            else scan (without_cr line :: lines) rest
-        in
-        if marker = '`' && String.contains info '`' then None else scan [] body)
+    let size = String.length source in
+    let line_end start = Option.value (String.index_from_opt source start '\n') ~default:size in
+    let slice start stop = String.sub source start (stop - start) in
+    let space = function ' ' | '\t' | '\r' | '\n' -> true | _ -> false in
+    let rec skip accepts i stop =
+      if i < stop && accepts source.[i] then skip accepts (i + 1) stop else i
+    in
+    let fence_start start stop = skip (( = ) ' ') start stop in
+    let blank start stop = skip space start stop = stop in
+    let rec closing ~marker ~length start =
+      if start >= size then None
+      else
+        let stop = line_end start in
+        let fence = fence_start start stop in
+        let after = skip (( = ) marker) fence stop in
+        if fence - start <= 3 && after - fence >= length && blank after stop
+        then if blank stop size then Some start else None
+        else closing ~marker ~length (stop + 1)
+    in
+    let rec opening start =
+      if start >= size then None
+      else
+        let stop = line_end start in
+        if blank start stop then opening (stop + 1)
+        else (
+          let fence = fence_start start stop in
+          let marker = source.[fence] in
+          let after = skip (( = ) marker) fence stop in
+          let length = after - fence in
+          if fence - start > 3 || length < 3 || (marker <> '`' && marker <> '~')
+             || (marker = '`' && skip (( <> ) '`') after stop <> stop)
+          then None
+          else
+            let info = skip space after stop in
+            let name_end = skip (fun c -> not (space c)) info stop in
+            let language = if name_end = info then None else Some (slice info name_end) in
+            let body = stop + 1 in
+            Option.map (fun last -> language, slice body last) (closing ~marker ~length body))
+    in
+    opening 0
   ;;
 
   let view ~id ~fallback source =
     match parse source with
     | None -> fallback ()
-    | Some (language, lines) ->
+    | Some (language, text) ->
       let code = `Assoc
           [ "language", Option.fold ~none:`Null ~some:(fun name -> `String name) language
-          ; "lines", `List (List.map (fun line -> `String line) lines) ] in
+          ; "text", `String text ] in
       let payload = Yojson.Safe.to_string (`Assoc [ "mode", `String "detail-code"; "code", code ]) in
       V.of_lui (Journal_lui_native.mount ~key:("detail-code:" ^ id) ~payload ~children:[]
         Journal_lui_native.chrome_identifier)
