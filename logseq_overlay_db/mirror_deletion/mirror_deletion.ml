@@ -179,4 +179,161 @@ module Make (Mirror : Mirror) = struct
     in
     String.concat "; " [ retirement; lease; phase ]
   ;;
+
+  module Test (Fixtures : sig
+      val different_generation : generation -> generation
+      val renamed_receipt : receipt
+      val observed_receipt : receipt
+      val rename_error : error
+      val equal_receipt : receipt -> receipt -> bool
+      val equal_error : error -> error -> bool
+    end) =
+  struct
+    type nonrec t = t
+    type nonrec config = config
+    type nonrec init_error = init_error
+    type nonrec input_event = input_event
+    type nonrec output_instruction = output_instruction
+
+    type nonrec transition = transition =
+      { next : t
+      ; effects : output_instruction list
+      }
+
+    let initial = initial
+    let step = step
+    let show_input_event = show_input_event
+    let show = show
+
+    let precond state event =
+      match state.phase, event with
+      | Idle, (Commit_requested _ | Cancel_requested)
+      | Checking_canonical, Canonical_checked _
+      | Renaming, Rename_finished _
+      | Confirming, Confirmation_finished _
+      | Releasing, Release_finished _ -> true
+      | _ -> false
+    ;;
+
+    let arb_input_event state =
+      let candidates =
+        match state.phase, state.retirement with
+        | Idle, _ ->
+          [ Commit_requested None
+          ; Commit_requested (Some Fixtures.observed_receipt)
+          ; Cancel_requested
+          ]
+        | Checking_canonical, Ready generation ->
+          [ Canonical_checked None
+          ; Canonical_checked (Some generation)
+          ; Canonical_checked (Some (Fixtures.different_generation generation))
+          ]
+        | Checking_canonical, _ -> [ Canonical_checked None ]
+        | Renaming, _ ->
+          [ Rename_finished (Ok Fixtures.renamed_receipt)
+          ; Rename_finished (Error Fixtures.rename_error)
+          ]
+        | Confirming, _ -> [ Confirmation_finished false; Confirmation_finished true ]
+        | Releasing, _ ->
+          [ Release_finished (Ok ()); Release_finished (Error "lease busy") ]
+      in
+      QCheck.oneof_list ~print:show_input_event candidates
+    ;;
+
+    let same_retirement before after =
+      match before, after with
+      | Ready a, Ready b -> equal_generation a b
+      | Retired (a, a_durability), Retired (b, b_durability) ->
+        Fixtures.equal_receipt a b && a_durability = b_durability
+      | Cancelled, Cancelled -> true
+      | _ -> false
+    ;;
+
+    let canonical_allowed state =
+      match state.retirement with
+      | Ready _ -> state.lease = Held
+      | Cancelled | Retired _ -> false
+    ;;
+
+    let generation_matches state observed =
+      match state.retirement, observed with
+      | Ready expected, Some actual -> equal_generation expected actual
+      | _ -> false
+    ;;
+
+    let evidence state observed =
+      match state.retirement with
+      | Retired (receipt, _) -> Some receipt
+      | Ready _ | Cancelled -> observed
+    ;;
+
+    let postcond state event { next; effects } =
+      let unchanged = same_retirement state.retirement next.retirement in
+      let still_idle = next.phase = Idle && unchanged in
+      let retired_as receipt =
+        match next.retirement with
+        | Retired (actual, _) -> Fixtures.equal_receipt receipt actual
+        | Ready _ | Cancelled -> false
+      in
+      let matches_evidence receipt observed =
+        Option.exists (Fixtures.equal_receipt receipt) (evidence state observed)
+      in
+      if not (precond state event)
+      then
+        unchanged && next.phase = state.phase && next.lease = state.lease && effects = []
+      else (
+        let lease =
+          match event with
+          | Rename_finished (Ok _) | Release_finished (Ok ()) -> Released
+          | _ -> state.lease
+        in
+        next.lease = lease
+        && is_durable next = (is_durable state || event = Confirmation_finished true)
+        &&
+        match effects, event with
+        | [ Check_canonical ], Commit_requested None ->
+          canonical_allowed state && next.phase = Checking_canonical && unchanged
+        | [ Rename_canonical ], Canonical_checked observed ->
+          canonical_allowed state
+          && generation_matches state observed
+          && next.phase = Renaming
+          && unchanged
+        | [ Confirm (receipt, `Replay) ], Commit_requested observed ->
+          matches_evidence receipt observed
+          && next.phase = Confirming
+          && retired_as receipt
+        | ( [ Release_lease `Best_effort; Confirm (receipt, `After_rename) ]
+          , Rename_finished (Ok renamed) ) ->
+          Fixtures.equal_receipt receipt renamed
+          && next.phase = Confirming
+          && retired_as receipt
+        | [ Release_lease `Checked ], Cancel_requested ->
+          state.lease = Held && next.phase = Releasing && unchanged
+        | [ Cancel_result result ], Release_finished completed ->
+          result = completed
+          && next.phase = Idle
+          &&
+            (match state.retirement, completed with
+            | Ready _, Ok () -> next.retirement = Cancelled
+            | _ -> unchanged)
+        | [ Cancel_result (Ok ()) ], Cancel_requested ->
+          state.lease = Released && still_idle
+        | [ Commit_result (Error error) ], Rename_finished (Error failure) ->
+          Fixtures.equal_error error failure && still_idle
+        | [ Commit_result (Error error) ], Canonical_checked observed ->
+          Fixtures.equal_error error stale
+          && (not (generation_matches state observed))
+          && still_idle
+        | [ Commit_result (Error error) ], Commit_requested None ->
+          Fixtures.equal_error error stale
+          && (not (canonical_allowed state))
+          && Option.is_none (evidence state None)
+          && still_idle
+        | [ Collect_retired; Commit_result (Ok receipt) ], Confirmation_finished true
+        | ( [ Warn_confirmation_pending; Commit_result (Ok receipt) ]
+          , Confirmation_finished false ) ->
+          matches_evidence receipt None && next.phase = Idle && retired_as receipt
+        | _ -> false)
+    ;;
+  end
 end
