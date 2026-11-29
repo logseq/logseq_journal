@@ -3774,7 +3774,7 @@ let start
   let module Coordination = Journal_worker_coordination.Worker_pure_coordinator in
   let module Coordination_host = Journal_worker_coordination_host in
   let module Copy = Journal_pure_copy in
-  let copy_state : Copy.t ref = ref Copy.initial in
+  let copy_state = ref (Result.get_ok (Copy.initial ())) in
   let copy_owner = ref None in
   let copy_sequence = ref 0L in
   let termination_in_flight = ref false in
@@ -4002,8 +4002,9 @@ let start
         else Hashtbl.remove pending_scope_refreshes (owner_key owner)))
   in
   let cancel_copy () =
-    let state,_=Copy.step !copy_state Copy.Cancel in
-    copy_state:=state;copy_owner:=None;copy_poll:=None;
+    let { Copy.next; _ } = Copy.step !copy_state Copy.Cancel in
+    copy_state := next;
+    copy_owner:=None;copy_poll:=None;
     Option.iter(fun cancel->cancel())!copy_cancel;copy_cancel:=None;
     set_state(fun state->{state with detail_copy_feedback=None})()
   in
@@ -4024,7 +4025,7 @@ let start
       else state)
   in
   let schedule_copy_read (type a) owner (query:a Wc.query)
-      (convert:a -> Copy.result) completed =
+      (convert:a -> Copy.read_result) completed =
     Effect.of_thunk(fun()->match ensure_coordination() with
       | Error message->completed(Error message)
       | Ok host->
@@ -4077,9 +4078,9 @@ let start
       cancel_copy ();
       Effect.ignore)
     else (
-      let state, actions = Copy.step !copy_state event in
-      copy_state := state;
-      Effect.many (List.map (copy_action owner) actions))
+      let { Copy.next; effects } = Copy.step !copy_state event in
+      copy_state := next;
+      Effect.many (List.map (copy_action owner) effects))
   and copy_action owner = function
     | Copy.Failed message -> copy_error owner message
     | Copied text ->

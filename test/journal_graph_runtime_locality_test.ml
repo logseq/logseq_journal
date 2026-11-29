@@ -3041,25 +3041,38 @@ let copy_read = function
   | _ -> Alcotest.fail "Copy must issue one bounded subtree read"
 ;;
 
-let copy_reply state effects packet =
+let copy_initial () = Result.get_ok (Copy.Test.initial ())
+
+let copy_step state event =
+  let describe () = Copy.Test.show state, Copy.Test.show_input_event event in
+  if not (Copy.Test.precond state event) then (
+    let state, event = describe () in
+    Alcotest.failf "Copy event %s is inadmissible in %s" event state);
+  let transition = Copy.Test.step state event in
+  if not (Copy.Test.postcond state event transition) then (
+    let state, event = describe () in
+    Alcotest.failf "Copy transition from %s on %s violates the contract" state event);
+  transition.next, transition.effects
+;;
+
+let copy_event effects packet =
   match effects with
-  | [Copy.Read(ticket,query,outcome)] ->
-    Copy.step state (match Copy_issuer.decode query packet with
-      | Ok value -> Copy.Completed(ticket,outcome value)
-      | Error message -> Copy.Read_failed(ticket,message))
+  | [ Copy.Read (ticket, query, outcome) ] ->
+    (match Copy_issuer.decode query packet with
+     | Ok value -> Copy.Completed (ticket, outcome value)
+     | Error message -> Copy.Read_failed (ticket, message))
   | effects -> Alcotest.failf "Copy must await one typed read (%s)"
     (String.concat "; " (List.map (function
-      | Copy.Failed message -> "failed: " ^ message
+      | Copy.Failed _ -> "failed"
       | Copied _ -> "copied" | Read _ -> "read") effects))
 ;;
 
-let copy_info_result () =
-  Copy_issuer.decode Copy_worker.Graph_info (graph_info_outcome ~journal_title_format:None)
-  |> Result.get_ok |> fun info -> Copy.Info_result info
+let copy_reply state effects packet =
+  copy_step state (copy_event effects packet)
 ;;
 
 let copy_start root =
-  let state, effects = Copy.step Copy.initial (Copy.Start root) in
+  let state, effects = copy_step (copy_initial ()) (Copy.Start root) in
   Alcotest.(check bool)
     "Copy begins with graph version"
     true
@@ -3173,26 +3186,19 @@ let test_copy_empty_and_root_whitespace () =
 ;;
 
 let test_copy_cancel_and_replacement () =
-  let state, effects = Copy.step Copy.initial (Copy.Start block_uuid) in
+  let state, effects = copy_step (copy_initial ()) (Copy.Start block_uuid) in
   let ticket, _ = copy_read effects in
-  let canceled, effects = Copy.step state Copy.Cancel in
+  let late = copy_event effects (graph_info_outcome ~journal_title_format:None) in
+  let canceled, effects = copy_step state Copy.Cancel in
   Alcotest.(check bool) "cancel emits no clipboard result" true (effects = []);
-  let _, effects =
-    Copy.step
-      canceled
-      (Copy.Completed (ticket, copy_info_result ()))
-  in
+  let _, effects = copy_step canceled late in
   Alcotest.(check bool) "late cancelled completion ignored" true (effects = []);
-  let replacement, effects = Copy.step state (Copy.Start unrelated_uuid) in
+  let replacement, effects = copy_step state (Copy.Start unrelated_uuid) in
   Alcotest.(check bool)
     "replacement uses a fresh ticket"
     true
     (fst (copy_read effects) <> ticket);
-  let _, effects =
-    Copy.step
-      replacement
-      (Copy.Completed (ticket, copy_info_result ()))
-  in
+  let _, effects = copy_step replacement late in
   Alcotest.(check bool) "late replaced completion ignored" true (effects = [])
 ;;
 
@@ -3218,7 +3224,7 @@ let test_copy_rejects_missing_failed_or_changed_graph () =
     effects
     ((failed_sample (Read.Stale_read ("Changed"))));
   let ticket, _ = copy_read effects in
-  let _, failed = Copy.step state (Copy.Read_failed (ticket, "Cancelled by Worker")) in
+  let _, failed = copy_step state (Copy.Read_failed (ticket, "Cancelled by Worker")) in
   Alcotest.(check bool)
     "worker failure never copies"
     true
@@ -3318,6 +3324,20 @@ let test_copy_result_fits_serialized_clipboard () =
     [maximum,'x'; maximum-11,'x'; maximum-10,'x'; maximum/2,'x';
      maximum/2,'"'; maximum/2,'\\'; maximum/2,'\n'; maximum/6,'\001';
      maximum/2+1,'\n'; maximum/2+2,'\n']
+;;
+
+let test_copy_generated_sequences () =
+  QCheck.Test.make ~name:"generated copy transitions" ~count:400 QCheck.int (fun seed ->
+    let random = Random.State.make [| seed |] in
+    let rec run state remaining =
+      if remaining = 0 then true
+      else
+        let input = QCheck.Gen.generate1 ~rand:random (Copy.Test.arb_input_event state).gen in
+        let next, _ = copy_step state input in
+        run next (remaining - 1)
+    in
+    run (copy_initial ()) 48)
+  |> QCheck.Test.check_exn ~rand:(Random.State.make [| 2840 |])
 ;;
 
 let seed_ordinary_detail runtime =
@@ -9592,6 +9612,10 @@ let () =
         Alcotest.test_case "unbound child refusal remains known not admitted" `Quick test_unbound_child_refusal_is_not_admitted])
     ; ( "copy subtree"
       , [ Alcotest.test_case
+            "generated transition contract"
+            `Quick
+            test_copy_generated_sequences
+        ; Alcotest.test_case
             "serialized clipboard payload bound"
             `Quick
             test_copy_result_fits_serialized_clipboard
