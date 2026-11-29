@@ -1107,8 +1107,50 @@ let favorites_cursor_factory ?(graph_generation = 7) () =
     |> Option.get
 ;;
 
+module Favorites_state = struct
+  include Journal_routes.Favorites
+
+  let initial ~graph_generation = Test.initial { graph_generation } |> Result.get_ok
+
+  let step state event =
+    let label = Test.show_input_event event in
+    require (Test.precond state event) "Favorites precondition failed for %s" label;
+    let { next; effects } as transition = Test.step state event in
+    require
+      (Test.postcond state event transition)
+      "Favorites postcondition failed for %s from %s" label (Test.show state);
+    next, effects
+  ;;
+end
+
+let test_favorites_generated_sequences () =
+  let module F = Favorites_state in
+  let rand = Random.State.make [| 0xFA70 |] in
+  for graph_generation = 1 to 40 do
+    let rec exercise state remaining =
+      if remaining > 0
+      then (
+        let event = QCheck.Gen.generate1 ~rand (F.Test.arb_input_event state).gen in
+        let next, _ = F.step state event in
+        exercise next (remaining - 1))
+    in
+    let initial = F.initial ~graph_generation in
+    let initial =
+      if graph_generation mod 2 = 0
+      then (
+        let loading, requests = F.step initial (Select true) in
+        let ticket = List.hd requests in
+        let cursor = favorites_cursor_factory ~graph_generation () None 0 in
+        let result = Coordination_test_fixture.favorites ~graph_generation ~next:(Some cursor) [] in
+        fst (F.step loading (F.loaded ticket result)))
+      else initial
+    in
+    exercise initial 100
+  done
+;;
+
 let test_favorites_state_isolates_requests_and_refreshes () =
-  let module F = Journal_routes.Favorites in
+  let module F = Favorites_state in
   let module G = Logseq_db_types.Graph_types in
   let uuid n =
     G.Uuid.of_string (Printf.sprintf "75000000-0000-4000-8000-%012d" n) |> Result.get_ok
@@ -1131,7 +1173,7 @@ let test_favorites_state_isolates_requests_and_refreshes () =
     | [ r ] -> r
     | _ -> fail "expected exactly one favorites request"
   in
-  let original = F.create ~graph_generation:7 in
+  let original = F.initial ~graph_generation:7 in
   let inactive, commands = F.step original F.Invalidate in
   require (commands = []) "inactive favorites read eagerly";
   let selected, commands = F.step inactive (Select true) in
@@ -1143,12 +1185,12 @@ let test_favorites_state_isolates_requests_and_refreshes () =
   require (commands = []) "reselection duplicated a request";
   let cursor = favorites_cursor_factory () None 0 in
   let selected, commands =
-    F.step selected (Loaded (first, result ~cursor:(Some cursor) []))
+    F.step selected (F.loaded first (result ~cursor:(Some cursor) []))
   in
   let second = request commands in
   require (second.cursor = Some cursor) "empty filtered page did not continue";
   let loaded, commands =
-    F.step selected (Loaded (second, result [ item 1; item 2; item 3 ]))
+    F.step selected (F.loaded second (result [ item 1; item 2; item 3 ]))
   in
   require
     (F.initialized loaded && Rrbvec.length (F.items loaded) = 3 && commands = [])
@@ -1162,43 +1204,43 @@ let test_favorites_state_isolates_requests_and_refreshes () =
   let refreshing, commands = F.step dirty (Select true) in
   let refresh = request commands in
   require (F.items refreshing = F.items loaded) "refresh cleared visible rows";
-  let refreshed, _ = F.step refreshing (Loaded (refresh, result [ item 3; item 1 ])) in
+  let refreshed, _ = F.step refreshing (F.loaded refresh (result [ item 3; item 1 ])) in
   let refreshed, commands = F.step refreshed Invalidate in
   let refresh = request commands in
   let coalesced, commands = F.step refreshed Invalidate in
   require (commands = []) "in-flight refresh was not coalesced";
-  let coalesced, commands = F.step coalesced (Loaded (refresh, result [ item 1 ])) in
+  let coalesced, commands = F.step coalesced (F.loaded refresh (result [ item 1 ])) in
   let followup = request commands in
-  let failed, _ = F.step coalesced (Failed (followup, false, "Read failed")) in
+  let failed, _ = F.step coalesced (Completed (followup, Error (Read_failed "Read failed"))) in
   require
     (F.error failed = Some "Read failed" && not (Rrbvec.is_empty (F.items failed)))
     "refresh failure erased cache";
   let retrying, commands = F.step failed Retry in
   let retry = request commands in
-  let restarted, commands = F.step retrying (Failed (retry, true, "Stale cursor")) in
+  let restarted, commands = F.step retrying (Completed (retry, Error Stale_cursor)) in
   let restart = request commands in
   require
     (restart.cursor = None && F.error restarted = None)
     "stale cursor was not restarted";
-  let replaced = F.create ~graph_generation:8 in
-  let replaced, commands = F.step replaced (Loaded (restart, result [ item 1 ])) in
+  let replaced = F.initial ~graph_generation:8 in
+  let replaced, commands = F.step replaced (F.loaded restart (result [ item 1 ])) in
   require
     (commands = [] && Rrbvec.is_empty (F.items replaced))
     "old graph completion contaminated replacement";
   let hidden, _ = F.step restarted (Select false) in
-  let hidden, commands = F.step hidden (Loaded (restart, result [ item 1 ])) in
+  let hidden, commands = F.step hidden (F.loaded restart (result [ item 1 ])) in
   require
     (commands = [] && Rrbvec.length (F.items hidden) = 1)
     "inactive current completion was discarded"
 ;;
 
 let test_favorites_retains_large_typed_pages () =
-  let module F = Journal_routes.Favorites in
+  let module F = Favorites_state in
   let module U = Logseq_db_types.Graph_types.Uuid in
   let uuid n =
     U.of_string (Printf.sprintf "76000000-0000-4000-8000-%012d" n) |> Result.get_ok
   in
-  let state, requests = F.step (F.create ~graph_generation:7) (Select true) in
+  let state, requests = F.step (F.initial ~graph_generation:7) (Select true) in
   let state = ref state
   and request = ref (List.hd requests) in
   let next_cursor = favorites_cursor_factory () in
@@ -1218,7 +1260,7 @@ let test_favorites_retains_large_typed_pages () =
     let result = Coordination_test_fixture.favorites ~graph_generation:7
       ~favorites_page:(Some (uuid 99999)) ~next:after (Rrbvec.to_list items)
     in
-    let loaded, commands = F.step !state (Loaded (!request, result)) in
+    let loaded, commands = F.step !state (F.loaded !request result) in
     require (commands = []) "nonempty page unexpectedly restarted the scan";
     state := loaded;
     require
@@ -1246,7 +1288,7 @@ let test_favorites_retains_large_typed_pages () =
 
 let test_favorite_target_origin_and_delete () =
   let module G = Logseq_db_types.Graph_types in
-  let module F = Journal_routes.Favorites in
+  let module F = Favorites_state in
   let uuid suffix =
     G.Uuid.of_string ("75000000-0000-4000-8000-" ^ suffix) |> Result.get_ok
   in
@@ -1289,7 +1331,7 @@ let test_favorite_target_origin_and_delete () =
     "page favorite did not enter shared detail";
   require (Journal_routes.destination (Journal_routes.back untouched) = Favorites)
     "page favorite Back lost origin";
-  let selected, requests = F.step (F.create ~graph_generation:1) (Select true) in
+  let selected, requests = F.step (F.initial ~graph_generation:1) (Select true) in
   let request =
     match requests with
     | [ request ] -> request
@@ -1298,11 +1340,10 @@ let test_favorite_target_origin_and_delete () =
   let loaded, _ =
     F.step
       selected
-      (Loaded
-         ( request
-         , Coordination_test_fixture.favorites ~favorites_page:(Some membership)
-             ~generation:"generation-1" ~projection_revision:"projection-1"
-             [ item; { page_item with membership_uuid = uuid "000000000003" } ] ))
+      (F.loaded request
+         (Coordination_test_fixture.favorites ~favorites_page:(Some membership)
+            ~generation:"generation-1" ~projection_revision:"projection-1"
+            [ item; { page_item with membership_uuid = uuid "000000000003" } ]))
   in
   let hidden, _ = F.step loaded (Hide_target (G.Uuid.to_string target)) in
   require
@@ -1997,7 +2038,7 @@ let test_automatic_outline_reads_are_bounded_and_idempotent () =
 ;;
 
 let test_favorites_hidden_rows_do_not_block_pagination () =
-  let module F = Journal_routes.Favorites in
+  let module F = Favorites_state in
   let module G = Logseq_db_types.Graph_types in
   let uuid n =
     G.Uuid.of_string (Printf.sprintf "76000000-0000-4000-8000-%012d" n) |> Result.get_ok
@@ -2026,13 +2067,12 @@ let test_favorites_hidden_rows_do_not_block_pagination () =
     | _ -> fail "expected one continuation request"
   in
   let loaded count =
-    let selected, requests = F.step (F.create ~graph_generation:1) (Select true) in
+    let selected, requests = F.step (F.initial ~graph_generation:1) (Select true) in
     let state, _ =
       F.step
         selected
-        (Loaded
-           ( one requests
-           , result (List.init count (fun i -> item (i + 1) (i + 1))) (Some (cursor 1)) ))
+        (F.loaded (one requests)
+           (result (List.init count (fun i -> item (i + 1) (i + 1))) (Some (cursor 1))))
     in
     state
   in
@@ -2052,7 +2092,7 @@ let test_favorites_hidden_rows_do_not_block_pagination () =
   require (request.cursor = Some (cursor 1)) "visible List end lost its continuation";
   let _, requests = F.step paging (Visible { first_index = 0; last_exclusive = 2 }) in
   require (requests = []) "repeated native visibility duplicated pagination";
-  let failed, _ = F.step paging (Failed (request, false, "Unavailable")) in
+  let failed, _ = F.step paging (Completed (request, Error (Read_failed "Unavailable"))) in
   let _, requests = F.step failed (Visible { first_index = 0; last_exclusive = 2 }) in
   require (requests = []) "visibility retried a failed read without user action";
   let inactive, _ = F.step (loaded 2) (Select false) in
@@ -2068,7 +2108,7 @@ let test_favorites_hidden_rows_do_not_block_pagination () =
     "hiding the final row stranded the continuation";
   let request = one requests in
   let _, requests =
-    F.step empty (Loaded (request, result [ item 17 1; item 18 2 ] (Some (cursor 2))))
+    F.step empty (F.loaded request (result [ item 17 1; item 18 2 ] (Some (cursor 2))))
   in
   require
     ((one requests).cursor = Some (cursor 2))
@@ -5260,6 +5300,7 @@ let tests =
           "loading Back lost Favorites origin" )
   ; ( "favorites isolated cache and refresh reducer"
     , test_favorites_state_isolates_requests_and_refreshes )
+  ; "Favorites generated sequences", test_favorites_generated_sequences
   ; ( "Favorites retains large typed pages", test_favorites_retains_large_typed_pages )
   ; ( "direct Capture source and mutation identity"
     , test_direct_capture_preserves_source_and_mutation_identity )

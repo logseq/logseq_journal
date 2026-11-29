@@ -358,8 +358,14 @@ type state =
   ; startup_presentation : Journal_startup.Presentation.t
   }
 
+let initial_favorites ~graph_generation =
+  Journal_routes.Favorites.initial { graph_generation } |> Result.get_ok
+;;
+
 let favorites_event state event =
-  let favorites, requests = Journal_routes.Favorites.step state.favorites event in
+  let { Journal_routes.Favorites.next = favorites; effects = requests } =
+    Journal_routes.Favorites.step state.favorites event
+  in
   let favorites_media_roots =
     if
       Journal_routes.Favorites.revision favorites
@@ -472,7 +478,7 @@ let initial_state =
   ; graph_preview = None
   ; resident_replacement = None
   ; graph_preview_revision = 0
-  ; favorites = Journal_routes.Favorites.create ~graph_generation:(-1)
+  ; favorites = initial_favorites ~graph_generation:(-1)
   ; favorites_media_roots = Rrbvec.empty
   ; favorites_requests = []
   ; routes = Journal_routes.create ()
@@ -699,7 +705,7 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
        then 1
        else 0)
   ; favorites =
-      Journal_routes.Favorites.create ~graph_generation:state.graph_state.generation
+      initial_favorites ~graph_generation:state.graph_state.generation
   ; favorites_media_roots = Rrbvec.empty
   ; favorites_requests = []
   ; routes = Journal_routes.create ()
@@ -1407,9 +1413,15 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     if reference_sources == state.reference_sources
     then state
     else { state with reference_sources }
-  | Favorites_loaded (request, result) -> favorites_event state (Loaded (request, result))
+  | Favorites_loaded (request, result) ->
+    favorites_event state (Journal_routes.Favorites.loaded request result)
   | Favorites_failed (request, stale, message) ->
-    let next = favorites_event state (Failed (request, stale, message)) in
+    let failure =
+      if stale
+      then Journal_routes.Favorites.Stale_cursor
+      else Journal_routes.Favorites.Read_failed message
+    in
+    let next = favorites_event state (Completed (request, Error failure)) in
     if next == state || stale then next
     else report_ui_error next ~operation:"listFavorites" ~phase:"read"
   | Favorites_invalidated -> favorites_event state Invalidate
@@ -1927,7 +1939,7 @@ module Root_navigation = struct
     in
     let state = switch_draft_graph ~discard state graph_id in
     { state with
-      favorites = Journal_routes.Favorites.create ~graph_generation:generation
+      favorites = initial_favorites ~graph_generation:generation
     ; favorites_media_roots = Rrbvec.empty
     ; favorites_requests = []
     ; pending_delete = None
@@ -5414,8 +5426,7 @@ let start
               let state =
                 { state with
                   favorites =
-                    Journal_routes.Favorites.create
-                      ~graph_generation:graph_state.generation
+                    initial_favorites ~graph_generation:graph_state.generation
                 ; favorites_media_roots = Rrbvec.empty
                 ; favorites_requests = []
                 ; graph_ready = false
@@ -9448,18 +9459,9 @@ module For_testing = struct
   let with_block_identity = with_block_identity
 
   let favorites_page result =
-    let favorites, requests =
-      Journal_routes.Favorites.step
-        (Journal_routes.Favorites.create ~graph_generation:1)
-        (Select true)
-    in
-    let favorites, _ =
-      Journal_routes.Favorites.step
-        favorites
-        (Loaded
-           ( List.hd requests
-           , result ))
-    in
+    let module F = Journal_routes.Favorites in
+    let { F.next; effects } = F.step (initial_favorites ~graph_generation:1) (Select true) in
+    let { F.next = favorites; _ } = F.step next (F.loaded (List.hd effects) result) in
     let handler = Ui.Event.Handler.create ~name:"root-visual-fixture" (fun _ -> ()) in
     timeline_page
       ~status_name:(task_status_name initial_state)

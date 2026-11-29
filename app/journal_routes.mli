@@ -132,9 +132,22 @@ val runtime_replaced : t -> t
 val graph_unavailable : t -> t
 
 module Favorites : sig
-  type t
+  (** {1 TLDR}
+      Own the graph-scoped Favorites query and its visible cache. The reducer
+      issues typed read requests as effects. The application executes them
+      and delivers their results as later events. *)
 
-  type event =
+  type t
+  type config = { graph_generation : int }
+  type init_error = |
+  type output_instruction = Journal_graph_request.favorites_request
+  type page
+
+  type query_error =
+    | Stale_cursor
+    | Read_failed of string
+
+  type input_event =
     | Select of bool
     | Invalidate
     | Hide_target of string
@@ -143,19 +156,63 @@ module Favorites : sig
         { first_index : int
         ; last_exclusive : int
         }
-    | Loaded of
-        Journal_graph_request.favorites_request
-        * Journal_worker_coordination.Worker_api.favorites
-    | Failed of Journal_graph_request.favorites_request * bool * string
+    | Completed of output_instruction * (page, query_error) result
 
-  val create : graph_generation:int -> t
-  val step : t -> event -> t * Journal_graph_request.favorites_request list
+  include Stm_spec.S
+    with type t := t
+     and type config := config
+     and type init_error := init_error
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+
+  (** {1 Minimal usage example}
+
+      Given the caller's [graph_generation] and [run_read] function:
+      {[
+        let state = ref (Result.get_ok (initial { graph_generation })) in
+        let dispatch event =
+          let { next; effects } = step !state event in
+          state := next;
+          List.iter run_read effects
+        in
+        dispatch (Select true)
+      ]}
+      The runner queues a later serialized turn with [loaded ticket result]
+      for success or [Completed (ticket, Error failure)] for failure. *)
+
+  (** {1 Lifecycle and recovery}
+
+      Each request ticket belongs to this graph generation and one in-flight
+      query. A stale or duplicate completion leaves the state unchanged.
+      Refresh keeps cached rows visible while it collects replacement pages.
+      A stale cursor restarts from the first page while selected. Other
+      failures keep the cache and wait for an explicit retry. *)
+
+  val loaded
+    :  output_instruction
+    -> Journal_worker_coordination.Worker_api.favorites
+    -> input_event
+
+  (** Adapt an accepted Worker result to a reducer event, retaining the sealed
+      continuation for the next query. *)
+
+  (** {1 Observation and helpers} *)
+
   val revision : t -> int
   val items : t -> Worker_pure_data.favorite_item Rrbvec.t
   val loading : t -> bool
   val error : t -> string option
   val initialized : t -> bool
   val has_more : t -> bool
+
+  module Test :
+    Stm_spec.TEST
+      with type t = t
+       and type config = config
+       and type init_error = init_error
+       and type input_event = input_event
+       and type output_instruction = output_instruction
+       and type transition = transition
 end
 
 (** Process-local composer storage; the application owns its graph identity. *)
