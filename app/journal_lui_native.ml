@@ -6,6 +6,7 @@ let asset_import_identifier = "journal-asset-import"
 let asset_settings_identifier = "journal-asset-settings"
 let list_identifier = "journal-list"
 let image_preview_identifier = "journal-image-preview"
+let video_thumbnail_identifier = "journal-video-thumbnail"
 
 let apple_profiles =
   [ { profile_os = MacOS; profile_host = SwiftUIHost }
@@ -77,6 +78,10 @@ let registry =
        children
        [ payload_property ]
        [ event_schema ]);
+  (* Video tiles are leaves mounted inside standard media layout nodes. *)
+  register_component
+    registry
+    (component video_thumbnail_identifier apple_profiles false [] [ payload_property ] [ event_schema ]);
   freeze registry;
   registry
 ;;
@@ -95,7 +100,8 @@ let decode_event = function
              || String.equal identifier asset_import_identifier
              || String.equal identifier asset_settings_identifier
              || String.equal identifier list_identifier
-             || String.equal identifier image_preview_identifier) ->
+             || String.equal identifier image_preview_identifier
+             || String.equal identifier video_thumbnail_identifier) ->
     (match String_map.find_opt "id" values, String_map.find_opt "payload" values with
      | Some (IntValue event_id), Some (StringValue payload) ->
        Some { identifier; node; event_id; payload }
@@ -138,4 +144,9 @@ let list ?key ~payload ?(scroll_request = "null") ?scroll_request_signal ?on_eve
 let image_preview ?key ~payload ?on_event children : Lui_elements.t =
   fun context parent ->
   mount ?key ~payload ~children ?on_event image_preview_identifier context parent
+;;
+
+let video_thumbnail ~payload ~on_event : Lui_elements.t =
+  fun context parent ->
+  mount ~payload ~children:[] ~on_event video_thumbnail_identifier context parent
 ;;

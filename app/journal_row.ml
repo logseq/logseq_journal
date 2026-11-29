@@ -61,40 +61,40 @@ let view
   let block = entry.block in
   let id = Journal_model.id block in
   let time = Journal_time.format_hh_mm (Journal_model.creation_time block) in
-  let is_image_asset file_type =
-    Option.fold ~none:false ~some:Journal_media_view.is_image_type file_type
+  let is_thumbnail_asset file_type =
+    Option.fold ~none:false ~some:Journal_media_view.is_thumbnail_type file_type
   in
-  let image_children, text_children =
+  let thumbnail_children, text_children =
     List.partition
       (fun (summary : Journal_graph_projection.child_summary) ->
-         is_image_asset summary.asset_file_type)
+         is_thumbnail_asset summary.asset_file_type)
       (* Guard the public renderer before any partition/source/media work. *)
       (List.take 3 entry.child_summaries)
   in
-  let image_children =
+  let thumbnail_children =
     List.map
       (fun (summary : Journal_graph_projection.child_summary) ->
          summary.block_id, Option.get summary.asset_file_type)
-      image_children
+      thumbnail_children
   in
-  let image_children =
+  let thumbnail_children =
     match Journal_model.asset_file_type block with
-    | Some file_type when is_image_asset (Some file_type) ->
-      (id, file_type) :: image_children
-    | _ -> image_children
+    | Some file_type when is_thumbnail_asset (Some file_type) ->
+      (id, file_type) :: thumbnail_children
+    | _ -> thumbnail_children
   in
   let render source = match render_title with
     | Some render -> render source
     | None -> Journal_model.Title.render (render_source source) in
   let source = Journal_model.source block in
-  let image = is_image_asset (Journal_model.asset_file_type block) in
+  let thumbnail = is_thumbnail_asset (Journal_model.asset_file_type block) in
   let code =
-    if image then None else Journal_header.code_block ~id source
+    if thumbnail then None else Journal_header.code_block ~id source
   in
   let label =
     match code with
     | Some card -> card
-    | None -> if image then body [] else body (render source)
+    | None -> if thumbnail then body [] else body (render source)
   in
   let content =
     V.column
@@ -103,7 +103,7 @@ let view
       (label :: metadata_row (status_badge ?status_name block))
   in
   let preview_labels =
-    [ render_media ~title:source ~root:id ~image_children content ]
+    [ render_media ~title:source ~root:id ~image_children:thumbnail_children content ]
   in
   let preview_labels =
     preview_labels
