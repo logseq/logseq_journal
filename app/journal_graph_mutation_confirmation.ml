@@ -9,6 +9,7 @@ type purpose =
 type read =
   { purpose : purpose
   ; block_id : string
+  ; block : Graph.Uuid.t
   ; children : Worker_pure_data.child_member Rrbvec.t
   ; version : (string * string * string) option
   ; retries : int
@@ -27,138 +28,234 @@ type confirmation =
   ; children : Worker_pure_data.child_member Rrbvec.t
   }
 
-type planning = (Graph.Uuid.t, string) result
-
-type step =
-  | Continue of planning
-  | Confirmed of confirmation
-  | Absent of {purpose:purpose; block_id:string}
-  | Failed of string
-
-type ports =
-  { now : unit -> int64
-  ; plan_read : source_epoch:int64 -> read -> Worker.block_summary Worker.query -> Graph.Uuid.t
-  }
-
-type t = { latest : (string, int64) Hashtbl.t }
-
-let create () = { latest = Hashtbl.create 32 }
-let reset t = Hashtbl.clear t.latest
-let current t (read : read) = Hashtbl.find_opt t.latest read.block_id = Some read.stamp
-
-let plan t ~ports (value : read) cursor =
-  match Graph.Uuid.of_string value.block_id with
-  | Error message -> Error ("block UUID: " ^ message)
-  | Ok block ->
-    let stamp = ports.now () in
-    Hashtbl.replace t.latest value.block_id stamp;
-    Ok
-      (ports.plan_read
-         ~source_epoch:stamp
-         { value with stamp; after = cursor }
-         (Worker.Block_summary {block;after=cursor}))
-;;
-
-let start t ~ports purpose =
-  let block_id =
-    match purpose with
-    | Updated { block_id }
-    | Update_conflict_refresh { block_id }
-    | Delete_conflict_refresh { block_id } -> block_id
-  in
-  plan
-    t
-    ~ports
-    { purpose
-    ; block_id
-    ; children = Rrbvec.empty
-    ; version = None
-    ; retries = 0
-    ; stamp = 0L
-    ; after = None
-    }
-    None
-;;
-
-let retry_stale t ~ports (value : read) =
-  if value.retries >= 2
-  then None
-  else
-    Some
-      (plan
-         t
-         ~ports
-         { value with
-           children = Rrbvec.empty
-         ; version = None
-         ; retries = value.retries + 1
-         }
-         None)
-;;
-
-let receive_summary
-      t
-      ~ports
-      (summary : read)
-      ~lookup
-      ~page
-      ~items
-      ~next_cursor
-      ~scope_revision
-      ~generation
-      ~projection_revision
-  =
-  let version = generation, projection_revision, scope_revision in
-  if Option.is_some next_cursor && next_cursor = summary.after
-  then Failed "The target child cursor did not advance."
-  else if Option.is_some summary.version && summary.version <> Some version
-  then (
-    match retry_stale t ~ports summary with
-    | Some planning -> Continue planning
-    | None -> Failed "The target changed repeatedly during confirmation.")
-  else (
-    match
-      (lookup : Worker_pure_data.block_lookup), (page : Worker_pure_data.page_lookup option)
-    with
-    | ( Worker_pure_data.V2_present_block { value; revision }
-      , Some (Worker_pure_data.V2_present_page { page; revision = page_revision }) )
-      when String.equal (Graph.Uuid.to_string value.block.uuid) summary.block_id
-           && Graph.Uuid.equal value.block.page page.uuid
-           && List.to_seq items
-              |> Seq.for_all (fun (item : Worker_pure_data.child_member) ->
-                Graph.Uuid.equal item.value.block.parent value.block.uuid
-                && Graph.Uuid.equal item.value.block.page page.uuid) ->
-      let children = Rrbvec.append_list summary.children items in
-      (match next_cursor with
-       | Some cursor ->
-         Continue
-           (plan t ~ports { summary with children; version = Some version } (Some cursor))
-       | None ->
-         Confirmed
-           { purpose = summary.purpose
-           ; block_id = summary.block_id
-           ; value
-           ; revision
-           ; page
-           ; page_revision
-           ; scope_revision
-           ; children
-           })
-    | Worker_pure_data.V2_missing_block {uuid;_}, _
-      when Graph.Uuid.to_string uuid = summary.block_id
-           && summary.after = None
-           && items = [] && next_cursor = None && Rrbvec.is_empty summary.children ->
-      (match summary.purpose with
-       | Delete_conflict_refresh _ -> Absent {purpose=summary.purpose;block_id=summary.block_id}
-       | Updated _ | Update_conflict_refresh _ ->
-         Failed "The canonical mutation target is unavailable.")
-    | _ -> Failed "The canonical mutation target is unavailable or mismatched.")
+let target_id = function
+  | Updated { block_id }
+  | Update_conflict_refresh { block_id }
+  | Delete_conflict_refresh { block_id } -> block_id
 ;;
 
 let worker_query (read : read) =
-  Worker.Block_summary
-    { block = Graph.Uuid.of_string read.block_id |> Result.get_ok; after = read.after }
+  Worker.Block_summary { block = read.block; after = read.after }
 ;;
+
+module Latest = Map.Make (String)
+
+module Machine = struct
+  type t = int64 Latest.t
+  type config = unit
+  type init_error = |
+
+  type input_event =
+    | Reset
+    | Start of { purpose : purpose; stamp : int64 }
+    | Stale_cursor of { read : read; stamp : int64 }
+    | Summary of { read : read; stamp : int64; value : Worker.block_summary }
+
+  type output_instruction =
+    | Read_summary of { source_epoch : int64; read : read }
+    | Confirmed of confirmation
+    | Absent of { purpose : purpose; block_id : string }
+    | Retry_exhausted
+    | Failed of string
+
+  type transition = { next : t; effects : output_instruction list }
+
+  let initial () = Ok Latest.empty
+  let current t (read : read) = Latest.find_opt read.block_id t = Some read.stamp
+  let finish t instruction = { next = t; effects = [instruction] }
+
+  let plan t ~stamp (read : read) =
+    let next = Latest.add read.block_id stamp t in
+    finish next (Read_summary { source_epoch = stamp; read = { read with stamp } })
+  ;;
+
+  let start t ~stamp purpose =
+    let block_id = target_id purpose in
+    match Graph.Uuid.of_string block_id with
+    | Error message -> finish t (Failed ("block UUID: " ^ message))
+    | Ok block ->
+      plan t ~stamp
+        { purpose; block_id; block; children = Rrbvec.empty; version = None
+        ; retries = 0; stamp; after = None }
+  ;;
+
+  let retry t ~stamp (read : read) exhausted =
+    if read.retries >= 2
+    then finish t exhausted
+    else
+      plan t ~stamp
+        { read with children = Rrbvec.empty; version = None
+        ; retries = read.retries + 1; after = None }
+  ;;
+
+  let receive_summary t ~stamp (read : read) (summary : Worker.block_summary) =
+    let { Worker.lookup; page; items; next; scope_revision; generation; projection_revision } =
+      summary
+    in
+    let version = generation, projection_revision, scope_revision in
+    if Option.is_some next && next = read.after
+    then finish t (Failed "The target child cursor did not advance.")
+    else if Option.is_some read.version && read.version <> Some version
+    then retry t ~stamp read (Failed "The target changed repeatedly during confirmation.")
+    else
+      match lookup, page with
+      | ( Worker_pure_data.V2_present_block { value; revision }
+        , Some (Worker_pure_data.V2_present_page { page; revision = page_revision }) )
+        when String.equal (Graph.Uuid.to_string value.block.uuid) read.block_id
+             && Graph.Uuid.equal value.block.page page.uuid
+             && List.for_all (fun (item : Worker_pure_data.child_member) ->
+               Graph.Uuid.equal item.value.block.parent value.block.uuid
+               && Graph.Uuid.equal item.value.block.page page.uuid) items ->
+        let children = Rrbvec.append_list read.children items in
+        (match next with
+         | Some _ ->
+           plan t ~stamp { read with children; version = Some version; after = next }
+         | None ->
+           finish t
+             (Confirmed
+                { purpose = read.purpose; block_id = read.block_id; value; revision; page
+                ; page_revision; scope_revision; children }))
+      | Worker_pure_data.V2_missing_block { uuid; _ }, _
+        when Graph.Uuid.to_string uuid = read.block_id
+             && read.after = None && items = [] && next = None && Rrbvec.is_empty read.children ->
+        (match read.purpose with
+         | Delete_conflict_refresh _ -> finish t (Absent { purpose = read.purpose; block_id = read.block_id })
+         | Updated _ | Update_conflict_refresh _ ->
+           finish t (Failed "The canonical mutation target is unavailable."))
+      | _ -> finish t (Failed "The canonical mutation target is unavailable or mismatched.")
+  ;;
+
+  let step t = function
+    | Reset -> { next = Latest.empty; effects = [] }
+    | Start { purpose; stamp } -> start t ~stamp purpose
+    | (Stale_cursor { read; _ } | Summary { read; _ }) when not (current t read) ->
+      finish t (Failed "The target confirmation was superseded.")
+    | Stale_cursor { read; stamp } -> retry t ~stamp read Retry_exhausted
+    | Summary { read; stamp; value } -> receive_summary t ~stamp read value
+  ;;
+
+  let show_input_event = function
+    | Reset -> "Reset"
+    | Start { purpose; stamp } -> Printf.sprintf "Start(%s, %Ld)" (target_id purpose) stamp
+    | Stale_cursor { read; stamp } ->
+      Printf.sprintf "Stale_cursor(%s, %Ld -> %Ld)" read.block_id read.stamp stamp
+    | Summary { read; stamp; _ } ->
+      Printf.sprintf "Summary(%s, %Ld -> %Ld)" read.block_id read.stamp stamp
+  ;;
+
+  let show t = Printf.sprintf "Confirmation targets: %d" (Latest.cardinal t)
+end
+
+include Machine
+
+module Test = struct
+  include Machine
+
+  let last_stamp state =
+    Latest.fold (fun _ stamp latest -> Int64.max stamp latest) state 0L
+  ;;
+
+  let precond state = function
+    | Reset -> true
+    | Start { stamp; _ } | Stale_cursor { stamp; _ } | Summary { stamp; _ } ->
+      stamp > last_stamp state
+  ;;
+
+  let unchanged before after = Latest.equal Int64.equal before after
+
+  let scheduled before after ~purpose ~stamp ~after_cursor ~version ~retries ~children
+      ~source_epoch (read : read) =
+    read.purpose = purpose
+    && read.block_id = target_id purpose
+    && Option.exists (Graph.Uuid.equal read.block)
+         (Graph.Uuid.of_string read.block_id |> Result.to_option)
+    && read.stamp = stamp && source_epoch = stamp
+    && read.after = after_cursor && read.version = version && read.retries = retries
+    && Rrbvec.to_list read.children = children
+    && Latest.find_opt read.block_id after = Some stamp
+    && unchanged (Latest.remove read.block_id before) (Latest.remove read.block_id after)
+  ;;
+
+  let restarted before after ~stamp (previous : read) ~source_epoch read =
+    scheduled before after ~purpose:previous.purpose ~stamp ~after_cursor:None ~version:None
+      ~retries:(previous.retries + 1) ~children:[] ~source_epoch read
+  ;;
+
+  let check_summary before after ~stamp (read : read) (value : Worker.block_summary) effects =
+    let snapshot = value.generation, value.projection_revision, value.scope_revision in
+    let stalled = Option.exists (fun cursor -> Some cursor = read.after) value.next in
+    let changed = Option.exists (fun previous -> previous <> snapshot) read.version in
+    let terminal = unchanged before after in
+    match value.lookup, value.page, effects with
+    | _, _, [Read_summary { source_epoch; read = next }] when changed ->
+      not stalled && read.retries < 2 && restarted before after ~stamp read ~source_epoch next
+    | V2_present_block actual, Some (V2_present_page owner), _
+      when not stalled && not changed
+           && Graph.Uuid.to_string actual.value.block.uuid = read.block_id
+           && Graph.Uuid.equal actual.value.block.page owner.page.uuid
+           && List.for_all
+                (fun (item : Worker_pure_data.child_member) ->
+                  let child = item.value.block in
+                  Graph.Uuid.equal child.parent actual.value.block.uuid
+                  && Graph.Uuid.equal child.page owner.page.uuid)
+                value.items ->
+      let children = Rrbvec.to_list read.children @ value.items in
+      (match value.next, effects with
+       | Some _, [Read_summary { source_epoch; read = next }] ->
+         scheduled before after ~purpose:read.purpose ~stamp ~after_cursor:value.next
+           ~version:(Some snapshot) ~retries:read.retries ~children ~source_epoch next
+       | None, [Confirmed confirmed] ->
+         terminal && confirmed.purpose = read.purpose && confirmed.block_id = read.block_id
+         && confirmed.value = actual.value && confirmed.revision = actual.revision
+         && confirmed.page = owner.page && confirmed.page_revision = owner.revision
+         && confirmed.scope_revision = value.scope_revision
+         && Rrbvec.to_list confirmed.children = children
+       | _ -> false)
+    | V2_missing_block missing, _, _ when not stalled && not changed
+        && Graph.Uuid.to_string missing.uuid = read.block_id
+        && read.after = None && Rrbvec.is_empty read.children
+        && value.items = [] && value.next = None ->
+      (match read.purpose, effects with
+       | Delete_conflict_refresh _, [Absent { purpose; block_id }] ->
+         terminal && purpose = read.purpose && block_id = read.block_id
+       | (Updated _ | Update_conflict_refresh _), [Failed _] -> terminal
+       | _ -> false)
+    | _, _, [Failed _] -> terminal && (stalled || not changed || read.retries >= 2)
+    | _ -> false
+  ;;
+
+  let postcond before event { next; effects } =
+    match event, effects with
+    | Reset, [] -> Latest.is_empty next
+    | Start { purpose; stamp }, [Read_summary { source_epoch; read }] ->
+      scheduled before next ~purpose ~stamp ~after_cursor:None ~version:None ~retries:0
+        ~children:[] ~source_epoch read
+    | Start { purpose; _ }, [Failed _] ->
+      Result.is_error (Graph.Uuid.of_string (target_id purpose)) && unchanged before next
+    | (Stale_cursor { read; _ } | Summary { read; _ }), _ when not (current before read) ->
+      effects = [Failed "The target confirmation was superseded."] && unchanged before next
+    | Stale_cursor { read; stamp }, [Read_summary { source_epoch; read = next_read }] ->
+      read.retries < 2 && restarted before next ~stamp read ~source_epoch next_read
+    | Stale_cursor { read; _ }, [Retry_exhausted] ->
+      read.retries >= 2 && unchanged before next
+    | Summary { read; stamp; value }, _ -> check_summary before next ~stamp read value effects
+    | _ -> false
+  ;;
+
+  let arb_input_event state =
+    let latest = last_stamp state in
+    let gen =
+      if latest = Int64.max_int then QCheck.Gen.return Reset
+      else
+        let stamp = Int64.succ latest in
+        let start block_id = Start { purpose = Updated { block_id }; stamp } in
+        let fresh = start (Printf.sprintf "f1000000-0000-4000-8000-%012Lx" stamp) in
+        let existing = Latest.fold (fun target _ events -> start target :: events) state [] in
+        QCheck.Gen.oneof_list (fresh :: Reset :: existing)
+    in
+    QCheck.make ~print:show_input_event gen
+  ;;
+end
 
 let reference_fragment (summary : read) ~target ~final_children =
   Rrbvec.push_front

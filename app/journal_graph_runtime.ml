@@ -347,7 +347,7 @@ type t =
   ; detail_children : (string, Projection.children_page) Hashtbl.t
   ; mutable favorites : Favorites.t
   ; changed_point_epochs : (string, int64) Hashtbl.t
-  ; confirmations : Confirmation.t
+  ; mutable confirmations : Confirmation.t
   ; feed : Feed.t
   }
 
@@ -360,6 +360,12 @@ let empty = { requests = []; responses = [] }
 let requests values = { empty with requests = values }
 let response payload = { payload }
 let responses values = { empty with responses = values }
+
+let step_confirmation t event =
+  let transition = Confirmation.step t.confirmations event in
+  t.confirmations <- transition.next;
+  transition.effects
+;;
 
 let day_failure ~day request_generation message =
   responses
@@ -410,7 +416,7 @@ let create ?(on_change=fun _->()) ?(on_projection_changes=fun _->()) ?(localtime
   ; detail_children = Hashtbl.create 32
   ; favorites = Result.get_ok (Favorites.initial ())
   ; changed_point_epochs = Hashtbl.create 32
-  ; confirmations = Confirmation.create ()
+  ; confirmations = Confirmation.initial () |> Result.get_ok
   ; feed = Feed.create ()
   }
 ;;
@@ -451,7 +457,7 @@ let reset t =
   Hashtbl.clear t.detail_children;
   t.favorites <- (Favorites.step t.favorites Favorites.Reset).next;
   Hashtbl.clear t.changed_point_epochs;
-  Confirmation.reset t.confirmations;
+  ignore (step_confirmation t Confirmation.Reset);
   Feed.set_filter t.feed ~tags:[] ~statuses:[] ~days:None;
   Feed.reset t.feed
 ;;
@@ -1244,18 +1250,16 @@ let plan_request t (request : Journal_graph_request.t) =
   scope_output t owner (submit_unowned t request)
 ;;
 
-let confirmation_ports t =
-  Confirmation.
-    { now = (fun () -> t.next_request)
-    ; plan_read = (fun ~source_epoch value query ->
-        read ~maximum_items:Worker_pure_data.default_page_size ~source_epoch t (Target_summary value) query) }
-;;
-let confirmation_planning = function
-  | Ok request -> requests [request]
-  | Error message -> reject message
+let request_confirmation_read t ~source_epoch value =
+  requests
+    [ read ~maximum_items:Worker_pure_data.default_page_size ~source_epoch
+        t (Target_summary value) (Confirmation.worker_query value) ]
 ;;
 let request_target_summary_without_interest t refresh =
-  Confirmation.start t.confirmations ~ports:(confirmation_ports t) refresh |> confirmation_planning
+  match step_confirmation t (Confirmation.Start { purpose = refresh; stamp = t.next_request }) with
+  | [Read_summary { source_epoch; read }] -> request_confirmation_read t ~source_epoch read
+  | [Failed message] -> reject message
+  | _ -> assert false
 ;;
 let request_target_summary t page refresh =
   (* Journal interests are optional business subscriptions. The target summary
@@ -2155,9 +2159,11 @@ let receive_result t ~origin ~request_id result =
          | _->assert false in
        (match operation with
         | Target_summary summary when code = Error.Stale_read_cursor ->
-          (match Confirmation.retry_stale t.confirmations ~ports:(confirmation_ports t) summary with
-           | Some planned -> confirmation_planning planned
-           | None -> failure_output ~code ?error t operation request_id message)
+          (match step_confirmation t (Confirmation.Stale_cursor { read = summary; stamp = t.next_request }) with
+           | [Read_summary { source_epoch; read }] -> request_confirmation_read t ~source_epoch read
+           | [Retry_exhausted] -> failure_output ~code ?error t operation request_id message
+           | [Failed message] -> failure_output t operation request_id message
+           | _ -> assert false)
         | Delete_mutation command when code = Error.Conflict ->
           request_delete_summary t command.block_id
         | _ -> failure_output ~code ?error t operation request_id message)
@@ -2411,23 +2417,19 @@ let receive_result t ~origin ~request_id result =
             ]
         | _ -> failure_output t operation request_id "Unexpected page response.")
      | Query_result (Worker.Block_summary _, target_summary) ->
-       let lookup=target_summary.Worker.lookup and page=target_summary.page
-       and items=target_summary.items and scope_revision=target_summary.scope_revision
-       and generation=target_summary.generation and projection_revision=target_summary.projection_revision in
        (match operation with
         | Child_canonical{root;round}->
           child_step t root (Child_read_finished (round,target_summary))
         | Target_summary summary ->
-          (match Confirmation.receive_summary t.confirmations ~ports:(confirmation_ports t) summary
-               ~lookup ~page ~items ~next_cursor:target_summary.next
-               ~scope_revision ~generation ~projection_revision with
-           | Continue planned -> confirmation_planning planned
-           | Failed message -> failure_output t operation request_id message
-           | Absent {purpose=Delete_conflict_refresh _;block_id} ->
+          (match step_confirmation t (Confirmation.Summary
+              { read = summary; stamp = t.next_request; value = target_summary }) with
+           | [Read_summary { source_epoch; read }] -> request_confirmation_read t ~source_epoch read
+           | [Failed message] -> failure_output t operation request_id message
+           | [Absent {purpose=Delete_conflict_refresh _;block_id}] ->
              responses [response (Subtree_deleted {block_id;deleted_count=Some 0;
                parent=None;timeline_entry_update=None})]
-           | Absent _ -> failure_output t operation request_id "Unexpected absent target owner."
-           | Confirmed {purpose;block_id;value;revision;page;page_revision;scope_revision;children} ->
+           | [Absent _] -> failure_output t operation request_id "Unexpected absent target owner."
+           | [Confirmed {purpose;block_id;value;revision;page;page_revision;scope_revision;children}] ->
                  (match projection_time_context t with
                   | Error message -> failure_output t operation request_id message
                   | Ok time_context ->
@@ -2507,6 +2509,7 @@ let receive_result t ~origin ~request_id result =
                                ]
                            | Update_conflict_refresh _ -> responses [response (Update_conflict {block;timeline_entry_update=entry})]
                            | Delete_conflict_refresh _ -> responses [response (Delete_conflict {block;timeline_entry_update=entry})]))))
+           | _ -> assert false
           )
         | _ -> failure_output t operation request_id "Unexpected target summary response.")
      | Query_result (Worker.Outline_block _, lookup) ->

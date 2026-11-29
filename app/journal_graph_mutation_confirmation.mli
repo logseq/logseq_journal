@@ -1,27 +1,11 @@
 (** {1 TLDR}
 
     Plan canonical mutation readback and own pure insertion/capture chains.
-    Initialize a child or capture chain with its admitted write payload. Bind
-    that payload to a Worker intent and presentation, then feed external
-    completions to {!Pure_insertion.step}. The host installs the returned state
-    and interprets the ordered instructions. The reducer owns the process-local
-    chain and performs no I/O. The Worker owns admission and receipts.
-
-    {1 Minimal usage example}
-
-    For an admitted insertion, bind stage zero at round one to the Worker's
-    intent and presentation. On progress the host supplies [state], [index],
-    [round], [progress] and the instruction interpreter [interpret]:
-    {[
-      let transition =
-        Pure_insertion.step !state (Mutation_progress (index, round, progress))
-      in
-      state := transition.next;
-      List.iter interpret transition.effects
-    ]}
-    Queue interpreter callbacks for later serialized turns.
-
-    {1 Capability details} *)
+    The readback reducer takes a request purpose or a Worker result and decides
+    whether to read again, confirm the target, or report failure. The insertion
+    chain reducer owns the ordering of writes and confirmations. The host
+    installs each new state before interpreting its instructions and owns all
+    I/O and persistence. *)
 
 module Graph = Logseq_db_types.Graph_types
 module Worker = Journal_worker_coordination.Worker_api
@@ -44,39 +28,48 @@ type confirmation =
   ; children : Worker_pure_data.child_member Rrbvec.t
   }
 
-type planning = (Graph.Uuid.t, string) result
+type input_event =
+  | Reset
+  | Start of { purpose : purpose; stamp : int64 }
+  | Stale_cursor of { read : read; stamp : int64 }
+  | Summary of { read : read; stamp : int64; value : Worker.block_summary }
 
-type step =
-  | Continue of planning
+type output_instruction =
+  | Read_summary of { source_epoch : int64; read : read }
   | Confirmed of confirmation
-  | Absent of {purpose:purpose; block_id:string}
+  | Absent of { purpose : purpose; block_id : string }
+  | Retry_exhausted
   | Failed of string
 
-type ports =
-  { now : unit -> int64
-  ; plan_read : source_epoch:int64 -> read -> Worker.block_summary Worker.query -> Graph.Uuid.t
-  }
+include Stm_spec.S
+  with type input_event := input_event
+   and type output_instruction := output_instruction
+   and type config = unit
 
-type t
+(** {1 Minimal usage example}
 
-val create : unit -> t
-val reset : t -> unit
+    The caller supplies the [state] reference, [block_id], a fresh request
+    [stamp] and the [interpret] function.
+    {[
+      let transition = step !state (Start { purpose = Updated { block_id }; stamp }) in
+      state := transition.next;
+      List.iter interpret transition.effects
+    ]}
+    For each [Read_summary], the interpreter schedules [worker_query read]
+    with the indicated source epoch. A later serialized turn sends [Summary]
+    or [Stale_cursor] with that exact [read] and a fresh candidate stamp. *)
+
+(** {1 Lifecycle and recovery}
+
+    A scheduled read supersedes the previous read for the same target. A stamp
+    belongs to that exact read and must stay unique across resets. A stale
+    cursor or change in snapshot revisions can restart a current chain at most
+    twice. A terminal decision leaves the last stamp available for the host's
+    result publication. [Reset] invalidates every issued read. *)
+
 val current : t -> read -> bool
-val start : t -> ports:ports -> purpose -> planning
-val retry_stale : t -> ports:ports -> read -> planning option
 
-val receive_summary
-  :  t
-  -> ports:ports
-  -> read
-  -> lookup:Worker_pure_data.block_lookup
-  -> page:Worker_pure_data.page_lookup option
-  -> items:Worker_pure_data.child_member list
-  -> next_cursor:Worker_pure_data.child_member Worker.continuation option
-  -> scope_revision:string
-  -> generation:string
-  -> projection_revision:string
-  -> step
+(** {1 Observation and helpers} *)
 
 val reference_fragment
   :  read
@@ -86,8 +79,28 @@ val reference_fragment
 
 val worker_query : read -> Worker.block_summary Worker.query
 
+module Test : Stm_spec.TEST
+  with type t = t
+   and type input_event = input_event
+   and type output_instruction = output_instruction
+   and type config = config
+   and type init_error = init_error
+   and type transition = transition
+
+(** {1 Insertion and capture chains} *)
+
 (** Pure business ordering for one child insertion and its status sub-operations.
-    The Worker coordinator remains the authority for admission and receipts. *)
+    The Worker coordinator remains the authority for admission and receipts.
+    On progress, the host supplies the current [state], [index], [round] and
+    [progress] and interprets the returned instructions in order.
+    {[
+      let transition =
+        Pure_insertion.step !state (Mutation_progress (index, round, progress))
+      in
+      state := transition.next;
+      List.iter interpret transition.effects
+    ]}
+    Queue interpreter callbacks for later serialized turns. *)
 module Pure_insertion : sig
   type stage
   type t
