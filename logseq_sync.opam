@@ -8,7 +8,7 @@ license: "MIT"
 homepage: "https://github.com/logseq/logseq_journal"
 bug-reports: "https://github.com/logseq/logseq_journal/issues"
 depends: [
-  "qcheck-core"
+  "qcheck-core" {>= "0.91"}
   "stm_spec" {= "dev"}
   "ocaml" {>= "5.5"}
   "dune" {= "3.23.1"}
