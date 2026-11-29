@@ -2674,21 +2674,30 @@ let secondary_text value =
 
 (* Interpret instructions only after [process_transition] accepts and installs
    the next state. Check staging ownership when the cleanup effect runs. *)
+let run_root_instruction ~allow_discard = function
+  | Root_navigation.Cleanup cleanup ->
+    run_cleanup_instruction ~allow_discard cleanup
+  | Record_feed_loaded { days; entries } ->
+    log_startup_stage ~stage:"app.feed_loaded"
+      ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" days entries) ()
+;;
+
 let step_root_with_effects ~allow_discard state event =
   let { Root_navigation.next; effects } = Root_navigation.step state event in
   let after_install =
     List.map
       (fun instruction ->
-        Effect.of_thunk (fun () ->
-          match instruction with
-          | Root_navigation.Cleanup cleanup ->
-            run_cleanup_instruction ~allow_discard cleanup
-          | Record_feed_loaded { days; entries } ->
-            log_startup_stage ~stage:"app.feed_loaded"
-              ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" days entries) ()))
+        Effect.of_thunk (fun () -> run_root_instruction ~allow_discard instruction))
       effects
   in
   next, after_install
+;;
+
+let defer_root_cleanup ~allow_discard (next, cleanup) =
+  next, Effect.of_thunk (fun () ->
+    Rrbvec.iter
+      (fun instruction -> run_root_instruction ~allow_discard (Cleanup instruction))
+      cleanup)
 ;;
 
 let step_root state event =
@@ -2707,10 +2716,10 @@ let step_root_delivery ~allow_discard ~on_error state (delivery : Journal_graph_
   next, Effect.many (List.rev reversed)
 ;;
 
-let manager_state_transition ?allow_discard state (manager : Graph_service.state) =
+let manager_state_transition state (manager : Graph_service.state) =
   let was_pending = Unlock_presentation.pending state.unlock in
-  let state =
-    finish_cleanup ?allow_discard (with_cleanup (fun ~discard -> apply_manager_state ~discard state manager))
+  let state, cleanup =
+    with_cleanup (fun ~discard -> apply_manager_state ~discard state manager)
   in
   let snapshot = manager.snapshot in
   if Unlock_presentation.pending state.unlock <> was_pending then
@@ -2720,7 +2729,7 @@ let manager_state_transition ?allow_discard state (manager : Graph_service.state
       (Unlock_presentation.pending state.unlock) snapshot.startup.awaiting_e2ee_password
       (unlock_failure snapshot.startup.failure)
       snapshot.startup.account_generation snapshot.startup.graph_generation;
-  state
+  state, cleanup
 ;;
 
 let import_failure_transition ?allow_discard state batch =
@@ -4368,8 +4377,8 @@ let start
   let root_event event state =
     let next, after_install = step_root_with_effects state event in
     next, Effect.many after_install in
+  let defer_root_cleanup = defer_root_cleanup ~allow_discard:allow_import_source_discard in
   let step_root_delivery = step_root_delivery ~allow_discard:allow_import_source_discard in
-  let manager_state_transition state manager=manager_state_transition ~allow_discard:allow_import_source_discard state manager in
   let import_failure_transition state batch=import_failure_transition ~allow_discard:allow_import_source_discard state batch in
   let shutdown_coordination () =
     Rrbvec.iter(fun host->ignore(Coordination_host.shutdown host))(all_coordination_hosts()) in
@@ -6225,7 +6234,7 @@ let start
     if (manager.startup.local_access=Graph_service.Local_pending && not manager.startup.restoring_local && not manager.startup.authenticated) || (owner_changed && not graph_already_current)
     then (if manager.resident_graphs=[] then (retire_graph_scope (); started_graph_generation := None));
     if not manager.startup.authenticated then cancel_copy ();
-    let update = set_state (fun state ->
+    let update = set_state_and_effect (fun state ->
       let state=match manager.selected_graph with
         | Some id when state.manager=None && state.graph_state.graph_id=Some id
             && state.graph_state.generation=manager.startup.graph_generation ->
@@ -6235,7 +6244,7 @@ let start
           let focused=step_root state (Graph_focused {generation=manager.startup.graph_generation;graph_id=id}) in
           {focused with manager=Some manager;graph_catalog=Rrbvec.of_list manager.catalog}
         | _ -> state in
-      manager_state_transition state manager_state) in
+      defer_root_cleanup (manager_state_transition state manager_state)) in
     let sign_out =
       if (not manager.Graph_service.startup.authenticated) && !sign_out_in_flight
       then (
@@ -7801,18 +7810,20 @@ let start
              (picker_owner state)
              (Some (Local_capture_failure message)))
        | Journal_asset_import.Removed token ->
-         update (fun state -> finish_cleanup (with_cleanup (fun ~discard ->
-           match current_composer_owner state with
-           | Some owner when not (composer_saving state owner) ->
-             map_composer_capture state owner ~f:(fun capture ->
-               if Journal_capture.retry_identity_locked capture then capture else (
-               List.iter
-                 (fun staged ->
-                    if String.equal (Journal_asset_import.staged_token staged) token
-                    then discard staged)
-                 (Journal_capture.pending_attachments capture);
-               Journal_capture.remove_attachment capture ~token))
-           | _ -> state)))
+         set_state_and_effect (fun state ->
+           with_cleanup (fun ~discard ->
+             match current_composer_owner state with
+             | Some owner when not (composer_saving state owner) ->
+               map_composer_capture state owner ~f:(fun capture ->
+                 if Journal_capture.retry_identity_locked capture then capture else (
+                   List.iter
+                     (fun staged ->
+                        if String.equal (Journal_asset_import.staged_token staged) token
+                        then discard staged)
+                     (Journal_capture.pending_attachments capture);
+                   Journal_capture.remove_attachment capture ~token))
+             | _ -> state)
+           |> defer_root_cleanup)
        | Journal_asset_import.Picked_batch (items, request_id, error) ->
          set_state_and_effect (root_event (Capture_assets_picked (items, request_id, error)))
        | Journal_asset_import.Picked (staged, request_id) ->
