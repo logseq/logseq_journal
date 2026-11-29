@@ -41,7 +41,9 @@ let worker_query (read : read) =
 module Latest = Map.Make (String)
 
 module Machine = struct
-  type t = int64 Latest.t
+  type phase = Awaiting | Finished
+  type target = { stamp : int64; phase : phase }
+  type t = target Latest.t
   type config = unit
   type init_error = |
 
@@ -61,18 +63,31 @@ module Machine = struct
   type transition = { next : t; effects : output_instruction list }
 
   let initial () = Ok Latest.empty
-  let current t (read : read) = Latest.find_opt read.block_id t = Some read.stamp
-  let finish t instruction = { next = t; effects = [instruction] }
+
+  let phase t (read : read) =
+    match Latest.find_opt read.block_id t with
+    | Some target when target.stamp = read.stamp -> Some target.phase
+    | _ -> None
+  ;;
+
+  let current t read = Option.is_some (phase t read)
+  let awaiting t read = phase t read = Some Awaiting
+  let emit next instruction = { next; effects = [instruction] }
+
+  let finish t (read : read) instruction =
+    let next = Latest.add read.block_id { stamp = read.stamp; phase = Finished } t in
+    emit next instruction
+  ;;
 
   let plan t ~stamp (read : read) =
-    let next = Latest.add read.block_id stamp t in
-    finish next (Read_summary { source_epoch = stamp; read = { read with stamp } })
+    let next = Latest.add read.block_id { stamp; phase = Awaiting } t in
+    emit next (Read_summary { source_epoch = stamp; read = { read with stamp } })
   ;;
 
   let start t ~stamp purpose =
     let block_id = target_id purpose in
     match Graph.Uuid.of_string block_id with
-    | Error message -> finish t (Failed ("block UUID: " ^ message))
+    | Error message -> emit t (Failed ("block UUID: " ^ message))
     | Ok block ->
       plan t ~stamp
         { purpose; block_id; block; children = Rrbvec.empty; version = None
@@ -81,7 +96,7 @@ module Machine = struct
 
   let retry t ~stamp (read : read) exhausted =
     if read.retries >= 2
-    then finish t exhausted
+    then finish t read exhausted
     else
       plan t ~stamp
         { read with children = Rrbvec.empty; version = None
@@ -94,7 +109,7 @@ module Machine = struct
     in
     let version = generation, projection_revision, scope_revision in
     if Option.is_some next && next = read.after
-    then finish t (Failed "The target child cursor did not advance.")
+    then finish t read (Failed "The target child cursor did not advance.")
     else if Option.is_some read.version && read.version <> Some version
     then retry t ~stamp read (Failed "The target changed repeatedly during confirmation.")
     else
@@ -111,7 +126,7 @@ module Machine = struct
          | Some _ ->
            plan t ~stamp { read with children; version = Some version; after = next }
          | None ->
-           finish t
+           finish t read
              (Confirmed
                 { purpose = read.purpose; block_id = read.block_id; value; revision; page
                 ; page_revision; scope_revision; children }))
@@ -119,17 +134,20 @@ module Machine = struct
         when Graph.Uuid.to_string uuid = read.block_id
              && read.after = None && items = [] && next = None && Rrbvec.is_empty read.children ->
         (match read.purpose with
-         | Delete_conflict_refresh _ -> finish t (Absent { purpose = read.purpose; block_id = read.block_id })
+         | Delete_conflict_refresh _ ->
+           finish t read (Absent { purpose = read.purpose; block_id = read.block_id })
          | Updated _ | Update_conflict_refresh _ ->
-           finish t (Failed "The canonical mutation target is unavailable."))
-      | _ -> finish t (Failed "The canonical mutation target is unavailable or mismatched.")
+           finish t read (Failed "The canonical mutation target is unavailable."))
+      | _ -> finish t read (Failed "The canonical mutation target is unavailable or mismatched.")
   ;;
 
   let step t = function
     | Reset -> { next = Latest.empty; effects = [] }
     | Start { purpose; stamp } -> start t ~stamp purpose
-    | (Stale_cursor { read; _ } | Summary { read; _ }) when not (current t read) ->
-      finish t (Failed "The target confirmation was superseded.")
+    | (Stale_cursor { read; _ } | Summary { read; _ }) when not (awaiting t read) ->
+      if current t read
+      then { next = t; effects = [] }
+      else emit t (Failed "The target confirmation was superseded.")
     | Stale_cursor { read; stamp } -> retry t ~stamp read Retry_exhausted
     | Summary { read; stamp; value } -> receive_summary t ~stamp read value
   ;;
@@ -152,7 +170,7 @@ module Test = struct
   include Machine
 
   let last_stamp state =
-    Latest.fold (fun _ stamp latest -> Int64.max stamp latest) state 0L
+    Latest.fold (fun _ target latest -> Int64.max target.stamp latest) state 0L
   ;;
 
   let precond state = function
@@ -161,7 +179,19 @@ module Test = struct
       stamp > last_stamp state
   ;;
 
-  let unchanged before after = Latest.equal Int64.equal before after
+  let unchanged before after = Latest.equal ( = ) before after
+
+  let other_targets_unchanged before after block_id =
+    unchanged (Latest.remove block_id before) (Latest.remove block_id after)
+  ;;
+
+  let is_finished state (read : read) =
+    Latest.find_opt read.block_id state = Some { stamp = read.stamp; phase = Finished }
+  ;;
+
+  let finished before after (read : read) =
+    is_finished after read && other_targets_unchanged before after read.block_id
+  ;;
 
   let scheduled before after ~purpose ~stamp ~after_cursor ~version ~retries ~children
       ~source_epoch (read : read) =
@@ -172,8 +202,8 @@ module Test = struct
     && read.stamp = stamp && source_epoch = stamp
     && read.after = after_cursor && read.version = version && read.retries = retries
     && Rrbvec.to_list read.children = children
-    && Latest.find_opt read.block_id after = Some stamp
-    && unchanged (Latest.remove read.block_id before) (Latest.remove read.block_id after)
+    && Latest.find_opt read.block_id after = Some { stamp; phase = Awaiting }
+    && other_targets_unchanged before after read.block_id
   ;;
 
   let restarted before after ~stamp (previous : read) ~source_epoch read =
@@ -185,7 +215,7 @@ module Test = struct
     let snapshot = value.generation, value.projection_revision, value.scope_revision in
     let stalled = Option.exists (fun cursor -> Some cursor = read.after) value.next in
     let changed = Option.exists (fun previous -> previous <> snapshot) read.version in
-    let terminal = unchanged before after in
+    let terminal = finished before after read in
     match value.lookup, value.page, effects with
     | _, _, [Read_summary { source_epoch; read = next }] when changed ->
       not stalled && read.retries < 2 && restarted before after ~stamp read ~source_epoch next
@@ -232,12 +262,14 @@ module Test = struct
         ~children:[] ~source_epoch read
     | Start { purpose; _ }, [Failed _] ->
       Result.is_error (Graph.Uuid.of_string (target_id purpose)) && unchanged before next
+    | (Stale_cursor { read; _ } | Summary { read; _ }), _ when is_finished before read ->
+      effects = [] && unchanged before next
     | (Stale_cursor { read; _ } | Summary { read; _ }), _ when not (current before read) ->
       effects = [Failed "The target confirmation was superseded."] && unchanged before next
     | Stale_cursor { read; stamp }, [Read_summary { source_epoch; read = next_read }] ->
       read.retries < 2 && restarted before next ~stamp read ~source_epoch next_read
     | Stale_cursor { read; _ }, [Retry_exhausted] ->
-      read.retries >= 2 && unchanged before next
+      read.retries >= 2 && finished before next read
     | Summary { read; stamp; value }, _ -> check_summary before next ~stamp read value effects
     | _ -> false
   ;;
