@@ -5455,78 +5455,202 @@ let test_insertion_recovery_budgets_follow_stages () =
 ;;
 let () = test_insertion_recovery_budgets_follow_stages ()
 
-let source_recovery_fixture () =
-  let module W=Journal_worker_coordination.Worker_api in
-  let module C=Journal_worker_coordination.Worker_pure_coordinator in
-  let fixture=Child_chain_fixture.make()in
-  let ready=(C.step (C.step(C.initial ~client_id:(W.Uuid.of_string "70000000-0000-4000-9000-000000005590" |> Result.get_ok))
-    (C.Worker_bound fixture.binding)).next (C.Bootstrap_received(fixture.binding,W.Ready fixture.projection))).next in
-  let source:Logseq_db_types.Asset_import.t={operation=W.Uuid.of_string "70000000-0000-4000-9000-000000005591" |> Result.get_ok;
-    asset=W.Uuid.of_string "70000000-0000-4000-9000-000000005592" |> Result.get_ok;
-    target=W.Uuid.of_string fixture.command.block_id |> Result.get_ok;replace_reference=None;
-    local_mutation=W.Uuid.of_string "70000000-0000-4000-9000-000000005593" |> Result.get_ok;
-    metadata_mutation=W.Uuid.of_string "70000000-0000-4000-9000-000000005594" |> Result.get_ok;
-    source_file="/isolated/synthetic-source.png";title="Synthetic source";file_type="png"}in
-  let intent=W.asset_import_intent fixture.session source |> Result.get_ok in
-  ready,intent
-;;
-let test_source_lookup_completion_after_owner_retirement () =
-  let module M=Journal_worker_coordination_host.Pure_source_recovery in
-  let ready,intent=source_recovery_fixture()in
-  let state,reads=M.plan M.empty ready(Rrbvec.singleton intent)in
-  require(Rrbvec.length reads=1) "pending source did not plan one read";
-  let read=Rrbvec.nth reads 0 in
-  let state,retired=M.plan state ready Rrbvec.empty in
-  require(Rrbvec.is_empty retired) "retired source created another request";
-  let _,completion=M.completed state read ~retryable:true in
-  require(match completion with M.Ignored->true|_->false) "late source error must not notify a retired owner"
-;;
-let () = test_source_lookup_completion_after_owner_retirement ()
+module Source_recovery_cases = struct
+  module M = Journal_worker_coordination_host.Pure_source_recovery
+  module W = Journal_worker_coordination.Worker_api
+  module C = Journal_worker_coordination.Worker_pure_coordinator
 
-let test_source_recovery_generated_lifetimes () =
-  let module M=Journal_worker_coordination_host.Pure_source_recovery in
-  let module W=Journal_worker_coordination.Worker_api in
-  let ready,intent=source_recovery_fixture()in
-  let encoded=W.encode_asset_import_intent intent in
-  let run actions =
-    let state=ref M.empty and active=ref true and current=ref None and old=ref [] and sent=ref 0 in
-    let observe read =
-      incr sent;
-      require(!sent<=2) "one pending source exceeded its bounded read attempts";
-      require(W.encode_asset_import_intent read.M.intent=encoded) "recovery changed the frozen input";
-      current:=Some read in
-    List.iter(fun action->
-      let before= !state and snapshot=Marshal.to_string !state [] in
-      (match action mod 5 with
-       |0|1->let intents=if !active then Rrbvec.singleton intent else Rrbvec.empty in
-         let next,reads=M.plan before ready intents and again,duplicates=M.plan before ready intents in
-         require(Marshal.to_string next []=Marshal.to_string again []
-           && Marshal.to_string reads []=Marshal.to_string duplicates []) "source planning is nondeterministic";
-         state:=next;Rrbvec.iter observe reads
-       |2->Option.iter(fun read->
-         let next,result=M.completed before read ~retryable:(action land 8<>0)in
-         state:=next;old:=read::!old;
-         (match result with M.Retry read->observe read|Ignored|Settled->current:=None))!current
-       |3->(match !old with []->()|read::_->
-         let next,result=M.completed before read ~retryable:true in
-         require(match result with M.Ignored->true|_->false) "duplicate source completion notified or retried";
-         state:=next)
-       |_->active:=false;state:=fst(M.plan before ready Rrbvec.empty));
-      require(snapshot=Marshal.to_string before []) "source transition mutated a shared prior snapshot")actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions =
-    let rec drop prefix=function
-      |[]->actions
-      |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      |action::rest->drop(action::prefix)rest in drop []actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0x5011CE;seed|]in
-    let actions=List.init 60(fun _->Random.State.int random 80)in
-    if fails actions then fail "source recovery seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let fixture () =
+    let child = Child_chain_fixture.make () in
+    let uuid text = W.Uuid.of_string text |> Result.get_ok in
+    let unavailable = C.initial ~client_id:(uuid "70000000-0000-4000-9000-000000005590") in
+    let bound = (C.step unavailable (C.Worker_bound child.binding)).next in
+    let ready = (C.step bound (C.Bootstrap_received (child.binding, W.Ready child.projection))).next in
+    let make_intent session operation =
+      let source : Logseq_db_types.Asset_import.t =
+        { operation = uuid operation
+        ; asset = uuid "70000000-0000-4000-9000-000000005592"
+        ; target = uuid child.command.block_id
+        ; replace_reference = None
+        ; local_mutation = uuid "70000000-0000-4000-9000-000000005593"
+        ; metadata_mutation = uuid "70000000-0000-4000-9000-000000005594"
+        ; source_file = "/isolated/synthetic-source.png"
+        ; title = "Synthetic source"
+        ; file_type = "png"
+        }
+      in
+      W.asset_import_intent session source |> Result.get_ok
+    in
+    let _, _, _, foreign_session =
+      Coordination_test_fixture.fixture ~graph:(uuid "70000000-0000-4000-9000-000000005595") 5515L
+    in
+    let intent = make_intent child.session "70000000-0000-4000-9000-000000005591" in
+    let second = make_intent child.session "70000000-0000-4000-9000-000000005596" in
+    let foreign = make_intent foreign_session "70000000-0000-4000-9000-000000005597" in
+    ready, unavailable, child.session, intent, second, foreign
+  ;;
+
+  let expect_read (transition : M.transition) =
+    match transition.effects with
+    | [ M.Request_read read ] -> read
+    | _ -> fail "expected exactly one source read"
+  ;;
+
+  let retirement () =
+    let ready, _, _, intent, _, _ = fixture () in
+    let step state pending = M.step state (Reconcile { coordinator = ready; pending }) in
+    let complete state read error = M.step state (Read_completed { coordinator = ready; read; error }) in
+    let pending = Rrbvec.singleton intent in
+    let first = step (Result.get_ok (M.initial ())) pending in
+    let read = expect_read first in
+    let retired = step first.next Rrbvec.empty in
+    let transient = Some (W.Service_failed "synthetic failure") in
+    require (retired.effects = []) "retired source created another request";
+    require ((complete retired.next read transient).effects = [])
+      "late source error must not notify a retired owner";
+    let reintroduced = step retired.next pending in
+    let current = expect_read reintroduced in
+    let stale = complete reintroduced.next read transient in
+    require (stale.effects = []) "retired attempt must not retry a reintroduced source";
+    let retry = expect_read (complete stale.next current transient) in
+    require (retry.attempt = 1) "reintroduced source did not retain its retry"
+  ;;
+
+  let ordered_reads () =
+    let ready, _, session, intent, second, foreign = fixture () in
+    let canonical = List.sort Bytes.compare (List.map W.encode_asset_import_intent [ intent; second ]) in
+    let pending = Rrbvec.of_list [ second; foreign; intent; second ] in
+    let transition = M.step (Result.get_ok (M.initial ())) (Reconcile { coordinator = ready; pending }) in
+    let requested =
+      List.map
+        (function
+          | M.Request_read read ->
+            require (W.compare_session session read.session = 0 && read.attempt = 0)
+              "reconciliation issued a read outside the authorized session";
+            W.encode_asset_import_intent read.intent
+          | Report_failure _ -> fail "planning reported a read failure")
+        transition.effects
+    in
+    require (requested = canonical) "reconciliation must deduplicate and order restored inputs"
+  ;;
+
+  type phase = Absent | Reading of M.read | Finished
+
+  let generated_lifetimes () =
+    let ready, unavailable, session, intent, _, foreign = fixture () in
+    let encoded = W.encode_asset_import_intent intent in
+    let pending = Rrbvec.of_list [ intent; intent; foreign ] in
+    let foreign_only = Rrbvec.singleton foreign in
+    let transient = W.Service_failed "synthetic failure" in
+    let permanent = W.Invalid_input "synthetic failure" in
+    let run draws =
+      let phase = ref Absent and seen = ref [] in
+      let eligible coordinator intents = coordinator == ready && intents == pending in
+      let module Contract : Stm_spec.TEST
+        with type t = M.t
+         and type input_event = M.input_event
+         and type output_instruction = M.output_instruction
+         and type transition = M.transition
+         and type config = M.config
+         and type init_error = M.init_error = struct
+        include M
+
+        let precond _ = function
+          | Reconcile _ -> true
+          | Read_completed { read; _ } -> List.exists (fun (issued : read) -> issued.id = read.id) !seen
+
+        let postcond _ event transition =
+          let requests attempt =
+            match transition.effects with
+            | [ Request_read read ] ->
+              read.attempt = attempt
+              && W.compare_session read.session session = 0
+              && W.encode_asset_import_intent read.intent = encoded
+              && List.for_all (fun (older : read) -> read.id <> older.id) !seen
+            | _ -> false
+          in
+          let expected =
+            match event, !phase with
+            | Reconcile { coordinator; pending }, Absent when eligible coordinator pending -> requests 0
+            | Read_completed { coordinator; read; error }, Reading current
+              when current.id = read.id && coordinator == ready ->
+              (match error with
+               | Some (W.Service_failed _) when current.attempt = 0 -> requests 1
+               | Some (W.Service_failed _ | W.Invalid_input _) ->
+                 (match transition.effects with
+                  | [ Report_failure (owner, actual) ] ->
+                    W.compare_session owner session = 0 && Some actual = error
+                  | _ -> false)
+               | _ -> transition.effects = [])
+            | _ -> transition.effects = []
+          in
+          expected && (step transition.next event).effects = []
+
+        let arb_input_event _ =
+          let open QCheck.Gen in
+          let scope = oneof_list [ ready; ready; ready; unavailable ] in
+          let reconcile =
+            map2
+              (fun coordinator pending -> Reconcile { coordinator; pending })
+              scope
+              (oneof_list [ pending; pending; pending; Rrbvec.empty; foreign_only ])
+          in
+          let events =
+            match !seen with
+            | [] -> reconcile
+            | seen ->
+              let reads = match !phase with Reading read -> read :: read :: seen | _ -> seen in
+              let outcomes =
+                oneof_list
+                  [ None; Some transient; Some transient; Some permanent
+                  ; Some W.Revoked_session; Some W.Host_change_in_progress
+                  ]
+              in
+              let complete =
+                map3 (fun coordinator read error -> Read_completed { coordinator; read; error })
+                  scope (oneof_list reads) outcomes
+              in
+              oneof [ reconcile; complete ]
+          in
+          QCheck.make ~print:show_input_event events
+      end in
+      let advance state draw =
+        let rand = Random.State.make [| draw |] in
+        let event = QCheck.Gen.generate1 ~rand (QCheck.gen (Contract.arb_input_event state)) in
+        let snapshot = Marshal.to_string state [] in
+        let transition = Contract.step state event in
+        let repeated = Contract.step state event in
+        let description = Contract.show_input_event event in
+        require (Contract.precond state event) "source generator rejected %s" description;
+        require (Contract.postcond state event transition) "%s failed from %s" description (Contract.show state);
+        require (Marshal.to_string transition [] = Marshal.to_string repeated [])
+          "%s is nondeterministic" description;
+        require (snapshot = Marshal.to_string state []) "%s mutated its prior state" description;
+        (match event, transition.effects, !phase with
+         | _, [ M.Request_read read ], _ ->
+           seen := read :: !seen;
+           phase := Reading read
+         | M.Reconcile { coordinator; pending }, _, _ when not (eligible coordinator pending) ->
+           phase := Absent
+         | M.Read_completed { read; _ }, _, Reading current when read.id = current.id ->
+           phase := Finished
+         | _ -> ());
+        transition.next
+      in
+      ignore (List.fold_left advance (Result.get_ok (Contract.initial ())) draws);
+      true
+    in
+    let traces = QCheck.(list_size (Gen.return 60) int) in
+    QCheck.Test.check_exn ~rand:(Random.State.make [| 0x5011CE |])
+      (QCheck.Test.make ~name:"source recovery lifetimes" ~count:100 traces run)
+  ;;
+end
+
+let () =
+  Source_recovery_cases.retirement ();
+  Source_recovery_cases.ordered_reads ();
+  Source_recovery_cases.generated_lifetimes ()
 ;;
-let () = test_source_recovery_generated_lifetimes ()
 
 (* Root owns the editable buffer; its admitted submission remains immutable
    until the real settled completion supplied by Runtime. *)

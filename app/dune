@@ -96,6 +96,7 @@
   yojson
   angstrom
   logseq_db_worker.pure_reducer
+  stm_spec
   mtime
   uri
   logseq_db_worker.typed_data)
