@@ -204,7 +204,7 @@ let outbox_transport_contract () =
     | _ -> Alcotest.fail "expected denial for the first ineligible member"
   in
   let later_introduced = lazy (List.map id [ 100; 101 ]) in
-  indexed [ owner 1 (lazy [ shared_uuid ]); owner 2 later_introduced ]
+  indexed [ owner 1 (lazy [ shared_uuid; other_uuid ]); owner 2 later_introduced ]
   |> expect_conflict first_dependent.id;
   Alcotest.(check bool)
     "a confirmed conflict leaves later owners unread"
