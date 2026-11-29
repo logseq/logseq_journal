@@ -3206,7 +3206,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
            | Copy_failed_detail message -> "Copy failed: " ^ message))
     ; import_request = Journal_asset_import.file_request ~id:0
     ; import_completion = state.import_completion
-    ; render_title = Journal_model.Title.render
+    ; render_title = Journal_model.Title.render_detail
         ~lookup:(fun id -> Reference_sources.find_opt id sources)
     ; status_name = Journal_status_view.status_name
         ~lookup:(fun id -> Reference_sources.find_opt id statuses)

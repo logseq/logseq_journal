@@ -126,7 +126,7 @@ let title_text ~mode ?id ~level ?max_lines title =
 
 let detail_text ?title ~id ~depth text =
   title_text ~mode:"detail-text" ~id ~level:(min 2 depth)
-    (match title with Some title -> title | None -> Journal_model.Title.render text)
+    (match title with Some title -> title | None -> Journal_model.Title.render_detail text)
 ;;
 
 let bounded_text ~child title =

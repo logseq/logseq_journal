@@ -1453,6 +1453,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let text: String
     let styles: [String]
     let url: String?
+    let quotePath: [Int]?
   }
 
   private static func attributed(_ runs: [TitleRun]?, fallback: String) -> AttributedString {
@@ -1478,12 +1479,12 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
   private struct DetailText: SwiftUI.View {
     let text: AttributedString
-    let id: String
+    let id: String?
     let level: Int
     @ScaledMetric(relativeTo: .body) private var size: CGFloat = 17
     @ScaledMetric(relativeTo: .body) private var targetLineHeight: CGFloat = 27
 
-    init(text: AttributedString, id: String, level: Int) {
+    init(text: AttributedString, id: String? = nil, level: Int) {
       self.text = text
       self.id = id
       let tier = min(2, max(0, level))
@@ -1500,15 +1501,78 @@ struct JournalSheetDismissButton: SwiftUI.View {
       #endif
     }
 
-    var body: some SwiftUI.View {
-      Text(text)
+    @ViewBuilder var body: some SwiftUI.View {
+      let label = Text(text)
         .font(.system(size: size, weight: level == 0 ? .bold : level == 1 ? .semibold : .regular))
         .foregroundStyle(.primary)
         .lineSpacing(lineSpacing)
         .multilineTextAlignment(.leading)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier(id)
+      if let id {
+        label.accessibilityIdentifier(id)
+      } else {
+        label
+      }
+    }
+  }
+
+  private struct DetailQuoteSections: SwiftUI.View {
+    private struct Section: Identifiable {
+      var range: Range<Int>
+      let quoteID: Int?
+      var id: Int { range.lowerBound }
+    }
+
+    let runs: ArraySlice<TitleRun>
+    let level: Int
+    var depth = 0
+
+    private var sections: [Section] {
+      var sections: [Section] = []
+      for index in runs.indices {
+        // Cap visible insets so distant nesting cannot consume the text width.
+        let path = runs[index].quotePath ?? []
+        let quoteID = depth < min(path.count, 4) ? path[depth] : nil
+        if let last = sections.last, last.quoteID == quoteID {
+          sections[sections.count - 1].range = last.range.lowerBound..<(index + 1)
+        } else {
+          sections.append(Section(range: index..<(index + 1), quoteID: quoteID))
+        }
+      }
+      return sections
+    }
+
+    private func sectionText(_ runs: ArraySlice<TitleRun>) -> AttributedString? {
+      let text = JournalChrome.attributed(Array(runs), fallback: "")
+      let characters = text.characters
+      // The stack supplies spacing at quote boundaries. Keep interior line breaks.
+      guard characters.contains(where: { !$0.isWhitespace }),
+            let start = characters.firstIndex(where: { !$0.isNewline }),
+            let end = characters.lastIndex(where: { !$0.isNewline })
+      else { return nil }
+      return AttributedString(text[start..<characters.index(after: end)])
+    }
+
+    var body: some SwiftUI.View {
+      VStack(alignment: .leading, spacing: 6) {
+        ForEach(sections) { section in
+          if section.quoteID != nil {
+            DetailQuoteSections(runs: runs[section.range], level: level, depth: depth + 1)
+              .padding(.leading, depth == 0 ? 12 : 9)
+              .overlay(alignment: .leading) {
+                Capsule()
+                  .fill(Color.secondary.opacity(depth == 0 ? 0.65 : 0.45))
+                  .frame(width: depth == 0 ? 3 : 2)
+                  .accessibilityHidden(true)
+              }
+              .accessibilityElement(children: .contain)
+              .accessibilityLabel("Quote")
+          } else if let text = sectionText(runs[section.range]) {
+            DetailText(text: text, level: level)
+          }
+        }
+      }
     }
   }
 
@@ -2067,7 +2131,13 @@ struct JournalSheetDismissButton: SwiftUI.View {
       case .detailText:
         if let properties, let text = properties.text, let id = properties.id,
           let level = properties.level, context.childIDs.isEmpty {
-          DetailText(text: JournalChrome.attributed(properties.runs, fallback: text), id: id, level: level)
+          if let runs = properties.runs, runs.contains(where: { $0.quotePath?.isEmpty == false }) {
+            DetailQuoteSections(runs: runs[...], level: level)
+              .accessibilityElement(children: .contain)
+              .accessibilityIdentifier(id)
+          } else {
+            DetailText(text: JournalChrome.attributed(properties.runs, fallback: text), id: id, level: level)
+          }
         }
       case .bottomBar:
         #if os(iOS)

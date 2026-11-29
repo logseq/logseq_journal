@@ -103,9 +103,19 @@ val property_sources : ?localtime:(float -> Unix.tm) -> Logseq_db_types.Graph_ty
 
 (** mldoc owns syntax; native views consume these shared presentation runs. *)
 module Title : sig
-  type run = { text : string; styles : string list; url : string option }
+  type run =
+    { text : string
+    ; styles : string list
+    ; url : string option
+    ; quote_path : int list
+    }
+
   type t = run list
   val render : ?lookup:(string -> string option) -> string -> t
+
+  (** Retain the enclosing quote identities, ordered from outermost to
+      innermost. Resolved block references inherit the caller's quote path. *)
+  val render_detail : ?lookup:(string -> string option) -> string -> t
   val plain : t -> string
   val to_yojson : t -> Yojson.Safe.t
 end
