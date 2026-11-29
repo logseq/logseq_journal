@@ -3958,9 +3958,10 @@ let run_favorites_native_visibility
              match List.assoc_opt "payload" (Hashtbl.find props id) with
              | Some (`String json) ->
                Yojson.Safe.from_string json
-               |> member "paths"
+               |> member "items"
                |> to_list
-               |> List.mem (`String "/tmp/targeted-media.png")
+               |> List.exists (fun item ->
+                 member "path" item = `String "/tmp/targeted-media.png")
              | _ -> false
            in
            let files () =

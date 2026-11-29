@@ -83,7 +83,6 @@ import UIKit
       }
     }
   }
-
 }
 
 #if os(iOS)
@@ -93,7 +92,7 @@ extension JournalImagePreview {
     private let progress = UIActivityIndicatorView(style: .large)
     private var loading: Task<Void, Never>?
     private var failureObservation: AnyCancellable?
-    private var fallback: Document.Coordinator?
+    private var failed = false
 
     override func viewDidLoad() {
       super.viewDidLoad()
@@ -119,7 +118,7 @@ extension JournalImagePreview {
         player.play()
         return
       }
-      guard fallback == nil, loading == nil else { return }
+      guard !failed, loading == nil else { return }
       loadViewIfNeeded()
       progress.startAnimating()
       loading = Task { [weak self, url] in
@@ -131,7 +130,7 @@ extension JournalImagePreview {
         if playable {
           self.play(asset)
         } else {
-          self.showFallback()
+          self.showFailure()
         }
       }
     }
@@ -145,13 +144,15 @@ extension JournalImagePreview {
       failureObservation = failedStatus.merge(with: failedToFinish)
         .first()
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] _ in self?.showFallback() }
+        .sink { [weak self] _ in self?.showFailure() }
       let player = AVPlayer(playerItem: item)
       controller.player = player
       player.play()
     }
 
-    private func showFallback() {
+    private func showFailure() {
+      guard !failed else { return }
+      failed = true
       failureObservation?.cancel()
       failureObservation = nil
       controller.player?.pause()
@@ -159,9 +160,15 @@ extension JournalImagePreview {
       controller.willMove(toParent: nil)
       controller.view.removeFromSuperview()
       controller.removeFromParent()
-      let fallback = Document.Coordinator(url: url, title: "Attachment")
-      self.fallback = fallback
-      embed(fallback.makePreview())
+      // Keep the failure inside the pager so its gestures and share action
+      // remain available even when AVKit cannot open the file.
+      let chinese = Locale.current.language.languageCode?.identifier == "zh"
+      var configuration = UIContentUnavailableConfiguration.empty()
+      configuration.image = UIImage(systemName: "video.slash")
+      configuration.text = chinese ? "无法播放视频" : "Unable to Play Video"
+      configuration.imageProperties.tintColor = .white
+      configuration.textProperties.color = .white
+      contentUnavailableConfiguration = configuration
     }
 
     private func embed(_ child: UIViewController) {

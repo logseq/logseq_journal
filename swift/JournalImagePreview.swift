@@ -116,16 +116,11 @@ import UIKit
       init(url: URL, title: String) { item = Item(url: url, title: title) }
       func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
       func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { item }
-
-      func makePreview() -> QLPreviewController {
-        let preview = QLPreviewController()
-        preview.dataSource = self
-        return preview
-      }
     }
     func makeCoordinator() -> Coordinator { Coordinator(url: url, title: title) }
     func makeUIViewController(context: Context) -> UINavigationController {
-      let preview = context.coordinator.makePreview()
+      let preview = QLPreviewController()
+      preview.dataSource = context.coordinator
       preview.navigationItem.leftBarButtonItem = JournalImagePreview.closeButton(
         identifier: "journal-document-close", onClose: onClose)
       return UINavigationController(rootViewController: preview)
