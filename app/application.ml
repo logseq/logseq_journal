@@ -3936,6 +3936,23 @@ type action =
   | Platform_response of int * (bytes, string) result
   | Environment_changed of Journal_environment.snapshot
 
+module Action_dispatch = Journal_action_dispatch.Make (struct
+    type t = action
+
+    let show = function
+      | Graph_update _ -> "Graph_update"
+      | Update _ -> "Update"
+      | Platform_response (tag, _) -> Printf.sprintf "Platform_response %d" tag
+      | Environment_changed _ -> "Environment_changed"
+    ;;
+
+    let gen =
+      QCheck.Gen.map
+        (fun tag -> Platform_response (tag, Error "native.platform.cancelled"))
+        (QCheck.Gen.int_bound 65535)
+    ;;
+  end)
+
 type app_context =
   { app : (state, action) Lui_app.reducer_app
   ; pump : Journal_pump.t
@@ -4100,26 +4117,24 @@ let start
   (* ocaml-signal is single-threaded and [Signal.update] is not reentrant, so
      sends issued while an update is running (effects, edge callbacks,
      continuations) are queued and drained once the outer update finishes. *)
-  let pending_actions : action Queue.t = Queue.create () in
-  let in_update = ref false in
-  let rec send_action action =
-    match !app_cell with
-    | None -> ()
-    | Some app ->
-      if !in_update
-      then Queue.add action pending_actions
-      else (
-        in_update := true;
-        ignore (Lui_app.send app action : bool);
-        drain_pending_actions ())
-  and drain_pending_actions () =
-    match Queue.take_opt pending_actions with
-    | None -> in_update := false
-    | Some action ->
-      (match !app_cell with
-       | Some app -> ignore (Lui_app.send app action : bool)
-       | None -> ());
-      drain_pending_actions ()
+  let dispatch_state =
+    match Action_dispatch.initial () with
+    | Ok state -> ref state
+  in
+  let rec dispatch_action event =
+    let transition = Action_dispatch.step !dispatch_state event in
+    dispatch_state := transition.next;
+    match transition.effects with
+    | [] -> ()
+    | effects ->
+      List.iter
+        (fun (Action_dispatch.Deliver action) ->
+          Option.iter (fun app -> ignore (Lui_app.send app action : bool)) !app_cell)
+        effects;
+      dispatch_action Action_dispatch.Delivery_returned
+  in
+  let send_action action =
+    if Option.is_some !app_cell then dispatch_action (Action_dispatch.Submit action)
   in
   let state_ref = ref initial_state in
   let filter_sheet_epoch = ref 0 in
