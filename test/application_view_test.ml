@@ -169,9 +169,10 @@ let fixture_host_handoffs ~lifetime ~registered ~baseline ~apply =
 
 module Root_state = struct
   include Application.Root_navigation
+  let create ~graph_generation = Result.get_ok (Test.initial (Graph_generation graph_generation))
   let step state event =
-    let next, cleanup = Application.Root_navigation.step state event in
-    Alcotest.(check int) "state-only fixture has no resources to retire" 0 (Rrbvec.length cleanup);
+    let { next; effects } = Test.step state event in
+    Alcotest.(check int) "state-only fixture has no resources to retire" 0 (List.length effects);
     next
 end
 

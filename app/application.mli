@@ -166,12 +166,21 @@ end
 val native_hooks : Journal_bridge.hooks
 
 type cleanup = Discard_staged_file of Journal_asset_import.staged
-type cleanup_plan = cleanup Rrbvec.t
 
+(** Reduce Journal root navigation, capture lifecycle, graph changes, and typed worker
+    completions.
+
+    {1 TLDR}
+
+    [initial] prepares the root model. [step] computes its next state and ordered
+    staging cleanup without doing I/O. The application interprets every cleanup
+    instruction through its ownership guard inside the serialized update, then
+    publishes the returned state. A stale reply may require cleanup even when
+    state identity is unchanged. *)
 module Root_navigation : sig
   type t
 
-  type event =
+  type input_event =
     | Select of Journal_routes.destination
     | Capture_opened
     | Capture_closed
@@ -193,14 +202,57 @@ module Root_navigation : sig
     | Account_cleared
     | Local_copy_deleted
 
-  val next_graph : current:Logseq_db_types.Graph_types.Uuid.t -> Logseq_db_types.Graph_types.Uuid.t list -> Logseq_db_types.Graph_types.Uuid.t option
+  type output_instruction = cleanup
+  type config = Startup | Graph_generation of int
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
+  (** {1 Minimal usage example}
+
+      The serialized caller supplies [state], [event], and an [interpret]
+      function that checks staging ownership before unlinking any file:
+      {[
+        let transition = Root_navigation.step !state event in
+        List.iter interpret transition.effects;
+        state := transition.next
+      ]}
+      Use [initial Startup] when starting the application. *)
+
+  (** {1 Lifecycle and recovery}
+
+      A matching picker request may transfer staging ownership to the draft.
+      An unowned stale reply returns cleanup only for paths the composer does
+      not own. Closing Capture keeps its draft. A graph replacement retains
+      drafts under named graphs and retires an anonymous draft. Account clearing
+      also retires retained drafts. *)
+
+  (** {1 Observation and helpers} *)
+
+  val next_graph
+    :  current:Logseq_db_types.Graph_types.Uuid.t
+    -> Logseq_db_types.Graph_types.Uuid.t list
+    -> Logseq_db_types.Graph_types.Uuid.t option
+
   val diagnostic_rows : t -> (string * string) list
-  val create : graph_generation:int -> t
-  (** Compute state and ordered cleanup without executing file operations.
-      An unchanged state can still return cleanup for an unowned completion. *)
-  val step : t -> event -> t * cleanup_plan
   val destination : t -> Journal_routes.destination
   val capture_presented : t -> bool
   val capture : t -> Journal_capture.t option
   val favorites : t -> Journal_routes.Favorites.t
+
+  (** Pure properties for navigation, graph draft ownership, and picker
+      lifecycle. [precond] selects the event scenarios modeled by
+      [arb_input_event] and [postcond]. *)
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition
 end

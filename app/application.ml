@@ -400,10 +400,14 @@ let with_cleanup (transition : discard:(Journal_asset_import.staged -> unit) -> 
   state, !cleanup
 ;;
 
-let run_cleanup ?(allow_discard=fun _->true) cleanup =
-  Rrbvec.iter (function
-    | Discard_staged_file staged -> if allow_discard staged then Journal_asset_import.discard_staged_file staged)
-    cleanup
+let run_cleanup_instruction ?(allow_discard = fun _ -> true) = function
+  | Discard_staged_file staged when allow_discard staged ->
+    Journal_asset_import.discard_staged_file staged
+  | Discard_staged_file _ -> ()
+;;
+
+let run_cleanup ?allow_discard cleanup =
+  Rrbvec.iter (run_cleanup_instruction ?allow_discard) cleanup
 ;;
 
 let finish_cleanup ?allow_discard (state, cleanup) =
@@ -473,7 +477,7 @@ let initial_feed_root_limit = 30
 let feed_root_limit = 30
 let sync_error_card_lifetime = 5.
 
-let initial_state =
+let root_startup_state =
   let (Ok startup_presentation) = Journal_startup.Presentation.initial () in
   { resident_states = Graph_drafts.empty
   ; graph_preview = None
@@ -1894,10 +1898,10 @@ let application_error_rows errors =
     errors
 ;;
 
-module Root_navigation = struct
+module Root_navigation_machine = struct
   type t = state
 
-  type event =
+  type input_event =
     | Select of Journal_routes.destination
     | Capture_opened
     | Capture_closed
@@ -1918,6 +1922,11 @@ module Root_navigation = struct
         }
     | Account_cleared
     | Local_copy_deleted
+
+  type output_instruction = cleanup
+  type config = Startup | Graph_generation of int
+  type init_error = |
+  type transition = { next : t; effects : output_instruction list }
 
   let replace_graph ~discard state generation graph_id =
     let retired_manager_scope =
@@ -1974,12 +1983,11 @@ module Root_navigation = struct
 
   let diagnostic_rows state = application_error_rows state.worker_errors
 
-  let create ~graph_generation =
-    (* Initial state has no owned resources, so creation cannot emit cleanup. *)
-    let state, cleanup = with_cleanup (fun ~discard ->
-      replace_graph ~discard initial_state graph_generation None) in
-    assert (Rrbvec.length cleanup = 0);
-    state
+  let initial : config -> (t, init_error) result = function
+    | Startup -> Ok root_startup_state
+    | Graph_generation generation ->
+      (* The startup state owns no staged files. *)
+      Ok (replace_graph ~discard:(fun _ -> assert false) root_startup_state generation None)
   ;;
 
   let step_transition ~discard state event =
@@ -2162,7 +2170,7 @@ module Root_navigation = struct
               {state with resident_states=Graph_drafts.empty;graph_preview=None} state.resident_states in
         let retained=match Graph_drafts.find_opt (key graph_id generation) states with
           | Some retained -> retained
-          | None -> let fresh=replace_graph ~discard {initial_state with graph_drafts=state.graph_drafts} generation (Some graph_id) in
+          | None -> let fresh=replace_graph ~discard {root_startup_state with graph_drafts=state.graph_drafts} generation (Some graph_id) in
             {fresh with graph_state={fresh.graph_state with graph_id=Some graph_id}} in
         {retained with startup_presentation=state.startup_presentation;resident_states=states;calendar=state.calendar;environment=state.environment;
           manager=state.manager;account_user_id=state.account_user_id;
@@ -2182,14 +2190,248 @@ module Root_navigation = struct
   ;;
 
   let step state event =
-    with_cleanup (fun ~discard -> step_transition ~discard state event)
+    let reversed = ref [] in
+    let discard staged = reversed := Discard_staged_file staged :: !reversed in
+    let next = step_transition ~discard state event in
+    { next; effects = List.rev !reversed }
   ;;
 
   let destination state = Journal_routes.destination state.routes
   let capture_presented state = state.modal = Capture_sheet
   let capture state = state.direct_capture
   let favorites state = state.favorites
+
+  let show_input_event = function
+    | Select Journals -> "Select Journals"
+    | Select Favorites -> "Select Favorites"
+    | Capture_opened -> "Capture_opened"
+    | Capture_closed -> "Capture_closed"
+    | Capture_discarded -> "Capture_discarded"
+    | Capture_picker_requested _ -> "Capture_picker_requested"
+    | Capture_asset_picked _ -> "Capture_asset_picked"
+    | Capture_assets_picked _ -> "Capture_assets_picked"
+    | Capture_native_edit _ -> "Capture_native_edit"
+    | Capture_task_intent _ -> "Capture_task_intent"
+    | Capture_edited _ -> "Capture_edited"
+    | Capture_admitted _ -> "Capture_admitted"
+    | Completed _ -> "Completed"
+    | Graph_focused _ -> "Graph_focused"
+    | Graph_replaced _ -> "Graph_replaced"
+    | Account_cleared -> "Account_cleared"
+    | Local_copy_deleted -> "Local_copy_deleted"
+
+  let show state =
+    let destination = match destination state with Journals -> "Journals" | Favorites -> "Favorites" in
+    let capture =
+      match Option.map Journal_capture.phase state.direct_capture with
+      | None -> "none"
+      | Some Editing -> "editing"
+      | Some Saving -> "saving"
+      | Some (Failed _) -> "failed"
+    in
+    Printf.sprintf "%s (graph generation %d, capture %s, picker armed %b)"
+      destination state.graph_state.generation capture state.capture_picker_armed
 end
+
+module Root_navigation = struct
+  include Root_navigation_machine
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition = struct
+    include Root_navigation_machine
+
+    let attachments capture =
+      Option.fold ~none:[] ~some:Journal_capture.pending_attachments capture
+    ;;
+
+    let owned_by_picker state = attachments (composer_capture state (picker_owner state))
+
+    let same_path left right =
+      String.equal (Journal_asset_import.staged_path left) (Journal_asset_import.staged_path right)
+    ;;
+
+    let same_identity left right =
+      same_path left right
+      || String.equal (Journal_asset_import.staged_token left) (Journal_asset_import.staged_token right)
+      || Option.exists
+           (fun source -> Journal_asset_import.staged_source_identity right = Some source)
+           (Journal_asset_import.staged_source_identity left)
+    ;;
+
+    let rec fresh_batch owned = function
+      | [] -> true
+      | item :: rest ->
+        not (List.exists (same_identity item) owned) && fresh_batch (item :: owned) rest
+    ;;
+
+    let precond state = function
+      | Select _ | Capture_opened | Capture_closed | Graph_replaced _
+      | Account_cleared | Local_copy_deleted -> true
+      | Capture_discarded -> Option.is_some state.direct_capture
+      | Capture_picker_requested _ ->
+        current_composer_owner state = Some Timeline_composer
+        && Option.exists Journal_capture.can_attach state.direct_capture
+      | Capture_assets_picked (_, id, _) when id <> Some state.capture_pick_request -> true
+      | Capture_assets_picked (items, _, _) ->
+        let owner = picker_owner state in
+        state.capture_picker_armed
+        && not (composer_saving state owner)
+        && Option.exists
+             (fun capture ->
+               Journal_capture.phase capture = Editing
+               && (Journal_capture.can_attach capture
+                   || List.length (Journal_capture.pending_attachments capture)
+                      = Journal_capture.attachment_limit))
+             (composer_capture state owner)
+        && fresh_batch (owned_by_picker state) items
+      | Capture_asset_picked _ | Capture_native_edit _ | Capture_task_intent _
+      | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _ -> false
+    ;;
+
+    let cleanup items = List.map (fun item -> Discard_staged_file item) items
+
+    let cleanup_ends_with items effects =
+      List.take (List.length items) (List.rev effects) = List.rev (cleanup items)
+    ;;
+
+    let saved_draft state graph_id =
+      Graph_drafts.find_opt (Logseq_db_types.Graph_types.Uuid.to_string graph_id) state.graph_drafts
+    ;;
+
+    let saved_capture state graph_id =
+      Option.bind (saved_draft state graph_id) (fun draft -> draft.capture_draft)
+    ;;
+
+    let postcond state event { next; effects } =
+      match event with
+      | Select selected ->
+        destination next = selected && next.direct_capture == state.direct_capture && effects = []
+      | Capture_opened ->
+        capture_presented next && effects = []
+        && (match state.direct_capture, next.direct_capture with
+            | Some before, Some after -> before == after
+            | None, Some after ->
+              Journal_capture.source after = ""
+              && Journal_capture.phase after = Editing
+              && ID.Text_input.Session_id.to_int64 (Journal_capture.session_id after)
+                 = state.next_local_sequence
+            | _, None -> false)
+      | Capture_closed ->
+        next.modal = No_modal && next.direct_capture == state.direct_capture && effects = []
+      | Capture_discarded ->
+        (match state.direct_capture with
+         | Some capture when Journal_capture.phase capture = Editing ->
+           next.direct_capture = None && next.modal = No_modal
+           && not next.capture_picker_armed
+           && next.capture_pick_request <> state.capture_pick_request
+           && effects = cleanup (Journal_capture.pending_attachments capture)
+         | _ -> next == state && effects = [])
+      | Capture_picker_requested source ->
+        next.capture_picker_armed && next.capture_pick_source = source
+        && next.capture_pick_owner = Some Timeline_composer
+        && next.capture_pick_request = state.capture_pick_request + 1
+        && next.direct_capture == state.direct_capture && effects = []
+      | Capture_assets_picked (items, id, _) when id <> Some state.capture_pick_request ->
+        let owned = owned_by_picker state in
+        next == state && effects = cleanup (List.filter (fun item ->
+          not (List.exists (same_path item) owned)) items)
+      | Capture_assets_picked (items, _, _) ->
+        let owned = owned_by_picker state in
+        let room = Journal_capture.attachment_limit - List.length owned in
+        not next.capture_picker_armed && picker_owner next = picker_owner state
+        && owned_by_picker next = owned @ List.take room items
+        && effects = cleanup (List.drop room items)
+      | Graph_replaced { generation; graph_id } ->
+        let restored =
+          if graph_id = state.draft_graph && Option.is_some graph_id then state.direct_capture
+          else Option.bind graph_id (saved_capture state)
+        in
+        next.graph_state.generation = generation && next.graph_state.graph_id = graph_id
+        && next.draft_graph = graph_id && next.modal = No_modal
+        && Option.map Journal_capture.source next.direct_capture
+           = Option.map Journal_capture.source restored
+        && attachments next.direct_capture = attachments restored
+        && (match state.draft_graph with
+            | None -> cleanup_ends_with (attachments state.direct_capture) effects
+            | Some id ->
+              let previous_items = attachments state.direct_capture in
+              (Some id = graph_id || attachments (saved_capture next id) = previous_items)
+              && effects = cleanup (List.concat_map (fun batch -> batch.batch_items)
+                 state.failed_capture_imports))
+      | Account_cleared ->
+        next.direct_capture = None && next.draft_graph = None
+        && Graph_drafts.is_empty next.graph_drafts && Graph_drafts.is_empty next.resident_states
+        && next.account_user_id = None
+        && cleanup_ends_with (attachments state.direct_capture) effects
+      | Local_copy_deleted ->
+        next.direct_capture = None && next.draft_graph = None
+        && Option.for_all (fun id -> saved_draft next id = None) state.draft_graph
+        && cleanup_ends_with (attachments state.direct_capture) effects
+      | Capture_asset_picked _ | Capture_native_edit _ | Capture_task_intent _
+      | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _ -> false
+    ;;
+
+    let staged_fixtures = lazy (
+      List.init (Journal_capture.attachment_limit + 2) (fun index ->
+        let identity offset = Printf.sprintf "71000000-0000-4000-a000-%012d" (4 * index + offset) in
+        let payload =
+          Printf.sprintf
+            {|{"action":"picked","selection":{"operation":"%s","asset":"%s","localMutation":"%s","metadataMutation":"%s","path":"/pure-fixture/root-navigation/%d.png","title":"fixture","type":"png"}}|}
+            (identity 0) (identity 1) (identity 2) (identity 3) index
+        in
+        match Journal_asset_import.decode_event payload with
+        | Ok (Picked (staged, _)) -> staged
+        | _ -> assert false))
+    ;;
+
+    let graph_fixtures = lazy (
+      List.map
+        (fun text -> Some (Result.get_ok (Logseq_db_types.Graph_types.Uuid.of_string text)))
+        ["71000000-0000-4000-b000-000000000001"; "71000000-0000-4000-b000-000000000002"])
+    ;;
+
+    let arb_input_event state =
+      let generation = state.graph_state.generation in
+      let generation = if generation = max_int then generation else generation + 1 in
+      let replacements =
+        List.map (fun graph_id -> Graph_replaced { generation; graph_id })
+          (None :: Lazy.force graph_fixtures)
+      in
+      let fixtures = Lazy.force staged_fixtures in
+      let owned = owned_by_picker state in
+      let fresh = List.filter (fun item -> not (List.exists (same_identity item) owned)) fixtures in
+      let active_batches =
+        List.map (fun limit ->
+          Capture_assets_picked (List.take limit fresh, Some state.capture_pick_request, None))
+          [1; 3]
+      in
+      let stale_batches =
+        Capture_assets_picked (List.take 2 fixtures, None, None)
+        :: (if state.capture_pick_request > 1
+           then [Capture_assets_picked
+                   (List.take 2 owned @ List.take 2 fresh,
+                    Some (state.capture_pick_request - 1), None)]
+           else [])
+      in
+      [ Select Journals; Select Favorites; Capture_opened; Capture_closed; Capture_discarded
+      ; Capture_picker_requested Files; Account_cleared; Local_copy_deleted
+      ] @ replacements @ active_batches @ stale_batches
+      |> List.filter (precond state)
+      |> QCheck.oneof_list ~print:show_input_event
+    ;;
+  end
+end
+
+let initial_state =
+  match Root_navigation.initial Startup with
+  | Ok state -> state
+  | Error _ -> .
+;;
 
 module Account_pure_lifecycle = struct
   module Machine = struct
@@ -2386,10 +2628,14 @@ let secondary_text value =
 
 (* App-only adapters interpret cleanup at the old transition boundary, before
    Update publishes state_ref. Never suppress a plan when the state is unchanged. *)
-let step_root ?allow_discard state event = finish_cleanup ?allow_discard (Root_navigation.step state event)
+let step_root ?allow_discard state event =
+  let { Root_navigation.next; effects } = Root_navigation.step state event in
+  List.iter (run_cleanup_instruction ?allow_discard) effects;
+  next
+;;
 
 let worker_response_transition state response =
-  finish_cleanup (with_cleanup (fun ~discard -> apply_worker_response ~discard state response))
+  step_root state (Completed response)
 ;;
 
 let manager_state_transition ?allow_discard state (manager : Graph_service.state) =
