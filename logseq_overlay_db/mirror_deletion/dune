@@ -1,0 +1,5 @@
+(library
+ (name logseq_overlay_db_mirror_deletion)
+ (package logseq_overlay_db)
+ (modules mirror_deletion)
+ (libraries stm_spec))

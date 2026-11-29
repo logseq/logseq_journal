@@ -9,6 +9,14 @@ open Types
 open Authoritative_store
 open Overlay_effect
 module Uuid_map = Map.Make (String)
+module Mirror_deletion = Logseq_overlay_db_mirror_deletion.Mirror_deletion.Make (struct
+    type generation = Types.mirror_generation
+    type receipt = Types.mirror_delete
+    type error = Types.mirror_delete_error
+
+    let equal_generation = Types.Mirror_generation.equal
+    let stale = Types.Mirror_delete_stale
+  end)
 
 type effect_footprint = footprint
 
@@ -34,13 +42,10 @@ let retirement_id_to_string = Graph.Retirement_id.to_string
 
 type prepared_mirror_deletion =
   { deletion_location : durable_mirror_location
-  ; deletion_generation : Types.mirror_generation
   ; deletion_ancestors : (string * Unix.stats) list
   ; deletion_retirement : retirement_id
   ; mutable deletion_ownership : Ownership.t option
-  ; mutable deletion_committed : Types.mirror_delete option
-  ; mutable deletion_cancelled : bool
-  ; mutable deletion_durable : bool
+  ; mutable deletion_state : Mirror_deletion.t
   }
 
 module Snapshot_activation_machine = struct
@@ -1219,6 +1224,12 @@ let read_deletion_receipt (location : durable_mirror_location) receipt_path =
    json |> member "committed" |> to_bool, version)
 ;;
 
+let confirm_deletion_receipt ~graph_directory ~data ~receipt result =
+  sync_deletion_directory (Filename.dirname data);
+  sync_deletion_directory (Filename.dirname graph_directory);
+  write_deletion_receipt receipt result true
+;;
+
 let collect_retired_mirrors (location : durable_mirror_location) =
   ignore (deletion_ancestors location);
   validate_retirement_directories location;
@@ -1258,23 +1269,20 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
       | exception Unix.Unix_error (Unix.ENOENT, _, _) -> false in
     let read_existing () = if exists receipt then Some (read_deletion_receipt location receipt) else None in
     let existing = read_existing () in
-    let preparation ?ownership ?committed ~durable generation =
+    let preparation ?ownership config generation =
       ( { deletion_location = location
-        ; deletion_generation = generation
         ; deletion_ancestors = ancestors
-      ; deletion_retirement = retirement; deletion_ownership = ownership; deletion_committed = committed
-        ; deletion_cancelled = false
-        ; deletion_durable = durable
+        ; deletion_retirement = retirement
+        ; deletion_ownership = ownership
+        ; deletion_state = Mirror_deletion.initial config |> Result.get_ok
         }
       , generation )
     in
     match existing with
     | Some (result, committed, version) when committed || exists data ->
       let persist_commit () =
-        sync_deletion_directory (Filename.dirname data);
-        sync_deletion_directory (Filename.dirname graph_directory);
-        write_deletion_receipt receipt result true;
-        Ok (preparation ~committed:result ~durable:true result.previous_generation) in
+        confirm_deletion_receipt ~graph_directory ~data ~receipt result;
+        Ok (preparation (Recovered result) result.previous_generation) in
       if committed then persist_commit () else (
         let observed = directory_stat data in
         validate_deletion_lease data;
@@ -1299,9 +1307,7 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
       validate_deletion_ancestors ancestors;
       if exists data || read_existing () <> existing
       then Error Types.Mirror_delete_stale
-      else (
-      let canceled, _ = preparation ~durable:false old.previous_generation in
-        Ok ({ canceled with deletion_cancelled = true }, old.previous_generation))
+      else Ok (preparation (Legacy_cancelled Released) old.previous_generation)
     | _ ->
       let observed = directory_stat graph_directory in
       validate_deletion_lease graph_directory;
@@ -1330,15 +1336,14 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
             | Some (old, false, 1) ->
               (* A pre-rename V1 preparation can only be canceled after acquiring
                  the live lease. Never grant it a fresh rename capability. *)
-              let canceled, _ = preparation ~ownership:owner ~durable:false generation in
-              Ok ({ canceled with deletion_cancelled = true }, old.previous_generation)
+              Ok (preparation ~ownership:owner (Legacy_cancelled Held) old.previous_generation)
             | Some (old, _, _) when not (Types.Mirror_generation.equal old.previous_generation generation) ->
               fail Types.Mirror_delete_stale
             | _ ->
               ensure_retirement_directory (Filename.dirname receipt);
               ensure_retirement_directory (Filename.dirname data);
               write_deletion_receipt receipt result false;
-              Ok (preparation ~ownership:owner ~durable:false generation))
+              Ok (preparation ~ownership:owner (Canonical generation) generation))
           with
           | exn -> fail (Types.Mirror_delete_failed (Printexc.to_string exn))))
   with
@@ -1346,86 +1351,115 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
   | exn -> Error (Types.Mirror_delete_failed (Printexc.to_string exn))
 ;;
 
-let mirror_deletion_committed preparation = preparation.deletion_durable
+let mirror_deletion_committed preparation = Mirror_deletion.is_durable preparation.deletion_state
 
-let cancel_mirror_deletion_checked preparation =
-  let released=match preparation.deletion_ownership with None->Ok()|Some owner->Ownership.release owner in
-  Result.map(fun()->
-    preparation.deletion_ownership<-None;
-    if preparation.deletion_committed=None then preparation.deletion_cancelled<-true)released
+let validate_mirror_deletion_paths preparation =
+  validate_deletion_ancestors preparation.deletion_ancestors;
+  validate_retirement_directories preparation.deletion_location
 ;;
 
-let cancel_mirror_deletion preparation = ignore(cancel_mirror_deletion_checked preparation)
-;;
-
-let commit_mirror_deletion preparation =
+let read_committed_mirror_deletion preparation =
   let location = preparation.deletion_location in
-  let _root, receipt, data = mirror_deletion_paths location preparation.deletion_retirement in
-  let durable =
-    try
-      validate_deletion_ancestors preparation.deletion_ancestors;
-      validate_retirement_directories location;
-      let result, committed, _ = read_deletion_receipt location receipt in
-      if committed then Some result else None
-    with
-    | _ -> None
+  let _, receipt, _ = mirror_deletion_paths location preparation.deletion_retirement in
+  try
+    validate_mirror_deletion_paths preparation;
+    let result, committed, _ = read_deletion_receipt location receipt in
+    if committed then Some result else None
+  with
+  | _ -> None
+;;
+
+let warn_mirror_confirmation_pending () =
+  report_warning "journal: phase=retirement operation=confirmMirrorRetirement code=confirmationPending\n"
+;;
+
+(* Drive one operation to its reply without yielding between the reducer turn
+   and directory rename or checked lease release. The worker serializes calls
+   on each prepared handle. *)
+let rec run_mirror_deletion preparation event =
+  let { Mirror_deletion.next; effects } = Mirror_deletion.step preparation.deletion_state event in
+  preparation.deletion_state <- next;
+  let continue event = run_mirror_deletion preparation event in
+  let location = preparation.deletion_location in
+  let graph_directory = Filename.dirname location.database_path in
+  let retirement_paths () = mirror_deletion_paths location preparation.deletion_retirement in
+  let release () =
+    match preparation.deletion_ownership with
+    | None -> Ok ()
+    | Some owner -> Ownership.release owner
   in
-  match preparation.deletion_committed, durable with
-  | Some result, _ | _, Some result ->
-    preparation.deletion_committed <- Some result;
-    (try
-       validate_deletion_ancestors preparation.deletion_ancestors;
-       validate_retirement_directories location;
-       sync_deletion_directory (Filename.dirname data);
-       sync_deletion_directory (Filename.dirname (Filename.dirname location.database_path));
-       write_deletion_receipt receipt result true;
-       preparation.deletion_durable <- true;
-       collect_retired_mirrors location
-     with _ -> report_warning "journal: phase=retirement operation=confirmMirrorRetirement code=confirmationPending\n");
-    Ok result
-  | None, None when preparation.deletion_cancelled || preparation.deletion_ownership = None -> Error Types.Mirror_delete_stale
-  | None, None ->
-    let graph_directory = Filename.dirname location.database_path in
-    let unchanged = try
-      validate_deletion_ancestors preparation.deletion_ancestors;
-      validate_retirement_directories location;
-      validate_deletion_lease graph_directory;
-      Types.Mirror_generation.equal preparation.deletion_generation
-        (directory_generation_as ~identity_path:graph_directory graph_directory)
-      with
-      | _ -> false
-    in
-    if not unchanged
-    then Error Types.Mirror_delete_stale
-    else (
-    let renamed =
-      try
-        if Sys.file_exists data then failwith "retirement destination is occupied";
-        let result, _, _ = read_deletion_receipt location receipt in
-        Unix.rename graph_directory data;
-        Ok result
+  List.find_map (function
+    | Mirror_deletion.Check_canonical ->
+      let observed =
+        try
+          validate_mirror_deletion_paths preparation;
+          validate_deletion_lease graph_directory;
+          Some (directory_generation_as ~identity_path:graph_directory graph_directory)
+        with
+        | _ -> None
+      in
+      continue (Canonical_checked observed)
+    | Rename_canonical ->
+      let _, receipt, data = retirement_paths () in
+      let renamed =
+        try
+          if Sys.file_exists data then failwith "retirement destination is occupied";
+          let result, _, _ = read_deletion_receipt location receipt in
+          Unix.rename graph_directory data;
+          Ok result
         with
         | exn -> Error (Types.Mirror_delete_failed (Printexc.to_string exn))
       in
-      match renamed with
-     | Error _ as error -> error
-     | Ok result ->
-       preparation.deletion_committed <- Some result;
-        (try
-           Option.iter
-             (fun owner -> ignore (Ownership.release owner))
-             preparation.deletion_ownership
-         with
-         | _ -> ());
-       preparation.deletion_ownership <- None;
-       (try
-          sync_deletion_directory (Filename.dirname data);
-          sync_deletion_directory (Filename.dirname graph_directory);
-          write_deletion_receipt receipt result true;
-          preparation.deletion_durable <- true;
-          collect_retired_mirrors location
-        with _ -> report_warning "journal: phase=retirement operation=confirmMirrorRetirement code=confirmationPending\n");
-       Ok result)
+      continue (Rename_finished renamed)
+    | Confirm (result, origin) ->
+      let _, receipt, data = retirement_paths () in
+      let confirmed =
+        try
+          if origin = `Replay then validate_mirror_deletion_paths preparation;
+          confirm_deletion_receipt ~graph_directory ~data ~receipt result;
+          true
+        with
+        | _ -> false
+      in
+      continue (Confirmation_finished confirmed)
+    | Release_lease `Checked ->
+      let released =
+        match release () with
+        | result -> result
+        | exception exn ->
+          ignore (continue (Release_finished (Error (Printexc.to_string exn))));
+          raise exn
+      in
+      if Result.is_ok released then preparation.deletion_ownership <- None;
+      continue (Release_finished released)
+    | Release_lease `Best_effort ->
+      (try ignore (release ()) with _ -> ());
+      preparation.deletion_ownership <- None;
+      None
+    | Collect_retired ->
+      (try collect_retired_mirrors location with _ -> warn_mirror_confirmation_pending ());
+      None
+    | Warn_confirmation_pending ->
+      warn_mirror_confirmation_pending ();
+      None
+    | (Commit_result _ | Cancel_result _) as reply -> Some reply)
+    effects
+;;
+
+let cancel_mirror_deletion_checked preparation =
+  match run_mirror_deletion preparation Cancel_requested with
+  | Some (Cancel_result result) -> result
+  | _ -> failwith "mirror deletion did not return a cancellation result"
+;;
+
+let cancel_mirror_deletion preparation = ignore (cancel_mirror_deletion_checked preparation)
+;;
+
+let commit_mirror_deletion preparation =
+  let committed = read_committed_mirror_deletion preparation in
+  match run_mirror_deletion preparation (Commit_requested committed) with
+  | Some (Commit_result result) -> result
+  | _ -> failwith "mirror deletion did not return a commit result"
 ;;
 
 let validate_receipts sqlite =
