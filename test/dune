@@ -6,7 +6,7 @@
 (test
  (name timeline_filter_contract_test)
  (modules timeline_filter_contract_test)
- (libraries journal_timeline_filter_impl))
+ (libraries journal_timeline_filter_impl qcheck-core))
 
 (library
  (name coordination_test_fixture)
@@ -249,7 +249,14 @@
  (modules journal_media_test)
  (libraries app uri coordination_test_fixture logseq_journal.worker_coordination
   logseq_db_types
-  logseq_db_worker.lui))
+  logseq_db_worker.lui
+  qcheck-core))
+
+(test
+ (name journal_graph_favorites_plan_test)
+ (modules journal_graph_favorites_plan_test)
+ (libraries app coordination_test_fixture journal_app_business
+  logseq_db_worker.typed_data logseq_journal.worker_coordination qcheck-core))
 
 (test
  (name journal_media_runtime_test)
