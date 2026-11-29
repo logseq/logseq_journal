@@ -257,8 +257,19 @@ type unprotection_request =
 type outbox_plan =
   | Submit_plan of outbox_record list
   | Retry_plan of Types.submission_batch_id * outbox_record list
-  | Accept_plan of Types.submission_batch_id * Types.acceptance_barrier
-  | Reject_plan of Types.submission_batch_id * Types.rejection_resolution
+  | Accept_plan of
+      Types.submission_batch_id * Types.acceptance_barrier * Transition.acceptance_position
+  | Reject_stale_plan of
+      { batch_id : Types.submission_batch_id
+      ; through : Types.server_cursor
+      ; covered : bool
+      }
+  | Reject_definitive_plan of
+      { batch_id : Types.submission_batch_id
+      ; accepted : outbox_record list
+      ; blocked : outbox_record list
+      ; resend : outbox_record list
+      }
   | Duplicate_plan
 
 type prepared_outbox_transition =
@@ -460,17 +471,7 @@ let checksum_value checksum =
   | _ -> value
 ;;
 
-(* Submission ordinals are small local offsets, not server cursors. Keep the
-   checked interval arithmetic here; authoritative progress never narrows to int. *)
-let advance_cursor cursor count =
-  let value = Types.Server_cursor.to_int64 cursor in
-  let count = Int64.of_int count in
-  if count < 0L || value > Int64.sub Int64.max_int count
-  then Error "server cursor interval overflows int64"
-  else
-    Types.Server_cursor.of_int64 (Int64.add value count)
-    |> Result.map_error (fun `Negative_cursor -> "negative server cursor interval")
-;;
+let advance_cursor = Transition.advance_cursor
 
 let protected_snapshot_datoms database =
   if not (Authoritative_checksum.graph_e2ee database)
@@ -7587,12 +7588,6 @@ let batch_records database id =
     database.outbox
 ;;
 
-let validate_rejection_partition records (partition : Types.rejection_member_partition) =
-  Transition.validate_rejection_partition
-    ~expected:(List.map (fun (record : outbox_record) -> record.mutation_id) records)
-    partition
-;;
-
 let records_for_ids records ids =
   List.map
     (fun id ->
@@ -7617,90 +7612,33 @@ let mutation_required_uuids (record:outbox_record) = match record.mutation with
   | Create_journal_page _ -> []
 ;;
 
-let submission_records_are_in_sequence_order records =
-  let rec loop previous = function
-    | [] -> true
-    | (record : outbox_record) :: rest ->
-      record.sequence > previous && loop record.sequence rest
-  in
-  loop 0 records
-;;
 
-let ineligible_submission_dependency database selected =
-  List.find_map
+let submission_dependency_owners database selected =
+  List.map
     (fun (record : outbox_record) ->
-       let has_unselected_queued_owner required =
-         database.outbox
-         |> List.find_opt (fun (candidate : outbox_record) ->
-           candidate.sequence < record.sequence
-           && candidate.transport_state = Types.Queued
-           && List.exists
-                (Graph.Uuid.equal required)
-                (mutation_introduced_uuids candidate))
-         |> function
-         | None -> false
-         | Some owner ->
-           not
-             (List.exists
-                (fun (candidate : outbox_record) -> candidate == owner)
-                selected)
+       let owners =
+         mutation_required_uuids record
+         |> List.filter_map (fun required ->
+           database.outbox
+           |> List.find_map (fun (candidate : outbox_record) ->
+             if
+               candidate.sequence < record.sequence
+               && candidate.transport_state = Types.Queued
+               && List.exists
+                    (Graph.Uuid.equal required)
+                    (mutation_introduced_uuids candidate)
+             then Some candidate.mutation_id
+             else None))
        in
-       if
-         List.exists has_unselected_queued_owner (mutation_required_uuids record)
-       then Some record.mutation_id
-       else None)
+       record.mutation_id, owners)
     selected
 ;;
 
-let rejection_suffix_records records (partition : Types.rejection_member_partition) =
-  let failed = records_for_ids records (Option.to_list partition.failed_member) in
-  let unavailable =
-    ref
-      (partition.missing_uuids
-       @ List.concat_map
-           (fun (record : outbox_record) -> mutation_introduced_uuids record)
-           failed)
-  in
-  records_for_ids records partition.unexecuted_suffix
-  |> List.fold_left
-       (fun (dependent, independent) (record : outbox_record) ->
-          let is_dependent =
-            mutation_required_uuids record
-            |> List.exists (fun required ->
-              List.exists (Graph.Uuid.equal required) !unavailable)
-          in
-          if is_dependent
-          then (
-            unavailable := mutation_introduced_uuids record @ !unavailable;
-            record :: dependent, independent)
-          else dependent, record :: independent)
-       ([], [])
-  |> fun (dependent, independent) -> List.rev dependent, List.rev independent
-;;
-
 let expected_origin_cursor (record : outbox_record) =
-  match
-    record.submission_t_before, record.submission_ordinal, record.submission_count
-  with
-  | Some t_before, Some ordinal, Some count when ordinal >= 0 && ordinal < count ->
-    advance_cursor t_before (ordinal + 1)
-  | _ -> Error "own transaction omitted its frozen submission interval"
-;;
-
-let strip_versioned_prefix prefix value =
-  let prefix = prefix ^ ":v1:" in
-  if
-    String.length value >= String.length prefix
-    && String.sub value 0 (String.length prefix) = prefix
-  then String.sub value (String.length prefix) (String.length value - String.length prefix)
-  else value
-;;
-
-let acceptance_barrier_is_current database (barrier : Types.acceptance_barrier) =
-  Types.Server_cursor.equal barrier.through database.checkpoint
-  && String.equal
-       (strip_versioned_prefix "checksum" (Types.Checksum.to_string barrier.checksum))
-       (strip_versioned_prefix "checksum" database.checkpoint_metadata.checksum)
+  Transition.expected_origin_cursor
+    ~baseline:record.submission_t_before
+    ~ordinal:record.submission_ordinal
+    ~count:record.submission_count
 ;;
 
 let rec authoritative_tree_is_present database ~parent (tree : Types.block_tree) =
@@ -7875,6 +7813,63 @@ let accepted_record_satisfied database records (record : outbox_record) =
     | _ -> authoritative_satisfies_record database record)
 ;;
 
+let outbox_transition_member ~include_dependencies (record : outbox_record) =
+  { Transition.id = record.mutation_id
+  ; sequence = record.sequence
+  ; transport = record.transport_state
+  ; operation = operation_of_mutation record.mutation
+  ; plaintext_bytes = String.length record.normalized_transaction
+  ; has_protected_wire = Option.is_some record.protected_transaction
+  ; baseline = record.submission_t_before
+  ; ordinal = record.submission_ordinal
+  ; count = record.submission_count
+  ; observed_origin = record.observed_origin_cursor
+  ; requires = (if include_dependencies then mutation_required_uuids record else [])
+  ; introduces = (if include_dependencies then mutation_introduced_uuids record else [])
+  }
+;;
+
+let outbox_terminal_observation database id =
+  read_terminal_batch database id
+  |> Result.map
+       (Option.map (fun { terminal_outcome; _ } ->
+          match terminal_outcome with
+          | Terminal_stale { through; executed_through } ->
+            Transition.Terminal_stale { through; executed_through }
+          | Terminal_accepted barrier -> Transition.Terminal_accepted barrier
+          | Terminal_proven_unexecuted _ -> Transition.Terminal_proven_unexecuted))
+;;
+
+let outbox_transition_evidence database (transition : Types.outbox_transition) =
+  match transition with
+  | Submit_group ids ->
+    let records = List.filter_map (find_outbox database) ids in
+    ( records
+    , Transition.Submission
+        { members =
+            List.map (outbox_transition_member ~include_dependencies:false) records
+        ; queued_dependency_owners = submission_dependency_owners database records
+        } )
+  | Retry_group id | Accept_group { batch_id = id; _ } | Reject_group { batch_id = id; _ }
+    ->
+    let records = batch_records database id in
+    let include_dependencies, terminal =
+      match transition with
+      | Retry_group _ -> false, Ok None
+      | Reject_group { resolution = Definitive _; _ } ->
+        true, outbox_terminal_observation database id
+      | Accept_group _ | Reject_group { resolution = Stale _; _ } ->
+        false, outbox_terminal_observation database id
+      | Submit_group _ -> assert false
+    in
+    ( records
+    , Transition.Existing_batch
+        { id
+        ; members = List.map (outbox_transition_member ~include_dependencies) records
+        ; terminal
+        } )
+;;
+
 let begin_outbox_transition database ~expected transition =
   Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
     if database.closed
@@ -7882,6 +7877,16 @@ let begin_outbox_transition database ~expected transition =
     else if not (Types.sync_token_equal expected (sync_token database.sync_revision))
     then Error Types.Outbox_sync_token_conflict
     else (
+      let records, target = outbox_transition_evidence database transition in
+      let state =
+        Transition.Machine.initial
+          { checkpoint = database.checkpoint
+          ; checkpoint_checksum = database.checkpoint_metadata.checksum
+          ; maximum_wire_bytes = database.dependencies.limits.wire_batch_max_bytes
+          ; target
+          }
+        |> Result.get_ok
+      in
       let make plan protection_request =
         Ok
           ( { transition_owner = database
@@ -7893,206 +7898,44 @@ let begin_outbox_transition database ~expected transition =
             }
           , protection_request )
       in
-      match transition with
-      | Types.Submit_group [] ->
-        Error (Types.Outbox_transition_invalid "empty submit group")
-      | Submit_group ids ->
-        let duplicate = duplicate_by Graph.Uuid.equal ids in
-        if Option.is_some duplicate
-        then Error (Types.Outbox_transition_invalid "duplicate submit member")
-        else (
-          let records = List.map (find_outbox database) ids in
-          if List.exists Option.is_none records
-          then Error (Types.Outbox_transition_invalid "submit member is missing")
-          else (
-            let records = List.map Option.get records in
-            let ineligible_dependency =
-              ineligible_submission_dependency database records
-            in
-            if
-              List.exists
-                (fun (record : outbox_record) -> record.transport_state <> Types.Queued)
-                records
-            then Error (Types.Outbox_transition_invalid "submit member is not queued")
-            else if
-              Result.is_error (advance_cursor database.checkpoint (List.length records))
-            then
-              Error
-                (Types.Outbox_transition_invalid "server cursor interval overflows int64")
-            else if not (submission_records_are_in_sequence_order records)
-            then Error (Types.Outbox_transition_invalid "submit members are reordered")
-            else if Option.is_some ineligible_dependency
-            then
-              Error
-                (Types.Outbox_dependency_ineligible (Option.get ineligible_dependency))
-            else if
-              List.length records > 1
-              && List.exists
-                   (fun (record : outbox_record) ->
-                      operation_of_mutation record.mutation
-                      = Types.Delete_blocks_operation)
-                   records
-            then Error Types.Outbox_delete_requires_singleton
-            else (
-              let total_bytes =
-                List.fold_left
-                  (fun total (record : outbox_record) ->
-                     total + String.length record.normalized_transaction)
-                  0
-                  records
-              in
-              if total_bytes > database.dependencies.limits.wire_batch_max_bytes
-              then Error Types.Outbox_limit_exceeded
-              else (
-                let items =
-                  records
-                  |> List.concat_map (fun (record : outbox_record) ->
-                    record_operations record
-                    |> Sync_tx_codec.protected_plaintexts
-                    |> Result.get_ok
-                    |> List.map (fun value -> record.mutation_id, value))
-                  |> List.mapi (fun index (mutation_id, value) ->
-                    crypto_item_id database.sync_revision index mutation_id, value)
-                in
-                let request =
-                  { protection_owner = database
-                  ; protection_revision = database.sync_revision
-                  ; protection_items = items
-                  ; protection_consumed = false
-                  }
-                in
-                make (Submit_plan records) (Some request)))))
-      | Retry_group id ->
-        let records = batch_records database id in
-        if records = []
-        then Error (Types.Outbox_transition_invalid "retry batch is missing")
-        else if
-          List.exists
-            (fun (record : outbox_record) ->
-               match record.transport_state with
-               | Submitted _ -> false
-               | _ -> true)
-            records
-        then
-          Error (Types.Outbox_transition_invalid "retry batch is not transport-uncertain")
-        else if
-          List.exists
-            (fun (record : outbox_record) -> Option.is_none record.protected_transaction)
-            records
-        then Error (Types.Outbox_transition_invalid "retry batch has no protected bytes")
-        else make (Retry_plan (id, records)) None
-      | Accept_group { batch_id = id; barrier } ->
-        (match read_terminal_batch database id with
-         | Error message -> Error (Types.Outbox_transition_invalid message)
-         | Ok
-             (Some { terminal_outcome = Terminal_stale { through; executed_through }; _ })
-           ->
-           (match executed_through with
-            | Some executed
-              when Types.Server_cursor.compare executed barrier.through <= 0
-                   && Types.Server_cursor.compare barrier.through through <= 0 ->
-              make Duplicate_plan None
-            | _ ->
-              Error
-                (Types.Outbox_transition_invalid
-                   "acceptance contradicts settled Stale evidence"))
-         | Ok (Some { terminal_outcome = Terminal_accepted accepted; _ })
-           when Transition.acceptance_barriers_equal accepted barrier ->
-           make Duplicate_plan None
-         | Ok (Some { terminal_outcome = Terminal_accepted _; _ }) ->
-           Error (Types.Outbox_transition_invalid "terminal acceptance mismatch")
-         | Ok (Some { terminal_outcome = Terminal_proven_unexecuted _; _ }) ->
-           Error
-             (Types.Outbox_transition_invalid
-                "acceptance contradicts proven conditional non-execution")
-         | Ok None when batch_records database id = [] ->
-           Error (Types.Outbox_transition_invalid "accept batch is missing")
-         | Ok None ->
-           let records = batch_records database id in
-           let through = barrier.through in
-           let validate result (record : outbox_record) =
-             Result.bind result (fun () ->
-               Result.bind (expected_origin_cursor record) (fun expected ->
-                 if Types.Server_cursor.compare expected through > 0
-                 then Error "acceptance barrier precedes its own submission interval"
-                 else if Types.Server_cursor.compare through database.checkpoint <= 0
-                 then (
-                   match record.observed_origin_cursor with
-                   | Some cursor when Types.Server_cursor.equal cursor expected -> Ok ()
-                   | None | Some _ ->
-                     Error "covered acceptance has no durable origin evidence")
-                 else Ok ()))
-           in
-           (match List.fold_left validate (Ok ()) records with
-            | Error message -> Error (Types.Outbox_transition_invalid message)
-            | Ok () ->
-              if
-                Types.Server_cursor.equal through database.checkpoint
-                && not (acceptance_barrier_is_current database barrier)
-              then Error (Types.Outbox_transition_invalid "acceptance checksum mismatch")
-              else make (Accept_plan (id, barrier)) None))
-      | Reject_group { batch_id = id; resolution } ->
-        (match read_terminal_batch database id with
-         | Error message -> Error (Types.Outbox_transition_invalid message)
-         | Ok (Some { terminal_outcome = Terminal_stale { through; _ }; _ }) ->
-           (match resolution with
-            | Types.Stale current when Types.Server_cursor.equal through current.through
-              -> make Duplicate_plan None
-            | _ ->
-              Error (Types.Outbox_transition_invalid "terminal Stale rejection mismatch"))
-         | Ok (Some { terminal_outcome = Terminal_accepted _; _ }) ->
-           Error (Types.Outbox_transition_invalid "batch already accepted")
-         | Ok (Some { terminal_outcome = Terminal_proven_unexecuted _; _ }) ->
-           make Duplicate_plan None
-         | Ok None ->
-           let records = batch_records database id in
-           if records = []
-           then Error (Types.Outbox_transition_invalid "reject batch is missing")
-           else (
-             match resolution with
-             | Types.Stale { through } ->
-               if
-                 List.exists
-                   (fun (record : outbox_record) ->
-                      match record.submission_t_before with
-                      | Some baseline -> Types.Server_cursor.compare through baseline <= 0
-                      | None -> true)
-                   records
-               then
-                 Error
-                   (Types.Outbox_transition_invalid
-                      "Stale barrier does not advance the submitted baseline")
-               else if
-                 List.exists
-                   (fun (record : outbox_record) ->
-                      match record.transport_state with
-                      | Accepted_pending_authoritative _ -> true
-                      | _ -> false)
-                   records
-               then
-                 Error
-                   (Types.Outbox_transition_invalid
-                      "Stale rejection contradicts acceptance")
-               else (
-                 match
-                   List.find_map
-                     (fun (record : outbox_record) ->
-                        match record.transport_state with
-                        | Stale_rejected_pending_authoritative { through; _ } ->
-                          Some through
-                        | _ -> None)
-                     records
-                 with
-                 | Some previous when Types.Server_cursor.equal previous through ->
-                   make Duplicate_plan None
-                 | Some _ ->
-                   Error
-                     (Types.Outbox_transition_invalid "pending Stale rejection mismatch")
-                 | None -> make (Reject_plan (id, resolution)) None)
-             | Definitive { partition; _ } ->
-               (match validate_rejection_partition records partition with
-                | Error message -> Error (Types.Outbox_transition_invalid message)
-                | Ok () -> make (Reject_plan (id, resolution)) None)))))
+      match (Transition.Machine.step state transition).effects with
+      | [ Deny error ] -> Error error
+      | [ Apply (Submit ids) ] ->
+        let records = records_for_ids records ids in
+        let items =
+          records
+          |> List.concat_map (fun (record : outbox_record) ->
+            record_operations record
+            |> Sync_tx_codec.protected_plaintexts
+            |> Result.get_ok
+            |> List.map (fun value -> record.mutation_id, value))
+          |> List.mapi (fun index (mutation_id, value) ->
+            crypto_item_id database.sync_revision index mutation_id, value)
+        in
+        let request =
+          { protection_owner = database
+          ; protection_revision = database.sync_revision
+          ; protection_items = items
+          ; protection_consumed = false
+          }
+        in
+        make (Submit_plan records) (Some request)
+      | [ Apply (Retry id) ] -> make (Retry_plan (id, records)) None
+      | [ Apply (Accept (id, barrier, position)) ] ->
+        make (Accept_plan (id, barrier, position)) None
+      | [ Apply (Reject_stale { batch_id; through; covered }) ] ->
+        make (Reject_stale_plan { batch_id; through; covered }) None
+      | [ Apply (Reject_definitive { batch_id; accepted; blocked; resend }) ] ->
+        make
+          (Reject_definitive_plan
+             { batch_id
+             ; accepted = records_for_ids records accepted
+             ; blocked = records_for_ids records blocked
+             ; resend = records_for_ids records resend
+             })
+          None
+      | [ Apply Duplicate ] -> make Duplicate_plan None
+      | _ -> assert false))
 ;;
 
 let protection_plaintexts request = request.protection_items
@@ -8145,11 +7988,8 @@ let make_batch preparation encrypted =
     match preparation.plan with
     | Submit_plan records -> records, batch_id (List.hd records)
     | Retry_plan (id, records) -> records, id
-    | Reject_plan (id, Definitive { partition; _ }) ->
-      let records = batch_records preparation.transition_owner id in
-      let _dependent, independent = rejection_suffix_records records partition in
-      independent, batch_id (List.hd independent)
-    | Accept_plan _ | Reject_plan (_, Stale _) | Duplicate_plan ->
+    | Reject_definitive_plan { resend; _ } -> resend, batch_id (List.hd resend)
+    | Accept_plan _ | Reject_stale_plan _ | Duplicate_plan ->
       invalid_arg "transition has no submission batch"
   in
   let protected_transactions =
@@ -8205,7 +8045,8 @@ let make_batch preparation encrypted =
       (match preparation.plan with
        | Retry_plan (_, record :: _) -> Option.get record.submission_t_before
        | Retry_plan (_, []) -> invalid_arg "retry batch is empty"
-       | Submit_plan _ | Reject_plan _ | Accept_plan _ | Duplicate_plan ->
+       | Submit_plan _ | Reject_definitive_plan _ | Reject_stale_plan _
+       | Accept_plan _ | Duplicate_plan ->
          preparation.transition_owner.checkpoint)
     ~wires
   |> Result.get_ok
@@ -8223,7 +8064,8 @@ let outbox_fits_submission preparation records batch =
   let capture_dependency_shadows =
     match preparation.plan with
     | Submit_plan _ -> true
-    | Retry_plan _ | Accept_plan _ | Reject_plan _ | Duplicate_plan -> false
+    | Retry_plan _ | Accept_plan _ | Reject_definitive_plan _ | Reject_stale_plan _
+    | Duplicate_plan -> false
   in
   let replacements =
     List.combine records protected_transactions
@@ -8267,12 +8109,10 @@ let outbox_submission_batch preparation ~encrypted =
     | Retry_plan (_, (record :: _ as records)) ->
       advance_cursor (Option.get record.submission_t_before) (List.length records)
       |> Result.map (fun _ -> ())
-    | Reject_plan (id, Definitive { partition; _ }) ->
-      let records = batch_records preparation.transition_owner id in
-      let _, independent = rejection_suffix_records records partition in
-      advance_cursor preparation.transition_owner.checkpoint (List.length independent)
+    | Reject_definitive_plan { resend; _ } ->
+      advance_cursor preparation.transition_owner.checkpoint (List.length resend)
       |> Result.map (fun _ -> ())
-    | Retry_plan (_, []) | Accept_plan _ | Reject_plan (_, Stale _) | Duplicate_plan ->
+    | Retry_plan (_, []) | Accept_plan _ | Reject_stale_plan _ | Duplicate_plan ->
       Ok ()
   in
   match interval with
@@ -8305,20 +8145,14 @@ let outbox_submission_batch preparation ~encrypted =
        if not (outbox_fits_submission preparation records batch)
        then Error Types.Outbox_limit_exceeded
        else Ok (Some batch)
-     | Reject_plan (_, Definitive { partition; _ }), None, None ->
-       let id =
-         match preparation.plan with
-         | Reject_plan (id, _) -> id
-         | _ -> assert false
-       in
-       let records = batch_records preparation.transition_owner id in
-       let _dependent, independent = rejection_suffix_records records partition in
+     | Reject_definitive_plan { resend; _ }, None, None ->
        Ok
-         (match independent with
+         (match resend with
           | [] -> None
           | _ -> Some (make_batch preparation None))
-     | (Accept_plan _ | Reject_plan _ | Duplicate_plan), None, None -> Ok None
-     | (Retry_plan _ | Accept_plan _ | Reject_plan _ | Duplicate_plan), _, Some _ ->
+     | (Accept_plan _ | Reject_stale_plan _ | Duplicate_plan), None, None -> Ok None
+     | (Retry_plan _ | Accept_plan _ | Reject_definitive_plan _ | Reject_stale_plan _
+       | Duplicate_plan), _, Some _ ->
        Error Types.Outbox_crypto_unexpected
      | _ ->
        Error (Types.Outbox_transition_invalid "preparation crypto state is inconsistent"))
@@ -10158,15 +9992,11 @@ let apply_outbox_transition database preparation ~encrypted =
               let previous_projection = database.projection in
               let logical_before =
                 match preparation.plan with
-                | Accept_plan (_, barrier)
-                  when Types.Server_cursor.compare barrier.through database.checkpoint
-                       <= 0 -> Some (snapshot_of_database database)
-                | Reject_plan (_, Definitive _) -> Some (snapshot_of_database database)
-                | Reject_plan (_, Stale { through })
-                  when Types.Server_cursor.compare through database.checkpoint <= 0 ->
+                | Accept_plan (_, _, Covered _) | Reject_definitive_plan _
+                | Reject_stale_plan { covered = true; _ } ->
                   Some (snapshot_of_database database)
                 | Submit_plan _ | Retry_plan _ | Accept_plan _
-                | Reject_plan (_, Stale _)
+                | Reject_stale_plan _
                 | Duplicate_plan -> None
               in
               let previous_outbox = database.outbox in
@@ -10210,21 +10040,16 @@ let apply_outbox_transition database preparation ~encrypted =
                        record.attempt_count <- record.attempt_count + 1)
                     records;
                   Types.Logically_active, []
-                | Accept_plan (id, barrier)
-                  when Types.Server_cursor.compare barrier.through database.checkpoint > 0
-                  ->
+                | Accept_plan (id, barrier, Awaiting_authoritative) ->
                   List.iter
                     (fun (record : outbox_record) ->
                        record.transport_state <- Types.Accepted_pending_authoritative id;
                        record.acceptance_barrier <- Some barrier)
                     (batch_records database id);
                   Types.Logically_active, []
-                | Accept_plan (id, barrier) ->
+                | Accept_plan (id, _, Covered { superseded }) ->
                   let records = batch_records database id in
                   let current_root = authoritative_database database in
-                  let barrier_is_behind =
-                    Types.Server_cursor.compare barrier.through database.checkpoint < 0
-                  in
                   let incorporated, mismatched =
                     List.partition
                       (fun (record : outbox_record) ->
@@ -10235,7 +10060,7 @@ let apply_outbox_transition database preparation ~encrypted =
                          | Create_journal_page _
                          | Set_task_status _
                          | Clear_task_status _
-                           when barrier_is_behind -> true
+                           when superseded -> true
                          | _ -> accepted_record_satisfied current_root records record)
                       records
                   in
@@ -10277,30 +10102,22 @@ let apply_outbox_transition database preparation ~encrypted =
                                incorporated))
                        database.outbox;
                   Types.Logically_inactive, records
-                | Reject_plan (id, Types.Stale { through }) ->
-                  let records = batch_records database id in
+                | Reject_stale_plan { batch_id; through; _ } ->
+                  let records = batch_records database batch_id in
                   List.iter
                     (fun (record : outbox_record) ->
                        record.transport_state
                        <- Types.Stale_rejected_pending_authoritative
-                            { batch_id = id; through };
+                            { batch_id; through };
                        record.acceptance_barrier <- None;
                        record.stale_earliest_conflict_cursor <- None;
                        record.stale_conflicts <- [])
                     records;
                   Types.Logically_active, []
-                | Reject_plan (id, Definitive { partition; _ }) ->
-                  let records = batch_records database id in
-                  let accepted = records_for_ids records partition.accepted_prefix in
-                  let failed =
-                    records_for_ids records (Option.to_list partition.failed_member)
-                  in
-                  let dependent, independent =
-                    rejection_suffix_records records partition
-                  in
+                | Reject_definitive_plan { batch_id; accepted; blocked; resend } ->
                   List.iter
                     (fun (record : outbox_record) ->
-                       record.transport_state <- Types.Accepted_pending_authoritative id)
+                       record.transport_state <- Types.Accepted_pending_authoritative batch_id)
                     accepted;
                   List.iter
                     (fun (record : outbox_record) ->
@@ -10310,24 +10127,24 @@ let apply_outbox_transition database preparation ~encrypted =
                        record.acceptance_barrier <- None;
                        record.dependency_shadows <- empty_dependency_shadows;
                        record.transport_state <- Types.Blocked)
-                    (failed @ dependent);
+                    blocked;
                   Option.iter
                     (fun batch ->
                        update_submitted
                          database
                          ~capture_dependency_shadows:false
-                         independent
+                         resend
                          batch)
                     submission_batch;
-                  ( (if accepted = [] && independent = []
+                  ( (if accepted = [] && resend = []
                      then Types.Logically_inactive
                      else Logically_active)
-                  , failed @ dependent )
+                  , blocked )
                 | Duplicate_plan -> assert false
               in
               let stale_batches, affected_records =
                 match preparation.plan with
-                | Reject_plan (_, Stale _) ->
+                | Reject_stale_plan _ ->
                   let candidate, executed, batches =
                     settle_stale_records
                       ~checkpoint:database.checkpoint
@@ -10376,12 +10193,13 @@ let apply_outbox_transition database preparation ~encrypted =
                 stale_batches
                 @
                 match preparation.plan with
-                | Accept_plan (terminal_batch_id, terminal_acceptance_barrier) ->
+                | Accept_plan (terminal_batch_id, terminal_acceptance_barrier, _) ->
                   [ { terminal_batch_id
                     ; terminal_outcome = Terminal_accepted terminal_acceptance_barrier
                     }
                   ]
-                | Submit_plan _ | Retry_plan _ | Reject_plan _ | Duplicate_plan -> []
+                | Submit_plan _ | Retry_plan _ | Reject_definitive_plan _
+                | Reject_stale_plan _ | Duplicate_plan -> []
               in
               database.sync_revision <- database.sync_revision + 1;
               match persist_outbox ~terminal_batches database with
@@ -11383,7 +11201,7 @@ let commit_authoritative_candidate database prepared =
             let checksum =
               Types.authoritative_batch_checksum preparation.authoritative_batch
               |> Option.map Types.Checksum.to_string
-              |> Option.map (strip_versioned_prefix "checksum")
+              |> Option.map Transition.checksum_payload
               |> Option.value ~default:database.checkpoint_metadata.checksum
             in
             let metadata =
