@@ -386,6 +386,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let creator: TimelineCreator?
     let tags: [String]?
     let runs: [TitleRun]?
+    let quoted: Bool?
     let maxLines: Int?
     let id: String?
     let level: Int?
@@ -1477,6 +1478,16 @@ struct JournalSheetDismissButton: SwiftUI.View {
     return result
   }
 
+  private static func quoteText(_ text: AttributedString) -> AttributedString? {
+    let characters = text.characters
+    // Quote containers supply spacing at their edges. Keep interior line breaks.
+    guard characters.contains(where: { !$0.isWhitespace }),
+          let start = characters.firstIndex(where: { !$0.isNewline }),
+          let end = characters.lastIndex(where: { !$0.isNewline })
+    else { return nil }
+    return AttributedString(text[start..<characters.index(after: end)])
+  }
+
   private struct DetailText: SwiftUI.View {
     let text: AttributedString
     let id: String?
@@ -1517,6 +1528,24 @@ struct JournalSheetDismissButton: SwiftUI.View {
     }
   }
 
+  private struct QuoteRail<Content: SwiftUI.View>: SwiftUI.View {
+    let depth: Int
+    let content: Content
+
+    var body: some SwiftUI.View {
+      content
+        .padding(.leading, depth == 0 ? 12 : 9)
+        .overlay(alignment: .leading) {
+          Capsule()
+            .fill(Color.secondary.opacity(depth == 0 ? 0.65 : 0.45))
+            .frame(width: depth == 0 ? 3 : 2)
+            .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Quote")
+    }
+  }
+
   private struct DetailQuoteSections: SwiftUI.View {
     private struct Section: Identifiable {
       var range: Range<Int>
@@ -1543,32 +1572,14 @@ struct JournalSheetDismissButton: SwiftUI.View {
       return sections
     }
 
-    private func sectionText(_ runs: ArraySlice<TitleRun>) -> AttributedString? {
-      let text = JournalChrome.attributed(Array(runs), fallback: "")
-      let characters = text.characters
-      // The stack supplies spacing at quote boundaries. Keep interior line breaks.
-      guard characters.contains(where: { !$0.isWhitespace }),
-            let start = characters.firstIndex(where: { !$0.isNewline }),
-            let end = characters.lastIndex(where: { !$0.isNewline })
-      else { return nil }
-      return AttributedString(text[start..<characters.index(after: end)])
-    }
-
     var body: some SwiftUI.View {
       VStack(alignment: .leading, spacing: 6) {
         ForEach(sections) { section in
+          let content = runs[section.range]
           if section.quoteID != nil {
-            DetailQuoteSections(runs: runs[section.range], level: level, depth: depth + 1)
-              .padding(.leading, depth == 0 ? 12 : 9)
-              .overlay(alignment: .leading) {
-                Capsule()
-                  .fill(Color.secondary.opacity(depth == 0 ? 0.65 : 0.45))
-                  .frame(width: depth == 0 ? 3 : 2)
-                  .accessibilityHidden(true)
-              }
-              .accessibilityElement(children: .contain)
-              .accessibilityLabel("Quote")
-          } else if let text = sectionText(runs[section.range]) {
+            QuoteRail(depth: depth,
+                      content: DetailQuoteSections(runs: content, level: level, depth: depth + 1))
+          } else if let text = JournalChrome.quoteText(JournalChrome.attributed(Array(content), fallback: "")) {
             DetailText(text: text, level: level)
           }
         }
@@ -2119,7 +2130,9 @@ struct JournalSheetDismissButton: SwiftUI.View {
       case .boundedText:
         if let text = properties?.text, let maxLines = properties?.maxLines,
           maxLines > 0, context.childIDs.isEmpty {
-          Text(JournalChrome.attributed(properties?.runs, fallback: text))
+          let attributed = JournalChrome.attributed(properties?.runs, fallback: text)
+          let quoted = properties?.quoted == true
+          let label = Text(quoted ? JournalChrome.quoteText(attributed) ?? attributed : attributed)
             .font(properties?.level == 1 ? .subheadline : .body)
             .foregroundStyle(properties?.level == 1 ? .secondary : .primary)
             .multilineTextAlignment(.leading)
@@ -2127,6 +2140,11 @@ struct JournalSheetDismissButton: SwiftUI.View {
             .truncationMode(.tail)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+          if quoted {
+            QuoteRail(depth: 0, content: label)
+          } else {
+            label
+          }
         }
       case .detailText:
         if let properties, let text = properties.text, let id = properties.id,

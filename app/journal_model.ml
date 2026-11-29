@@ -635,7 +635,7 @@ module Title = struct
     List.rev !ids
   ;;
 
-  let render_title ~show_quotes ?(lookup = fun _ -> None) source =
+  let render ?(lookup = fun _ -> None) source =
     let remaining = ref 256
     and work = ref 512
     and next_quote_id = ref 0 in
@@ -660,7 +660,7 @@ module Title = struct
           | Quoted content ->
             (* Quote boundaries share their surrounding title's expansion budget. *)
             let quote_path =
-              if show_quotes && path = []
+              if path = []
               then (
                 incr next_quote_id;
                 quote_path @ [ !next_quote_id ])
@@ -723,8 +723,18 @@ module Title = struct
     else runs
   ;;
 
-  let render ?lookup source = render_title ~show_quotes:false ?lookup source
-  let render_detail ?lookup source = render_title ~show_quotes:true ?lookup source
+  let is_standalone_quote runs =
+    match List.find_opt (fun run -> String.trim run.text <> "") runs with
+    | Some { quote_path = outer :: _; _ } ->
+      List.for_all
+        (fun run ->
+          match run.quote_path with
+          | id :: _ when id = outer -> true
+          | _ -> String.trim run.text = "")
+        runs
+    | _ -> false
+  ;;
+
   let plain runs = String.concat "" (List.map (fun run -> run.text) runs)
   let to_yojson runs = `List (List.map run_to_yojson runs)
 end

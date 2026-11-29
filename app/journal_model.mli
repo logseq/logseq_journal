@@ -111,11 +111,14 @@ module Title : sig
     }
 
   type t = run list
-  val render : ?lookup:(string -> string option) -> string -> t
 
   (** Retain the enclosing quote identities, ordered from outermost to
       innermost. Resolved block references inherit the caller's quote path. *)
-  val render_detail : ?lookup:(string -> string option) -> string -> t
+  val render : ?lookup:(string -> string option) -> string -> t
+
+  (** All nonblank text belongs to a single outer quote. *)
+  val is_standalone_quote : t -> bool
+
   val plain : t -> string
   val to_yojson : t -> Yojson.Safe.t
 end
