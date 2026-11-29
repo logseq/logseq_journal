@@ -39,6 +39,7 @@ enum JournalCodeBlock {
     let source: Source
     @Environment(\.openJournalCode) private var openCode
     @State private var copiedAt: ContinuousClock.Instant?
+    @State private var copyFailed = false
 
     var body: some View {
       let expandable = source.lines.count > Self.lineLimit && openCode != nil
@@ -64,7 +65,11 @@ enum JournalCodeBlock {
             .accessibilityIdentifier("journal-code-expand")
           }
           Button {
-            guard JournalClipboard.write(source.text) else { return }
+            guard JournalClipboard.write(source.text) else {
+              copiedAt = nil
+              copyFailed = true
+              return
+            }
             copiedAt = .now
             AccessibilityNotification.Announcement("Code copied").post()
           } label: {
@@ -99,6 +104,9 @@ enum JournalCodeBlock {
       }
       .accessibilityElement(children: .contain)
       .accessibilityIdentifier("journal-code-preview")
+      .alert("Couldn’t copy code", isPresented: $copyFailed) {
+        Button("OK", role: .cancel) { }
+      }
     }
   }
 
