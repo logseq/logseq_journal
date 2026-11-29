@@ -141,7 +141,7 @@
  (name journal_unlock_presentation_test)
  (modules journal_unlock_presentation_test)
  (libraries app logseq_db_types logseq_overlay_db logseq_sync.pure_reducer
-  qcheck-core stm_spec unlock_test_fixture))
+  qcheck-core unlock_test_fixture))
 
 (test
  (name application_view_test)
