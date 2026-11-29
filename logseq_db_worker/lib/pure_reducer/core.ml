@@ -1468,91 +1468,456 @@ module Observation_registry = struct
 end
 
 module Changefeed_owner = struct
-  type ownership = Unclaimed | Registered of int64 | Retired of int64
-  type retained = { read : Read.packed_query; batch : Read.change_batch }
-  type t = {owner:ownership;pending:retained option;acknowledged:(string*string)option;
-    resync:bool;windows:int;bytes:int}
-  type pull = Read | Cached of Read.change_batch | Refused
-  let empty={owner=Unclaimed;pending=None;acknowledged=None;resync=false;windows=0;bytes=0}
-  let unclaimed state=state.owner=Unclaimed
-  let needs_resync state=state.resync
-  let owns state registration=state.owner=Registered registration
+  module Machine = struct
+    type ownership = Unclaimed | Registered of int64 | Retired of int64
+    type retained = { read : Read.packed_query; batch : Read.change_batch }
+
+    type t =
+      { owner : ownership
+      ; pending : retained option
+      ; acknowledged : (string * string) option
+      ; resync : bool
+      ; windows : int
+      ; bytes : int
+      }
+
+    type pull = Read | Cached of Read.change_batch | Refused
+    type ack = { registration : int64; generation : string; through : string }
+
+    type input_event =
+      | Claim of int64
+      | Pull of { registration : int64; read : Read.packed_query }
+      | Remember of { registration : int64; read : Read.packed_query; batch : Read.change_batch }
+      | Check_ack of ack
+      | Acknowledged of ack
+      | Retain_window of int
+      | Release_windows of { count : int; encoded_bytes : int }
+      | Invalidate
+      | Retire of int64
+
+    type output_instruction =
+      | Claim_result of bool
+      | Pull_result of pull
+      | Remember_result of (unit, string) result
+      | Ack_allowed of bool
+      | Window_retained
+      | Discard_history
+      | Release_rejected
+
+    type transition = { next : t; effects : output_instruction list }
+    type config = unit
+    type init_error = |
+
+    let empty =
+      { owner = Unclaimed; pending = None; acknowledged = None; resync = false
+      ; windows = 0; bytes = 0
+      }
+    ;;
+
+    let initial () = Ok empty
+    let owns state registration = state.owner = Registered registration
+
+    let decide_pull state ~registration ~read =
+      let Read.Read_query (budget, query) = read in
+      match query with
+      | Read.Changes _ when owns state registration ->
+        (match
+           Read.validate_query (Read.For_worker.read_budget_owner budget) budget query,
+           state.pending
+         with
+         | Ok (), None -> Read
+         | Ok (), Some retained when Read.equal_packed_query read retained.read ->
+           Cached retained.batch
+         | _ -> Refused)
+      | _ -> Refused
+    ;;
+
+    let pending_matches state ack =
+      match state.pending with
+      | Some { batch; _ } -> batch.generation = ack.generation && batch.through = ack.through
+      | None -> false
+    ;;
+
+    let ack_allowed state ack ~matches_pending =
+      owns state ack.registration
+      && (matches_pending || state.acknowledged = Some (ack.generation, ack.through))
+    ;;
+
+    let reset_history state =
+      { state with pending = None; acknowledged = None; resync = true; windows = 0; bytes = 0 }
+    ;;
+
+    let show state =
+      let owner =
+        match state.owner with
+        | Unclaimed -> "unclaimed"
+        | Registered id -> Printf.sprintf "registered(%Ld)" id
+        | Retired id -> Printf.sprintf "retired(%Ld)" id
+      in
+      Printf.sprintf "%s pending=%b acknowledged=%b resync=%b windows=%d bytes=%d"
+        owner (Option.is_some state.pending) (Option.is_some state.acknowledged)
+        state.resync state.windows state.bytes
+    ;;
+
+    let show_input_event =
+      let show_ack name ack =
+        Printf.sprintf "%s(%Ld, %S, %S)" name ack.registration ack.generation ack.through
+      in
+      let show_read name registration (Read.Read_query (budget, query)) =
+        let query =
+          match query with
+          | Read.Changes { generation; after } ->
+            Printf.sprintf "changes generation=%S after=%s" generation
+              (Option.fold ~none:"none" ~some:(Printf.sprintf "%S") after)
+          | _ -> "non-change query"
+        in
+        Printf.sprintf "%s(%Ld, %s, budget=%d)" name registration query
+          (Read.For_worker.read_budget_maximum_bytes budget)
+      in
+      function
+      | Claim registration -> Printf.sprintf "claim(%Ld)" registration
+      | Pull { registration; read } -> show_read "pull" registration read
+      | Remember { registration; read; batch } ->
+        Printf.sprintf "%s through=%S" (show_read "remember" registration read) batch.through
+      | Check_ack ack -> show_ack "check_ack" ack
+      | Acknowledged ack -> show_ack "acknowledged" ack
+      | Retain_window bytes -> Printf.sprintf "retain_window(%d)" bytes
+      | Release_windows { count; encoded_bytes } ->
+        Printf.sprintf "release_windows(%d, %d)" count encoded_bytes
+      | Invalidate -> "invalidate"
+      | Retire registration -> Printf.sprintf "retire(%Ld)" registration
+    ;;
+
+    let step state event =
+      let reply next instruction = { next; effects = [ instruction ] } in
+      let quiet next = { next; effects = [] } in
+      match event with
+      | Claim registration ->
+        (match state.owner with
+         | Unclaimed when registration > 0L ->
+           reply { state with owner = Registered registration } (Claim_result true)
+         | Registered actual -> reply state (Claim_result (actual = registration))
+         | Retired previous when registration > previous ->
+           let next =
+             { state with owner = Registered registration; pending = None
+             ; acknowledged = None; resync = false
+             }
+           in
+           reply next (Claim_result true)
+         | Unclaimed | Retired _ -> reply state (Claim_result false))
+      | Pull { registration; read } ->
+        reply state (Pull_result (decide_pull state ~registration ~read))
+      | Remember { registration; read; batch } ->
+        let Read.Read_query (budget, query) = read in
+        (match decide_pull state ~registration ~read, query with
+         | Read, Read.Changes _ ->
+           (match Read.validate_value (Read.For_worker.read_budget_owner budget) budget query batch with
+            | Ok () ->
+              reply { state with pending = Some { read; batch }; resync = false }
+                (Remember_result (Ok ()))
+            | Error _ ->
+              reply state (Remember_result (Error "Changefeed response does not match its retained pull")))
+         | _ -> reply state (Remember_result (Error "Changefeed ownership or retained response mismatch")))
+      | Check_ack ack ->
+        reply state (Ack_allowed (ack_allowed state ack ~matches_pending:(pending_matches state ack)))
+      | Acknowledged ack ->
+        let matches_pending = pending_matches state ack in
+        if ack_allowed state ack ~matches_pending
+        then
+          quiet
+            { state with
+              acknowledged = Some (ack.generation, ack.through)
+            ; pending = (if matches_pending then None else state.pending)
+            }
+        else quiet state
+      | Retain_window encoded_bytes ->
+        if encoded_bytes <= 0
+           || state.windows >= 256
+           || encoded_bytes > Worker_pure_data.maximum_response_bytes - state.bytes
+        then reply (reset_history state) Discard_history
+        else
+          reply { state with windows = state.windows + 1; bytes = state.bytes + encoded_bytes }
+            Window_retained
+      | Release_windows { count; encoded_bytes } ->
+        if count < 0 || count > state.windows || encoded_bytes < 0 || encoded_bytes > state.bytes
+        then reply state Release_rejected
+        else quiet { state with windows = state.windows - count; bytes = state.bytes - encoded_bytes }
+      | Invalidate -> quiet (reset_history state)
+      | Retire registration ->
+        if owns state registration
+        then
+          quiet
+            { state with owner = Retired registration; pending = None
+            ; acknowledged = None; resync = false
+            }
+        else quiet state
+    ;;
+  end
+
+  include Machine
+
+  let unclaimed state = state.owner = Unclaimed
+  let needs_resync state = state.resync
+
   let claim state ~registration =
-    if registration<=0L then state,false else match state.owner with
-    |Unclaimed->{state with owner=Registered registration},true
-    |Registered actual->state,actual=registration
-    |Retired previous when registration>previous->
-      {state with owner=Registered registration;pending=None;acknowledged=None;resync=false},true
-    |Retired _->state,false
+    match step state (Claim registration) with
+    | { next; effects = [ Claim_result accepted ] } -> next, accepted
+    | _ -> assert false
+  ;;
+
   let pull state ~registration ~read =
-    if not(owns state registration) then Refused else
-    let Read.Read_query(budget,query)=read in
-    match query with
-    |Read.Changes _->(match Read.validate_query (Read.For_worker.read_budget_owner budget) budget query,state.pending with
-      |Ok(),None->Read
-      |Ok(),Some retained when Read.equal_packed_query read retained.read->Cached retained.batch
-      |_->Refused)
-    |_->Refused
-  let remember state ~registration ~read (batch:Read.change_batch) =
-    let Read.Read_query(budget,query)=read in
-    match pull state ~registration ~read,query with
-    |Read,Read.Changes _->
-      (match Read.validate_value (Read.For_worker.read_budget_owner budget) budget query batch with
-       |Ok()->Ok{state with pending=Some{read;batch};resync=false}
-       |Error _->Error "Changefeed response does not match its retained pull")
-    |_->Error "Changefeed ownership or retained response mismatch"
-  let pending_matches state generation through=match state.pending with
-    |Some{batch;_}->batch.generation=generation && batch.through=through
-    |None->false
-  let may_ack state ~registration ~generation ~through=owns state registration &&
-    (pending_matches state generation through || state.acknowledged=Some(generation,through))
+    match (step state (Pull { registration; read })).effects with
+    | [ Pull_result decision ] -> decision
+    | _ -> assert false
+  ;;
+
+  let remember state ~registration ~read batch =
+    match step state (Remember { registration; read; batch }) with
+    | { next; effects = [ Remember_result (Ok ()) ] } -> Ok next
+    | { effects = [ Remember_result (Error message) ]; _ } -> Error message
+    | _ -> assert false
+  ;;
+
+  let may_ack state ~registration ~generation ~through =
+    match (step state (Check_ack { registration; generation; through })).effects with
+    | [ Ack_allowed allowed ] -> allowed
+    | _ -> assert false
+  ;;
+
   let acknowledged state ~registration ~generation ~through =
-    if not(may_ack state ~registration ~generation ~through) then state else
-    {state with acknowledged=Some(generation,through);
-      pending=(if pending_matches state generation through then None else state.pending)}
-  let invalidate state =
-    { state with
-      pending = None
-    ; acknowledged = None
-    ; resync = true
-    ; windows = 0
-    ; bytes = 0
-    }
+    (step state (Acknowledged { registration; generation; through })).next
   ;;
 
   let retain_window state ~encoded_bytes =
-    if
-      encoded_bytes <= 0
-      || state.windows >= 256
-      || encoded_bytes > Worker_pure_data.maximum_response_bytes - state.bytes
-    then invalidate state, false
-    else
-      ( { state with windows = state.windows + 1; bytes = state.bytes + encoded_bytes }
-      , true )
+    match step state (Retain_window encoded_bytes) with
+    | { next; effects = [ Window_retained ] } -> next, true
+    | { next; effects = [ Discard_history ] } -> next, false
+    | _ -> assert false
   ;;
 
   let release_windows state ~count ~encoded_bytes =
-    if
-      count < 0
-      || count > state.windows
-      || encoded_bytes < 0
-      || encoded_bytes > state.bytes
-    then invalid_arg "Changefeed retention accounting mismatch"
-    else
-      { state with windows = state.windows - count; bytes = state.bytes - encoded_bytes }
+    match step state (Release_windows { count; encoded_bytes }) with
+    | { next; effects = [] } -> next
+    | { effects = [ Release_rejected ]; _ } ->
+      invalid_arg "Changefeed retention accounting mismatch"
+    | _ -> assert false
   ;;
 
-  let retire state ~registration =
-    if owns state registration
-    then
-      { state with
-        owner = Retired registration
-      ; pending = None
-      ; acknowledged = None
-      ; resync = false
-      }
-    else state
-  ;;
+  let invalidate state = (step state Invalidate).next
+  let retire state ~registration = (step state (Retire registration)).next
+
+  module Test = struct
+    include Machine
+
+    (* Stale events and invalid accounting are observable rejections. *)
+    let precond _ _ = true
+
+    let postcond state event { next; effects } =
+      let exact expected instructions = next = expected && effects = instructions in
+      let unchanged instructions = exact state instructions in
+      let history_reset instructions =
+        exact
+          { state with pending = None; acknowledged = None; resync = true; windows = 0; bytes = 0 }
+          instructions
+      in
+      let valid_change_query (Read.Read_query (budget, query)) =
+        match query with
+        | Read.Changes _ ->
+          Result.is_ok (Read.validate_query (Read.For_worker.read_budget_owner budget) budget query)
+        | _ -> false
+      in
+      let ack_evidence ack =
+        let cursor = ack.generation, ack.through in
+        let delivered =
+          Option.map (fun { batch; _ } -> batch.generation, batch.through) state.pending
+        in
+        let matches_delivery = delivered = Some cursor in
+        let admitted =
+          state.owner = Registered ack.registration
+          && (matches_delivery || state.acknowledged = Some cursor)
+        in
+        cursor, matches_delivery, admitted
+      in
+      match event with
+      | Claim registration ->
+        let admitted owner = exact owner [ Claim_result true ] in
+        (match state.owner with
+         | Unclaimed when registration > 0L ->
+           admitted { state with owner = Registered registration }
+         | Registered current when registration = current -> admitted state
+         | Retired former when registration > former ->
+           admitted
+             { state with owner = Registered registration; pending = None
+             ; acknowledged = None; resync = false
+             }
+         | _ -> unchanged [ Claim_result false ])
+      | Pull { registration; read } ->
+        let decision =
+          if state.owner <> Registered registration || not (valid_change_query read)
+          then Refused
+          else
+            match state.pending with
+            | None -> Read
+            | Some delivery ->
+              if Read.equal_packed_query delivery.read read then Cached delivery.batch else Refused
+        in
+        unchanged [ Pull_result decision ]
+      | Remember { registration; read; batch } ->
+        let response_valid =
+          let Read.Read_query (budget, query) = read in
+          match query with
+          | Read.Changes _ ->
+            Result.is_ok (Read.validate_value (Read.For_worker.read_budget_owner budget) budget query batch)
+          | _ -> false
+        in
+        let expected =
+          state.owner = Registered registration && state.pending = None
+          && valid_change_query read && response_valid
+        in
+        (match effects with
+         | [ Remember_result (Ok ()) ] ->
+           expected && next = { state with pending = Some { read; batch }; resync = false }
+         | [ Remember_result (Error _) ] -> not expected && next = state
+         | _ -> false)
+      | Check_ack ack ->
+        let _, _, admitted = ack_evidence ack in
+        unchanged [ Ack_allowed admitted ]
+      | Acknowledged ack ->
+        let cursor, matches_delivery, admitted = ack_evidence ack in
+        if admitted
+        then
+          exact
+            { state with acknowledged = Some cursor
+            ; pending = (if matches_delivery then None else state.pending)
+            }
+            []
+        else unchanged []
+      | Retain_window encoded_bytes ->
+        let bytes = Int64.(add (of_int state.bytes) (of_int encoded_bytes)) in
+        if encoded_bytes > 0 && state.windows + 1 <= 256
+           && bytes <= Int64.of_int Worker_pure_data.maximum_response_bytes
+        then exact { state with windows = state.windows + 1; bytes = Int64.to_int bytes }
+               [ Window_retained ]
+        else history_reset [ Discard_history ]
+      | Release_windows { count; encoded_bytes } ->
+        let windows = state.windows - count and bytes = state.bytes - encoded_bytes in
+        if count >= 0 && encoded_bytes >= 0 && windows >= 0 && bytes >= 0
+        then exact { state with windows; bytes } []
+        else unchanged [ Release_rejected ]
+      | Invalidate -> history_reset []
+      | Retire registration ->
+        if state.owner = Registered registration
+        then
+          exact
+            { state with owner = Retired registration; pending = None
+            ; acknowledged = None; resync = false
+            }
+            []
+        else unchanged []
+    ;;
+
+    let fixture_budget registration =
+      let module F = Read.For_worker in
+      let graph_id =
+        Logseq_db_types.Graph_types.Uuid.of_string "10000000-0000-4000-8000-000000000001"
+        |> Result.get_ok
+      in
+      let account : Sync.account_scope =
+        { managed_sync_origin = Uri.of_string "https://example.test"
+        ; user_id = "changefeed-contract"
+        ; account_generation = 1
+        ; presentation_generation = 0
+        ; lifecycle_generation = 1L
+        }
+      in
+      let asset_scope : Sync.graph_scope = { account; graph_id; graph_generation = 1 } in
+      let scope : Sync.timeline_scope =
+        { startup = { account_generation = 1; presentation_generation = 0 }
+        ; graph_id
+        ; graph_generation = 1
+        }
+      in
+      let limits : Worker_pure_data.capability_limits =
+        { response_budget_bytes = Worker_pure_data.maximum_response_bytes
+        ; outbox_max_records = 1
+        ; outbox_max_bytes = 16384
+        ; change_max_items = 256
+        ; change_max_bytes = 16384
+        ; dispatcher_capacity = 1
+        ; wire_batch_max_bytes = 16384
+        }
+      in
+      let incarnation =
+        Read.worker_incarnation
+          ~runtime_epoch:(Journal_worker_ids.Runtime.Epoch.of_int64 1L)
+          ~worker_generation:(Journal_worker_ids.Worker.Generation.of_int64 1L)
+      in
+      let binding =
+        F.binding ~serial:registration ~incarnation
+          ~origin:(Uri.to_string account.managed_sync_origin) ~user:account.user_id
+      in
+      let owner =
+        F.session ~binding ~graph:graph_id ~account:account.account_generation
+          ~lifecycle:account.lifecycle_generation
+          ~generation:asset_scope.graph_generation ~scope ~asset_scope ~limits
+      in
+      F.read_budget ~owner ~maximum_items:1 ~maximum_bytes:16384
+    ;;
+
+    let arb_input_event state =
+      let registration, competitor =
+        match state.owner with
+        | Unclaimed -> 71L, 72L
+        | Registered current | Retired current ->
+          current, (if current = Int64.max_int then 71L else Int64.succ current)
+      in
+      let budget = fixture_budget registration in
+      let generation = "g" in
+      let after = Option.map snd state.acknowledged in
+      let through = if after = Some "w1" then "w2" else "w1" in
+      let read = Read.For_worker.pack_query budget (Read.Changes { generation; after }) in
+      let batch budget =
+        let window : Worker_pure_data.change_window =
+          { id = through; predecessor = "p0"; successor = "p1"; block_uuids = []
+          ; page_uuids = []; structure_interests = []
+          }
+        in
+        Read.For_worker.change_batch ~change_owner:(Read.For_worker.read_budget_owner budget)
+          ~generation ~from_exclusive:after ~through ~windows:[ window ] ~next:None
+      in
+      let wrong_ack = { registration; generation; through = "unknown" } in
+      let ack_events (generation, through) =
+        let ack = { registration; generation; through } in
+        [ Check_ack ack; Acknowledged ack; Acknowledged { ack with registration = competitor }
+        ; Check_ack { ack with generation = "wrong" }
+        ]
+      in
+      let acknowledged_events = Option.fold ~none:[] ~some:ack_events state.acknowledged in
+      let pending_events =
+        match state.pending with
+        | None -> []
+        | Some { read; batch } ->
+          Pull { registration; read } :: ack_events (batch.generation, batch.through)
+      in
+      let byte_room = Worker_pure_data.maximum_response_bytes - state.bytes in
+      let events =
+        [ Claim registration; Claim competitor; Claim (Int64.pred registration); Claim 0L
+        ; Retire registration; Retire competitor
+        ; Pull { registration; read }; Pull { registration = competitor; read }
+        ; Pull { registration; read = Read.For_worker.pack_query budget Read.Graph_info }
+        ; Remember { registration; read; batch = batch budget }
+        ; Remember { registration; read; batch = batch (fixture_budget competitor) }
+        ; Check_ack wrong_ack; Acknowledged wrong_ack
+        ; Retain_window 1; Retain_window byte_room; Retain_window (byte_room + 1)
+        ; Release_windows { count = state.windows; encoded_bytes = state.bytes }
+        ; Release_windows { count = state.windows + 1; encoded_bytes = 0 }
+        ; Release_windows { count = 0; encoded_bytes = state.bytes + 1 }
+        ; Invalidate
+        ]
+      in
+      QCheck.oneof_list ~print:show_input_event (pending_events @ acknowledged_events @ events)
+    ;;
+  end
 end
 
 

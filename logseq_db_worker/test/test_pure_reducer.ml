@@ -1612,72 +1612,76 @@ let test_single_graph_change_broadcast_keeps_scope () =
 ;;
 
 let test_changefeed_owner_properties () =
-  let module O=Core.Changefeed_owner in
-  let _,scope=worker_open_graph() in
-  let pull n=observation_read scope (Int64.of_int n) (Read.Changes{generation="g";after=None}) 16384 in
-  let response n=let Read.Read_query(budget,_)=pull n in
-    Read.For_worker.change_batch ~change_owner:(Read.For_worker.read_budget_owner budget) ~generation:"g"
-      ~from_exclusive:None ~through:"w1" ~next:None ~windows:[{Worker_pure_data.id="w1";
-        predecessor="p0";successor="p1";block_uuids=[];page_uuids=[];structure_interests=[]}] in
-  let run trace =
-    let state=ref O.empty and owner=ref 0 and pending=ref false and acked=ref false and resync=ref false in
-    let same n= !owner=n in
-    let verify ()=
-      if O.unclaimed !state<>(!owner=0) || O.needs_resync !state<> !resync then failwith "ownership/resync state mismatch";
-      List.iter(fun n->if O.may_ack !state ~registration:(Int64.of_int n) ~generation:"g" ~through:"w1"
-        <>(same n && (!pending || !acked)) then failwith "unknown or retired ACK was admitted") [71;72] in
-    List.iter(fun op->
-      let n=if op mod 2=0 then 71 else 72 in
-      let registration=Int64.of_int n in
-      (match op with
-       | 0|1 ->
-         let next,actual=O.claim !state ~registration in
-         let expected= !owner=0 || same n || (!owner<0 && n > - !owner) in
-         if actual<>expected then failwith "claim bypassed an active owner or reused a retired generation";
-         if expected && !owner<>n then (
-           if !owner<0 then (pending:=false;acked:=false;resync:=false);
-           owner:=n);
-         state:=next
-       | 2|3 ->
-         state:=O.retire !state ~registration;
-         if same n then(owner:= -n;pending:=false;acked:=false;resync:=false)
-       | 4|5 ->
-         let actual=O.remember !state ~registration ~read:(pull n) (response n) in
-         let expected=same n && not !pending in
-         if Result.is_ok actual<>expected then failwith "read allocation bypassed ownership or replaced unapplied data";
-         (match actual with Ok next->state:=next;pending:=true;resync:=false|_->())
-       | 6|7 ->
-         state:=O.acknowledged !state ~registration ~generation:"g" ~through:"w1";
-         if same n && (!pending || !acked) then(pending:=false;acked:=true)
-       | 8 -> state:=O.invalidate !state;pending:=false;acked:=false;resync:=true
-       | 9|10 ->
-         let n=if op=9 then 71 else 72 in
-         (match O.pull !state ~registration:(Int64.of_int n) ~read:(pull n) with
-          |O.Read when same n && not !pending->()
-          |Cached batch when same n && !pending && batch=response n->()
-          |Refused when not(same n)->()
-          |_->failwith "cached batch or original query identity changed")
-       | 11 -> if O.may_ack !state ~registration:71L ~generation:"g" ~through:"future" then failwith "future ACK invented proof"
-       | _ ->
-         let Read.Read_query(budget,_)=pull 72 in
-         let bad=Read.For_worker.change_batch ~change_owner:(Read.For_worker.read_budget_owner budget)
-           ~generation:"g" ~from_exclusive:None ~through:"w1" ~windows:[] ~next:None in
-         if Result.is_ok(O.remember !state ~registration:71L ~read:(pull 71) bad)
-         then failwith "foreign session became retained change evidence");verify()) trace in
-  let prefixes=[[0;4;9;6;6;2;1;5;10];[0;4;8;6;4;6];[1;5;2;0;3;0;4];[0;1;5;4;7;6;11;12]] in
-  for seed=0 to 199 do
-    let random=Random.State.make[|0xc4a6e;seed|] in
-    let trace=List.nth prefixes(seed mod List.length prefixes) @ List.init 100(fun _->Random.State.int random 13) in
-    let fails trace=try run trace;false with _->true in
-    if fails trace then (
-      let rec shrink trace size=if size=0 then trace else
-        let rec find start=if start>=List.length trace then shrink trace(size/2) else
-          let next=List.filteri(fun i _->i<start || i>=start+size)trace in
-          if fails next then shrink next size else find(start+1) in find 0 in
-      let reduced=shrink trace(max 1(List.length trace/2)) in
-      (try run reduced with error->Alcotest.failf "changefeed seed=%d minimal=[%s] %s" seed
-        (String.concat ","(List.map string_of_int reduced))(Printexc.to_string error)))
-  done
+  let module O = Core.Changefeed_owner in
+  let module C = O.Test in
+  let open O in
+  let initial = C.initial () |> Result.get_ok in
+  let checked state event =
+    if not (C.precond state event)
+    then QCheck.Test.fail_reportf "inadmissible %s from %s" (C.show_input_event event) (C.show state);
+    let transition = C.step state event in
+    if not (C.postcond state event transition)
+    then
+      QCheck.Test.fail_reportf "%s from %s reached %s"
+        (C.show_input_event event) (C.show state) (C.show transition.next);
+    transition.next
+  in
+  let _, scope = worker_open_graph () in
+  let delivery registration ~after ~through =
+    let read = observation_read scope registration (Read.Changes { generation = "g"; after }) 16384 in
+    let Read.Read_query (budget, _) = read in
+    let window : Worker_pure_data.change_window =
+      { id = through; predecessor = "p0"; successor = "p1"; block_uuids = []
+      ; page_uuids = []; structure_interests = []
+      }
+    in
+    let batch =
+      Read.For_worker.change_batch ~change_owner:(Read.For_worker.read_budget_owner budget)
+        ~generation:"g" ~from_exclusive:after ~through ~windows:[ window ] ~next:None
+    in
+    read, batch
+  in
+  let registration = 71L in
+  let read, batch = delivery registration ~after:None ~through:"w1" in
+  let retry, _ = delivery registration ~after:None ~through:"w1" in
+  let _, foreign = delivery 72L ~after:None ~through:"w1" in
+  let later, second = delivery registration ~after:(Some "w1") ~through:"w2" in
+  let first_ack = { registration; generation = "g"; through = "w1" } in
+  let next_ack = { first_ack with through = "w2" } in
+  let run events = ignore (List.fold_left checked initial events) in
+  run
+    [ Claim registration; Claim 72L; Pull { registration; read }
+    ; Remember { registration; read; batch = foreign }; Remember { registration; read; batch }
+    ; Pull { registration; read = retry }; Pull { registration; read = later }
+    ; Check_ack first_ack; Retain_window 20; Retain_window 30
+    ; Release_windows { count = 1; encoded_bytes = 20 }; Acknowledged first_ack
+    ; Remember { registration; read = later; batch = second }; Acknowledged first_ack
+    ; Pull { registration; read = later }; Check_ack next_ack
+    ; Retire registration; Check_ack first_ack; Check_ack next_ack
+    ; Claim 70L; Claim registration; Claim 72L
+    ; Release_windows { count = 1; encoded_bytes = 30 }
+    ];
+  let capacity = Worker_pure_data.maximum_response_bytes in
+  run
+    [ Claim registration; Remember { registration; read; batch }
+    ; Retain_window capacity; Retain_window 1; Check_ack first_ack
+    ; Remember { registration; read; batch }; Acknowledged first_ack
+    ; Invalidate; Check_ack first_ack; Release_windows { count = 1; encoded_bytes = 0 }
+    ];
+  run (List.init 257 (fun _ -> Retain_window 1));
+  let traces = QCheck.(list_size (Gen.return 100) int) in
+  let property choices =
+    ignore
+      (List.fold_left
+         (fun state choice ->
+           let random = Random.State.make [| choice |] in
+           let event = QCheck.Gen.generate1 ~rand:random (C.arb_input_event state).gen in
+           checked state event)
+         initial choices);
+    true
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0xc4a6e |])
+    (QCheck.Test.make ~count:200 ~name:"changefeed ownership and retained ACK evidence" traces property)
 ;;
 
 let test_unallocated_observation_fence () =

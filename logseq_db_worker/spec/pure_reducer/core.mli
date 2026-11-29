@@ -361,10 +361,15 @@ end
 
 (** {2 Changefeed ownership} *)
 
-(** One registered changefeed consumer for one physical DB session.
-    Registered replacements require actual prior retirement.
-    An unapplied pull is retained verbatim until its exact ACK succeeds. *)
+(** Own the changefeed delivery and retention accounting for one physical DB session. *)
 module Changefeed_owner : sig
+  (** {1 TLDR}
+
+      The effect runner owns physical history and I/O. This pure reducer admits
+      one registration at a time, retains an unapplied batch for exact query
+      retries and accepts ACKs backed by that owner's delivery. Apply [step]
+      serially and install the next state before interpreting instructions. *)
+
   type t
 
   type pull =
@@ -372,9 +377,67 @@ module Changefeed_owner : sig
     | Cached of Worker_pure_read.change_batch
     | Refused
 
+  type ack = { registration : int64; generation : string; through : string }
+
+  type input_event =
+    | Claim of int64
+    | Pull of { registration : int64; read : Worker_pure_read.packed_query }
+    | Remember of
+        { registration : int64
+        ; read : Worker_pure_read.packed_query
+        ; batch : Worker_pure_read.change_batch
+        }
+    | Check_ack of ack
+    | Acknowledged of ack
+    | Retain_window of int
+    | Release_windows of { count : int; encoded_bytes : int }
+    | Invalidate
+    | Retire of int64
+
+  type output_instruction =
+    | Claim_result of bool
+    | Pull_result of pull
+    | Remember_result of (unit, string) result
+    | Ack_allowed of bool
+    | Window_retained
+    | Discard_history
+    | Release_rejected
+
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config = unit
+     and type init_error := init_error
+
+  (** {1 Minimal usage example}
+
+      The runner supplies a session [state] reference, live [registration],
+      validated packed [read] and its instruction interpreter [interpret].
+      On an admitted claim, first ask whether the query requires a physical read
+      or can return a cached batch.
+      {[
+        let claim = step !state (Claim registration) in
+        state := claim.next;
+        if claim.effects = [ Claim_result true ] then (
+          let pull = step !state (Pull { registration; read }) in
+          state := pull.next;
+          List.iter interpret pull.effects)
+      ]}
+      Feed [Remember] with a completed physical read, keeping the original
+      packed query and the typed response. Completion callbacks must re-enter
+      through the serialized runner. *)
+
+  (** {1 Construction and validation} *)
+
   val empty : t
-  val unclaimed : t -> bool
-  val needs_resync : t -> bool
+
+  (** {1 Capability details}
+
+      These runner operations apply the same transitions as [step]. *)
+
   val claim : t -> registration:int64 -> t * bool
 
   val pull
@@ -392,6 +455,8 @@ module Changefeed_owner : sig
 
   val may_ack : t -> registration:int64 -> generation:string -> through:string -> bool
 
+  (** Apply after the runner has settled the physical ACK. A duplicate ACK
+      preserves any newer pending batch. *)
   val acknowledged
     :  t
     -> registration:int64
@@ -399,14 +464,42 @@ module Changefeed_owner : sig
     -> through:string
     -> t
 
+  (** {1 Lifecycle and recovery}
+
+      A higher registration can replace a retired owner only after actual
+      retirement. Retirement clears the former owner's delivery evidence and
+      preserves physical retention accounting. Invalidation drops all evidence
+      and accounting, marks resync and preserves registration ownership. *)
+
   (** Physical history has at most 256 windows and one maximum response's
       conservative encoded-byte budget. False requires the I/O owner to discard
-      that history and publish resync; it does not acknowledge any consumer. *)
+      that history and publish resync. *)
   val retain_window : t -> encoded_bytes:int -> t * bool
 
+  (** Remove the acknowledged physical prefix from accounting. The runner
+      operation raises [Invalid_argument] when the count or byte total is out of
+      range. [step] returns [Release_rejected] and preserves state. *)
   val release_windows : t -> count:int -> encoded_bytes:int -> t
+
   val invalidate : t -> t
   val retire : t -> registration:int64 -> t
+
+  (** {1 Observation and helpers} *)
+
+  val unclaimed : t -> bool
+  val needs_resync : t -> bool
+
+  (** Sample live and stale registrations, original queries, delivered cursors
+      and accounting limits from the current state. Refusals are observable
+      transitions and can be checked with the same contract. *)
+  module Test :
+    Stm_spec.TEST
+      with type t = t
+       and type input_event = input_event
+       and type output_instruction = output_instruction
+       and type transition = transition
+       and type config = config
+       and type init_error = init_error
 end
 
 (** {2 Orphan resource cleanup} *)
