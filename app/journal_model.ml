@@ -286,6 +286,12 @@ let with_child_count value ~child_count =
 
 let tag_titles value = value.tag_titles
 
+let has_tag value ~name =
+  let normalize title = String.lowercase_ascii (String.trim title) in
+  let name = normalize name in
+  List.exists (fun title -> normalize title = name) value.tag_titles
+;;
+
 let with_tag_titles value ~tag_titles =
   { value with
     tag_titles = List.filter (fun title -> String.trim title <> "") tag_titles
@@ -374,7 +380,6 @@ module Title = struct
     { text : string
     ; styles : string list
     ; url : string option
-    ; quote_path : int list [@key "quotePath"] [@default []]
     }
   [@@deriving yojson]
 
@@ -385,7 +390,6 @@ module Title = struct
     | Span of string * atom list
     | External of string * atom list
     | Reference of string * string * atom list option
-    | Quoted of atom list
 
   let config =
     Mldoc.Conf.of_yojson
@@ -526,7 +530,7 @@ module Title = struct
     | Heading heading -> inlines budget heading.title
     | Paragraph_Sep _ -> [ Text "\n\n" ]
     | Paragraph_line text -> [ Text text ]
-    | Quote content -> [ Quoted (blocks budget content) ]
+    | Quote content -> blocks budget content
     | List items -> List.concat_map (item budget) items
     | Src source -> [ Span ("code", [ Text (String.concat "" source.lines) ]) ]
     | Example lines -> [ Span ("code", [ Text (String.concat "" lines) ]) ]
@@ -627,7 +631,7 @@ module Title = struct
         then (
           Hashtbl.add seen id ();
           ids := id :: !ids)
-      | Span (_, content) | External (_, content) | Quoted content ->
+      | Span (_, content) | External (_, content) ->
         List.iter visit content
       | Text _ -> ()
     in
@@ -637,9 +641,8 @@ module Title = struct
 
   let render ?(lookup = fun _ -> None) source =
     let remaining = ref 256
-    and work = ref 512
-    and next_quote_id = ref 0 in
-    let rec expand path depth styles url quote_path atoms =
+    and work = ref 512 in
+    let rec expand path depth styles url atoms =
       let output = ref []
       and size = ref 0
       and cyclic = ref false in
@@ -650,23 +653,13 @@ module Title = struct
              output := run :: !output)
           runs
       in
-      let rec emit_atom quote_path atom =
-        let emit_text text = emit [ { text; styles; url; quote_path } ] in
-        (match atom with Quoted _ -> () | _ -> decr work);
+      let emit_atom atom =
+        let emit_text text = emit [ { text; styles; url } ] in
+        decr work;
         if !work >= 0
         then (
           match atom with
           | Text text -> emit_text text
-          | Quoted content ->
-            (* Quote boundaries share their surrounding title's expansion budget. *)
-            let quote_path =
-              if path = []
-              then (
-                incr next_quote_id;
-                quote_path @ [ !next_quote_id ])
-              else quote_path
-            in
-            List.iter (emit_atom quote_path) content
           | Span (style, content) ->
             let runs, cycle =
               expand
@@ -674,14 +667,13 @@ module Title = struct
                 depth
                 (if style = "" then styles else style :: styles)
                 url
-                quote_path
                 content
             in
             cyclic := !cyclic || cycle;
             emit runs
           | External (target, content) ->
             let runs, cycle =
-              expand path depth styles (Some target) quote_path content
+              expand path depth styles (Some target) content
             in
             cyclic := !cyclic || cycle;
             emit runs
@@ -700,7 +692,7 @@ module Title = struct
                 decr remaining;
                 let content = Option.value label ~default:(parse target) in
                 let runs, cycle =
-                  expand (id :: path) (depth + 1) styles None quote_path content
+                  expand (id :: path) (depth + 1) styles None content
                 in
                 if cycle
                 then (
@@ -713,26 +705,14 @@ module Title = struct
                 then fallback ()
                 else emit runs))
       in
-      List.iter (emit_atom quote_path) atoms;
+      List.iter emit_atom atoms;
       List.rev !output, !cyclic
     in
-    let runs, _ = expand [] 0 [] None [] (parse source) in
+    let runs, _ = expand [] 0 [] None (parse source) in
     if
       List.fold_left (fun n run -> n + String.length run.text) 0 runs > 65536 || !work < 0
-    then [ { text = source; styles = []; url = None; quote_path = [] } ]
+    then [ { text = source; styles = []; url = None } ]
     else runs
-  ;;
-
-  let is_standalone_quote runs =
-    match List.find_opt (fun run -> String.trim run.text <> "") runs with
-    | Some { quote_path = outer :: _; _ } ->
-      List.for_all
-        (fun run ->
-          match run.quote_path with
-          | id :: _ when id = outer -> true
-          | _ -> String.trim run.text = "")
-        runs
-    | _ -> false
   ;;
 
   let plain runs = String.concat "" (List.map (fun run -> run.text) runs)

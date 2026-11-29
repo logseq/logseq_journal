@@ -1291,6 +1291,48 @@ let test_mldoc_titles_share_runs () =
     (Journal_header.detail_text ~id:"rich-detail" ~depth:0 source)
 ;;
 
+let test_tags_choose_block_presentation () =
+  let check expected_mode ~quoted ~code view =
+    with_mounted view (fun _ ops ->
+      let member = Yojson.Basic.Util.member in
+      let presentations = List.filter_map (function
+        | Lui_protocol.SetExtensionProp (_, "payload", StringValue json) ->
+          let payload = Yojson.Basic.from_string json in
+          (match member "mode" payload with
+           | `String ("bounded-text" | "detail-text" | "code-block" as mode) ->
+             let code = if mode = "code-block" then member "text" (member "code" payload) else `Null in
+             Some (mode, member "quoted" payload = `Bool true, code)
+           | _ -> None)
+        | _ -> None) (ops ()) in
+      require (presentations = [ expected_mode, quoted, code ])
+        "expected %s (quoted=%b) from the block's tags" expected_mode quoted)
+  in
+  List.iter (fun (tags, source, code, quoted) ->
+    let root = Journal_model.with_tag_titles (block ~source ~child_count:0 ()) ~tag_titles:tags in
+    let timeline = Journal_row.view
+      ~render_media:(fun ~title:_ ~root:_ ~image_children:_ child -> child)
+      { Journal_graph_projection.block = root; child_summaries = [] } in
+    let detail = Journal_detail.create ~session_number:1L
+      { root; children = { blocks = []; continuation = None } } in
+    let detail_view = Journal_detail_view.view
+      { content = Ready detail; scope = "tagged-block"; enabled = true; copy_enabled = false
+      ; copy_feedback = None; import_request = Journal_asset_import.file_request ~id:1
+      ; import_completion = None; render_title = Journal_model.Title.render
+      ; status_name = (fun state -> Journal_model.status_name state) }
+      ~render_media:(fun ~known_images:_ ~title:_ ~root:_ child -> child)
+      ~on_scroll_completed:(Ui.Event.Handler.create ignore) ~on_action:ignore
+      |> V.Body.Private.to_widget in
+    let mode fallback = if code = `Null then fallback else "code-block" in
+    check (mode "bounded-text") ~quoted ~code timeline;
+    check (mode "detail-text") ~quoted ~code detail_view)
+    [ [ "Code" ], "  one\n\ntwo", `String "  one\n\ntwo", false
+    ; [ "quote" ], "Plain quote **with emphasis**", `Null, true
+    ; [ "code"; "quote" ], "both", `String "both", true
+    ; [], "```\none\n```", `Null, false
+    ; [], "> Markdown quote", `Null, false
+    ]
+;;
+
 let test_reference_body_and_summary () =
   let target = "20000000-0000-4000-a000-000000000099" in
   let token = "[[" ^ target ^ "]]" in
@@ -3244,6 +3286,7 @@ let tests =
   ; "loading indicator and message", test_loading_keeps_indicator_and_message
   ; "rich title references are plain text", test_rich_title_references_are_not_links
   ; "shared mldoc title runs", test_mldoc_titles_share_runs
+  ; "graph tags choose block presentation", test_tags_choose_block_presentation
   ; "UUID reference body and summary", test_reference_body_and_summary
   ; "status and tags mount", test_status_and_tags_mount
   ; "preloaded Timeline creator", test_preloaded_timeline_creator_survives_presentation_reset

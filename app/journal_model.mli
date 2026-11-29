@@ -81,6 +81,10 @@ val revision : t -> string
 val last_mutation_id : t -> string
 val with_child_count : t -> child_count:int -> (t, string) result
 val tag_titles : t -> string list
+
+(** Match a resolved graph tag title, ignoring ASCII case and surrounding whitespace. *)
+val has_tag : t -> name:string -> bool
+
 val with_tag_titles : t -> tag_titles:string list -> t
 val maximum_reference_depth : int
 val reference_ids : string -> string list
@@ -107,17 +111,11 @@ module Title : sig
     { text : string
     ; styles : string list
     ; url : string option
-    ; quote_path : int list
     }
 
   type t = run list
 
-  (** Retain the enclosing quote identities, ordered from outermost to
-      innermost. Resolved block references inherit the caller's quote path. *)
   val render : ?lookup:(string -> string option) -> string -> t
-
-  (** All nonblank text belongs to a single outer quote. *)
-  val is_standalone_quote : t -> bool
 
   val plain : t -> string
   val to_yojson : t -> Yojson.Safe.t

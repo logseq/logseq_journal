@@ -7,19 +7,17 @@ extension EnvironmentValues {
 
 enum JournalCodeBlock {
   struct Source: Decodable, Hashable {
-    private enum CodingKeys: String, CodingKey { case language, text }
+    private enum CodingKeys: String, CodingKey { case text }
 
-    let language: String?
     let text: String
     let lines: [String]
 
     init(from decoder: any Decoder) throws {
       let props = try decoder.container(keyedBy: CodingKeys.self)
-      language = try props.decodeIfPresent(String.self, forKey: .language)
       text = try props.decode(String.self, forKey: .text)
-      // The fenced body ends with a source line terminator, even when its last line is blank.
-      lines = Array(text.replacingOccurrences(of: "\r\n", with: "\n")
-        .components(separatedBy: "\n").dropLast())
+      var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+      if lines.last == "" { lines.removeLast() }
+      self.lines = lines
     }
   }
 
@@ -43,8 +41,8 @@ enum JournalCodeBlock {
     @State private var copiedAt: ContinuousClock.Instant?
     @State private var copyFailed = false
 
-    @ViewBuilder private var languageLabel: some View {
-      let label = Text(source.language ?? "Code")
+    @ViewBuilder private var codeLabel: some View {
+      let label = Text("Code")
         .font(.caption.weight(.semibold))
         .foregroundStyle(.secondary)
         .lineLimit(1)
@@ -67,7 +65,7 @@ enum JournalCodeBlock {
       let preview = source.lines.prefix(Self.lineLimit)
       VStack(alignment: .leading, spacing: 0) {
         HStack(spacing: 0) {
-          languageLabel
+          codeLabel
           Spacer(minLength: 4)
           if expandable {
             Button {
@@ -135,7 +133,7 @@ enum JournalCodeBlock {
         NumberedLines(lines: source.lines[...])
       }
       .background(.background)
-      .navigationTitle(source.language ?? "Code")
+      .navigationTitle("Code")
       #if os(iOS)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar(.visible, for: .navigationBar)

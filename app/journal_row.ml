@@ -2,9 +2,9 @@ module Ui = Journal_view
 module V = Ui.View
 module L = Lui_elements
 
-let body ?(child = false) title =
+let body ?(child = false) ?quoted title =
   if String.trim (Journal_model.Title.plain title) = "" then V.column []
-  else Journal_header.bounded_text ~child title
+  else Journal_header.bounded_text ~child ?quoted title
 ;;
 
 let status_badge ?(status_name = fun status -> Journal_model.status_name status) block =
@@ -89,12 +89,14 @@ let view
   let source = Journal_model.source block in
   let thumbnail = is_thumbnail_asset (Journal_model.asset_file_type block) in
   let code =
-    if thumbnail then None else Journal_header.code_block ~id source
+    if thumbnail then None else Journal_header.code_block block
   in
   let label =
     match code with
     | Some card -> card
-    | None -> if thumbnail then body [] else body (render source)
+    | None ->
+      if thumbnail then body []
+      else body ~quoted:(Journal_model.has_tag block ~name:"quote") (render source)
   in
   let content =
     V.column
