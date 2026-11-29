@@ -116,7 +116,75 @@ val mirror_presence : mirror_inspection -> Types.mirror_presence
     staged mirror at the canonical location. *)
 
 type prepared_snapshot_activation
+(** Process-local staging lease owned by the preparation. Publication and
+    cancellation consume it. *)
+
 type unprotection_request
+
+(** Pure lifecycle used by the snapshot staging owner. Each synchronous effect
+    receives one matching completion before the next command. [step] ignores
+    out-of-order completions and leaves all SQLite and filesystem work to the
+    caller. *)
+module Snapshot_activation : sig
+  type t
+  type crypto_generation
+  type crypto_cursor = private { generation : crypto_generation; next_item : int }
+
+  type persistence_receipt =
+    { graph_id : Graph.Uuid.t
+    ; checksum : Types.checksum option
+    }
+
+  type plaintext_failure =
+    | Invalid_result of Types.crypto_result_error
+    | Staging_failed of string
+
+  type input_event =
+    | Request_batch
+    | Scan_finished of (int, Types.snapshot_activation_error) result
+        (** Zero signals exhaustion. A positive count identifies one pending batch. *)
+    | Supply_plaintexts of crypto_generation option
+        (** The owner supplies [None] for another preparation's receipt. *)
+    | Plaintexts_finished of (unit, plaintext_failure) result
+    | Commit
+    | Persistence_finished of (persistence_receipt, Types.snapshot_activation_error) result
+    | Publication_finished of (unit, Types.snapshot_activation_error) result
+    | Effect_interrupted
+        (** An effect raised before completion. The owner can retry the operation. *)
+    | Cancel
+
+  type output_instruction =
+    | Scan_batch of crypto_cursor
+    | Stage_plaintexts
+    | Persist_mirror
+    | Publish_mirror of persistence_receipt
+    | Discard_staging
+    | Reject of Types.snapshot_activation_error
+
+  type init_error = |
+
+  (** Install [next] before running the ordered [effects]. A rejected plaintext
+      response leaves its generation available for retry. Once staging
+      persists, a failed publication retains that receipt and retries
+      publication directly. Successful publication and cancellation are
+      terminal. *)
+  include Stm_spec.S
+    with type t := t
+     and type config = unit
+     and type init_error := init_error
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+
+  (** Test contract for the production reducer. The generator selects commands
+      between effects and matching completions during effects. *)
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type config = config
+     and type init_error = init_error
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+end
 
 (** Validates the snapshot input and parses it into a generation-bound staging
     lease. [path] must name an absolute, single-linked regular file and
@@ -139,8 +207,10 @@ val next_snapshot_unprotection_batch
   :  prepared_snapshot_activation
   -> (unprotection_request option, Types.snapshot_activation_error) result
 
-(** Supplies plaintexts for the outstanding snapshot request. Foreign, stale,
-    incomplete, reordered, or oversized crypto results are rejected. *)
+(** Supplies plaintexts for the outstanding request from this preparation.
+    Foreign and stale requests are rejected. Incomplete, reordered, or oversized
+    plaintexts leave the current request available to retry. A staging write
+    failure reported as a result cancels the preparation. *)
 val supply_snapshot_unprotection_batch
   :  prepared_snapshot_activation
   -> request:unprotection_request
