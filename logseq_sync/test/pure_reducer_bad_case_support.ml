@@ -2,7 +2,11 @@ let server_cursor_of_int value =
   Logseq_db_types.Server_cursor.of_int64 (Int64.of_int value) |> Result.get_ok
 ;;
 
-module Core = Logseq_sync_pure_reducer.Core
+module Core = struct
+  include Logseq_sync_pure_reducer.Core
+  let initial = Test.initial
+  let step = Test.step
+end
 module Overlay = Logseq_overlay_db.Types
 module Protocol = Logseq_sync_pure_reducer.Sync_protocol
 

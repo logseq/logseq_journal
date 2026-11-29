@@ -1,4 +1,4 @@
-module Core = Logseq_sync_pure_reducer.Core
+module Core = Core_contract.Core
 
 let initial () =
   let limits =

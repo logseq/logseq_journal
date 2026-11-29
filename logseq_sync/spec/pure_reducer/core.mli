@@ -1,7 +1,8 @@
 (** {1 TLDR}
 
-    Own pure account, graph and synchronization policy. The host owns {!t};
-    {!initial} validates construction and {!step} returns a {!transition} whose
+    Own pure account, graph and synchronization policy. The host owns {!t}.
+    The [Stm_spec.S] reducer validates construction with {!initial}.
+    {!step} returns a {!transition} whose
     [next] must be installed before interpreting ordered [effects]. [Run] goes
     to the Sync runner, [Delegate] to the Worker and [Publish] to observers.
     Actual I/O, persistence and callback posting remain with those interpreters.
@@ -769,17 +770,20 @@ type event =
 type t
 type create_error = Invalid_create of string
 
-val initial : config -> (t, create_error) result
+type input_event = event
+type output_instruction = instruction
+type init_error = create_error
+
+include Stm_spec.S
+  with type t := t
+   and type input_event := input_event
+   and type output_instruction := output_instruction
+   and type config := config
+   and type init_error := init_error
+
 val state : t -> state
 val admitted_graph_scope : t -> graph_scope option
 val asset_context : t -> asset_context option
-
-type transition =
-  { next : t
-  ; effects : instruction list
-  }
-
-val step : t -> event -> transition
 
 (** {1 Observation and helpers} *)
 
@@ -807,3 +811,18 @@ val coordination_state : t -> coordination_state
 
 val host_fence_blocks : t -> graph_id -> bool
 val host_fence_active : t -> host_fence option
+
+(** {2 Pure transition checks}
+
+    The generator exercises scoped I/O fences and, on single-graph turns,
+    network permission, cancellation and WebSocket retirement. Stale and
+    duplicate events are admissible where they exercise a delivery fence.
+    [show] and [show_input_event] report reducer status and event names without
+    rendering user identities, credentials, graph content or wire payloads. *)
+module Test : Stm_spec.TEST
+  with type t = t
+   and type input_event = input_event
+   and type output_instruction = output_instruction
+   and type config = config
+   and type init_error = init_error
+   and type transition = transition
