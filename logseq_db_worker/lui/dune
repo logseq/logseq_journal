@@ -8,6 +8,8 @@
   journal_worker
   logseq_db_worker_lui_service)
  (libraries logseq_db_worker.identity
+  stm_spec
+  qcheck-core
   eio
   eio.core
   eio.unix

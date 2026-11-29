@@ -13,6 +13,8 @@
   journal_graph_request
   journal_pure_copy)
  (libraries
+  stm_spec
+  qcheck-core
   logseq_db_types
   journal_timeline_filter
   mldoc
@@ -75,6 +77,8 @@
   journal_visual_tokens
   journal_symbols)
  (libraries logseq_db_worker.identity
+  stm_spec
+  qcheck-core
   logseq_db_worker.contract
   datascript-ocaml-native
   journal_app_business

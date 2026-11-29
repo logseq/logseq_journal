@@ -15,4 +15,5 @@
  (modules worker_api worker_pure_coordinator worker_effect_runner)
  (virtual_modules worker_api worker_pure_coordinator worker_effect_runner)
  (libraries logseq_db_worker.identity worker_effect_authority rrbvec logseq_db_types logseq_db_worker logseq_db_worker.lui
+  stm_spec
   logseq_db_worker.typed_data))

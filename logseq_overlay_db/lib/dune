@@ -40,6 +40,8 @@
   sync_tx_codec
   transition)
  (libraries
+  stm_spec
+  qcheck-core
   rrbvec
   datascript-ocaml-native
   digestif

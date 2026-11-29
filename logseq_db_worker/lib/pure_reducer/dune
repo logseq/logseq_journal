@@ -6,6 +6,8 @@
  (implements logseq_db_worker_pure_reducer)
  (modules core asset_upload)
  (libraries
+  stm_spec
+  qcheck-core
   rrbvec
   logseq_db_worker.typed_read
   logseq_db_worker.contract

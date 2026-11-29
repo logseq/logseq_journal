@@ -23,4 +23,5 @@
  (modules worker_api worker_pure_coordinator worker_effect_runner)
  (libraries logseq_db_worker.identity worker_effect_authority logseq_db_types logseq_db_worker.lui
   logseq_db_worker.contract
+  stm_spec qcheck-core
   rrbvec logseq_db_worker.typed_data))

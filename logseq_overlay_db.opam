@@ -8,6 +8,8 @@ license: "MIT"
 homepage: "https://github.com/logseq/logseq_journal"
 bug-reports: "https://github.com/logseq/logseq_journal/issues"
 depends: [
+  "qcheck-core"
+  "stm_spec" {= "dev"}
   "rrbvec" {= "dev"}
   "ocaml" {>= "5.5"}
   "dune" {= "3.23.1"}
@@ -26,6 +28,7 @@ depends: [
   "alcotest" {with-test & = "1.7.0"}
 ]
 pin-depends: [
+  ["stm_spec.dev" "git+https://github.com/logseq/stm_spec.git#4b22db3dee2ffd2a473db2d1904f6f3042887d0f"]
   ["rrbvec.dev" "git+https://github.com/logseq/rrbvec.git#main"]
   ["datascript_ocaml.dev" "git+https://github.com/logseq/datascript-ocaml.git#0561660e4894faee250d551ab2a32a6b5c25a5fb"]
   ["datascript-ocaml-native.dev" "git+https://github.com/logseq/datascript-ocaml.git#0561660e4894faee250d551ab2a32a6b5c25a5fb"]

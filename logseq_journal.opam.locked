@@ -9,6 +9,7 @@ homepage: "https://github.com/logseq/logseq_journal"
 bug-reports: "https://github.com/logseq/logseq_journal/issues"
 build: ["dune" "build" "-p" name "-j" jobs]
 pin-depends: [
+  ["stm_spec.dev" "git+https://github.com/logseq/stm_spec.git#4b22db3dee2ffd2a473db2d1904f6f3042887d0f"]
   ["mldoc.dev" "git+https://github.com/logseq/mldoc.git#b3e06c030b7396f7992ebe1c3a4f35f5e6983200"]
   ["xmlm.dev" "git+https://github.com/logseq/xmlm.git#eb469d536e98c98f2754c0ff8813c92b3a17fe9f"]
   [
@@ -54,6 +55,8 @@ pin-depends: [
   ["rrbvec.dev" "git+https://github.com/logseq/rrbvec.git#main"]
 ]
 depends: [
+  "qcheck-core" {= "0.27"}
+  "stm_spec" {= "dev"}
   "mldoc" {= "dev"}
   "xmlm" {= "dev"}
   "angstrom" {= "dev"}

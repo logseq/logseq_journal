@@ -8,6 +8,8 @@ license: "MIT"
 homepage: "https://github.com/logseq/logseq_journal"
 bug-reports: "https://github.com/logseq/logseq_journal/issues"
 depends: [
+  "qcheck-core"
+  "stm_spec" {= "dev"}
   "ocaml" {>= "5.5"}
   "dune" {= "3.23.1"}
   "ppx_deriving_yojson" {>= "3.9.1"}
@@ -35,6 +37,7 @@ depends: [
 ]
 depexts: ["zlib"]
 pin-depends: [
+  ["stm_spec.dev" "git+https://github.com/logseq/stm_spec.git#4b22db3dee2ffd2a473db2d1904f6f3042887d0f"]
   ["datascript_ocaml.dev" "git+https://github.com/logseq/datascript-ocaml.git#0561660e4894faee250d551ab2a32a6b5c25a5fb"]
   ["datascript-ocaml-native.dev" "git+https://github.com/logseq/datascript-ocaml.git#0561660e4894faee250d551ab2a32a6b5c25a5fb"]
   ["melange-edn-core.0.5.0" "git+https://github.com/logseq/melange-edn.git#main"]
