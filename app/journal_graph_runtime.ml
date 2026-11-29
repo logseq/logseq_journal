@@ -2116,14 +2116,16 @@ let receive_result t ~origin ~request_id result =
   | Some {operation;source_epoch;_} when not(changed_point_current t operation source_epoch)->
     Hashtbl.remove t.pending key;empty
   | Some { operation = Target_summary summary; source_epoch; _ }
-    when not (Confirmation.current t.confirmations summary) ->
+    when not (Confirmation.awaiting t.confirmations summary) ->
     Hashtbl.remove t.pending key;
-    failure_output
-      ~source_epoch
-      t
-      (Target_summary summary)
-      request_id
-      "The target confirmation was superseded."
+    if Confirmation.current t.confirmations summary then empty
+    else
+      failure_output
+        ~source_epoch
+        t
+        (Target_summary summary)
+        request_id
+        "The target confirmation was superseded."
   | Some { operation; source_epoch; _ } ->
     let failure_output = failure_output ~source_epoch in
     Hashtbl.remove t.pending key;
@@ -2151,6 +2153,7 @@ let receive_result t ~origin ~request_id result =
        (match operation with
         | Target_summary summary when code = Error.Stale_read_cursor ->
           (match step_confirmation t (Confirmation.Stale_cursor { read = summary; stamp = t.next_request }) with
+           | [] -> empty
            | [Read_summary { source_epoch; read }] -> request_confirmation_read t ~source_epoch read
            | [Retry_exhausted] -> failure_output ~code ?error t operation request_id message
            | [Failed message] -> failure_output t operation request_id message
@@ -2416,6 +2419,7 @@ let receive_result t ~origin ~request_id result =
         | Target_summary summary ->
           (match step_confirmation t (Confirmation.Summary
               { read = summary; stamp = t.next_request; value = target_summary }) with
+           | [] -> empty
            | [Read_summary { source_epoch; read }] -> request_confirmation_read t ~source_epoch read
            | [Failed message] -> failure_output t operation request_id message
            | [Absent {purpose=Delete_conflict_refresh _;block_id}] ->
@@ -2747,6 +2751,10 @@ let receive_delivery_body t ~origin ~request_id result =
   Hashtbl.remove t.hydration_active key;
   let root_current = match pending with
     | Some {operation=Feed_read value;_}->Feed.is_current t.feed value
+    | Some {operation=Target_summary summary;_}->
+      (* Check acceptance before the step. Publication below checks the stamp
+         after the step, when a terminal decision may have finished the read. *)
+      Confirmation.awaiting t.confirmations summary
     | Some {operation;source_epoch;_}->changed_point_current t operation source_epoch
     | None->true in
   let output =

@@ -62,10 +62,16 @@ include Stm_spec.S
 
     A scheduled read supersedes the previous read for the same target. A stamp
     belongs to that exact read and must stay unique across resets. A stale
-    cursor or change in snapshot revisions can restart a current chain at most
-    twice. A terminal decision leaves the last stamp available for the host's
-    result publication. [Reset] invalidates every issued read. *)
+    cursor or change in snapshot revisions can restart an awaiting chain at
+    most twice. A terminal decision finishes the read and keeps its stamp for
+    synchronous publication. Replayed [Summary] and [Stale_cursor] events for
+    a finished read emit no instructions. [Reset] invalidates every issued read. *)
 
+(** Whether the latest read still accepts a result. *)
+val awaiting : t -> read -> bool
+
+(** Whether the stamp is the latest for its target, including a finished read
+    during synchronous publication. *)
 val current : t -> read -> bool
 
 (** {1 Observation and helpers} *)

@@ -57,6 +57,16 @@ let () =
    | [Confirmation.Absent { purpose; block_id }]
      when purpose = delete && block_id = separate_target -> ()
    | _ -> failwith "the current summary did not settle the deletion");
+  if not (Confirmation.current terminal.next separate_retry) then
+    failwith "finishing lost the stamp for publication";
+  let repeated =
+    check terminal.next (Confirmation.Summary { read = separate_retry; value = missing; stamp = 7L })
+  in
+  let late_retry = check terminal.next (retry separate_retry 7L) in
+  if repeated.effects <> [] || late_retry.effects <> [] then
+    failwith
+      (Printf.sprintf "finished confirmation emitted instructions (repeated summary: %d, late stale cursor: %d)"
+         (List.length repeated.effects) (List.length late_retry.effects));
   let state = (check terminal.next Reset).next in
   expect_superseded state separate_retry 7L;
   let random = Random.State.make [| 0x5a17 |] in
