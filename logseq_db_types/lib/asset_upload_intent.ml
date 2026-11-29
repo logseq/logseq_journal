@@ -26,6 +26,145 @@ type t =
   ; revision : int
   }
 
+type rejection = Invalid_phase_transition | Invalid_checkpoint
+
+module Config = struct
+  type t =
+    { operation_id : Graph_types.Uuid.t
+    ; origin : string
+    ; account : string
+    ; graph : Graph_types.Uuid.t
+    ; asset : Graph_types.Uuid.t
+    ; version : Asset_descriptor.version
+    ; title : string
+    ; size : int64
+    ; staged_file : string
+    ; replace_reference : Graph_types.Uuid.t option
+    ; target : Graph_types.Uuid.t
+    ; local_mutation : Graph_types.Uuid.t
+    ; metadata_mutation : Graph_types.Uuid.t
+    }
+end
+
+module Machine = struct
+  type nonrec t = t
+
+  type config = Config.t
+  type init_error = string
+
+  type input_event =
+    | Advance of phase
+    | Restore of { phase : phase; revision : int }
+
+  type output_instruction = Rejected of rejection
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  let initial
+        ({ operation_id
+        ; origin
+        ; account
+        ; graph
+        ; asset
+        ; version
+        ; title
+        ; size
+        ; staged_file
+        ; replace_reference
+        ; target
+        ; local_mutation
+        ; metadata_mutation
+        } : config)
+    =
+    if
+      origin = ""
+      || account = ""
+      || String.trim title = ""
+      || String.length title > 1024
+      || (not (String.is_valid_utf_8 title))
+      || String.contains title '\000'
+      || size < 0L
+      || size > 209715200L
+      || staged_file = ""
+      || staged_file <> Filename.basename staged_file
+      || staged_file = "."
+      || staged_file = ".."
+      || replace_reference = Some asset
+      || Graph_types.Uuid.equal local_mutation metadata_mutation
+    then Error "Invalid asset upload intent"
+    else
+      Ok
+        { operation_id
+        ; origin
+        ; account
+        ; graph
+        ; asset
+        ; version
+        ; title
+        ; size
+        ; staged_file
+        ; replace_reference
+        ; target
+        ; local_mutation
+        ; metadata_mutation
+        ; phase = Prepared
+        ; revision = 0
+        }
+  ;;
+
+  let step t event =
+    let accept phase revision = { next = { t with phase; revision }; effects = [] } in
+    let reject reason = { next = t; effects = [ Rejected reason ] } in
+    match event with
+    | Advance phase ->
+      (match t.phase, phase with
+       | ( Prepared, Local_committed
+         | Local_committed, Uploading
+         | Uploading, Remote_stored
+         | Remote_stored, Metadata_pending
+         | Metadata_pending, Complete
+         | (Prepared | Local_committed | Uploading | Remote_stored | Metadata_pending), Cancelled )
+         when t.revision < max_int -> accept phase (t.revision + 1)
+       | _ -> reject Invalid_phase_transition)
+    | Restore { phase; revision } ->
+      let minimum =
+        match phase with
+        | Prepared -> 0
+        | Local_committed | Cancelled -> 1
+        | Uploading -> 2
+        | Remote_stored -> 3
+        | Metadata_pending -> 4
+        | Complete -> 5
+      in
+      if t.phase = Prepared && t.revision = 0 && revision >= minimum && revision <= 6
+      then accept phase revision
+      else reject Invalid_checkpoint
+  ;;
+
+  let show_phase = function
+    | Prepared -> "Prepared"
+    | Local_committed -> "Local_committed"
+    | Uploading -> "Uploading"
+    | Remote_stored -> "Remote_stored"
+    | Metadata_pending -> "Metadata_pending"
+    | Complete -> "Complete"
+    | Cancelled -> "Cancelled"
+  ;;
+
+  let show_input_event = function
+    | Advance phase -> "Advance " ^ show_phase phase
+    | Restore { phase; revision } ->
+      Printf.sprintf "Restore %s (revision %d)" (show_phase phase) revision
+  ;;
+
+  let show (t : t) = Printf.sprintf "%s (revision %d)" (show_phase t.phase) t.revision
+end
+
+include (Machine : module type of struct include Machine end with type t := t)
+
 let prepare
       ~operation_id
       ~origin
@@ -41,73 +180,89 @@ let prepare
       ~local_mutation
       ~metadata_mutation
   =
-  if
-    origin = ""
-    || account = ""
-    || String.trim title = ""
-    || String.length title > 1024
-    || (not (String.is_valid_utf_8 title))
-    || String.contains title '\000'
-    || size < 0L
-    || size > 209715200L
-    || staged_file = ""
-    || staged_file <> Filename.basename staged_file
-    || staged_file = "."
-    || staged_file = ".."
-    || replace_reference = Some asset
-    || Graph_types.Uuid.equal local_mutation metadata_mutation
-  then Error "Invalid asset upload intent"
-  else
-    Ok
-      { operation_id
-      ; origin
-      ; account
-      ; graph
-      ; asset
-      ; version
-      ; title
-      ; size
-      ; staged_file
-      ; replace_reference
-      ; target
-      ; local_mutation
-      ; metadata_mutation
-      ; phase = Prepared
-      ; revision = 0
-      }
+  initial
+    { operation_id
+    ; origin
+    ; account
+    ; graph
+    ; asset
+    ; version
+    ; title
+    ; size
+    ; staged_file
+    ; replace_reference
+    ; target
+    ; local_mutation
+    ; metadata_mutation
+    }
 ;;
 
-let advance t phase =
-  let allowed =
-    match t.phase, phase with
-    | Prepared, Local_committed
-    | Local_committed, Uploading
-    | Uploading, Remote_stored
-    | Remote_stored, Metadata_pending
-    | Metadata_pending, Complete -> true
-    | ( (Prepared | Local_committed | Uploading | Remote_stored | Metadata_pending)
-      , Cancelled ) -> true
-    | _ -> false
-  in
-  if (not allowed) || t.revision = max_int
-  then Error "Invalid upload phase transition"
-  else Ok { t with phase; revision = t.revision + 1 }
+let run t event =
+  match step t event with
+  | { next; effects = [] } -> Ok next
+  | { effects = Rejected Invalid_phase_transition :: _; _ } ->
+    Error "Invalid upload phase transition"
+  | { effects = Rejected Invalid_checkpoint :: _; _ } ->
+    Error "Invalid persisted upload checkpoint"
 ;;
 
-let restore t ~phase ~revision =
-  let minimum =
-    match phase with
-    | Prepared -> 0
-    | Local_committed | Cancelled -> 1
-    | Uploading -> 2
-    | Remote_stored -> 3
-    | Metadata_pending -> 4
-    | Complete -> 5
-  in
-  if t.phase <> Prepared || t.revision <> 0 || revision < minimum || revision > 6
-  then Error "Invalid persisted upload checkpoint"
-  else Ok { t with phase; revision }
-;;
+let advance t phase = run t (Advance phase)
+let restore t ~phase ~revision = run t (Restore { phase; revision })
+
+module Test = struct
+  include Machine
+
+  (* Rejected requests are part of the checkpoint contract and can be generated. *)
+  let precond _ _ = true
+
+  let stages = [ Prepared; Local_committed; Uploading; Remote_stored; Metadata_pending; Complete ]
+  let stage phase = List.find_index (fun candidate -> candidate = phase) stages
+  let first_revision phase = Option.value (stage phase) ~default:1
+
+  let postcond (state : t) event { next; effects } =
+    let accept phase revision = next = { state with phase; revision } && effects = [] in
+    let reject reason = next = state && effects = [ Rejected reason ] in
+    match event with
+    | Advance phase ->
+      let follows =
+        match stage state.phase, stage phase with
+        | Some before, Some after -> after = before + 1
+        | Some before, None -> before < List.length stages - 1
+        | None, _ -> false
+      in
+      if follows && state.revision < max_int
+      then accept phase (state.revision + 1)
+      else reject Invalid_phase_transition
+    | Restore { phase; revision } ->
+      if state.phase = Prepared && state.revision = 0
+         && revision >= first_revision phase && revision <= 6
+      then accept phase revision
+      else reject Invalid_checkpoint
+  ;;
+
+  let arb_input_event (state : t) =
+    let open QCheck.Gen in
+    let phases = Cancelled :: stages in
+    let likely_advance =
+      match Option.bind (stage state.phase) (fun index -> List.nth_opt stages (index + 1)) with
+      | Some next -> oneof_list [ Advance next; Advance Cancelled ]
+      | None -> return (Advance state.phase)
+    in
+    let arbitrary_advance = map (fun phase -> Advance phase) (oneof_list phases) in
+    let restore =
+      oneof_list phases >>= fun phase ->
+      let minimum = first_revision phase in
+      let revision =
+        if state.phase = Prepared && state.revision = 0
+        then int_range (minimum - 1) 7
+        else oneof_list [ minimum; state.revision ]
+      in
+      map (fun revision -> Restore { phase; revision }) revision
+    in
+    QCheck.make ~print:show_input_event
+      (oneof_weighted [ 3, likely_advance; 2, arbitrary_advance; 2, restore ])
+  ;;
+end
 
 module Pure_codec = struct
   let (let*)=Result.bind

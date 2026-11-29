@@ -27,38 +27,49 @@ let scope : C.graph_scope =
   }
 ;;
 
-let prepare size =
-  I.prepare
-       ~replace_reference:None
-       ~operation_id:(uuid 2)
-       ~origin:"https://sync.example"
-       ~account:"user"
-       ~graph:(uuid 1)
-       ~asset:(uuid 3)
-       ~version:(get (A.version ~checksum:(String.make 64 'a') ~file_type:"png"))
-       ~title:"Fixture image"
-       ~size
-       ~staged_file:"staged-file"
-       ~target:(uuid 4)
-       ~local_mutation:(uuid 5)
-       ~metadata_mutation:(uuid 6)
+let config size : I.config =
+  { replace_reference = None
+  ; operation_id = uuid 2
+  ; origin = "https://sync.example"
+  ; account = "user"
+  ; graph = uuid 1
+  ; asset = uuid 3
+  ; version = get (A.version ~checksum:(String.make 64 'a') ~file_type:"png")
+  ; title = "Fixture image"
+  ; size
+  ; staged_file = "staged-file"
+  ; target = uuid 4
+  ; local_mutation = uuid 5
+  ; metadata_mutation = uuid 6
+  }
 ;;
 
-let intent = get (prepare 4L)
+let intent = get (I.initial (config 4L))
+
+module T = I.Test
+
+let checked_checkpoint_step state event =
+  let transition = T.step state event in
+  if not (T.precond state event && T.postcond state event transition)
+  then Alcotest.failf "checkpoint contract failed for %s at %s"
+    (T.show_input_event event) (T.show state);
+  transition
+;;
 
 let durable_size_boundary () =
   let maximum = 209715200L in
   let prepared =
-    match prepare maximum with
+    match T.initial (config maximum) with
     | Ok prepared -> prepared
     | Error message -> Alcotest.fail message
   in
-  let uploading = get (I.advance (get (I.advance prepared Local_committed)) Uploading) in
+  let local = (checked_checkpoint_step prepared (I.Advance Local_committed)).next in
+  let uploading = (checked_checkpoint_step local (I.Advance Uploading)).next in
   let encoded = I.Pure_codec.encode uploading in
   Alcotest.(check bool) "exact ceiling survives recovery" true
     (I.Pure_codec.decode encoded = Ok uploading);
   Alcotest.(check bool) "prepare rejects ceiling plus one" true
-    (Result.is_error (prepare (Int64.succ maximum)));
+    (Result.is_error (T.initial (config (Int64.succ maximum))));
   let oversized =
     let rec replace index =
       if index + 9 > String.length encoded then Alcotest.fail "missing size"
@@ -71,6 +82,20 @@ let durable_size_boundary () =
   in
   Alcotest.(check bool) "recovery rejects ceiling plus one" true
     (Result.is_error (I.Pure_codec.decode oversized))
+;;
+
+let durable_transition_contract () =
+  let initial = get (T.initial (config 4L)) in
+  let random = Random.State.make [|0xA55E7|] in
+  let rec walk state remaining =
+    if remaining > 0
+    then (
+      let event = QCheck.Gen.generate1 ~rand:random (T.arb_input_event state).gen in
+      walk (checked_checkpoint_step state event).next (remaining - 1))
+  in
+  for _ = 1 to 64 do
+    walk initial 16
+  done
 ;;
 
 let one = function
@@ -360,7 +385,9 @@ let () =
   Alcotest.run
     "asset upload"
     [ ( "durable intent"
-      , [ Alcotest.test_case "200 MiB checkpoint boundary" `Quick durable_size_boundary ] )
+      , [ Alcotest.test_case "200 MiB checkpoint boundary" `Quick durable_size_boundary
+        ; Alcotest.test_case "checkpoint transition contract" `Quick durable_transition_contract
+        ] )
     ; ( "public worker reducer"
       , List.map
           (fun (n, f) -> Alcotest.test_case n `Quick f)
