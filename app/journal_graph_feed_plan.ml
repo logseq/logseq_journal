@@ -26,6 +26,7 @@ end
 module Strings = Table (String)
 module Ids = Map.Make (Int64)
 module Times = Map.Make (Float)
+module Block_titles = Map.Make (Graph.Uuid)
 
 type scope = Coverage_scope | Dates_scope of Worker.journal_day * Worker.journal_day | Roots_scope of string | Preview_scope of string * string
 module Scopes = Table (struct type t = scope let compare = compare end)
@@ -185,7 +186,7 @@ type facts =
   ; today : int option
   ; local_times : (Unix.tm, exn) result Times.t
   ; time_error : string option
-  ; titles : (Graph.Uuid.t * string list) list
+  ; titles : string list Block_titles.t
   ; anchors : (string * (string * string) option) list
   }
 type input_event = { command : command; facts : facts }
@@ -1621,7 +1622,8 @@ let project_journal_page (page : Graph.page) =
 
 let no_facts =
   { session_check = None; today = None; local_times = Times.empty
-  ; time_error = Some "The host calendar is unavailable."; titles = []; anchors = [] }
+  ; time_error = Some "The host calendar is unavailable."
+  ; titles = Block_titles.empty; anchors = [] }
 
 let capture_times (context : context) facts blocks =
   match context.time_context with
@@ -1645,7 +1647,8 @@ let capture_times (context : context) facts blocks =
 let sample_packet_roots context facts items =
   let items = Rrbvec.to_seq items in
   let titles = Seq.fold_left (fun titles (item : Worker_pure_data.tree_member) ->
-    (item.value.block.uuid, item.value.tag_titles) :: titles) [] items in
+    Block_titles.add item.value.block.uuid item.value.tag_titles titles)
+    Block_titles.empty items in
   let blocks = Seq.map (fun (item : Worker_pure_data.tree_member) -> item.value.block) items in
   capture_times context {facts with titles} blocks
 
@@ -1657,8 +1660,11 @@ let sample_check t (host : host_facts) context facts validation (checked : Pagin
       let blocks = Rrbvec.to_seq batch.root_members |> Seq.filter_map
         (fun (member : Projection.tree_member) ->
           if member.depth = 0 then Some member.block else None) in
-      let titles = blocks |> Seq.map (fun (block : Graph.block) ->
-        block.uuid, host.tag_titles block.uuid) |> List.of_seq in
+      let titles = Seq.fold_left (fun titles (block : Graph.block) ->
+        let sampled = host.tag_titles block.uuid in
+        (* Reassembly uses the first sample for each UUID in root order. *)
+        Block_titles.update block.uuid (function None -> Some sampled | previous -> previous)
+          titles) Block_titles.empty blocks in
       capture_times context {facts with titles} blocks
     | Publish_feed _ | Window _ -> facts
   else if Rrbvec.exists (function
@@ -1743,7 +1749,7 @@ let step state {command; facts} =
     ; validate_session = (fun _ -> Option.value ~default:(Ok ()) facts.session_check)
     ; plan_read
     ; context = (fun () -> { today = facts.today; time_context })
-    ; tag_titles = (fun uuid -> Option.value ~default:[] (List.assoc_opt uuid facts.titles))
+    ; tag_titles = (fun uuid -> Option.value ~default:[] (Block_titles.find_opt uuid facts.titles))
     ; project_journal_page
     ; retain_root_interest = (fun page ~minimum_limit -> emit (Retain_root_interest (page, minimum_limit)))
     ; retained_anchor = (fun ~page_id -> Option.join (List.assoc_opt page_id facts.anchors))
