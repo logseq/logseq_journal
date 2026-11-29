@@ -80,6 +80,11 @@ type input_event =
 
 type demand = Foreground | Background
 
+type reference_snapshot =
+  | Page_snapshot of Data.page_lookup
+  | Block_snapshot of Data.block_lookup
+  | Membership_rows of Data.child_member list
+
 type output_instruction =
   | Read :
       { demand : demand
@@ -89,6 +94,7 @@ type output_instruction =
       }
       -> output_instruction
   | Remember_page of Graph.page
+  | Observe_reference of reference_snapshot
   | Respond of notification
 
 type t =
@@ -135,6 +141,9 @@ let fresh epoch =
 
 let initial () = Ok (fresh 0L)
 let transition next effects = { next; effects }
+let observed snapshot transition =
+  { transition with effects = transition.effects @ [ Observe_reference snapshot ] }
+;;
 let unchanged t = transition t []
 let invalidated = Respond Favorites_invalidated
 let reject message = Respond (Rejected (Projection_rejection message))
@@ -410,11 +419,15 @@ let receive_page t operation (lookup : Data.page_lookup) =
     let completed = complete { t with pages = By_key.add id page t.pages } id
       (if changed then [ invalidated ] else []) in
     { completed with effects = Remember_page page :: completed.effects }
+    |> observed (Page_snapshot lookup)
   | Favorite_dependency { uuid; page = true; _ }, Data.V2_missing_page _ ->
-    complete t (key uuid) [ invalidated ]
-  | Favorite_page_candidate _, Data.V2_present_page { page; _ }
-    when String.equal page.name "$$$favorites" && not page.recycled ->
-    transition t [ invalidated ]
+    complete t (key uuid) [ invalidated ] |> observed (Page_snapshot lookup)
+  | Favorite_page_candidate _, _ ->
+    let effects = match lookup with
+      | Data.V2_present_page { page; _ }
+        when String.equal page.name "$$$favorites" && not page.recycled -> [ invalidated ]
+      | _ -> [] in
+    transition t effects |> observed (Page_snapshot lookup)
   | _ -> unchanged t
 ;;
 
@@ -458,8 +471,9 @@ let receive_block t operation (lookup : Data.block_lookup) =
        | Ok (t, instruction) ->
          complete t id (Option.to_list instruction @ if changed then [ invalidated ] else [])
        | Error (t, message) -> complete t id [ reject message ])
+      |> observed (Block_snapshot lookup)
   | Favorite_dependency { uuid; page = false; _ }, Data.V2_missing_block _ ->
-    complete t (key uuid) [ invalidated ]
+    complete t (key uuid) [ invalidated ] |> observed (Block_snapshot lookup)
   | _ -> unchanged t
 ;;
 
@@ -486,15 +500,17 @@ let receive_memberships t operation items next =
        | Error (t, message) -> complete t id [ reject message ]
        | Ok (t, changed) ->
          let effects = if changed then [ invalidated ] else [] in
+         let observe_rows result =
+           if items = [] then result else observed (Membership_rows items) result in
          (match next with
-          | None -> complete t id effects
+          | None -> complete t id effects |> observe_rows
           | Some cursor ->
             if List.mem cursor seen || List.length seen >= 128 || consumed + count >= 10_000
             then complete t id [ reject "Favorite membership cursor exceeds the bounded read limit." ]
             else
               let t, instruction = memberships_read t ~page ~consumed:(consumed + count)
                 ~seen:(cursor :: seen) ~after:(Some cursor) in
-              transition t (instruction :: effects)))
+              transition t (instruction :: effects) |> observe_rows))
   | _ -> unchanged t
 ;;
 
@@ -610,6 +626,8 @@ module Test = struct
       | _ -> false
     in
     let last = List.nth_opt (List.rev effects) 0 in
+    let publishes snapshot = last = Some (Observe_reference snapshot) in
+    let has_snapshot = List.exists (function Observe_reference _ -> true | _ -> false) effects in
     match event with
     | Abandoned (Favorite_dependency { uuid; _ } as read) -> released (key uuid) read
     | Abandoned (Favorite_memberships { page; _ } as read) -> released (membership_key page) read
@@ -659,32 +677,46 @@ module Test = struct
     | Page_completed (Favorite_dependency { uuid; seen; page; _ }, _)
     | Block_completed (Favorite_dependency { uuid; seen; page; _ }, _)
       when Keys.mem (key uuid) t.dirty -> retry uuid page seen
-    | Page_completed (Favorite_dependency { uuid; _ }, Data.V2_present_page { page; _ }) ->
+    | Page_completed (Favorite_dependency { uuid; _ }, (Data.V2_present_page { page; _ } as lookup)) ->
       finished (key uuid) && By_key.find_opt (key uuid) next.pages = Some page
+      && publishes (Page_snapshot lookup)
       && (match effects with Remember_page remembered :: _ -> remembered == page | _ -> false)
-    | Page_completed (Favorite_dependency { uuid; _ }, Data.V2_missing_page _)
-    | Block_completed (Favorite_dependency { uuid; _ }, Data.V2_missing_block _) ->
-      finished (key uuid) && has_invalidation
+    | Page_completed (Favorite_dependency { uuid; _ }, (Data.V2_missing_page _ as lookup)) ->
+      finished (key uuid) && has_invalidation && publishes (Page_snapshot lookup)
+    | Block_completed (Favorite_dependency { uuid; _ }, (Data.V2_missing_block _ as lookup)) ->
+      finished (key uuid) && has_invalidation && publishes (Block_snapshot lookup)
     | Page_completed (Favorite_page_candidate _, lookup) ->
-      next == t && (match lookup with
+      next == t && publishes (Page_snapshot lookup) && (match lookup with
         | Data.V2_present_page { page; _ } when page.name = "$$$favorites" && not page.recycled ->
-          effects = [ invalidated ]
-        | _ -> effects = [])
-    | Block_completed (Favorite_dependency { uuid; _ }, Data.V2_present_block _) ->
+          has_invalidation
+        | _ -> not has_invalidation)
+    | Block_completed (Favorite_dependency { uuid; seen; _ }, (Data.V2_present_block { value; _ } as lookup)) ->
+      let id = key uuid in
+      let accepted =
+        Graph.Uuid.equal value.block.uuid uuid
+        && List.length seen < 256 && not (List.mem id seen)
+        && not (List.mem (key value.block.parent) (id :: seen)) in
       finished (key uuid)
+      && (if accepted
+          then By_key.find_opt id next.blocks = Some value && publishes (Block_snapshot lookup)
+          else not has_snapshot)
       && List.for_all (function
            | Read { demand = Background; operation = Favorite_dependency point; _ } ->
              not (Graph.Uuid.equal uuid point.uuid)
            | Respond (Favorites_invalidated | Rejected (Projection_rejection _)) -> true
+           | Observe_reference (Block_snapshot actual) -> actual = lookup
            | _ -> false) effects
-    | Memberships_completed (Favorite_memberships { page; _ }, _, cursor) ->
+    | Memberships_completed (Favorite_memberships { page; _ }, items, cursor) ->
+      let rows_published = if items = [] then not has_snapshot else publishes (Membership_rows items) in
       (match cursor, effects with
        | Some expected, Read { demand = Background; maximum_items = 200;
                                query = Worker.Child_members { parent; after = Some actual; _ };
                                operation; _ } :: _ ->
          expected == actual && Graph.Uuid.equal parent page
-         && owns_slot next (membership_key page) operation
-       | _ -> finished (membership_key page))
+         && owns_slot next (membership_key page) operation && rows_published
+       | _ ->
+         let rejected = List.exists (function Respond (Rejected _) -> true | _ -> false) effects in
+         finished (membership_key page) && (if rejected then not has_snapshot else rows_published))
     | Read_failed { read; request_id; code; message; error } ->
       (match read, List.rev effects with
        | List_favorites request,

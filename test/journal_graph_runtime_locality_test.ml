@@ -3521,6 +3521,8 @@ let seed_favorite_dependencies
       ?(negative = false)
       ?(before_target = fun () -> ())
       ?(target_title = fun _ -> block.title)
+      ?(membership_title = block.title)
+      ?(reference_pages = [])
       ?(on_output = fun (_ : Runtime.output) -> ())
       runtime
   =
@@ -3569,7 +3571,8 @@ let seed_favorite_dependencies
           (children_sample ~parent:(parent) ~scope_revision:("favorites-memberships-1") ~items:([ { value =
                       { record with
                         block =
-                          { block with uuid = membership_uuid; parent; page = parent }
+                          { block with uuid = membership_uuid; parent; page = parent
+                          ; title = membership_title }
                       }
                   ; revision = "membership-1"
                   }
@@ -3598,6 +3601,13 @@ let seed_favorite_dependencies
           (query_sample (fun (Read.Read_query(budget,query))->let module F=Read.For_worker in let value=Ok((Worker_pure_data.V2_present_block { value; revision = "dependency-1" })) in match query with |Read.Outline_block _->F.answer budget query value |_->failwith "Synthetic sample query family mismatch"))
         | Some(Runtime.Read{query=W.Page {uuid=id;_};_}) when Graph.Uuid.equal id page_uuid ->
           (query_sample (fun (Read.Read_query(budget,query))->let module F=Read.For_worker in let value=Ok((Worker_pure_data.V2_present_page { page; revision = "page-1" })) in match query with |Read.Page _->F.answer budget query value |_->failwith "Synthetic sample query family mismatch"))
+        | Some (Runtime.Read { query = W.Page { uuid; _ }; _ }) when List.mem uuid reference_pages ->
+          query_sample (fun (Read.Read_query (budget, query)) ->
+            match query with
+            | Read.Page _ ->
+              let page = { page with uuid; kind = Ordinary_page; title = "Referenced page" } in
+              Read.For_worker.answer budget query (Ok (V2_present_page { page; revision = "reference" }))
+            | _ -> Alcotest.fail "Expected the reference page lookup")
         | _ -> Alcotest.fail "favorite dependency used an unbounded discovery request"
       in
       let output = deliver_sample runtime (sample request outcome) in
@@ -3634,6 +3644,11 @@ let test_favorite_dependencies_are_read () =
 let test_favorite_pending_target_change_is_rechecked () =
   let runtime = Runtime.create () in
   let invalidated = ref false in
+  let obsolete_ref = uuid "a1000000-0000-4000-9000-000000000051" in
+  let member_ref = uuid "a1000000-0000-4000-9000-000000000052" in
+  let reference_pages = [ obsolete_ref; member_ref; target_uuid ] in
+  let link id = "[[" ^ Graph.Uuid.to_string id ^ "]]" in
+  let discovered = ref [] in
   let visited =
     seed_favorite_dependencies
       runtime
@@ -3643,15 +3658,26 @@ let test_favorite_pending_target_change_is_rechecked () =
           "held point query retains one slot"
           0
           (List.length (hydration_requests runtime output)))
-      ~target_title:(fun count -> if count = 1 then block.title else "Fresh favorite")
+      ~target_title:(fun count -> link (if count = 1 then obsolete_ref else target_uuid))
+      ~membership_title:(link member_ref)
+      ~reference_pages
       ~on_output:(fun output ->
-        invalidated := !invalidated || invalidates_favorites output)
+        invalidated := !invalidated || invalidates_favorites output;
+        List.iter (fun request ->
+          match Runtime.worker_read runtime request with
+          | Some (Runtime.Read { query = W.Page { uuid; _ }; _ }) when List.mem uuid reference_pages ->
+            discovered := Graph.Uuid.to_string uuid :: !discovered
+          | _ -> ()) output.requests)
   in
   Alcotest.(check int)
     "owned target change rechecks once after old completion"
     2
     (List.length (List.filter (String.equal (Graph.Uuid.to_string block_uuid)) visited));
-  Alcotest.(check bool) "fresh target title invalidates old Favorites" true !invalidated
+  Alcotest.(check bool) "fresh target title invalidates old Favorites" true !invalidated;
+  Alcotest.(check (list string))
+    "membership and fresh target discover references in completion order"
+    (List.map Graph.Uuid.to_string [ member_ref; target_uuid ])
+    (List.rev !discovered)
 ;;
 
 let test_negative_favorite_membership_intersects () =

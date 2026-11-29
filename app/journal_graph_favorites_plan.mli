@@ -46,6 +46,12 @@ type input_event =
       }
 
 type demand = Foreground | Background
+
+type reference_snapshot =
+  | Page_snapshot of Worker_pure_data.page_lookup
+  | Block_snapshot of Worker_pure_data.block_lookup
+  | Membership_rows of Worker_pure_data.child_member list
+
 type output_instruction =
   | Read :
       { demand : demand
@@ -55,6 +61,7 @@ type output_instruction =
       }
       -> output_instruction
   | Remember_page of Graph.page
+  | Observe_reference of reference_snapshot
   | Respond of notification
 
 type config = unit
@@ -91,7 +98,9 @@ include Stm_spec.S
     causes a replacement before the held snapshot can be used. Pass
     [Abandoned read] when the runtime retires a request without a completion.
     Only the read currently holding that dependency or membership slot can
-    release it. Later dependency changes can then schedule a new read. *)
+    release it. Later dependency changes can then schedule a new read.
+    Forward [Observe_reference] with the completed request's original source
+    epoch. Dirty or obsolete completions do not emit this instruction. *)
 
 val current : t -> read -> bool
 val accepts_list : read -> bool

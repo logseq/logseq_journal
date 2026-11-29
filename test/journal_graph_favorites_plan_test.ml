@@ -54,7 +54,8 @@ let test_pending_target_recheck () =
     | _ -> failwith "Expected a replacement read before considering the held snapshot."
   in
   (match (step loaded.next reply).effects with
-   | [ Planner.Respond Favorites_invalidated ] -> ()
+   | [ Planner.Respond Favorites_invalidated
+     ; Observe_reference (Page_snapshot (V2_missing_page _)) ] -> ()
    | _ -> failwith "The earlier state must still complete the original target read.");
   let retired = (step replacement.next Reset).next in
   let late = step retired (Page_completed (retry, V2_missing_page { uuid = target; revision = "synthetic" })) in
@@ -77,7 +78,8 @@ let test_pending_target_recheck () =
       (Page_completed (fresh_read, V2_missing_page { uuid = target; revision = "synthetic" }))
   in
   (match fresh_reply.effects with
-   | [ Planner.Respond Favorites_invalidated ] -> ()
+   | [ Planner.Respond Favorites_invalidated
+     ; Observe_reference (Page_snapshot (V2_missing_page _)) ] -> ()
    | _ -> failwith "An old cancellation must leave the replacement able to complete.");
   let random = Random.State.make [| 41; 8 |] in
   let rec generated state remaining =

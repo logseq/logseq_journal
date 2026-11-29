@@ -543,7 +543,7 @@ let favorites_response : Favorites.notification -> response = function
     response (Rejected (Worker_failure { operation; request_id; error }))
 ;;
 
-let step_favorites t event =
+let step_favorites ?(observe = ignore) t event =
   let transition = Favorites.step t.favorites event in
   t.favorites <- transition.next;
   let requests, responses =
@@ -557,6 +557,9 @@ let step_favorites t event =
            request :: requests, responses
          | Favorites.Remember_page page ->
            Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
+           requests, responses
+         | Favorites.Observe_reference snapshot ->
+           observe snapshot;
            requests, responses
          | Favorites.Respond value -> requests, favorites_response value :: responses)
       ([], []) transition.effects
@@ -2137,7 +2140,7 @@ let resample_confirmation t ~finished durable =
     dispatch_output t (requests[durable.root_request])
 ;;
 
-let receive_result t ~origin ~request_id result =
+let receive_result t ~observe_favorite ~origin ~request_id result =
   let key = Graph.Uuid.to_string request_id in
   match Hashtbl.find_opt t.pending key with
   | None -> empty
@@ -2158,6 +2161,7 @@ let receive_result t ~origin ~request_id result =
         "The target confirmation was superseded."
   | Some { operation; source_epoch; _ } ->
     let failure_output = failure_output ~source_epoch in
+    let complete_favorites = step_favorites ~observe:observe_favorite t in
     Hashtbl.remove t.pending key;
     let feed_output = match operation, result with
       | Feed_read read, _ ->
@@ -2177,7 +2181,7 @@ let receive_result t ~origin ~request_id result =
      | Query_result (Worker.Favorites _, result) ->
        (match operation with
         | Favorite_read read when Favorites.accepts_list read ->
-          step_favorites t (Favorites.List_completed (read, result))
+          complete_favorites (Favorites.List_completed (read, result))
         | _ -> failure_output t operation request_id "Unexpected favorites response.")
      | (Read_failed _ | Read_error _) as failed ->
        let code,message,error=match failed with
@@ -2275,7 +2279,7 @@ let receive_result t ~origin ~request_id result =
           Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
           finish_child_parent t ~root ~round ~summary (page_root_member page revision)
         | _, Favorite_read read when Favorites.accepts_page t.favorites read ->
-          step_favorites t (Favorites.Page_completed (read, lookup))
+          complete_favorites (Favorites.Page_completed (read, lookup))
         | Worker_pure_data.V2_present_page { page; revision }, Changed_detail_page _ when not page.recycled ->
           Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
           remember_page_revision t page.uuid revision;
@@ -2450,16 +2454,17 @@ let receive_result t ~origin ~request_id result =
           )
         | _ -> failure_output t operation request_id "Unexpected target summary response.")
      | Query_result (Worker.Outline_block _, lookup) ->
-       (match lookup with
-        | Worker_pure_data.V2_present_block { value; _ } ->
+       (match operation, lookup with
+        | Favorite_read _, _ -> ()
+        | _, Worker_pure_data.V2_present_block { value; _ } ->
           Hashtbl.replace
             t.tag_titles
             (Graph.Uuid.to_string value.block.uuid)
             value.tag_titles
-        | Worker_pure_data.V2_missing_block _ -> ());
+        | _, Worker_pure_data.V2_missing_block _ -> ());
        (match lookup, operation with
         | _, Favorite_read read when Favorites.accepts_block t.favorites read ->
-          step_favorites t (Favorites.Block_completed (read, lookup))
+          complete_favorites (Favorites.Block_completed (read, lookup))
         | ( Worker_pure_data.V2_present_block { value; revision }
           , Detail_block { generation; limit; after; _ } ) ->
           remember_block_revision t value.block.uuid revision;
@@ -2582,7 +2587,7 @@ let receive_result t ~origin ~request_id result =
                          })
                   ]))
         | Favorite_read read when Favorites.accepts_memberships read ->
-          step_favorites t (Favorites.Memberships_completed (read, items, children.next))
+          complete_favorites (Favorites.Memberships_completed (read, items, children.next))
         | Changed_children { page; root; limit } ->
           let children = children_result items (Option.map (fun after -> ({Projection.after;maximum_items=limit}:Projection.child_cursor)) children.next) in
           let interest =
@@ -2651,6 +2656,22 @@ let receive_result t ~origin ~request_id result =
      | Query_result _ -> failure_output t operation request_id "The query has no graph business owner."))
 ;;
 
+let favorite_reference_sources t = function
+  | Favorites.Page_snapshot (Worker_pure_data.V2_present_page { page; _ }) ->
+    Rrbvec.singleton (Reference.Page { page; detail_owner = false })
+  | Favorites.Page_snapshot (Worker_pure_data.V2_missing_page { uuid; _ }) ->
+    Rrbvec.singleton (Reference.Missing_page uuid)
+  | Favorites.Block_snapshot (Worker_pure_data.V2_present_block { value; _ }) ->
+    Hashtbl.replace t.tag_titles (Graph.Uuid.to_string value.block.uuid) value.tag_titles;
+    Rrbvec.singleton (Reference.Block value.block)
+  | Favorites.Block_snapshot (Worker_pure_data.V2_missing_block { uuid; _ }) ->
+    Rrbvec.singleton (Reference.Missing_outline uuid)
+  | Favorites.Membership_rows items ->
+    List.to_seq items
+    |> Seq.map (fun (item : Worker_pure_data.child_member) -> Reference.Block item.value.block)
+    |> Rrbvec.of_seq
+;;
+
 let receive_delivery_body t ~origin ~request_id result =
   let key = Graph.Uuid.to_string request_id in
   let pending = Hashtbl.find_opt t.pending key in
@@ -2674,23 +2695,26 @@ let receive_delivery_body t ~origin ~request_id result =
       Confirmation.awaiting t.confirmations summary
     | Some {operation;source_epoch;_}->changed_point_current t operation source_epoch
     | None->true in
+  let favorite_sources = ref Rrbvec.empty in
+  let observe_favorite snapshot =
+    favorite_sources := Rrbvec.append !favorite_sources (favorite_reference_sources t snapshot)
+  in
   let output =
     scope_output
       t
       (Option.bind pending (fun pending -> pending.failure_owner))
-      (receive_result t ~origin ~request_id result)
+      (receive_result t ~observe_favorite ~origin ~request_id result)
   in
   let references =
     match pending, result with
     | _ when not root_current -> empty
     | None, _ | Some { operation = (Reference_read _ | Creator_read _); _ }, _ -> empty
-    | Some pending, _ when not (favorite_request_current t pending) -> empty
     | Some { operation = Target_summary summary; _ }, _
       when not (Confirmation.current t.confirmations summary) ->
       empty
     | Some { operation; source_epoch; _ }, result ->
       let block (value : Worker_pure_data.block_record) = Reference.Block value.block in
-      let sources =
+      let sources_of_worker_result () =
         match result with
         | Query_result (Worker.Outline_block _, Worker_pure_data.V2_present_block { value; _ }) -> Rrbvec.singleton (block value)
         | Query_result (Worker.Outline_block _, Worker_pure_data.V2_missing_block { uuid; _ }) ->
@@ -2727,6 +2751,9 @@ let receive_delivery_body t ~origin ~request_id result =
           Rrbvec.of_list items |> Rrbvec.map (fun (item : Worker_pure_data.tree_member) -> block item.value)
         | _ -> Rrbvec.empty
       in
+      let sources = match operation with
+        | Favorite_read _ -> !favorite_sources
+        | _ -> sources_of_worker_result () in
       let changes =
         List.fold_left
           (fun changes response -> match response.payload with
