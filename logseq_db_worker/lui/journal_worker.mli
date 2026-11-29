@@ -4,6 +4,9 @@
     session state; clients enqueue requests and receive correlated outcomes.
     [send] reports admission, not completion. Latest controls can supersede
     queued state independently of ordinary request admission.
+    {!Lifecycle} owns the client phase and orders shutdown instructions. The
+    runner commits each transition before executing its instructions, and
+    confirms stop only after it clears the retained controls.
 
     {1 Minimal usage example}
 
@@ -266,6 +269,62 @@ module Private : sig
       domain lock deadlocks against producer domains. *)
   val set_output_wakeup : ('request, 'response, 'push) client -> (unit -> unit) -> unit
 end
+
+(** {1 Client lifecycle and recovery} *)
+
+module Lifecycle : sig
+  type phase = Starting | Ready | Stopping | Stopped | Terminal
+
+  (** [stop_requested] records explicit cancellation even when startup has
+      already failed. Startup failure alone can reach [Stopped] without it. *)
+  type t = private
+    { phase : phase
+    ; stop_requested : bool
+    }
+
+  (** A startup completion after a stop request leaves admission closed.
+      Report [Startup_failed] after notifying the startup caller, and
+      [Shutdown_completed] after requests, daemons and service cleanup finish.
+      Report [Terminal_published] after publishing the terminal output. *)
+  type input_event =
+    | Startup_completed
+    | Startup_failed
+    | Stop_requested
+    | Shutdown_completed
+    | Terminal_published
+
+  (** Execute the instructions in order after installing [next]. Applying a
+      phase is distinct from acknowledging it to stop waiters. Repeated stop
+      requests still close the mailbox and wake the coordinator. *)
+  type output_instruction =
+    | Clear_service_controls
+    | Close_request_mailbox
+    | Wake_coordinator
+    | Acknowledge_stopped
+    | Wake_output_waiters
+
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config = unit
+     and type init_error := init_error
+end
+
+(** {1 Observation and testing} *)
+
+(** Generates the inputs admissible for the current client lifecycle and checks
+    phase, stop intent and instruction ordering without running the worker. *)
+module Test :
+  Stm_spec.TEST
+    with type t = Lifecycle.t
+     and type input_event = Lifecycle.input_event
+     and type output_instruction = Lifecycle.output_instruction
+     and type config = Lifecycle.config
+     and type init_error = Lifecycle.init_error
+     and type transition = Lifecycle.transition
 
 module For_testing : sig
   val drain_events
