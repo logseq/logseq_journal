@@ -185,6 +185,7 @@ type modal =
   | Status_sheet of string
   | Diagnostics
   | Error_info
+  | Feature_demos
   | Cache_reset_confirmation of Logseq_db_types.Graph_types.Uuid.t
 
 type worker_error_occurrence =
@@ -893,7 +894,7 @@ let apply_manager_state ~discard state (manager_state : Graph_service.state) =
   in
   let modal =
     match state.modal, snapshot.selected_graph with
-    | (Filters_sheet | Status_sheet _ | Capture_sheet | Append_sheet), _ when graph_context_changed ->
+    | (Filters_sheet | Status_sheet _ | Capture_sheet | Append_sheet | Feature_demos), _ when graph_context_changed ->
       No_modal
     | Cache_reset_confirmation _, _ when not owner_changed -> state.modal
     | ( ( No_modal
@@ -902,6 +903,7 @@ let apply_manager_state ~discard state (manager_state : Graph_service.state) =
         | Append_sheet
         | Status_sheet _
         | Diagnostics
+        | Feature_demos
         | Error_info )
       , _ ) -> state.modal
     | Cache_reset_confirmation _, (None | Some _) -> No_modal
@@ -2252,6 +2254,8 @@ type command =
   | Graph_swipe_commit
   | Graph_swipe_cancel
   | Open_asset_settings
+  | Open_feature_demos
+  | Close_feature_demos
   | Capture_submit
   | Select_journals
   | Select_favorites
@@ -2999,6 +3003,7 @@ let timeline_page
                 | Open_asset_settings -> Open_asset_settings
                 | Open_diagnostics -> Open_diagnostics
                 | Switch_graph -> Switch_graph
+                | Open_feature_demos -> Open_feature_demos
                 | Request_local_cache_reset -> Request_local_cache_reset
                 | Sign_out -> Sign_out))
        else None)
@@ -6851,6 +6856,17 @@ let start
         Journal_startup.Presentation.step state.startup_presentation Retry})) ~f:(fun () -> managed_startup)
     | Open_asset_settings ->
       update (fun state -> { state with asset_settings_open = true })
+    | Open_feature_demos ->
+      update (fun state ->
+        if state.modal = No_modal
+           && not state.asset_settings_open
+           && Journal_routes.route state.routes = Timeline
+           && Journal_routes.destination state.routes = Journals
+        then { state with modal = Feature_demos }
+        else state)
+    | Close_feature_demos ->
+      update (fun state ->
+        if state.modal = Feature_demos then { state with modal = No_modal } else state)
     | Asset_settings text ->
       (match Journal_asset_settings.decode text with
        | None -> Effect.ignore
@@ -7025,7 +7041,7 @@ let start
             modal = No_modal
           ; admission_refresh = Admission_refresh.close state.admission_refresh
           }
-        | No_modal -> state
+        | No_modal | Feature_demos -> state
         | Capture_sheet -> step_root state Capture_closed
         | Filters_sheet -> { state with modal = No_modal; filters = Timeline_filter.cancel state.filters }
         | Append_sheet | Status_sheet _ | Error_info | Cache_reset_confirmation _ ->
@@ -7729,6 +7745,7 @@ let start
        | Append_sheet, _, _, _, _
        | Diagnostics, _, _, _, _
        | Error_info, _, _, _, _
+       | Feature_demos, _, _, _, _
        | Cache_reset_confirmation _, _, _, _, _
        | Status_sheet _, false, _, _, _
        | Status_sheet _, true, Some _, _, _
@@ -8252,7 +8269,7 @@ let start
   in
   let equal_modal_presentation left right =
     match left.modal, right.modal with
-    | No_modal, No_modal -> true
+    | (No_modal, No_modal) | (Feature_demos, Feature_demos) -> true
     | Capture_sheet, Capture_sheet -> equal_capture_presentation left right
     | Append_sheet, Append_sheet ->
       equal_capture_presentation left right
@@ -8698,7 +8715,7 @@ let start
           ~high_contrast:state.environment.high_contrast
       in
       match state.modal with
-      | No_modal -> None
+      | No_modal | Feature_demos -> None
       | Filters_sheet -> None
       | Capture_sheet ->
         if state.environment.platform = "ios"
@@ -8750,7 +8767,7 @@ let start
              dispatch)
     in
     let modal_title = function
-      | No_modal -> ""
+      | No_modal | Feature_demos -> ""
       | Filters_sheet -> "Filters"
       | Capture_sheet -> "Capture"
       | Append_sheet -> "Append"
@@ -8839,6 +8856,18 @@ let start
         ~payload:(Signal.sample payload) ~payload_signal:payload
         ~children:[ Journal_view.mount body ]
         ~on_event:(fun event -> snd (Signal.sample presentation) event)
+        Journal_lui_native.chrome_identifier context parent) in
+    let body = V.of_lui (fun context parent ->
+      let payload = Signal.map (fun current ->
+        if current.modal = Feature_demos
+        then {|{"mode":"feature-demos","visible":true}|}
+        else {|{"mode":"feature-demos","visible":false}|}) model_signal in
+      Signal.on_dispose context.Lui_ui.ui_scope (fun () -> Signal.dispose_signal payload);
+      Journal_lui_native.mount ~key:"journal-feature-demos"
+        ~payload:(Signal.sample payload) ~payload_signal:payload
+        ~children:[ Journal_view.mount body ]
+        ~on_event:(fun event ->
+          if event.Journal_lui_native.payload = "dismissed" then dispatch.send Close_feature_demos)
         Journal_lui_native.chrome_identifier context parent) in
     V.Body.theme ~data:(application_theme ()) (V.Body.static body)
   in
