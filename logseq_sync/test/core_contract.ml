@@ -9,7 +9,11 @@ let cursor_testable =
     Logseq_db_types.Server_cursor.equal
 ;;
 
-module Core = Logseq_sync_pure_reducer.Core
+module Core = struct
+  include Logseq_sync_pure_reducer.Core
+  let initial = Test.initial
+  let step = Test.step
+end
 
 let snapshot_metadata_result source =
   Core.decode_snapshot_metadata source
@@ -7487,4 +7491,44 @@ let scenarios =
 let scenarios=scenarios @ List.map(fun(name,kind)->Alcotest.test_case name `Quick(superseded_outbox_request_recovers kind))
  ["superseded submit replans and fences",`Submit;"superseded retry replans and fences",`Retry;
   "superseded accept preserves outcome",`Accept;"superseded reject preserves partition",`Reject]
+;;
+
+let generated_transition_contract () =
+  let module Test = Core.Test in
+  let fixtures =
+    [ raw_initial ()
+    ; (local_attached ()).next
+    ; snd (reconnect_fixture ())
+    ; (resident_online_fixture ()).next
+    ]
+  in
+  let property =
+    QCheck.Test.make
+      ~name:"Sync Core generated transitions preserve ownership and effect order"
+      ~count:100
+      QCheck.int
+      (fun seed ->
+         let random = Random.State.make [| seed |] in
+         let rec run_turn state turn =
+           if turn < 20 then (
+             let event = QCheck.Gen.generate1 ~rand:random (Test.arb_input_event state).gen in
+             let fail reason =
+               QCheck.Test.fail_reportf
+                 "Turn %d: %s, event %s, state %s"
+                 turn reason (Test.show_input_event event) (Test.show state)
+             in
+             if not (Test.precond state event) then fail "inadmissible generated input";
+             let transition = Test.step state event in
+             if not (Test.postcond state event transition) then fail "transition violates contract";
+             run_turn transition.next (turn + 1))
+         in
+         List.iter (fun state -> run_turn state 0) fixtures;
+         true)
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 32_105 |]) property
+;;
+
+let scenarios =
+  scenarios
+  @ [ Alcotest.test_case "generated transition contract" `Quick generated_transition_contract ]
 ;;
