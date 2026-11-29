@@ -493,7 +493,7 @@ let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_curre
     ; asset_cleanup_stopped = Eio.Promise.create ()
     ; resource_cleanup_owners = Hashtbl.create 16
     ; resource_release_waiters = Hashtbl.create 16
-    ; writer_fence = Core.Writer_fence.empty
+    ; writer_fence = (match Core.Writer_fence.initial () with Ok state -> state | Error _ -> .)
     ; writer_jobs = Hashtbl.create 32
     ; resource_scopes = Hashtbl.create 16
     ; failed_database_closes = Hashtbl.create 4
@@ -687,10 +687,21 @@ let asset_unit ?(on_failure = fun _ -> ()) ?on_diagnostic t ~scope action =
     Error "Unexpected asset completion"
 ;;
 
+let step_writer_fence t event =
+  let transition = Core.Writer_fence.step t.writer_fence event in
+  t.writer_fence <- transition.next;
+  transition.effects
+;;
+
 let reserve_writer ?(cleanup=false) t scope =
   if t.stopped then Error "The Worker stopped before graph operation admission." else
-  let next,outcome=(if cleanup then Core.Writer_fence.admit_cleanup else Core.Writer_fence.admit) t.writer_fence scope in
-  t.writer_fence<-next;
+  let module Fence = Core.Writer_fence in
+  let admission = if cleanup then Fence.Cleanup else Fence.Data in
+  let outcome =
+    match step_writer_fence t (Fence.Admit (admission, scope)) with
+    | [ Fence.Admission_result outcome ] -> outcome
+    | _ -> assert false
+  in
   Result.map_error(function Core.Writer_fence.Fenced->"The graph incarnation is quiescing."
     |Full->"Graph operation capacity is full.")outcome
   |> Result.map(fun writer_operation->
@@ -700,7 +711,8 @@ let reserve_writer ?(cleanup=false) t scope =
     Hashtbl.add t.writer_jobs(Core.Writer_fence.operation_id writer_operation)job;job)
 ;;
 let finish_writer t job =
-  t.writer_fence<-Core.Writer_fence.finish t.writer_fence job.writer_operation;
+  ignore (step_writer_fence t (Core.Writer_fence.Finish job.writer_operation)
+    : Core.Writer_fence.output_instruction list);
   Hashtbl.remove t.writer_jobs(Core.Writer_fence.operation_id job.writer_operation);
   ignore(Eio.Promise.try_resolve job.writer_resolve():bool)
 ;;
@@ -3523,11 +3535,10 @@ let await_sync_io t ~scope =
 ;;
 
 let quiesce_writers t ~scope =
-  let next,outcome=Core.Writer_fence.freeze t.writer_fence scope in
-  t.writer_fence<-next;
-  match outcome with
-  |Error _->Error "Writer fence capacity is full."
-  |Ok fence->
+  let module Fence = Core.Writer_fence in
+  match step_writer_fence t (Fence.Freeze scope) with
+  | [ Fence.Freeze_result (Error _) ] -> Error "Writer fence capacity is full."
+  | [ Fence.Freeze_result (Ok fence) ] ->
     let rec join ()=
       let jobs=Hashtbl.fold(fun _ job jobs->
         if Core.Writer_fence.same_incarnation job.writer_scope scope
@@ -3549,6 +3560,7 @@ let quiesce_writers t ~scope =
         |Error _->Error "Scoped asset child I/O did not settle."))
       (fun()->Eio.Promise.await(fst t.asset_cleanup_stopped);
         Error "The Worker stopped before writer settlement.")
+  | _ -> assert false
 ;;
 
 let physical_host_scopes t =
