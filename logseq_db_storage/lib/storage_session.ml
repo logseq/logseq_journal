@@ -5,7 +5,7 @@ type error =
   | Persistence_failed of string
   | Already_consumed
 
-module Machine = struct
+module Machine_core = struct
   type t =
     | Open
     | Fatal_state of string
@@ -114,6 +114,115 @@ module Machine = struct
     | Close_completed { checkpoint = Error _; release = Error _ } ->
       "checkpoint and release failed"
   ;;
+end
+
+module Machine = struct
+  include Machine_core
+
+  module Test = struct
+    include Machine_core
+
+    module Diagnostic = Logseq_db_types.Failure_diagnostic
+
+    let precond state event =
+      match state, event with
+      | _, Requested _
+      | Open, (Staging_failed _ | Write_completed _ | Close_completed _)
+      | Fatal_state _, Close_completed _ -> true
+      | _ -> false
+    ;;
+
+    let both_close_errors checkpoint release result =
+      let matches input diagnostic =
+        let expected =
+          Diagnostic.of_source ~operation:"closeDatabase" ~reason:"closeFailed" input
+        in
+        Diagnostic.code expected = Diagnostic.code diagnostic
+        && Diagnostic.source_class expected = Diagnostic.source_class diagnostic
+      in
+      match result with
+      | Error (Persistence_failed report) ->
+        (match Diagnostic.decode report with
+         | Some primary ->
+           matches checkpoint primary
+           && Option.fold ~none:false ~some:(matches release) (Diagnostic.related primary)
+         | None -> false)
+      | _ -> false
+    ;;
+
+    let postcond state event { next; effects } =
+      let retains expected = next = state && effects = expected in
+      let returns result = retains [ Return result ] in
+      let rejects error = returns (Error error) in
+      precond state event
+      &&
+      match event with
+      | Requested request ->
+        (match state, request with
+         | Closed_state, _ -> rejects Closed
+         | (Open | Fatal_state _), Close -> retains [ Checkpoint_and_close ]
+         | Fatal_state message, _ -> rejects (Fatal message)
+         | Open, Stage -> retains [ Stage_transaction ]
+         | Open, Commit_staged Fresh -> retains [ Consume_stage_and_write ]
+         | Open, Commit_staged Consumed -> rejects Already_consumed
+         | Open, Write -> retains [ Write_durably ]
+         | Open, Read -> retains [ Read_session ])
+      | Staging_failed (Begin_rejected message) -> rejects (Stage_failed message)
+      | Staging_failed (Finish_rejected message | Raised_during_stage message) ->
+        retains [ Abort_staging; Return (Error (Stage_failed message)) ]
+      | Write_completed (Ok ()) -> returns (Ok ())
+      | Write_completed (Error message) ->
+        next = Fatal_state message && effects = [ Return (Error (Persistence_failed message)) ]
+      | Close_completed { checkpoint; release } ->
+        (match next, effects with
+         | Closed_state, [ Return result ] ->
+           (match checkpoint, release with
+            | Ok (), Ok () -> result = Ok ()
+            | Error message, Ok () | Ok (), Error message ->
+              result = Error (Persistence_failed message)
+            | Error checkpoint, Error release -> both_close_errors checkpoint release result)
+         | _ -> false)
+    ;;
+
+    let request_events =
+      List.map
+        (fun request -> Requested request)
+        [ Stage; Commit_staged Fresh; Commit_staged Consumed; Read; Write; Close ]
+    ;;
+
+    let close_events =
+      let outcomes reason =
+        [ Ok ()
+        ; Error (Diagnostic.create ~operation:"workerOperation" ~reason () |> Diagnostic.encode)
+        ]
+      in
+      List.concat_map
+        (fun checkpoint ->
+           List.map
+             (fun release -> Close_completed { checkpoint; release })
+             (outcomes "storageCloseFailed"))
+        (outcomes "storageCheckpointFailed")
+    ;;
+
+    let write_and_stage_events =
+      [ Write_completed (Ok ())
+      ; Write_completed (Error "durable write failed")
+      ; Staging_failed (Begin_rejected "capture already active")
+      ; Staging_failed (Finish_rejected "capture rejected")
+      ; Staging_failed (Raised_during_stage "staging exception")
+      ]
+    ;;
+
+    let arb_input_event state =
+      let events =
+        match state with
+        | Open -> request_events @ write_and_stage_events @ close_events
+        | Fatal_state _ -> request_events @ close_events
+        | Closed_state -> request_events
+      in
+      QCheck.oneof_list ~print:show_input_event events
+    ;;
+  end
 end
 
 type physical_indexes =

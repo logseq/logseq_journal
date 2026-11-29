@@ -182,4 +182,29 @@ module Machine : sig
       [Consume_stage_and_write] claims the process-local staged value before
       any durable write. [Checkpoint_and_close] requires the release attempt
       after the checkpoint attempt regardless of the checkpoint outcome. *)
+
+  module Test : sig
+    (** {1 TLDR}
+
+        Pure checks for lifecycle transitions. The contract admits requests in
+        every phase so tests can check rejection precedence. It admits
+        completions in the phases where their operations can run. *)
+
+    include Stm_spec.TEST
+      with type t = t
+       and type input_event = input_event
+       and type output_instruction = output_instruction
+       and type config = config
+       and type init_error = init_error
+       and type transition = transition
+
+    (** {1 Minimal usage example}
+
+        Given a machine [state], generate an event and check its transition:
+        {[
+          let event = QCheck.Gen.generate1 (arb_input_event state).gen in
+          assert (precond state event);
+          assert (postcond state event (step state event))
+        ]} *)
+  end
 end
