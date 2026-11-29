@@ -276,15 +276,21 @@ module Lifecycle : sig
   type phase = Starting | Ready | Stopping | Stopped | Terminal
 
   (** [stop_requested] records explicit cancellation even when startup has
-      already failed. Startup failure alone can reach [Stopped] without it. *)
+      already failed. Startup failure alone can reach [Stopped] without it.
+      [startup_pending] records whether the coordinator can still resolve
+      startup. *)
   type t = private
     { phase : phase
     ; stop_requested : bool
+    ; startup_pending : bool
     }
 
-  (** A startup completion after a stop request leaves admission closed.
-      Report [Startup_failed] after notifying the startup caller, and
-      [Shutdown_completed] after requests, daemons and service cleanup finish.
+  (** [Startup_completed] resolves a successful initialization. If a stop
+      request won first, reply with an error and keep the initialized service
+      on the shutdown path. A duplicate completion has no effect.
+      Report [Startup_failed] after notifying the caller of an initialization
+      failure. Report [Shutdown_completed] after requests, daemons and service
+      cleanup finish.
       Report [Terminal_published] after publishing the terminal output. *)
   type input_event =
     | Startup_completed
@@ -297,6 +303,7 @@ module Lifecycle : sig
       phase is distinct from acknowledging it to stop waiters. Repeated stop
       requests still close the mailbox and wake the coordinator. *)
   type output_instruction =
+    | Report_startup of (unit, string) result
     | Clear_service_controls
     | Close_request_mailbox
     | Wake_coordinator
@@ -315,8 +322,8 @@ end
 
 (** {1 Observation and testing} *)
 
-(** Generates the inputs admissible for the current client lifecycle and checks
-    phase, stop intent and instruction ordering without running the worker. *)
+(** Generates inputs for the current client lifecycle and checks phase, startup
+    replies, stop intent and instruction ordering without running the worker. *)
 module Test :
   Stm_spec.TEST
     with type t = Lifecycle.t

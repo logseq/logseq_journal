@@ -27,15 +27,21 @@ let check_lifecycle_traces () =
     in
     match Test.initial () with
     | Ok initial ->
-      if initial.phase <> Lifecycle.Starting || initial.stop_requested
+      if
+        initial.phase <> Lifecycle.Starting
+        || initial.stop_requested
+        || not initial.startup_pending
       then QCheck.Test.fail_reportf "Incorrect initial state: %s" (Test.show initial);
       run 24 initial
     | Error _ -> .
   in
   QCheck.Test.check_exn
     ~rand:(Random.State.make [| 19 |])
-    (QCheck.Test.make ~count:1000 ~name:"worker client lifecycle preserves stop ordering"
-       QCheck.int check_trace)
+    (QCheck.Test.make
+       ~count:1000
+       ~name:"worker client lifecycle preserves startup and stop ordering"
+       QCheck.int
+       check_trace)
 ;;
 
 let () = check_lifecycle_traces ()
