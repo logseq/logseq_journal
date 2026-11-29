@@ -471,6 +471,33 @@ let snapshot_activation_installs_queryable_mirror ?extend () =
           "activated mirror was not queryable")))
 ;;
 
+let snapshot_activation_lifecycle () =
+  let module Machine = Database.Snapshot_activation in
+  let module Test = Database.Snapshot_activation.Test in
+  let rand = Random.State.make [| 27; 302 |] in
+  let initial = Test.initial () |> Result.get_ok in
+  let premature = Machine.Publication_finished (Ok ()) in
+  if Test.precond initial premature
+     || not (Test.postcond initial premature (Test.step initial premature))
+  then Alcotest.fail "activation accepted a publication completion before persistence";
+  for _trace = 1 to 1024 do
+    let state = ref initial in
+    for _turn = 1 to 24 do
+      let event = QCheck.Gen.generate1 ~rand (Test.arb_input_event !state).gen in
+      if not (Test.precond !state event)
+      then
+        Alcotest.failf "inadmissible generated event %s from %s"
+          (Test.show_input_event event) (Test.show !state);
+      let transition = Test.step !state event in
+      if not (Test.postcond !state event transition)
+      then
+        Alcotest.failf "illegal transition from %s on %s to %s"
+          (Test.show !state) (Test.show_input_event event) (Test.show transition.next);
+      state := transition.next
+    done
+  done
+;;
+
 let canceled_snapshot_activation_removes_temporary_artifacts () =
   let behavior = "canceled snapshot activation removes temporary artifacts" in
   T.with_temp_directory "overlay-snapshot-cancel-" (fun root ->
@@ -3172,6 +3199,10 @@ let cases =
       "snapshot above 64 MiB activates and reopens from disk"
       `Quick
       (snapshot_activation_installs_queryable_mirror ~extend:extend_large_snapshot)
+  ; Alcotest.test_case
+      "pure snapshot activation lifecycle"
+      `Quick
+      snapshot_activation_lifecycle
   ; Alcotest.test_case
       "snapshot cancellation removes temporary artifacts"
       `Quick

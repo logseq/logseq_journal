@@ -43,6 +43,331 @@ type prepared_mirror_deletion =
   ; mutable deletion_durable : bool
   }
 
+module Snapshot_activation_machine = struct
+  type crypto_generation = Crypto_generation of int
+
+  type crypto_cursor =
+    { generation : crypto_generation
+    ; next_item : int
+    }
+
+  type persistence_receipt =
+    { graph_id : Graph.Uuid.t
+    ; checksum : Types.checksum option
+    }
+
+  type plaintext_failure =
+    | Invalid_result of Types.crypto_result_error
+    | Staging_failed of string
+
+  type t =
+    | Reading_batches of crypto_cursor
+    | Scanning_batch of crypto_cursor
+    | Awaiting_plaintexts of crypto_cursor * int
+    | Staging_plaintexts of crypto_cursor * int
+    | Ready_to_persist
+    | Persisting
+    | Persisted of persistence_receipt
+    | Publishing of persistence_receipt
+    | Committed
+    | Canceled
+
+  type input_event =
+    | Request_batch
+    | Scan_finished of (int, Types.snapshot_activation_error) result
+    | Supply_plaintexts of crypto_generation option
+    | Plaintexts_finished of (unit, plaintext_failure) result
+    | Commit
+    | Persistence_finished of (persistence_receipt, Types.snapshot_activation_error) result
+    | Publication_finished of (unit, Types.snapshot_activation_error) result
+    | Effect_interrupted
+    | Cancel
+
+  type output_instruction =
+    | Scan_batch of crypto_cursor
+    | Stage_plaintexts
+    | Persist_mirror
+    | Publish_mirror of persistence_receipt
+    | Discard_staging
+    | Reject of Types.snapshot_activation_error
+
+  type transition = { next : t; effects : output_instruction list }
+  type config = unit
+  type init_error = |
+
+  let initial () =
+    Ok (Reading_batches { generation = Crypto_generation 0; next_item = 0 })
+  ;;
+
+  let show_input_event = function
+    | Request_batch -> "Request_batch"
+    | Scan_finished (Ok count) -> Printf.sprintf "Scan_finished (%d items)" count
+    | Scan_finished (Error _) -> "Scan_finished (error)"
+    | Supply_plaintexts None -> "Supply_plaintexts (foreign)"
+    | Supply_plaintexts (Some (Crypto_generation generation)) ->
+      Printf.sprintf "Supply_plaintexts (generation %d)" generation
+    | Plaintexts_finished (Ok ()) -> "Plaintexts_finished (staged)"
+    | Plaintexts_finished (Error (Invalid_result _)) -> "Plaintexts_finished (invalid)"
+    | Plaintexts_finished (Error (Staging_failed _)) -> "Plaintexts_finished (failed)"
+    | Commit -> "Commit"
+    | Persistence_finished (Ok _) -> "Persistence_finished (persisted)"
+    | Persistence_finished (Error _) -> "Persistence_finished (error)"
+    | Publication_finished (Ok ()) -> "Publication_finished (published)"
+    | Publication_finished (Error _) -> "Publication_finished (error)"
+    | Effect_interrupted -> "Effect_interrupted"
+    | Cancel -> "Cancel"
+  ;;
+
+  let show = function
+    | Reading_batches { generation = Crypto_generation generation; next_item } ->
+      Printf.sprintf "Reading_batches (generation %d, item %d)" generation next_item
+    | Scanning_batch _ -> "Scanning_batch"
+    | Awaiting_plaintexts ({ generation = Crypto_generation generation; next_item }, count) ->
+      Printf.sprintf "Awaiting_plaintexts (generation %d, items %d..%d)"
+        generation next_item (next_item + count - 1)
+    | Staging_plaintexts _ -> "Staging_plaintexts"
+    | Ready_to_persist -> "Ready_to_persist"
+    | Persisting -> "Persisting"
+    | Persisted _ -> "Persisted"
+    | Publishing _ -> "Publishing"
+    | Committed -> "Committed"
+    | Canceled -> "Canceled"
+  ;;
+
+  let accepts_receipt state generation =
+    match state with
+    | Awaiting_plaintexts (cursor, _) -> cursor.generation = generation
+    | Reading_batches _ | Scanning_batch _ | Staging_plaintexts _ | Ready_to_persist
+    | Persisting | Persisted _ | Publishing _ | Committed | Canceled -> false
+  ;;
+
+  let step state event =
+    let stay instruction = { next = state; effects = [ instruction ] } in
+    let reject error = stay (Reject error) in
+    let reject_state reason = reject (Snapshot_state_error reason) in
+    let unchanged = { next = state; effects = [] } in
+    match state, event with
+    | Canceled, (Request_batch | Supply_plaintexts _ | Commit) ->
+      reject Snapshot_preparation_canceled
+    | (Persisted _ | Committed), Request_batch ->
+      reject_state Snapshot_next_after_persist_or_commit
+    | Awaiting_plaintexts _, Request_batch ->
+      reject_state Snapshot_crypto_batch_pending
+    | Ready_to_persist, Request_batch -> unchanged
+    | Reading_batches cursor, Request_batch ->
+      { next = Scanning_batch cursor; effects = [ Scan_batch cursor ] }
+    | Scanning_batch cursor, Scan_finished (Error error) ->
+      { next = Reading_batches cursor; effects = [ Reject error ] }
+    | Scanning_batch _, Scan_finished (Ok 0) -> { next = Ready_to_persist; effects = [] }
+    | Scanning_batch cursor, Scan_finished (Ok count) when count > 0 ->
+      { next = Awaiting_plaintexts (cursor, count); effects = [] }
+    | (Persisted _ | Committed), Supply_plaintexts _ ->
+      reject_state Snapshot_supply_after_persist_or_commit
+    | Awaiting_plaintexts (cursor, count), Supply_plaintexts (Some generation)
+      when accepts_receipt state generation ->
+      { next = Staging_plaintexts (cursor, count); effects = [ Stage_plaintexts ] }
+    | (Reading_batches _ | Awaiting_plaintexts _ | Ready_to_persist), Supply_plaintexts _ ->
+      reject (Snapshot_crypto_result_error Crypto_result_stale)
+    | Staging_plaintexts ({ generation = Crypto_generation generation; next_item }, count),
+      Plaintexts_finished (Ok ()) ->
+      { next =
+          Reading_batches
+            { generation = Crypto_generation (generation + 1); next_item = next_item + count }
+      ; effects = []
+      }
+    | Staging_plaintexts (cursor, count), Plaintexts_finished (Error (Invalid_result error)) ->
+      { next = Awaiting_plaintexts (cursor, count)
+      ; effects = [ Reject (Snapshot_crypto_result_error error) ]
+      }
+    | Staging_plaintexts _, Plaintexts_finished (Error (Staging_failed message)) ->
+      { next = Canceled; effects = [ Discard_staging; Reject (Snapshot_crypto_error message) ] }
+    | Committed, Commit -> reject Snapshot_commit_consumed
+    | Reading_batches _, Commit -> reject (Snapshot_crypto_error "snapshot crypto input is incomplete")
+    | Awaiting_plaintexts _, Commit -> reject_state Snapshot_persist_awaiting_crypto
+    | Ready_to_persist, Commit -> { next = Persisting; effects = [ Persist_mirror ] }
+    | Persisted receipt, Commit ->
+      { next = Publishing receipt; effects = [ Publish_mirror receipt ] }
+    | Persisting, Persistence_finished (Error error) ->
+      { next = Ready_to_persist; effects = [ Reject error ] }
+    | Persisting, Persistence_finished (Ok receipt) ->
+      { next = Publishing receipt; effects = [ Publish_mirror receipt ] }
+    | Publishing receipt, Publication_finished (Error error) ->
+      { next = Persisted receipt; effects = [ Reject error ] }
+    | Publishing _, Publication_finished (Ok ()) -> { next = Committed; effects = [] }
+    | Scanning_batch cursor, Effect_interrupted ->
+      { next = Reading_batches cursor; effects = [] }
+    | Staging_plaintexts (cursor, count), Effect_interrupted ->
+      { next = Awaiting_plaintexts (cursor, count); effects = [] }
+    | Persisting, Effect_interrupted -> { next = Ready_to_persist; effects = [] }
+    | Publishing receipt, Effect_interrupted -> { next = Persisted receipt; effects = [] }
+    | (Committed | Canceled), Cancel -> unchanged
+    | (Reading_batches _ | Awaiting_plaintexts _ | Ready_to_persist | Persisted _), Cancel ->
+      { next = Canceled; effects = [ Discard_staging ] }
+    | _, _ ->
+      unchanged
+  ;;
+end
+
+module Snapshot_activation = struct
+  include Snapshot_activation_machine
+
+  module Test = struct
+    include Snapshot_activation_machine
+
+    let precond state event =
+      match state with
+      | Scanning_batch _ ->
+        (match event with
+         | Scan_finished (Ok n) -> n >= 0
+         | Scan_finished (Error _) | Effect_interrupted -> true
+         | _ -> false)
+      | Staging_plaintexts _ ->
+        (match event with Plaintexts_finished _ | Effect_interrupted -> true | _ -> false)
+      | Persisting ->
+        (match event with Persistence_finished _ | Effect_interrupted -> true | _ -> false)
+      | Publishing _ ->
+        (match event with Publication_finished _ | Effect_interrupted -> true | _ -> false)
+      | Reading_batches _ | Awaiting_plaintexts _ | Ready_to_persist | Persisted _
+      | Committed | Canceled ->
+        (match event with Request_batch | Supply_plaintexts _ | Commit | Cancel -> true | _ -> false)
+    ;;
+
+    let postcond state event { next; effects } =
+      let stays expected = next = state && effects = expected in
+      let rejects error = stays [ Reject error ] in
+      match event, state with
+      | _ when not (precond state event) -> stays []
+      | Cancel, (Canceled | Committed) -> stays []
+      | Cancel, _ -> next = Canceled && effects = [ Discard_staging ]
+      | _, Canceled -> rejects Snapshot_preparation_canceled
+      | Request_batch, Reading_batches cursor ->
+        next = Scanning_batch cursor && effects = [ Scan_batch cursor ]
+      | Request_batch, Ready_to_persist -> stays []
+      | Request_batch, Awaiting_plaintexts _ ->
+        rejects (Snapshot_state_error Snapshot_crypto_batch_pending)
+      | Request_batch, (Persisted _ | Committed) ->
+        rejects (Snapshot_state_error Snapshot_next_after_persist_or_commit)
+      | Scan_finished result, Scanning_batch cursor ->
+        (match result with
+         | Ok count ->
+           effects = []
+           &&
+           (match next with
+            | Ready_to_persist -> count = 0
+            | Awaiting_plaintexts (retained, pending) -> count > 0 && retained = cursor && pending = count
+            | _ -> false)
+         | Error error -> next = Reading_batches cursor && effects = [ Reject error ])
+      | Supply_plaintexts _, (Persisted _ | Committed) ->
+        rejects (Snapshot_state_error Snapshot_supply_after_persist_or_commit)
+      | Supply_plaintexts receipt, Awaiting_plaintexts (cursor, count)
+        when receipt = Some cursor.generation ->
+        next = Staging_plaintexts (cursor, count) && effects = [ Stage_plaintexts ]
+      | Supply_plaintexts _, _ -> rejects (Snapshot_crypto_result_error Crypto_result_stale)
+      | Plaintexts_finished result, Staging_plaintexts (cursor, count) ->
+        (match result with
+         | Ok () ->
+           effects = []
+           &&
+           (match next with
+            | Reading_batches advanced ->
+              let (Crypto_generation before) = cursor.generation in
+              let (Crypto_generation after) = advanced.generation in
+              after - before = 1 && advanced.next_item - cursor.next_item = count
+            | _ -> false)
+         | Error (Invalid_result reason) ->
+           next = Awaiting_plaintexts (cursor, count)
+           && effects = [ Reject (Snapshot_crypto_result_error reason) ]
+         | Error (Staging_failed reason) ->
+           next = Canceled && effects = [ Discard_staging; Reject (Snapshot_crypto_error reason) ])
+      | Commit, Reading_batches _ ->
+        rejects (Snapshot_crypto_error "snapshot crypto input is incomplete")
+      | Commit, Awaiting_plaintexts _ ->
+        rejects (Snapshot_state_error Snapshot_persist_awaiting_crypto)
+      | Commit, Ready_to_persist -> next = Persisting && effects = [ Persist_mirror ]
+      | Commit, Persisted receipt ->
+        next = Publishing receipt && effects = [ Publish_mirror receipt ]
+      | Commit, Committed -> rejects Snapshot_commit_consumed
+      | Persistence_finished (Error error), Persisting ->
+        next = Ready_to_persist && effects = [ Reject error ]
+      | Persistence_finished (Ok receipt), Persisting ->
+        next = Publishing receipt && effects = [ Publish_mirror receipt ]
+      | Publication_finished (Error error), Publishing receipt ->
+        next = Persisted receipt && effects = [ Reject error ]
+      | Publication_finished (Ok ()), Publishing _ -> next = Committed && effects = []
+      | Effect_interrupted, _ ->
+        effects = []
+        &&
+        (match state, next with
+         | Scanning_batch cursor, Reading_batches retained -> cursor = retained
+         | Staging_plaintexts (cursor, count), Awaiting_plaintexts (retained, pending) ->
+           cursor = retained && count = pending
+         | Persisting, Ready_to_persist -> true
+         | Publishing receipt, Persisted retained -> receipt = retained
+         | _ -> false)
+      | _ -> false
+    ;;
+
+    let arb_input_event state =
+      let open QCheck.Gen in
+      let choose events = oneof (List.map return events) in
+      let commands = [ Request_batch; Supply_plaintexts None; Commit; Cancel ] in
+      let generator =
+        match state with
+        | Scanning_batch _ ->
+          oneof
+            [ return (Scan_finished (Error Snapshot_limit_exceeded))
+            ; return (Scan_finished (Ok 0))
+            ; map (fun count -> Scan_finished (Ok count)) (int_range 1 32)
+            ; return Effect_interrupted
+            ]
+        | Awaiting_plaintexts (cursor, _) ->
+          let (Crypto_generation generation) = cursor.generation in
+          let current = Supply_plaintexts (Some cursor.generation) :: commands in
+          if generation = 0
+          then choose current
+          else choose (Supply_plaintexts (Some (Crypto_generation (generation - 1))) :: current)
+        | Staging_plaintexts _ ->
+          choose
+            [ Plaintexts_finished (Ok ())
+            ; Plaintexts_finished (Error (Invalid_result Crypto_result_reordered))
+            ; Plaintexts_finished (Error (Staging_failed "staging failed"))
+            ; Effect_interrupted
+            ]
+        | Persisting ->
+          let graph_id =
+            Graph.Uuid.of_string "00000000-0000-4000-8000-000000000001" |> Result.get_ok
+          in
+          let success =
+            map
+              (fun digest ->
+                 let checksum =
+                   Types.Checksum.of_string (Printf.sprintf "checksum:v1:%016x" digest)
+                   |> Result.get_ok
+                 in
+                 Persistence_finished (Ok { graph_id; checksum = Some checksum }))
+              (int_range 0 255)
+          in
+          oneof
+            [ success
+            ; return (Persistence_finished (Error (Snapshot_parse_error "invalid snapshot")))
+            ; return (Persistence_finished (Error (Snapshot_commit_persistence_failed "write failed")))
+            ; return Effect_interrupted
+            ]
+        | Publishing _ ->
+          choose
+            [ Publication_finished (Ok ())
+            ; Publication_finished (Error Snapshot_commit_stale)
+            ; Publication_finished (Error (Snapshot_commit_persistence_failed "publish failed"))
+            ; Effect_interrupted
+            ]
+        | Reading_batches _ | Ready_to_persist | Persisted _ | Committed | Canceled ->
+          choose commands
+      in
+      QCheck.make ~print:show_input_event generator
+    ;;
+  end
+end
+
 type prepared_snapshot_activation =
   { snapshot_dependencies : dependencies
   ; snapshot_inspection : mirror_inspection
@@ -50,14 +375,7 @@ type prepared_snapshot_activation =
   ; snapshot_staging : Mirror.staged
   ; mutable snapshot_remaining_protected_datoms : Datascript.datom Seq.t
   ; mutable snapshot_current_protected_datoms : Datascript.datom list
-  ; mutable snapshot_next_crypto_index : int
-  ; mutable snapshot_crypto_revision : int
-  ; mutable snapshot_awaiting_crypto : bool
-  ; mutable snapshot_crypto_complete : bool
-  ; mutable snapshot_persisted :
-      (Logseq_db_types.Sync_checkpoint.t * Types.checksum option) option
-  ; mutable snapshot_committed : bool
-  ; mutable snapshot_canceled : bool
+  ; mutable snapshot_activation : Snapshot_activation.t
   }
 
 type write_precondition = Mutation_pure_intent.precondition =
@@ -245,7 +563,8 @@ type protection_request =
 
 type unprotection_owner =
   | Authoritative_unprotection of t * int
-  | Snapshot_unprotection of prepared_snapshot_activation * int
+  | Snapshot_unprotection of
+      prepared_snapshot_activation * Snapshot_activation.crypto_generation
 
 type unprotection_request =
   { unprotection_owner : unprotection_owner
@@ -542,234 +861,237 @@ let prepare_snapshot_activation
                 ; snapshot_staging = staging
                 ; snapshot_remaining_protected_datoms = protected_snapshot_datoms database
                 ; snapshot_current_protected_datoms = []
-                ; snapshot_next_crypto_index = 0
-                ; snapshot_crypto_revision = 0
-                ; snapshot_awaiting_crypto = false
-                ; snapshot_crypto_complete = false
-                ; snapshot_persisted = None
-                ; snapshot_committed = false
-                ; snapshot_canceled = false
+                ; snapshot_activation = Snapshot_activation.initial () |> Result.get_ok
                 })))
 ;;
 
-let snapshot_crypto_id preparation index =
+let dispatch_snapshot_activation preparation event =
+  let transition = Snapshot_activation.step preparation.snapshot_activation event in
+  preparation.snapshot_activation <- transition.next;
+  transition.effects
+;;
+
+(* Effects run synchronously. If one raises before producing its completion,
+   restore the phase from which the caller could retry. *)
+let run_snapshot_effect preparation f =
+  match f () with
+  | result -> result
+  | exception exn ->
+    let backtrace = Printexc.get_raw_backtrace () in
+    ignore (dispatch_snapshot_activation preparation Snapshot_activation.Effect_interrupted);
+    Printexc.raise_with_backtrace exn backtrace
+;;
+
+let snapshot_crypto_id (Snapshot_activation.Crypto_generation generation) index =
   token
     Types.Crypto_item_id.of_string
-    (Printf.sprintf
-       "crypto-item:v1:snapshot:%d:%d"
-       preparation.snapshot_crypto_revision
-       index)
+    (Printf.sprintf "crypto-item:v1:snapshot:%d:%d" generation index)
+;;
+
+let scan_snapshot_batch ~maximum sequence =
+  let rec take bytes reversed sequence =
+    match sequence () with
+    | Seq.Nil -> Ok (List.rev reversed, Seq.empty)
+    | Seq.Cons (datom, rest) ->
+      let value =
+        match datom.Datascript.v with
+        | Datascript.String value -> value
+        | _ -> assert false
+      in
+      let next = bytes + String.length value in
+      if next > maximum
+      then
+        if reversed = []
+        then Error Types.Snapshot_limit_exceeded
+        else Ok (List.rev reversed, fun () -> Seq.Cons (datom, rest))
+      else take next (datom :: reversed) rest
+  in
+  take 0 [] sequence
 ;;
 
 let next_snapshot_unprotection_batch preparation =
-  if preparation.snapshot_canceled
-  then Error Types.Snapshot_preparation_canceled
-  else if preparation.snapshot_committed || Option.is_some preparation.snapshot_persisted
-  then Error (Types.Snapshot_state_error Types.Snapshot_next_after_persist_or_commit)
-  else if preparation.snapshot_awaiting_crypto
-  then Error (Types.Snapshot_state_error Types.Snapshot_crypto_batch_pending)
-  else (
+  let open Snapshot_activation in
+  match dispatch_snapshot_activation preparation Request_batch with
+  | [] -> Ok None
+  | [ Reject error ] -> Error error
+  | [ Scan_batch cursor ] ->
     let maximum = preparation.snapshot_dependencies.limits.wire_batch_max_bytes in
-    let rec take bytes reversed sequence =
-      match sequence () with
-      | Seq.Nil -> Ok (List.rev reversed, Seq.empty)
-      | Seq.Cons (datom, rest) ->
-        let value =
-          match datom.Datascript.v with
-          | Datascript.String value -> value
-          | _ -> assert false
-        in
-        let next = bytes + String.length value in
-        if next > maximum
-        then
-          if reversed = []
-          then Error Types.Snapshot_limit_exceeded
-          else Ok (List.rev reversed, fun () -> Seq.Cons (datom, rest))
-        else take next (datom :: reversed) rest
-    in
-    Result.bind
-      (take 0 [] preparation.snapshot_remaining_protected_datoms)
-      (fun (datoms, remaining) ->
-         preparation.snapshot_remaining_protected_datoms <- remaining;
-         match datoms with
-         | [] ->
-           preparation.snapshot_crypto_complete <- true;
-           Ok None
-         | _ ->
-           let items =
-             List.mapi
-               (fun offset datom ->
-                  let value =
-                    match datom.Datascript.v with
-                    | Datascript.String value -> value
-                    | _ -> assert false
-                  in
-                  let index = preparation.snapshot_next_crypto_index + offset in
-                  snapshot_crypto_id preparation index, value)
-               datoms
-           in
-           preparation.snapshot_current_protected_datoms <- datoms;
-           preparation.snapshot_awaiting_crypto <- true;
-           Ok
-             (Some
-                { unprotection_owner =
-                    Snapshot_unprotection
-                      (preparation, preparation.snapshot_crypto_revision)
+    let scanned =
+      run_snapshot_effect preparation (fun () ->
+        scan_snapshot_batch ~maximum preparation.snapshot_remaining_protected_datoms
+        |> Result.map (fun (datoms, remaining) ->
+          let request =
+            match datoms with
+            | [] -> None
+            | _ ->
+              let items =
+                List.mapi
+                  (fun offset datom ->
+                     let value =
+                       match datom.Datascript.v with
+                       | Datascript.String value -> value
+                       | _ -> assert false
+                     in
+                     snapshot_crypto_id cursor.generation (cursor.next_item + offset), value)
+                  datoms
+              in
+              Some
+                { unprotection_owner = Snapshot_unprotection (preparation, cursor.generation)
                 ; unprotection_limit_bytes = maximum
                 ; unprotection_items = items
                 ; unprotection_consumed = false
-                })))
+                }
+          in
+          datoms, remaining, request))
+    in
+    let completion = Result.map (fun (datoms, _, _) -> List.length datoms) scanned in
+    (match dispatch_snapshot_activation preparation (Scan_finished completion), scanned with
+     | [ Reject error ], Error _ -> Error error
+     | [], Ok (datoms, remaining, request) ->
+       preparation.snapshot_remaining_protected_datoms <- remaining;
+       preparation.snapshot_current_protected_datoms <- datoms;
+       Ok request
+     | _ -> assert false)
+  | _ -> assert false
+;;
+
+let discard_snapshot_staging preparation =
+  preparation.snapshot_current_protected_datoms <- [];
+  preparation.snapshot_remaining_protected_datoms <- Seq.empty;
+  Mirror.cancel preparation.snapshot_staging
 ;;
 
 let supply_snapshot_unprotection_batch preparation ~request ~plaintexts =
-  if preparation.snapshot_canceled
-  then Error Types.Snapshot_preparation_canceled
-  else if preparation.snapshot_committed || Option.is_some preparation.snapshot_persisted
-  then Error (Types.Snapshot_state_error Types.Snapshot_supply_after_persist_or_commit)
-  else (
+  let open Snapshot_activation in
+  let generation =
     match request.unprotection_owner with
-    | Snapshot_unprotection (owner, revision)
-      when owner == preparation
-           && revision = preparation.snapshot_crypto_revision
-           && preparation.snapshot_awaiting_crypto
-           && not request.unprotection_consumed ->
-      (match
-         Crypto_bridge.validate_results
-           ~maximum_value_bytes:request.unprotection_limit_bytes
-           ~expected:request.unprotection_items
-           ~actual:plaintexts
-       with
-       | Error error -> Error (Types.Snapshot_crypto_result_error error)
-       | Ok () ->
-         let replacements =
-           List.combine
-             preparation.snapshot_current_protected_datoms
-             (List.map snd plaintexts)
-         in
-         (match Mirror.stage_plaintexts preparation.snapshot_staging replacements with
-          | Error message ->
-            request.unprotection_consumed <- true;
-            preparation.snapshot_current_protected_datoms <- [];
-            preparation.snapshot_remaining_protected_datoms <- Seq.empty;
-            preparation.snapshot_awaiting_crypto <- false;
-            preparation.snapshot_canceled <- true;
-            Mirror.cancel preparation.snapshot_staging;
-            Error (Types.Snapshot_crypto_error message)
-          | Ok () ->
-            request.unprotection_consumed <- true;
-            preparation.snapshot_next_crypto_index
-            <- preparation.snapshot_next_crypto_index + List.length plaintexts;
-            preparation.snapshot_crypto_revision
-            <- preparation.snapshot_crypto_revision + 1;
-            preparation.snapshot_current_protected_datoms <- [];
-            preparation.snapshot_awaiting_crypto <- false;
-            Ok ()))
-    | Authoritative_unprotection _ | Snapshot_unprotection _ ->
-      Error (Types.Snapshot_crypto_result_error Types.Crypto_result_stale))
+    | Snapshot_unprotection (owner, generation) when owner == preparation -> Some generation
+    | Snapshot_unprotection _ | Authoritative_unprotection _ -> None
+  in
+  match dispatch_snapshot_activation preparation (Supply_plaintexts generation) with
+  | [ Reject error ] -> Error error
+  | [ Stage_plaintexts ] ->
+    let result =
+      run_snapshot_effect preparation (fun () ->
+        match
+          Crypto_bridge.validate_results
+            ~maximum_value_bytes:request.unprotection_limit_bytes
+            ~expected:request.unprotection_items
+            ~actual:plaintexts
+        with
+        | Error error -> Error (Invalid_result error)
+        | Ok () ->
+          let replacements =
+            List.combine preparation.snapshot_current_protected_datoms (List.map snd plaintexts)
+          in
+          Mirror.stage_plaintexts preparation.snapshot_staging replacements
+          |> Result.map_error (fun message -> Staging_failed message))
+    in
+    (match dispatch_snapshot_activation preparation (Plaintexts_finished result) with
+     | [] ->
+       preparation.snapshot_current_protected_datoms <- [];
+       Ok ()
+     | [ Reject error ] -> Error error
+     | [ Discard_staging; Reject error ] ->
+       discard_snapshot_staging preparation;
+       Error error
+     | _ -> assert false)
+  | _ -> assert false
 ;;
 
 let persist_snapshot_activation preparation =
-  if preparation.snapshot_canceled
-  then Error Types.Snapshot_preparation_canceled
-  else if preparation.snapshot_committed
-  then Error Types.Snapshot_commit_consumed
-  else (
-    match preparation.snapshot_persisted with
-    | Some persisted -> Ok persisted
-    | None ->
-      if preparation.snapshot_awaiting_crypto
-      then Error (Types.Snapshot_state_error Types.Snapshot_persist_awaiting_crypto)
-      else if not preparation.snapshot_crypto_complete
-      then Error (Types.Snapshot_crypto_error "snapshot crypto input is incomplete")
-      else (
+  try
+    let staged_database = Mirror.database preparation.snapshot_staging in
+    let database =
+      (if Authoritative_checksum.graph_e2ee staged_database
+       then Mirror.apply_staged_plaintexts preparation.snapshot_staging
+       else Ok staged_database)
+      |> Result.map_error (fun message -> Types.Snapshot_parse_error message)
+    in
+    Result.bind database (fun database ->
+      let digest =
+        Authoritative_checksum.recompute
+          ~e2ee:(Authoritative_checksum.graph_e2ee database)
+          database
+      in
+      let metadata =
+        Logseq_db_types.Sync_checkpoint.create
+          ~graph_id:preparation.snapshot_inspection.location.graph_id
+          ~schema:(Mirror.schema preparation.snapshot_staging)
+          ~applied_server_t:preparation.snapshot_cursor
+          ~checksum:digest
+        |> Result.map_error (fun message ->
+          let reason = match message with
+            | "sync schema version must be non-negative" -> `Schema_negative
+            | "sync checksum must be 16 lowercase hexadecimal characters" -> `Checksum_invalid
+            | _ -> `Unknown in
+          Types.Snapshot_state_error (Types.Snapshot_checkpoint_invalid reason))
+      in
+      Result.bind metadata (fun metadata ->
+        match Mirror.persist preparation.snapshot_staging database metadata with
+        | Error message -> Error (Types.Snapshot_commit_persistence_failed message)
+        | Ok () ->
+          Ok
+            { Snapshot_activation.graph_id = metadata.graph_id
+            ; checksum = Types.Checksum.of_string ("checksum:v1:" ^ digest) |> Result.to_option
+            }))
+  with
+  | exn -> Error (Types.Snapshot_parse_error (Printexc.to_string exn))
+;;
+
+let publish_snapshot_activation preparation (receipt : Snapshot_activation.persistence_receipt) =
+  let open Snapshot_activation in
+  let location = preparation.snapshot_inspection.location in
+  let active = Filename.dirname location.database_path in
+  let publication =
+    run_snapshot_effect preparation (fun () ->
+      if Sys.file_exists active
+      then Error Types.Snapshot_commit_stale
+      else
         try
-          let staged_database = Mirror.database preparation.snapshot_staging in
-          let database =
-            (if Authoritative_checksum.graph_e2ee staged_database
-             then Mirror.apply_staged_plaintexts preparation.snapshot_staging
-             else Ok staged_database)
-            |> Result.map_error (fun message -> Types.Snapshot_parse_error message)
-          in
-          Result.bind database (fun database ->
-            let digest =
-              Authoritative_checksum.recompute
-                ~e2ee:(Authoritative_checksum.graph_e2ee database)
-                database
-            in
-            let metadata =
-              Logseq_db_types.Sync_checkpoint.create
-                ~graph_id:preparation.snapshot_inspection.location.graph_id
-                ~schema:(Mirror.schema preparation.snapshot_staging)
-                ~applied_server_t:preparation.snapshot_cursor
-                ~checksum:digest
-              |> Result.map_error (fun message ->
-                let reason = match message with
-                  | "sync schema version must be non-negative" -> `Schema_negative
-                  | "sync checksum must be 16 lowercase hexadecimal characters" -> `Checksum_invalid
-                  | _ -> `Unknown in
-                Types.Snapshot_state_error (Types.Snapshot_checkpoint_invalid reason))
-            in
-            Result.bind metadata (fun metadata ->
-              match Mirror.persist preparation.snapshot_staging database metadata with
-              | Error message -> Error (Types.Snapshot_commit_persistence_failed message)
-              | Ok () ->
-                let persisted =
-                  ( metadata
-                  , Types.Checksum.of_string ("checksum:v1:" ^ digest) |> Result.to_option
-                  )
-                in
-                preparation.snapshot_persisted <- Some persisted;
-                Ok persisted))
+          Mirror.activate preparation.snapshot_staging ~active_directory:active
+          |> Result.map_error (fun message -> Types.Snapshot_commit_persistence_failed message)
         with
-        | exn -> Error (Types.Snapshot_parse_error (Printexc.to_string exn))))
+        | exn -> Error (Types.Snapshot_commit_persistence_failed (Printexc.to_string exn)))
+  in
+  match dispatch_snapshot_activation preparation (Publication_finished publication) with
+  | [ Reject error ] -> Error error
+  | [] ->
+    (try
+       let generation = mirror_generation_for_path location.database_path in
+       Ok
+         { location
+         ; presence =
+             Types.Available
+               { generation
+               ; graph_uuid = receipt.graph_id
+               ; checkpoint = preparation.snapshot_cursor
+               ; checksum = receipt.checksum
+               }
+         }
+     with
+     | exn -> Error (Types.Snapshot_commit_persistence_failed (Printexc.to_string exn)))
+  | _ -> assert false
 ;;
 
 let commit_snapshot_activation preparation =
-  if preparation.snapshot_canceled
-  then Error Types.Snapshot_preparation_canceled
-  else if preparation.snapshot_committed
-  then Error Types.Snapshot_commit_consumed
-  else
-    Result.bind (persist_snapshot_activation preparation) (fun (metadata, checksum) ->
-      let active =
-        Filename.dirname preparation.snapshot_inspection.location.database_path
-      in
-      if Sys.file_exists active
-      then Error Types.Snapshot_commit_stale
-      else (
-        try
-          match Mirror.activate preparation.snapshot_staging ~active_directory:active with
-          | Error message -> Error (Types.Snapshot_commit_persistence_failed message)
-          | Ok () ->
-            preparation.snapshot_committed <- true;
-            let generation =
-              mirror_generation_for_path
-                preparation.snapshot_inspection.location.database_path
-            in
-            let inspection =
-              { location = preparation.snapshot_inspection.location
-              ; presence =
-                  Types.Available
-                    { generation
-                    ; graph_uuid = metadata.graph_id
-                    ; checkpoint = preparation.snapshot_cursor
-                    ; checksum
-                    }
-              }
-            in
-            Ok inspection
-        with
-        | exn -> Error (Types.Snapshot_commit_persistence_failed (Printexc.to_string exn))))
+  let open Snapshot_activation in
+  let rec interpret = function
+    | [ Reject error ] -> Error error
+    | [ Publish_mirror receipt ] -> publish_snapshot_activation preparation receipt
+    | [ Persist_mirror ] ->
+      let persisted = persist_snapshot_activation preparation in
+      interpret (dispatch_snapshot_activation preparation (Persistence_finished persisted))
+    | _ -> assert false
+  in
+  interpret (dispatch_snapshot_activation preparation Commit)
 ;;
 
 let cancel_snapshot_activation preparation =
-  if (not preparation.snapshot_committed) && not preparation.snapshot_canceled
-  then (
-    preparation.snapshot_canceled <- true;
-    preparation.snapshot_current_protected_datoms <- [];
-    preparation.snapshot_remaining_protected_datoms <- Seq.empty;
-    preparation.snapshot_awaiting_crypto <- false;
-    Mirror.cancel preparation.snapshot_staging)
+  match dispatch_snapshot_activation preparation Snapshot_activation.Cancel with
+  | [] -> ()
+  | [ Discard_staging ] -> discard_snapshot_staging preparation
+  | _ -> assert false
 ;;
 
 let rec remove_mirror_tree path =
@@ -8118,12 +8440,8 @@ let validate_decrypted_values ~request ~plaintexts =
   else if
     match request.unprotection_owner with
     | Authoritative_unprotection (owner, revision) -> owner.sync_revision <> revision
-    | Snapshot_unprotection (owner, revision) ->
-      owner.snapshot_canceled
-      || owner.snapshot_committed
-      || Option.is_some owner.snapshot_persisted
-      || owner.snapshot_crypto_revision <> revision
-      || not owner.snapshot_awaiting_crypto
+    | Snapshot_unprotection (owner, generation) ->
+      not (Snapshot_activation.accepts_receipt owner.snapshot_activation generation)
   then Error Types.Crypto_result_stale
   else
     Crypto_bridge.validate_results
