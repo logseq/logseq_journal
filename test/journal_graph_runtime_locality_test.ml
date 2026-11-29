@@ -125,13 +125,13 @@ module Worker_producer = struct
   module C = Journal_worker_coordination.Worker_pure_coordinator
 
   let state =
-    C.step
+    C.Machine.step
       (C.initial
          ~client_id:
            (W.Uuid.of_string "98000000-0000-4000-8000-000000002800" |> Result.get_ok))
       (C.Worker_bound I.binding)
     |> fun step ->
-    (C.step step.next (C.Bootstrap_received (I.binding, W.Ready projection))).next
+    (C.Machine.step step.next (C.Bootstrap_received (I.binding, W.Ready projection))).next
   ;;
 
   let validate_session session =
@@ -8935,8 +8935,8 @@ let retirement_change_token root scopes =
   let batch = match Worker_producer.I.reply Worker_producer.session
     ~request_id:(C.ticket_id ticket) operation (produce source) with
     | Ok (W.Answered (Ok batch))->batch|_->Alcotest.fail "could not deliver the token's batch" in
-  let admitted = C.step planned.next (C.Admitted (ticket,Coordination_test_fixture.Id.Worker.Request_id.one)) in
-  let completed = C.step admitted.next (C.Completed (ticket,W.Answered (Ok batch))) in
+  let admitted = C.Machine.step planned.next (C.Admitted (ticket,Coordination_test_fixture.Id.Worker.Request_id.one)) in
+  let completed = C.Machine.step admitted.next (C.Completed (ticket,W.Answered (Ok batch))) in
   C.begin_change_application completed.next batch ~root |> Result.get_ok |> fst
 ;;
 

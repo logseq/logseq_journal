@@ -426,19 +426,22 @@ let test_cleanup_transport_causes () =
         |_->event in
       let delivery=R.on_event runner event in
       if !injecting then delivery_errors:=delivery.error::!delivery_errors);
-    let apply transition=state:=transition.C.next;List.iter(fun instruction->
+    let apply_effects next effects=state:=next;List.iter(fun instruction->
       (match instruction,stage with
        |C.Release_observation_registration _,"Observation release"
        |C.Finalize_observation_registration _,"Observation finalization"
        |C.Release_binding _,"Binding unregister"
        |C.Send(_,_,W.Import _),"Import"->injecting:=true
-       |_->());R.submit runner instruction)transition.instructions in
+       |_->());R.submit runner instruction)effects in
+    let apply (plan:C.transition) = apply_effects plan.next plan.instructions in
+    let apply_event (transition:C.Machine.transition) =
+      apply_effects transition.next transition.effects in
     let pump ()=
       Mailbox.Private.deliver client ~max_events:64;
       let count=Queue.length events in
       for _=1 to count do
         let event=Queue.take events in
-        if !injecting then captured:=event::!captured else apply(C.step !state event)
+        if !injecting then captured:=event::!captured else apply_event(C.Machine.step !state event)
       done in
     let wait message predicate=
       let deadline=Unix.gettimeofday()+.4. in
@@ -459,7 +462,7 @@ let test_cleanup_transport_causes () =
       "valid asset notice became a transport error";
     check((push(Service.Asset_demand_accepted "foreign-demand-owner")).error=Some W.Revoked_session)
       "asset notice decoding erased its typed ownership cause";
-    if stage="Binding unregister" then apply(C.step !state C.Shutdown_requested)
+    if stage="Binding unregister" then apply_event(C.Machine.step !state C.Shutdown_requested)
     else if stage="Import" then (
       let source:Logseq_db_types.Asset_import.t={
         operation=uuid "9c000000-0000-4000-8000-000000009921";
@@ -476,13 +479,13 @@ let test_cleanup_transport_causes () =
       apply plan;wait "cleanup fixture observation" (fun()->Option.is_some(C.reply(C.view !state)ticket));
       let handle=match C.reply(C.view !state)ticket with Some(W.Answered(Ok value))->value.W.observation
         |_->failwith "cleanup fixture observation failed" in
-      apply(C.step !state(C.Forget ticket));
+      apply_event(C.Machine.step !state(C.Forget ticket));
       let released,plan=C.request !state session(W.Release handle) |> Result.get_ok in
       apply plan;
       if stage="Observation finalization" then (
         wait "cleanup fixture release" (fun()->Option.is_some(C.reply(C.view !state)released));
-        apply(C.step !state(C.Forget released));
-        apply(C.step !state(C.Observation_returned handle))));
+        apply_event(C.Machine.step !state(C.Forget released));
+        apply_event(C.Machine.step !state(C.Observation_returned handle))));
     if stage="Import" then (
       wait "Import completion missing" (fun()->List.exists(function C.Completed _->true|_->false)!captured);
       check(List.mem (Some(W.Service_failed("Import: "^suffix))) !delivery_errors)
@@ -490,7 +493,7 @@ let test_cleanup_transport_causes () =
       check(List.exists(function
         |C.Completed(_,W.Interrupted(W.Transport_lost cause))->cause=W.Service_failed("Import: "^suffix)
         |_->false)!captured) "Import reply erased its typed interruption cause";
-      List.iter(fun event->state:=(C.step !state event).next)(List.rev !captured);
+      List.iter(fun event->state:=(C.Machine.step !state event).next)(List.rev !captured);
       check(C.import_progress(C.view !state)(Option.get !imported)=Some W.Import_unknown)
         "Import transport failure falsely settled its unknown outcome")
     else (
@@ -640,7 +643,10 @@ let test_real_host_close_keeps_other_resident_and_reopens () =
     let events=Queue.create() and state=ref(C.initial ~client_id) in
     let runner=R.create ~client ~managed_origin:"https://api.logseq.io" ~user_id:"user-1"
       ~post:(fun event->Queue.add event events) ~publish:(fun _->()) |> Result.get_ok in
-    let apply transition=state:=transition.C.next;List.iter(R.submit runner)transition.instructions in
+    let apply_effects next effects=state:=next;List.iter(R.submit runner)effects in
+    let apply (plan:C.transition) = apply_effects plan.next plan.instructions in
+    let apply_event (transition:C.Machine.transition) =
+      apply_effects transition.next transition.effects in
     let host_responses=ref 0 in
     Mailbox.on_event client(fun event->
       let delivery=R.on_event runner event in
@@ -651,7 +657,7 @@ let test_real_host_close_keeps_other_resident_and_reopens () =
 
       |_->());
     let pump()=Mailbox.Private.deliver client ~max_events:64;
-      let count=Queue.length events in for _=1 to count do apply(C.step !state(Queue.take events)) done in
+      let count=Queue.length events in for _=1 to count do apply_event(C.Machine.step !state(Queue.take events)) done in
     let wait label predicate=
       let deadline=Unix.gettimeofday()+.4. in
       while not(predicate()) && Unix.gettimeofday()<deadline do pump();Thread.delay 0.001 done;
@@ -683,7 +689,7 @@ let test_real_host_close_keeps_other_resident_and_reopens () =
       let ticket,transition=C.request !state session(W.Query(budget,W.Graph_info)) |> Result.get_ok in
       apply transition;wait "unrelated resident read did not finish"(fun()->Option.is_some(C.reply(C.view !state)ticket));
       let info=match C.reply(C.view !state)ticket with Some(W.Answered(Ok info))->info|_->failwith "actual host read failed" in
-      apply(C.step !state(C.Forget ticket));info in
+      apply_event(C.Machine.step !state(C.Forget ticket));info in
     require((query second).graph_uuid=second_graph)"closing first resident interrupted the other actual DB";
     let receipt=Option.get !receipt in
     apply(C.authorize_host_change !state receipt |> Result.get_ok);
@@ -699,7 +705,7 @@ let test_real_host_close_keeps_other_resident_and_reopens () =
     require((query reopened).graph_uuid=Test_support.graph_uuid)"new execution remained fenced after close";
     require(Result.is_error(C.authorize_host_change !state receipt))"old safe permission consumed after real reopen";
     require(!host_responses=2)"host prepare/consume did not own exactly two real responses";
-    apply(C.step !state C.Shutdown_requested);
+    apply_event(C.Machine.step !state C.Shutdown_requested);
     wait "real host coordination did not drain"(fun()->C.shutdown_state(C.view !state)=C.Stopped))
 ;;
 
@@ -718,9 +724,13 @@ let test_client_to_typed_read () =
         ~publish:(fun _ -> incr published)
       |> Result.get_ok
     in
-    let apply transition =
-      state := transition.C.next;
-      List.iter (R.submit runner) transition.instructions
+    let apply_effects next effects =
+      state := next;
+      List.iter (R.submit runner) effects
+    in
+    let apply (plan : C.transition) = apply_effects plan.next plan.instructions in
+    let apply_event (transition : C.Machine.transition) =
+      apply_effects transition.next transition.effects
     in
     Mailbox.on_event client (fun event ->
       let delivery = R.on_event runner event in
@@ -729,7 +739,7 @@ let test_client_to_typed_read () =
       Mailbox.Private.deliver client ~max_events:64;
       let remaining = Queue.length events in
       for _ = 1 to remaining do
-        apply (C.step !state (Queue.take events))
+        apply_event (C.Machine.step !state (Queue.take events))
       done
     in
     let wait predicate =
@@ -782,7 +792,7 @@ let test_client_to_typed_read () =
          (W.Uuid.equal info.graph_uuid Test_support.graph_uuid)
          "queued real read lost graph identity"
      | _ -> failwith "queued real read did not execute after restoration");
-    apply (C.step !state (C.Forget queued));
+    apply_event (C.Machine.step !state (C.Forget queued));
     let budget =
       W.read_budget session ~maximum_items:1 ~maximum_bytes:65536 |> Result.get_ok
     in
@@ -813,7 +823,7 @@ let test_client_to_typed_read () =
     let release_demand,released_demand=request(W.Release_asset_demand asset_demand) in
     require(released_demand=W.Answered(Ok())) "actual scoped asset demand retirement failed";
     require(C.asset_notices(C.view !state)asset_demand=[]) "retired actual asset demand retained data authority";
-    apply(C.step !state(C.Forget demand_ticket));apply(C.step !state(C.Forget release_demand));
+    apply_event(C.Machine.step !state(C.Forget demand_ticket));apply_event(C.Machine.step !state(C.Forget release_demand));
     let info_ticket, info = request (W.Query (budget, W.Graph_info)) in
     (match info with
      | W.Answered (Ok info) ->
@@ -831,7 +841,7 @@ let test_client_to_typed_read () =
       "interpreter did not forward actual registration metadata";
     require(C.observed(C.view !state) observed.observation=Some observed)
       "real observed DTO did not reach pure retained state";
-    apply(C.step !state(C.Forget observed_ticket));
+    apply_event(C.Machine.step !state(C.Forget observed_ticket));
     require(C.observed(C.view !state) observed.observation=Some observed)
       "host result disposal unregistered the live interest";
     let refresh,refreshed_reply=request(W.Refresh observed.observation) in
@@ -839,11 +849,11 @@ let test_client_to_typed_read () =
       | W.Answered(Ok value)->value|_->failwith "real App Refresh failed" in
     require(W.compare_observation_epoch refreshed.epoch observed.epoch>0)
       "real Refresh did not advance the backend epoch";
-    apply(C.step !state(C.Forget refresh));
+    apply_event(C.Machine.step !state(C.Forget refresh));
     let released,released_reply=request(W.Release observed.observation) in
     require(released_reply=W.Answered(Ok())) "real Release did not receive a physical ACK";
     require(C.observed(C.view !state) observed.observation=None) "released interest remained visible";
-    apply(C.step !state(C.Forget released));
+    apply_event(C.Machine.step !state(C.Forget released));
     let tiny=W.read_budget session ~maximum_items:1 ~maximum_bytes:1 |> Result.get_ok in
     let failed_ticket,failed_reply=request(W.Observe(tiny,W.Graph_info)) in
     require(match failed_reply with W.Answered(Error _)->true|_->false)
@@ -851,11 +861,11 @@ let test_client_to_typed_read () =
     let failed_handle=match C.observation_handle(C.view !state) failed_ticket with
       | Some handle->handle|_->failwith "actual read error erased registration metadata" in
     let _,_=request(W.Release failed_handle) in
-    apply(C.step !state(C.Forget failed_ticket));
+    apply_event(C.Machine.step !state(C.Forget failed_ticket));
     let cancel_ticket,cancel_plan=C.request !state session(W.Observe(budget,W.Graph_info)) |> Result.get_ok in
     apply cancel_plan;
     (* Admission is queued by the real interpreter, but has not yet been reduced. *)
-    apply(C.step !state(C.Cancel cancel_ticket));
+    apply_event(C.Machine.step !state(C.Cancel cancel_ticket));
     wait(fun ()->C.reply(C.view !state) cancel_ticket<>None);
     wait(fun ()->List.exists(function
       | Mailbox.Response{outcome=Completed(Service.Coordination_observation_released value);_},R.Consumed ->
@@ -866,7 +876,7 @@ let test_client_to_typed_read () =
     require(match C.reply(C.view !state) cancel_ticket with
       | Some(W.Interrupted W.Cancelled)->true|_->false)
       "canceled observation returned a successful sampled result";
-    apply(C.step !state(C.Forget cancel_ticket));
+    apply_event(C.Machine.step !state(C.Forget cancel_ticket));
 
     let _, admission = request (W.Query (budget, W.Admission)) in
     (match admission with
@@ -1745,7 +1755,7 @@ let test_client_to_typed_read () =
     require(List.exists(function Detail_observation.Initial(_,sample)->
       (match sample.value with Worker_pure_data.V2_present_block{value;_}->value.block.title="Authoritative block"|_->false)
       | _->false)initial.effects) "actual Service sample did not reach the pure Detail outlet";
-    apply(C.step !state(C.Forget observed_block_ticket));
+    apply_event(C.Machine.step !state(C.Forget observed_block_ticket));
     let mutation_ticket, mutation_reply = request (W.Mutate intent) in
     let receipt =
       match mutation_reply with
@@ -1776,13 +1786,13 @@ let test_client_to_typed_read () =
     require(W.same_observation handle observed_block.observation<>None) "actual Detail cleanup changed registration";
     let release_ticket,released=request(W.Release handle) in
     require(released=W.Answered(Ok())) "updated observation did not physically release";
-    apply(C.step !state(C.Forget release_ticket));
+    apply_event(C.Machine.step !state(C.Forget release_ticket));
     let original = W.receipt_revisions receipt in
     require
       (Rrbvec.to_list (W.receipt_targets receipt)
        = [ Test_support.authoritative_block_uuid ])
       "durable receipt lost canonical target";
-    apply (C.step !state (C.Forget mutation_ticket));
+    apply_event (C.Machine.step !state (C.Forget mutation_ticket));
     require
       (Option.is_some (C.intent_progress (C.view !state)(W.Mutation_intent intent)))
       "forgetting ticket erased durable outcome";
@@ -1828,7 +1838,7 @@ let test_client_to_typed_read () =
            | _ -> failwith "confirmation lost canonical block")
         | _ -> failwith "save confirmation did not return canonical block summary")
      | _ -> failwith "real Confirm failed");
-    apply (C.step !state (C.Forget confirm_ticket));
+    apply_event (C.Machine.step !state (C.Forget confirm_ticket));
     let tiny = W.read_budget session ~maximum_items:1 ~maximum_bytes:1 |> Result.get_ok in
     let _, oversized = request (W.Query (tiny, W.Graph_info)) in
     (match oversized with
@@ -1837,8 +1847,8 @@ let test_client_to_typed_read () =
     require
       (List.exists (fun (_, d) -> d = R.Unowned_response) !deliveries)
       "legacy response ownership disappeared";
-    let forgotten = C.step !state (C.Forget info_ticket) in
-    apply forgotten;
+    let forgotten = C.Machine.step !state (C.Forget info_ticket) in
+    apply_event forgotten;
     require
       (C.reply (C.view !state) info_ticket = None)
       "forgotten ticket retained rendering result";
@@ -1941,9 +1951,9 @@ let test_client_to_typed_read () =
       require(ordinary_released=W.Answered(Ok())) "ordinary display lease did not acknowledge its physical release";
       let demand_release,demand_released=request(W.Release_asset_demand replacement_handle) in
       require(demand_released=W.Answered(Ok())) "ordinary demand did not settle its physical transfer owner";
-      apply(C.step !state(C.Forget demand));apply(C.step !state(C.Forget replacement_demand));
-      apply(C.step !state(C.Forget ordinary_release));apply(C.step !state(C.Forget demand_release));
-      apply(C.step !state(C.Forget ordinary_acquire));
+      apply_event(C.Machine.step !state(C.Forget demand));apply_event(C.Machine.step !state(C.Forget replacement_demand));
+      apply_event(C.Machine.step !state(C.Forget ordinary_release));apply_event(C.Machine.step !state(C.Forget demand_release));
+      apply_event(C.Machine.step !state(C.Forget ordinary_acquire));
       let preview=W.import_preview imported |> Option.get in
       require(Sys.file_exists(W.file_path preview)) "actual imported preview did not own staged bytes";
       require((W.import_data imported).operation=source.operation) "actual import changed its stable operation";
@@ -1970,8 +1980,8 @@ let test_client_to_typed_read () =
         "typed Media preview cleanup lost its original lease";
       let release_preview,reply=request(W.Release_file preview) in
       require(reply=W.Answered(Ok())) "actual preview lease release did not ACK";
-      apply(C.step !state(C.Forget imported_ticket));apply(C.step !state(C.Forget acquire));
-      apply(C.step !state(C.Forget release));apply(C.step !state(C.Forget release_preview));
+      apply_event(C.Machine.step !state(C.Forget imported_ticket));apply_event(C.Machine.step !state(C.Forget acquire));
+      apply_event(C.Machine.step !state(C.Forget release));apply_event(C.Machine.step !state(C.Forget release_preview));
       W.encode_asset_import_intent intent,(W.import_data imported).asset) in
     let source_page,source_reply=request(W.Recover_import_inputs{after=None;maximum_items=2;maximum_bytes=65536}) in
     let source_rows=match source_reply with W.Answered(Ok page)->page.inputs|_->failwith "actual Service source recovery failed" in
@@ -1980,8 +1990,8 @@ let test_client_to_typed_read () =
     require(W.encode_asset_import_intent original_source.intent=import_bytes && original_source.prepared<>None && not original_source.acknowledged)
       "actual source recovery changed original input or Prepared membership";
     let old_source_proof=Option.get original_source.prepared in
-    apply(C.step !state(C.Forget source_page));
-    apply (C.step !state C.Retry_bootstrap);
+    apply_event(C.Machine.step !state(C.Forget source_page));
+    apply_event (C.Machine.step !state C.Retry_bootstrap);
     require
       (Result.is_error (C.request !state session (W.Query (budget, W.Graph_info))))
       "retry admitted old session";
@@ -2001,19 +2011,19 @@ let test_client_to_typed_read () =
     let current_proof=Option.get original_source.prepared in
     require(W.import_source_proof_matches restored_import(W.prepared_import_adoption current_proof))
       "cold source proof lost the exact original input adoption identity";
-    apply(C.step !state(C.Forget source_check));
+    apply_event(C.Machine.step !state(C.Forget source_check));
     let source_ack,source_reply=request_in replacement(W.Acknowledge_import_source current_proof) in
     require(source_reply=W.Answered(Ok()))"actual source proof ACK failed";
-    apply(C.step !state(C.Forget source_ack));
+    apply_event(C.Machine.step !state(C.Forget source_ack));
     let pending_sources,source_reply=request_in replacement(W.Recover_import_inputs{after=None;maximum_items=2;maximum_bytes=65536}) in
     require(match source_reply with W.Answered(Ok page)->Rrbvec.is_empty page.inputs && page.continuation=None|_->false)
       "actual source ACK retained pending membership or fabricated More";
-    apply(C.step !state(C.Forget pending_sources));
+    apply_event(C.Machine.step !state(C.Forget pending_sources));
     let original_check,source_reply=request_in replacement(W.Confirm_import_source restored_import) in
     require(match source_reply with W.Answered(Ok(Some item))->item.acknowledged && item.prepared<>None
       && W.encode_asset_import_intent item.intent=import_bytes|_->false)
       "actual ACK erased the original Prepared proof or complete input";
-    apply(C.step !state(C.Forget original_check));
+    apply_event(C.Machine.step !state(C.Forget original_check));
     let restored_ticket,restored_reply=request_in replacement(W.Import restored_import) in
     let restored_imported=match restored_reply with W.Answered(Ok(W.Imported imported))->imported
       |_->failwith "new binding could not reconcile the original staged import after picker removal" in
@@ -2024,7 +2034,7 @@ let test_client_to_typed_read () =
     require(Sys.file_exists(W.file_path preview)) "reconciled import lost durable staged source";
     let released,reply=request_in replacement(W.Release_file preview) in
     require(reply=W.Answered(Ok())) "new-binding source preview did not physically release";
-    apply(C.step !state(C.Forget restored_ticket));apply(C.step !state(C.Forget released));
+    apply_event(C.Machine.step !state(C.Forget restored_ticket));apply_event(C.Machine.step !state(C.Forget released));
     let next_budget =
       W.read_budget replacement ~maximum_items:1 ~maximum_bytes:65536 |> Result.get_ok
     in
@@ -2032,8 +2042,8 @@ let test_client_to_typed_read () =
       C.request !state replacement (W.Query (next_budget, W.Graph_info)) |> Result.get_ok
     in
     apply transition;
-    apply (C.step !state (C.Cancel ticket));
-    apply (C.step !state (C.Forget ticket));
+    apply_event (C.Machine.step !state (C.Cancel ticket));
+    apply_event (C.Machine.step !state (C.Forget ticket));
     require
       (R.shutdown runner = R.Draining)
       "shutdown fabricated immediate unregister ACK";
@@ -4538,11 +4548,14 @@ let test_mixed_mailbox_requests_do_not_exhaust_history () =
       |Mailbox.Response{request_id;_},R.Unowned_response->legacy_terminal:=Some request_id;incr legacy_count
       |Mailbox.Response _,R.Consumed->incr typed_count
       |_->());
-    let apply transition=state:=transition.C.next;List.iter(R.submit runner)transition.instructions in
+    let apply_effects next effects=state:=next;List.iter(R.submit runner)effects in
+    let apply (plan:C.transition) = apply_effects plan.next plan.instructions in
+    let apply_event (transition:C.Machine.transition) =
+      apply_effects transition.next transition.effects in
     let pump()=
       Mailbox.Private.deliver client ~max_events:128;
       let count=Queue.length events in
-      for _=1 to count do apply(C.step !state(Queue.take events))done in
+      for _=1 to count do apply_event(C.Machine.step !state(Queue.take events))done in
     let wait label predicate=
       wait_output ~pump ~timeout:8. ~label predicate in
     ignore(Mailbox.send client(Service.Client_command(Restore_local_account{user_id="user-1"})));
@@ -4560,10 +4573,10 @@ let test_mixed_mailbox_requests_do_not_exhaust_history () =
       wait "typed terminal did not settle" (fun()->C.reply(C.view !state)ticket<>None);
       require(match C.reply(C.view !state)ticket with Some(W.Answered(Ok _))->true|_->false)
         (Printf.sprintf "normal mixed requests exhausted typed admission at round %d" round);
-      apply(C.step !state(C.Forget ticket))
+      apply_event(C.Machine.step !state(C.Forget ticket))
     done;
     require(!legacy_count>=4100 && !typed_count>=4100) "mixed requests did not reach both real owners";
-    apply(C.step !state C.Shutdown_requested);
+    apply_event(C.Machine.step !state C.Shutdown_requested);
     wait "mixed-request owner did not unregister after draining" (fun()->C.shutdown_state(C.view !state)=C.Stopped))
 ;;
 

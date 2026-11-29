@@ -4470,8 +4470,8 @@ module Detail_observation_fixture = struct
   let make ?(failed=false) () =
     let issuer,raw,projection,session=Coordination_test_fixture.fixture 5540L in
     let module I=(val issuer:Worker_effect_authority.ISSUER) in
-    let ready=(C.step(C.initial ~client_id:root)(C.Worker_bound I.binding)).next
-      |> fun state->(C.step state(C.Bootstrap_received(I.binding,W.Ready projection))).next in
+    let ready=(C.Machine.step(C.initial ~client_id:root)(C.Worker_bound I.binding)).next
+      |> fun state->(C.Machine.step state(C.Bootstrap_received(I.binding,W.Ready projection))).next in
     let budget=W.read_budget session ~maximum_items:1 ~maximum_bytes:65536 |> Result.get_ok in
     let operation=W.Observe(budget,W.Outline_block{uuid=root;revision=None}) in
     let ticket,planned=C.request ready session operation |> Result.get_ok in
@@ -4485,11 +4485,11 @@ module Detail_observation_fixture = struct
       |_->assert false in
     let response=S.Coordination_observed{registration;owner;observation_id;request_id;epoch=0L;answer} in
     let handle,epoch=I.observation_registration session ~request_id:(C.ticket_id ticket) operation response |> Result.get_ok in
-    let admitted=(C.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.one))).next in
-    let registered=(C.step admitted(C.Observation_registered(ticket,handle,epoch))).next in
+    let admitted=(C.Machine.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.one))).next in
+    let registered=(C.Machine.step admitted(C.Observation_registered(ticket,handle,epoch))).next in
     let reply=if failed then W.Answered(Error W.Response_budget_exceeded) else I.reply session
       ~request_id:(C.ticket_id ticket) operation response |> Result.get_ok in
-    let completed=(C.step registered(C.Completed(ticket,reply))).next in
+    let completed=(C.Machine.step registered(C.Completed(ticket,reply))).next in
     let context:M.context={entry_id="detail-observation-fixture";request_generation=1L;root;owner;original=request_id;maximum_children=128} in
     context,ticket,handle,planned.next,completed,issuer,session,raw
   let refresh issuer session handle state =
@@ -4507,9 +4507,9 @@ module Detail_observation_fixture = struct
     let response=S.Coordination_observed{registration;owner;observation_id;request_id;epoch=1L;answer} in
     let value=match I.reply session ~request_id:(C.ticket_id ticket) operation response |> Result.get_ok with
       | W.Answered(Ok value)->value|_->assert false in
-    let admitted=(C.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.of_int64 2L))).next in
-    let registered=(C.step admitted(C.Observation_registered(ticket,handle,value.epoch))).next in
-    (C.step registered(C.Completed(ticket,W.Answered(Ok value)))).next
+    let admitted=(C.Machine.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.of_int64 2L))).next in
+    let registered=(C.Machine.step admitted(C.Observation_registered(ticket,handle,value.epoch))).next in
+    (C.Machine.step registered(C.Completed(ticket,W.Answered(Ok value)))).next
 
 end
 
@@ -4540,7 +4540,7 @@ let test_detail_observation_failure_recovers_same_handle () =
   let context,ticket,handle,_,failed,issuer,session,_=F.make ~failed:true () in
   let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
   let model,_=F.advance model (M.Inspect(C.view failed)) in
-  let refreshed=F.refresh issuer session handle (C.step failed(C.Forget ticket)).next in
+  let refreshed=F.refresh issuer session handle (C.Machine.step failed(C.Forget ticket)).next in
   let model,effects=F.advance model (M.Inspect(C.view refreshed)) in
   require(M.context_count model=1) "failed observation lost its presentation context";
   require(List.exists(function M.Updated(_,sample)->F.W.same_observation sample.observation handle<>None|_->false)effects)
@@ -4570,8 +4570,8 @@ let test_detail_observation_binding_revocation_is_visible () =
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
   let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
   let model,_=F.advance model (M.Inspect(C.view ready)) in
-  let forgotten=(C.step ready(C.Forget ticket)).next in
-  let revoked=(C.step forgotten(C.Binding_invalidated I.binding)).next in
+  let forgotten=(C.Machine.step ready(C.Forget ticket)).next in
+  let revoked=(C.Machine.step forgotten(C.Binding_invalidated I.binding)).next in
   let retired,effects=F.advance model (M.Inspect(C.view revoked)) in
   require(M.context_count retired=0) "binding revocation silently retained a dead Detail observation";
   require(List.exists(function M.Failed(actual,F.W.Revoked_session)->actual=context|_->false)effects)
@@ -4585,7 +4585,7 @@ let test_detail_observation_generated_lifetimes () =
   let module M=F.M in let module T=F.T in let module C=F.C in
   let run actions =
     let context,ticket,handle,pending,ready,issuer,session,_=F.make() in
-    let refreshed=F.refresh issuer session handle (C.step ready(C.Forget ticket)).next in
+    let refreshed=F.refresh issuer session handle (C.Machine.step ready(C.Forget ticket)).next in
     let current=ref(fst(F.advance (F.initial ()) (M.Planned(context,ticket)))) and retired=ref false
       and cleanup_count=ref 0 and last_epoch=ref None and latest_view=ref 0 in
     List.iter(fun action->
@@ -5145,8 +5145,8 @@ let test_child_chain_sdk_capacity_progress () =
   let module Id=Journal_worker_ids in
   let fixture=F.make() in
   let client=F.G.Uuid.of_string "98000000-0000-4000-8000-000000005515" |> Result.get_ok in
-  let boot=K.step(K.initial ~client_id:client)(Worker_bound fixture.binding) in
-  let core=ref(K.step boot.next(Bootstrap_received(fixture.binding,F.W.Ready fixture.projection))).next in
+  let boot=K.Machine.step(K.initial ~client_id:client)(Worker_bound fixture.binding) in
+  let core=ref(K.Machine.step boot.next(Bootstrap_received(fixture.binding,F.W.Ready fixture.projection))).next in
   let serial=ref 0L and acknowledgements=ref 0 in
   let run : type a. a F.W.request -> a -> unit = fun operation value ->
     match K.request !core fixture.session operation with
@@ -5155,9 +5155,9 @@ let test_child_chain_sdk_capacity_progress () =
     | Ok(ticket,transition)->
       serial:=Int64.succ !serial;
       core:=transition.next;
-      core:=(K.step !core(Admitted(ticket,Id.Worker.Request_id.of_int64 !serial))).next;
-      core:=(K.step !core(Completed(ticket,F.W.Answered(Ok value)))).next;
-      core:=(K.step !core(Forget ticket)).next in
+      core:=(K.Machine.step !core(Admitted(ticket,Id.Worker.Request_id.of_int64 !serial))).next;
+      core:=(K.Machine.step !core(Completed(ticket,F.W.Answered(Ok value)))).next;
+      core:=(K.Machine.step !core(Forget ticket)).next in
   let state=ref fixture.initial and action=ref fixture.action in
   for n=1 to 70 do
     let bound,index,round,intent=F.bind fixture !state !action in
@@ -5630,7 +5630,7 @@ let source_recovery_fixture () =
   let module W=Journal_worker_coordination.Worker_api in
   let module C=Journal_worker_coordination.Worker_pure_coordinator in
   let fixture=Child_chain_fixture.make()in
-  let ready=(C.step (C.step(C.initial ~client_id:(W.Uuid.of_string "70000000-0000-4000-9000-000000005590" |> Result.get_ok))
+  let ready=(C.Machine.step (C.Machine.step(C.initial ~client_id:(W.Uuid.of_string "70000000-0000-4000-9000-000000005590" |> Result.get_ok))
     (C.Worker_bound fixture.binding)).next (C.Bootstrap_received(fixture.binding,W.Ready fixture.projection))).next in
   let source:Logseq_db_types.Asset_import.t={operation=W.Uuid.of_string "70000000-0000-4000-9000-000000005591" |> Result.get_ok;
     asset=W.Uuid.of_string "70000000-0000-4000-9000-000000005592" |> Result.get_ok;

@@ -23,13 +23,13 @@ module Read_fixture = struct
 
   let state =
     let bound =
-      C.step
+      C.Machine.step
         (C.initial
            ~client_id:
              (W.Uuid.of_string "98000000-0000-4000-8000-000000002900" |> Result.get_ok))
         (C.Worker_bound I.binding)
     in
-    (C.step bound.next (C.Bootstrap_received (I.binding, W.Ready projection))).next
+    (C.Machine.step bound.next (C.Bootstrap_received (I.binding, W.Ready projection))).next
   ;;
 
   let validate_session session =

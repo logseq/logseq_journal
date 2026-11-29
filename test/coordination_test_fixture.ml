@@ -216,8 +216,8 @@ module Resources = struct
   let create ?graph ?graph_generation epoch =
     let issuer,raw,projection,session=fixture ?graph ?graph_generation epoch in
     let module I=(val issuer:Worker_effect_authority.ISSUER) in
-    let core=(C.step(C.initial ~client_id:(W.graph_id session))(C.Worker_bound I.binding)).next in
-    let core=(C.step core(C.Bootstrap_received(I.binding,W.Ready projection))).next in
+    let core=(C.Machine.step(C.initial ~client_id:(W.graph_id session))(C.Worker_bound I.binding)).next in
+    let core=(C.Machine.step core(C.Bootstrap_received(I.binding,W.Ready projection))).next in
     let scope=fst(List.hd raw.baseline.state.residents) in
     {issuer;session;scope;core;next=1;demands=Hashtbl.create 8}
 
@@ -241,14 +241,17 @@ module Resources = struct
       Hashtbl.replace t.demands name(consumer,wire,assets);Some demand
     |_->failwith "resource fixture rejected its original typed demand"
 
-  let rec settle_cleanup t (transition:C.transition) =
-    t.core<-transition.next;
+  let rec settle_cleanup t next effects =
+    t.core<-next;
     List.iter(function
       |C.Release_asset_demand_registration(ticket,registration)->
         settle_registration t ticket registration false
       |C.Finalize_asset_demand(ticket,registration)->
         settle_registration t ticket registration true
-      |_->())transition.instructions
+      |_->())effects
+  and apply_event t event =
+    let transition = C.Machine.step t.core event in
+    settle_cleanup t transition.next transition.effects
   and settle_registration t ticket (registration:C.asset_demand_registration) finalize =
     let module I=(val t.issuer:Worker_effect_authority.ISSUER) in
     let session=W.asset_consumer_session registration.consumer in
@@ -264,8 +267,8 @@ module Resources = struct
     let result=check session ~request_id ~consumer:registration.consumer ~round:registration.round response in
     let mailbox=Id.Worker.Request_id.of_int64(Int64.of_int t.next) in
     t.next<-t.next+1;
-    settle_cleanup t (C.step t.core(C.Admitted(ticket,mailbox)));
-    settle_cleanup t (C.step t.core(C.Completed(ticket,W.Answered result)))
+    apply_event t (C.Admitted(ticket,mailbox));
+    apply_event t (C.Completed(ticket,W.Answered result))
 
   let demand_ticket t ~graph_generation ~name priority assets =
     if graph_generation<>t.scope.graph_generation then None else
@@ -273,22 +276,22 @@ module Resources = struct
     let consumer=W.asset_consumer t.session ~name |> Result.get_ok in
     let operation=W.Replace_asset_demand(consumer,priority,assets) in
     let ticket,transition=C.request t.core t.session operation |> Result.get_ok in
-    settle_cleanup t transition;
+    settle_cleanup t transition.next transition.instructions;
     let request_id=C.ticket_id ticket in
     let wire,wire_request_id=match I.request t.session ~request_id operation |> Result.get_ok with
       |S.Coordination_asset_demand value->value.consumer,value.request_id
       |_->failwith "resource fixture did not plan an asset replacement" in
     let reply=I.reply t.session ~request_id operation
       (S.Coordination_asset_demand_accepted{request_id=wire_request_id}) |> Result.get_ok in
-    t.core<-(C.step t.core(C.Admitted(ticket,Id.Worker.Request_id.of_int64(Int64.of_int t.next)))).next;
+    t.core<-(C.Machine.step t.core(C.Admitted(ticket,Id.Worker.Request_id.of_int64(Int64.of_int t.next)))).next;
     t.next<-t.next+1;
-    settle_cleanup t (C.step t.core(C.Completed(ticket,reply)));
+    apply_event t (C.Completed(ticket,reply));
     Hashtbl.replace t.demands name(consumer,wire,assets);
     Some ticket
 
   let cancel_demand t ticket =
-    settle_cleanup t (C.step t.core(C.Cancel ticket));
-    settle_cleanup t (C.step t.core(C.Forget ticket))
+    apply_event t (C.Cancel ticket);
+    apply_event t (C.Forget ticket)
 
   let notice t notice =
     let wire name=let _,wire,_=Hashtbl.find t.demands name in wire in

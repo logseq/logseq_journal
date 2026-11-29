@@ -53,7 +53,7 @@ let equality left right = C.equal_view (C.view left) (C.view right)
 """,
     "pure_owner_and_runner": """
 let create client_id = C.initial ~client_id
-let step state event = C.step state event
+let step state event : C.Test.transition = C.Machine.step state event
 let execute runner instruction = Journal_worker_coordination.Worker_effect_runner.submit runner instruction
 let connect client managed_origin user_id post publish =
   Journal_worker_coordination.Worker_effect_runner.create ~client ~managed_origin ~user_id ~post ~publish
@@ -90,7 +90,7 @@ let answer view (ticket : W.page option C.ticket) : W.page option W.reply option
   C.reply view ticket
 let observed view (handle : W.page option W.observation) : W.page option W.observed option =
   C.observed view handle
-let drain state = C.step state C.Drain
+let drain state = C.Machine.step state C.Drain
 """,
     "journal_to_children_to_rendering": """
 let children_request session budget page =
