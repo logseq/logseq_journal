@@ -1704,41 +1704,326 @@ module Writer_fence = struct
 end
 
 module Registration_retirement = struct
-  module Registrations=Map.Make(Int64)
-  module Scopes=Set.Make(Writer_fence.Scope)
-  type entry={owner:Sync.account_scope option;retiring:bool}
-  type t={closed:int64;entries:entry Registrations.t}
-  type plan={owner:Sync.account_scope option;scopes:Sync.graph_scope Rrbvec.t;join_account:bool;blocked:bool}
-  let empty={closed=0L;entries=Registrations.empty}
-  let bind state ~registration ~account =
-    if registration<=0L then Error "Invalid coordination registration."
-    else if Registrations.mem registration state.entries then Ok state
-    else if registration<=state.closed then Error "Coordination retirement registration already released."
-    else if Registrations.cardinal state.entries>=8192 then Error "Coordination retirement ownership is full."
-    else Ok{state with entries=Registrations.add registration{owner=account;retiring=false}state.entries}
-  let observe state ~registration ~account=match registration,account with
-    |Some registration,Some owner->
-      (match Registrations.find_opt registration state.entries with
-       |Some{owner=None;retiring=false}->{state with entries=Registrations.add registration{owner=Some owner;retiring=false}state.entries}
-       |_->state)
-    |_->state
-  let same_account (a:Sync.account_scope) (b:Sync.account_scope)=Uri.equal a.managed_sync_origin b.managed_sync_origin
-    && a.user_id=b.user_id && a.account_generation=b.account_generation
-  let begin_release (state:t) ~registration ~active_account ~active_scopes ~physical_scopes =
-    let entry=Registrations.find_opt registration state.entries in
-    let owner=Option.bind entry(fun(entry:entry)->entry.owner) in
-    let active=Rrbvec.fold_left(fun scopes scope->Scopes.add scope scopes)Scopes.empty active_scopes in
-    let scopes=Rrbvec.fold_left(fun scopes (scope:Sync.graph_scope)->
-      if Option.exists(fun owner->same_account owner scope.account)owner && not(Scopes.mem scope active)
-      then Scopes.add scope scopes else scopes)Scopes.empty physical_scopes |> Scopes.to_seq |> Rrbvec.of_seq in
-    let join_account=Option.exists(fun owner->not(Option.exists(fun actual->same_account owner actual
-      && owner.Sync.lifecycle_generation=actual.Sync.lifecycle_generation)active_account))owner in
-    let blocked=Option.exists(fun owner->Option.exists(fun actual->
-      Uri.equal owner.Sync.managed_sync_origin actual.Sync.managed_sync_origin && owner.user_id=actual.user_id
-      && (owner.account_generation<>actual.account_generation || owner.lifecycle_generation<>actual.lifecycle_generation))active_account)owner in
-    let state=match entry with None->state|Some entry->{state with entries=Registrations.add registration{entry with retiring=true}state.entries} in
-    state,{owner;scopes=(if blocked then Rrbvec.empty else scopes);join_account;blocked}
-  let released state ~registration={closed=max state.closed registration;entries=Registrations.remove registration state.entries}
+  module Machine = struct
+    module Registrations = Map.Make (Int64)
+    module Scopes = Set.Make (Writer_fence.Scope)
+
+    type entry = Unowned | Owned of Sync.account_scope | Retiring of Sync.account_scope option
+    type t = { released_through : int64; entries : entry Registrations.t }
+    type config = unit
+    type init_error = |
+    type bind_error = Invalid_registration | Already_released | Full
+
+    type release_request =
+      { registration : int64
+      ; active_account : Sync.account_scope option
+      ; active_scopes : Sync.graph_scope Rrbvec.t
+      ; physical_scopes : Sync.graph_scope Rrbvec.t
+      }
+
+    type input_event =
+      | Bind of int64 * Sync.account_scope option
+      | Observe of int64 option * Sync.account_scope option
+      | Begin_release of release_request
+      | Release_acknowledged of int64
+
+    type plan =
+      { owner : Sync.account_scope option
+      ; scopes : Sync.graph_scope Rrbvec.t
+      ; join_account : bool
+      ; blocked : bool
+      }
+
+    type output_instruction =
+      | Binding_result of (unit, bind_error) result
+      | Retirement_planned of plan
+
+    type transition = { next : t; effects : output_instruction list }
+
+    let initial () = Ok { released_through = 0L; entries = Registrations.empty }
+    let capacity = 8192
+
+    let bind_error_message = function
+      | Invalid_registration -> "Invalid coordination registration."
+      | Already_released -> "Coordination retirement registration already released."
+      | Full -> "Coordination retirement ownership is full."
+
+    let set_entry state registration entry =
+      { state with entries = Registrations.add registration entry state.entries }
+
+    let owner_of_entry = function
+      | Unowned -> None
+      | Owned owner -> Some owner
+      | Retiring owner -> owner
+
+    let same_namespace (a : Sync.account_scope) (b : Sync.account_scope) =
+      Uri.equal a.managed_sync_origin b.managed_sync_origin && a.user_id = b.user_id
+
+    let plan_release owner { active_account; active_scopes; physical_scopes; _ } =
+      let conflict, join_account =
+        match owner, active_account with
+        | None, _ -> false, false
+        | Some owner, Some active when same_namespace owner active ->
+          let generation_changed =
+            owner.account_generation <> active.account_generation
+            || owner.lifecycle_generation <> active.lifecycle_generation
+          in
+          generation_changed, generation_changed
+        | Some _, _ -> false, true
+      in
+      let scopes =
+        match owner with
+        | Some owner when not conflict ->
+          let active = Rrbvec.fold_left (fun set scope -> Scopes.add scope set) Scopes.empty active_scopes in
+          Rrbvec.fold_left
+            (fun set (scope : Sync.graph_scope) ->
+              if same_namespace owner scope.account
+                 && owner.account_generation = scope.account.account_generation
+                 && not (Scopes.mem scope active)
+              then Scopes.add scope set
+              else set)
+            Scopes.empty physical_scopes
+          |> Scopes.to_seq |> Rrbvec.of_seq
+        | _ -> Rrbvec.empty
+      in
+      { owner; scopes; join_account; blocked = conflict }
+
+    let step state = function
+      | Bind (registration, account) ->
+        let next, result =
+          if registration <= 0L then state, Error Invalid_registration
+          else if Registrations.mem registration state.entries then state, Ok ()
+          else if registration <= state.released_through then state, Error Already_released
+          else if Registrations.cardinal state.entries >= capacity then state, Error Full
+          else
+            let entry = match account with None -> Unowned | Some owner -> Owned owner in
+            set_entry state registration entry, Ok ()
+        in
+        { next; effects = [ Binding_result result ] }
+      | Observe (registration, account) ->
+        let next =
+          match registration, account with
+          | Some registration, Some owner
+            when Registrations.find_opt registration state.entries = Some Unowned ->
+            set_entry state registration (Owned owner)
+          | _ -> state
+        in
+        { next; effects = [] }
+      | Begin_release request ->
+        let entry = Registrations.find_opt request.registration state.entries in
+        let owner = Option.bind entry owner_of_entry in
+        let next =
+          match entry with
+          | Some (Unowned | Owned _) -> set_entry state request.registration (Retiring owner)
+          | None | Some (Retiring _) -> state
+        in
+        { next; effects = [ Retirement_planned (plan_release owner request) ] }
+      | Release_acknowledged registration ->
+        let next =
+          { released_through = max state.released_through registration
+          ; entries = Registrations.remove registration state.entries
+          }
+        in
+        { next; effects = [] }
+
+    let show state =
+      Printf.sprintf "released_through=%Ld entries=%d" state.released_through
+        (Registrations.cardinal state.entries)
+
+    let show_input_event = function
+      | Bind (registration, account) ->
+        Printf.sprintf "Bind(%Ld, owner=%b)" registration (Option.is_some account)
+      | Observe (registration, account) ->
+        let registration = Option.fold ~none:"none" ~some:Int64.to_string registration in
+        Printf.sprintf "Observe(%s, owner=%b)" registration (Option.is_some account)
+      | Begin_release { registration; active_account; active_scopes; physical_scopes } ->
+        Printf.sprintf "Begin_release(%Ld, account=%b, active=%d, physical=%d)"
+          registration (Option.is_some active_account) (Rrbvec.length active_scopes)
+          (Rrbvec.length physical_scopes)
+      | Release_acknowledged registration -> Printf.sprintf "Release_acknowledged(%Ld)" registration
+  end
+
+  include Machine
+
+  module Test = struct
+    include Machine
+
+    (* Stale and duplicate inputs are part of the contract and have defined outcomes. *)
+    let precond _ _ = true
+
+    let namespace_key (account : Sync.account_scope) =
+      Uri.to_string account.managed_sync_origin, account.user_id
+
+    let account_key (account : Sync.account_scope) =
+      namespace_key account, account.account_generation
+
+    let graph_key (scope : Sync.graph_scope) =
+      account_key scope.account, scope.graph_id, scope.graph_generation
+
+    let check_plan (owner : Sync.account_scope option) request plan =
+      let same_namespace, current_owner =
+        match owner, request.active_account with
+        | Some expected, Some active ->
+          let same_namespace = Uri.equal expected.managed_sync_origin active.managed_sync_origin
+            && expected.user_id = active.user_id in
+          ( same_namespace
+          , same_namespace && expected.account_generation = active.account_generation
+            && expected.lifecycle_generation = active.lifecycle_generation )
+        | _ -> false, false
+      in
+      let blocked = same_namespace && not current_owner in
+      let active_keys = Rrbvec.to_list request.active_scopes |> List.map graph_key in
+      let expected_scopes =
+        match owner with
+        | Some owner when not blocked ->
+          Rrbvec.to_list request.physical_scopes
+          |> List.fold_left
+            (fun found (scope : Sync.graph_scope) ->
+              let key = graph_key scope in
+              if Uri.equal owner.managed_sync_origin scope.account.managed_sync_origin
+                 && owner.user_id = scope.account.user_id
+                 && owner.account_generation = scope.account.account_generation
+                 && not (List.mem key active_keys)
+                 && not (List.mem_assoc key found)
+              then (key, scope) :: found
+              else found)
+            []
+          |> List.sort (fun (left, _) (right, _) -> Stdlib.compare left right)
+          |> List.map snd
+        | _ -> []
+      in
+      plan.owner = owner
+      && plan.blocked = blocked
+      && plan.join_account = (Option.is_some owner && not current_owner)
+      && Rrbvec.to_list plan.scopes = expected_scopes
+
+    let postcond state event { next; effects } =
+      let check_entry registration ~watermark ~entry =
+        next.released_through = watermark
+        && Registrations.find_opt registration next.entries = entry
+        && Registrations.equal ( = )
+             (Registrations.remove registration state.entries)
+             (Registrations.remove registration next.entries)
+      in
+      let check_unchanged instructions =
+        next.released_through = state.released_through
+        && Registrations.equal ( = ) next.entries state.entries
+        && effects = instructions
+      in
+      match event with
+      | Bind (registration, account) ->
+        (match Registrations.find_opt registration state.entries with
+         | _ when registration <= 0L -> check_unchanged [ Binding_result (Error Invalid_registration) ]
+         | Some _ -> check_unchanged [ Binding_result (Ok ()) ]
+         | None when registration <= state.released_through ->
+           check_unchanged [ Binding_result (Error Already_released) ]
+         | None when Registrations.cardinal state.entries >= capacity ->
+           check_unchanged [ Binding_result (Error Full) ]
+         | None ->
+           let entry = Some (Option.fold ~none:Unowned ~some:(fun owner -> Owned owner) account) in
+           effects = [ Binding_result (Ok ()) ]
+           && check_entry registration ~watermark:state.released_through ~entry)
+      | Observe (Some registration, Some owner)
+        when Registrations.find_opt registration state.entries = Some Unowned ->
+        effects = []
+        && check_entry registration ~watermark:state.released_through ~entry:(Some (Owned owner))
+      | Observe _ -> check_unchanged []
+      | Begin_release request ->
+        let entry = Registrations.find_opt request.registration state.entries in
+        let owner =
+          match entry with
+          | Some (Owned owner | Retiring (Some owner)) -> Some owner
+          | Some (Unowned | Retiring None) | None -> None
+        in
+        let retired = Option.map (fun _ -> Retiring owner) entry in
+        (match effects with
+         | [ Retirement_planned plan ] ->
+           check_entry request.registration ~watermark:state.released_through ~entry:retired
+           && check_plan owner request plan
+         | _ -> false)
+      | Release_acknowledged registration ->
+        effects = []
+        && check_entry registration ~watermark:(max registration state.released_through) ~entry:None
+
+    let account =
+      { Sync.managed_sync_origin = Uri.of_string "https://sync.example.com"
+      ; user_id = "owner"
+      ; account_generation = 1
+      ; presentation_generation = 1
+      ; lifecycle_generation = 1L
+      }
+
+    let graph_id =
+      Logseq_db_types.Graph_types.Uuid.of_string "00000000-0000-4000-8000-000000000001"
+      |> Result.get_ok
+
+    let different_generation generation = if generation = max_int then 0 else generation + 1
+
+    let release_inputs registration entry =
+      let owner = Option.value ~default:account (Option.bind entry owner_of_entry) in
+      let foreign = { owner with user_id = owner.user_id ^ "-foreign" } in
+      let reopened = { owner with account_generation = different_generation owner.account_generation } in
+      let restarted = { owner with lifecycle_generation = Int64.logxor owner.lifecycle_generation 1L } in
+      let presented =
+        { owner with presentation_generation = different_generation owner.presentation_generation }
+      in
+      let scope = { Sync.account = owner; graph_id; graph_generation = 1 } in
+      let same_scope = { scope with account = presented } in
+      let replacement = { scope with graph_generation = 2 } in
+      let physical_scopes =
+        Rrbvec.of_list [ replacement; scope; same_scope; { scope with account = foreign };
+                         { scope with account = reopened } ]
+      in
+      List.map
+        (fun (active_account, active_scopes) ->
+          Begin_release { registration; active_account; active_scopes; physical_scopes })
+        [ None, Rrbvec.empty
+        ; Some presented, Rrbvec.singleton { replacement with account = presented }
+        ; Some foreign, Rrbvec.empty
+        ; Some reopened, Rrbvec.singleton replacement
+        ; Some restarted, Rrbvec.empty
+        ]
+
+    let arb_input_event state =
+      let foreign = { account with user_id = "other" } in
+      let highest = match Registrations.max_binding_opt state.entries with
+        | Some (registration, _) -> max registration state.released_through
+        | None -> state.released_through
+      in
+      let targets = List.map (fun (registration, entry) -> registration, Some entry)
+        (Registrations.bindings state.entries) in
+      let targets =
+        if highest < Int64.max_int then (Int64.succ highest, None) :: targets
+        else if targets = [] then [ (highest, None) ]
+        else targets
+      in
+      let generate =
+        let open QCheck.Gen in
+        let* registration, entry = oneof_list targets in
+        let common =
+          [ Bind (registration, Some foreign)
+          ; Observe (Some registration, Some foreign)
+          ; Observe (Some registration, None)
+          ; Observe (None, Some account)
+          ; Bind (0L, Some account)
+          ; Bind (state.released_through, Some foreign)
+          ; Release_acknowledged state.released_through
+          ]
+        in
+        let phase_events =
+          match entry with
+          | None -> [ Bind (registration, None); Bind (registration, Some account) ]
+          | Some Unowned -> [ Observe (Some registration, Some account) ]
+          | Some (Retiring _) -> [ Release_acknowledged registration ]
+          | Some (Owned _) -> []
+        in
+        oneof_weighted
+          [ 3, oneof_list (phase_events @ common)
+          ; 2, oneof_list (release_inputs registration entry)
+          ]
+      in
+      QCheck.make ~print:show_input_event generate
+  end
 end
 
 module Host_handoff = struct

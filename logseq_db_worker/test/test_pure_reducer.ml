@@ -2267,86 +2267,93 @@ let test_host_handoff_properties () =
 ;;
 
 let test_registration_retirement_keeps_original_authority () =
-  let module R=Core.Registration_retirement in
-  let _,scope=worker_open_graph() in
-  let replacement={scope with graph_generation=scope.graph_generation+1} in
-  let foreign={scope with account={scope.account with user_id="other";account_generation=scope.account.account_generation+1}} in
-  let initial=R.bind R.empty ~registration:91L ~account:None |> Result.get_ok in
-  let owned=R.observe initial ~registration:(Some 91L) ~account:(Some scope.account) in
-  let changed=R.observe owned ~registration:(Some 91L) ~account:(Some foreign.account) in
-  let pending,plan=R.begin_release changed ~registration:91L ~active_account:(Some foreign.account)
-    ~active_scopes:(Rrbvec.singleton foreign) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in
-  Alcotest.(check bool) "retirement keeps its first authoritative account" true(plan.owner=Some scope.account);
+  let module R = Core.Registration_retirement in
+  let module T = R.Test in
+  let _, scope = worker_open_graph () in
+  let replacement = { scope with graph_generation = scope.graph_generation + 1 } in
+  let foreign =
+    { scope with account = { scope.account with user_id = "other";
+      account_generation = scope.account.account_generation + 1 } }
+  in
+  let check state event =
+    Alcotest.(check bool) (T.show_input_event event ^ " precondition") true (T.precond state event);
+    let transition = T.step state event in
+    Alcotest.(check bool) (T.show_input_event event ^ " postcondition") true
+      (T.postcond state event transition);
+    transition
+  in
+  let begin_release state ~active_account ~active_scopes ~physical_scopes =
+    let transition = check state (Begin_release
+      { registration = 91L; active_account
+      ; active_scopes = Rrbvec.of_list active_scopes
+      ; physical_scopes = Rrbvec.of_list physical_scopes
+      })
+    in
+    match transition.effects with
+    | [R.Retirement_planned plan] -> transition.next, plan
+    | _ -> Alcotest.fail "Expected a retirement plan"
+  in
+  let empty = T.initial () |> Result.get_ok in
+  let initial = (check empty (Bind (91L, None))).next in
+  let owned = (check initial (Observe (Some 91L, Some scope.account))).next in
+  let changed = (check owned (Observe (Some 91L, Some foreign.account))).next in
+  let pending, plan = begin_release changed ~active_account:(Some foreign.account)
+    ~active_scopes:[foreign] ~physical_scopes:[scope; replacement; foreign; scope] in
+  Alcotest.(check bool) "retirement keeps its first authoritative account" true (plan.owner = Some scope.account);
   Alcotest.(check bool) "revocation joins old actual account IO" true plan.join_account;
-  Alcotest.(check int) "physical roster is exact, deduplicated and excludes other account" 2(Rrbvec.length plan.scopes);
-  let _,warm=R.begin_release owned ~registration:91L ~active_account:(Some scope.account)
-    ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign]) in
+  Alcotest.(check bool) "physical roster is exact, deduplicated and excludes other account" true
+    (Rrbvec.to_list plan.scopes = [scope; replacement]);
+  let _, warm = begin_release owned ~active_account:(Some scope.account)
+    ~active_scopes:[replacement] ~physical_scopes:[scope; replacement; foreign] in
   Alcotest.(check bool) "warm binding retirement does not join active account producers" false warm.join_account;
   Alcotest.(check bool) "warm binding does not close current graph incarnation" true
-    (Rrbvec.length warm.scopes=1 && Core.Writer_fence.same_incarnation(Rrbvec.nth warm.scopes 0)scope);
-  let reopened={scope.account with account_generation=scope.account.account_generation+1} in
-  let _,blocked=R.begin_release owned ~registration:91L ~active_account:(Some reopened)
-    ~active_scopes:Rrbvec.empty ~physical_scopes:(Rrbvec.singleton scope) in
+    (Rrbvec.to_list warm.scopes = [scope]);
+  let reopened = { scope.account with account_generation = scope.account.account_generation + 1 } in
+  let _, blocked = begin_release owned ~active_account:(Some reopened)
+    ~active_scopes:[] ~physical_scopes:[scope] in
   Alcotest.(check bool) "old cleanup cannot purge a newer live logical account" true blocked.blocked;
-  Alcotest.(check int) "conflicted old cleanup performs no physical close" 0(Rrbvec.length blocked.scopes);
-  let pending=R.observe pending ~registration:(Some 91L) ~account:(Some foreign.account) in
-  let _,retry=R.begin_release pending ~registration:91L ~active_account:None
-    ~active_scopes:Rrbvec.empty ~physical_scopes:(Rrbvec.singleton scope) in
-  Alcotest.(check bool) "unacknowledged cleanup retains original retirement owner" true(retry.owner=Some scope.account);
-  let settled=R.released pending ~registration:91L in
+  Alcotest.(check int) "conflicted old cleanup performs no physical close" 0 (Rrbvec.length blocked.scopes);
+  let pending = (check pending (Observe (Some 91L, Some foreign.account))).next in
+  let _, retry = begin_release pending ~active_account:None ~active_scopes:[] ~physical_scopes:[scope] in
+  Alcotest.(check bool) "unacknowledged cleanup retains original retirement owner" true (retry.owner = Some scope.account);
+  let settled = (check pending (Release_acknowledged 91L)).next in
+  let rejected = check settled (Bind (91L, Some foreign.account)) in
   Alcotest.(check bool) "released registration cannot bind another owner" true
-    (Result.is_error(R.bind settled ~registration:91L ~account:(Some foreign.account)));
-  let _,duplicate=R.begin_release settled ~registration:91L ~active_account:None
-    ~active_scopes:Rrbvec.empty ~physical_scopes:(Rrbvec.singleton foreign) in
+    (rejected.effects = [R.Binding_result (Error R.Already_released)]);
+  let _, duplicate = begin_release settled ~active_account:None ~active_scopes:[] ~physical_scopes:[foreign] in
   Alcotest.(check bool) "duplicate unregister cannot adopt later physical ownership" true
-    (duplicate.owner=None && Rrbvec.length duplicate.scopes=0)
+    (duplicate.owner = None && Rrbvec.length duplicate.scopes = 0)
 ;;
 
 let test_registration_retirement_properties () =
-  let module R=Core.Registration_retirement in
-  let _,scope=worker_open_graph() in
-  let replacement={scope with graph_generation=scope.graph_generation+1} in
-  let foreign={scope with account={scope.account with user_id="foreign";account_generation=scope.account.account_generation+1}} in
-  let reopened={scope.account with account_generation=scope.account.account_generation+1} in
-  let run actions=
-    let state=ref(R.bind R.empty ~registration:91L ~account:None |> Result.get_ok
-      |> fun state->R.observe state ~registration:(Some 91L) ~account:(Some scope.account)) in
-    let acknowledged=ref false in
-    List.iter(fun action->
-      let active=match action mod 4 with 0->Some scope.account|1->Some reopened|2->Some foreign.account|_->None in
-      let before= !state in
-      let _,original=R.begin_release before ~registration:91L ~active_account:active
-        ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in
-      (match action mod 8 with
-       |0->state:=R.observe before ~registration:(Some 91L) ~account:(Some foreign.account)
-       |1->state:=R.observe before ~registration:(Some 91L) ~account:None
-       |2|5|6->let next,_=R.begin_release before ~registration:91L ~active_account:active
-         ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in state:=next
-       |3->state:=R.released before ~registration:91L;acknowledged:=true
-       |4->state:=R.observe before ~registration:(Some 92L) ~account:(Some foreign.account)
-       |_->if !acknowledged then Alcotest.(check bool) "stale bind rejected" true
-         (Result.is_error(R.bind before ~registration:91L ~account:(Some foreign.account))));
-      let _,plan=R.begin_release !state ~registration:91L ~active_account:active
-        ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in
-      Alcotest.(check bool) "original owner never retargets" true
-        (if !acknowledged then plan.owner=None else plan.owner=Some scope.account);
-      Alcotest.(check bool) "active replacement and foreign namespace never close" true
-        (Rrbvec.fold_left(fun valid actual->valid && Core.Writer_fence.same_incarnation actual scope)true plan.scopes);
-      if plan.blocked then Alcotest.(check int) "blocked retirement emits no physical close" 0(Rrbvec.length plan.scopes);
-      let _,unchanged=R.begin_release before ~registration:91L ~active_account:active
-        ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in
-      Alcotest.(check bool) "prior pure state remains immutable" true(original=unchanged))actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec drop prefix=function []->actions
-      |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      |head::rest->drop(head::prefix)rest in drop [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0x524547;seed|] in
-    let actions=[2;0;2;1;5;2;4;3;0;2;7;2] @ List.init 80(fun _->Random.State.int random 128) in
-    if fails actions then Alcotest.failf "registration retirement seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let module T = Core.Registration_retirement.Test in
+  let initial = T.initial () |> Result.get_ok in
+  let generate random =
+    let rec events state remaining reversed =
+      if remaining = 0 then List.rev reversed
+      else
+        let event = QCheck.Gen.generate1 ~rand:random (T.arb_input_event state).gen in
+        if not (T.precond state event) then
+          Alcotest.failf "Generator produced %s in %s" (T.show_input_event event) (T.show state);
+        let transition = T.step state event in
+        events transition.next (remaining - 1) (event :: reversed)
+    in
+    events initial 92 []
+  in
+  let rec check_trace state = function
+    | [] -> true
+    | event :: rest ->
+      QCheck.assume (T.precond state event);
+      let transition = T.step state event in
+      if not (T.postcond state event transition) then
+        QCheck.Test.fail_reportf "%s failed in %s" (T.show_input_event event) (T.show state);
+      check_trace transition.next rest
+  in
+  let traces =
+    QCheck.make ~print:(QCheck.Print.list T.show_input_event) ~shrink:QCheck.Shrink.list_spine generate
+  in
+  QCheck.Test.make ~name:"registration retirement owner and ACK traces" ~count:100 traces (check_trace initial)
+  |> QCheck.Test.check_exn ~rand:(Random.State.make [|0x524547|])
 ;;
 
 let () =

@@ -477,20 +477,87 @@ module Writer_fence : sig
   val same_incarnation : Logseq_sync_pure_reducer.Core.graph_scope -> Logseq_sync_pure_reducer.Core.graph_scope -> bool
 end
 
-(** Pure unregister roster. The first authoritative account stays immutable
-    through revocation/replacement. Physical retirement is ACKed only by callers
-    that actually settled the returned scopes and optional old account IO. *)
 module Registration_retirement : sig
+  (** {1 TLDR}
+
+      Track the process-local account authority for each coordination
+      registration. The worker owns the state and executes cleanup. The reducer
+      retains the first authoritative account across revocation and retries. *)
+
   type t
-  type plan={owner:Logseq_sync_pure_reducer.Core.account_scope option;
-    scopes:Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t;join_account:bool;blocked:bool}
-  val empty:t
-  val bind:t -> registration:int64 -> account:Logseq_sync_pure_reducer.Core.account_scope option -> (t,string)result
-  val observe:t -> registration:int64 option -> account:Logseq_sync_pure_reducer.Core.account_scope option -> t
-  val begin_release:t -> registration:int64 -> active_account:Logseq_sync_pure_reducer.Core.account_scope option
-    -> active_scopes:Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
-    -> physical_scopes:Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t -> t * plan
-  val released:t -> registration:int64 -> t
+  type config = unit
+  type init_error = |
+  type bind_error = Invalid_registration | Already_released | Full
+
+  type release_request =
+    { registration : int64
+    ; active_account : Logseq_sync_pure_reducer.Core.account_scope option
+    ; active_scopes : Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
+    ; physical_scopes : Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
+    }
+
+  type input_event =
+    | Bind of int64 * Logseq_sync_pure_reducer.Core.account_scope option
+    | Observe of int64 option * Logseq_sync_pure_reducer.Core.account_scope option
+    | Begin_release of release_request
+    | Release_acknowledged of int64
+
+  type plan =
+    { owner : Logseq_sync_pure_reducer.Core.account_scope option
+    ; scopes : Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
+    ; join_account : bool
+    ; blocked : bool
+    }
+
+  type output_instruction =
+    | Binding_result of (unit, bind_error) result
+    | Retirement_planned of plan
+
+  include Stm_spec.S
+    with type t := t
+     and type config := config
+     and type init_error := init_error
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+
+  (** {1 Minimal usage example}
+
+      The worker supplies [state], a [request] with current runner facts, and
+      [interpret] to handle the plan and queue completion after successful
+      settlement:
+      {[
+        let transition = step !state (Begin_release request) in
+        state := transition.next;
+        List.iter interpret transition.effects
+      ]} *)
+
+  (** {1 Lifecycle and recovery}
+
+      [Bind] returns one [Binding_result]. An existing registration keeps its
+      owner even if a later registration has advanced the released watermark.
+      [Observe] claims only an unowned registration that has not begun release.
+      [Begin_release] returns one [Retirement_planned] and freezes any existing
+      registration's owner. The plan excludes active graph incarnations and
+      scopes outside the original account generation. A different account or
+      lifecycle generation in the same logical namespace blocks physical close.
+      If joining account I/O yields, obtain a fresh plan before retiring the
+      namespace.
+
+      [Release_acknowledged] removes the registration and advances the released
+      watermark. Send it only after successful cleanup and the host ACK.
+      [Observe] and [Release_acknowledged] request no instructions. *)
+
+  val bind_error_message : bind_error -> string
+
+  (** {1 Observation and helpers} *)
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type config = config
+     and type init_error = init_error
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
 end
 
 (** {2 Host handoff} *)
