@@ -7486,11 +7486,11 @@ let start
        | None -> Effect.ignore
        | Some challenge ->
          let editor = Journal_capture.session_id snapshot.e2ee_password in
-         let password = Journal_capture.source snapshot.e2ee_password in
          set_state_and_effect (fun state ->
            if not (ID.Text_input.Session_id.equal editor (Journal_capture.session_id state.e2ee_password))
            then state, Effect.ignore
            else
+             let password = Journal_capture.source state.e2ee_password in
              let submission =
                Unlock_presentation.step state.unlock (Password_submitted (challenge, password)) in
              let interpret = function
