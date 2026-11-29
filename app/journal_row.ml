@@ -166,5 +166,8 @@ let view
   match code, on_open with
   | None, Some on_open ->
     Journal_native_collection.open_link ~enabled:actions_enabled ~on_open ~id label
+  | Some _, Some _ ->
+    (* Use the same row insets as the navigation link while leaving taps to the code card. *)
+    V.of_lui (L.list_item [ Ui.mount label ])
   | _ -> label
 ;;
