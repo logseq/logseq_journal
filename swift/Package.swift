@@ -34,6 +34,7 @@ let package = Package(
             ],
             path: ".",
             exclude: ["Package.swift"],
+            resources: [.copy("HighlightJS")],
             linkerSettings: nativeLinkerSettings
         ),
     ]

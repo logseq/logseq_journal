@@ -64,6 +64,9 @@ module JournalRelease
       target.source_build_phase.add_file_reference(group.new_file(path))
     end
     target.resources_build_phase.add_file_reference(group.new_file(File.join(root,'assets/apple/Assets.xcassets')))
+    grammars=group.new_file(File.join(root,'swift/HighlightJS'))
+    grammars.last_known_file_type='folder'
+    target.resources_build_phase.add_file_reference(grammars)
     demos=group.new_file(File.join(root,'assets/apple/FeatureDemos'))
     demos.last_known_file_type='folder'
     target.resources_build_phase.add_file_reference(demos)
