@@ -16,8 +16,8 @@ type t
 
 type input_event =
   | Manager_updated of scope * Unlock.unlock_phase
-  | Password_submitted of string
-  | Submission_rejected of scope
+  | Password_submitted of Unlock.unlock_challenge * string
+  | Submission_rejected of scope * Unlock.unlock_challenge
   | Worker_terminated
 
 type output_instruction = private
@@ -43,11 +43,12 @@ include Stm_spec.S
       let state = ref (Result.get_ok (initial ())) in
       let update = step !state (Manager_updated (manager_scope, manager_phase)) in
       state := update.next;
-      let submission = step !state (Password_submitted password) in
-      state := submission.next;
-      if submission.effects <> [] then clear_password ();
-      List.iter (function Send_password (challenge, password) ->
-        send challenge password) submission.effects
+      Option.iter (fun challenge ->
+        let submission = step !state (Password_submitted (challenge, password)) in
+        state := submission.next;
+        if submission.effects <> [] then clear_password ();
+        List.iter (function Send_password (challenge, password) ->
+          send challenge password) submission.effects) (advertised_challenge !state)
     ]} *)
 
 (** {1 Lifecycle and recovery}
@@ -58,14 +59,14 @@ include Stm_spec.S
     active submission for that challenge. A running update for a completed
     submission preserves its receipt.
 
-    Passwords containing only whitespace and submissions without an advertised
-    challenge are ignored, as are submissions while pending. An admitted
-    submission sends the original password. No password is retained in the
-    state or included in diagnostic text.
+    Capture the challenge when the user submits. A submission must match the
+    challenge still advertised at step time and have a nonblank password.
+    Pending submissions suppress duplicates. An admitted submission sends the
+    original password. No password is retained in the state or in diagnostics.
 
-    A rejection for the current scope or worker termination releases a pending
-    submission to retry. Manager cancellation or an inactive phase clears the
-    prompt. *)
+    A rejection releases the pending submission to retry only when both its
+    scope and challenge match. A worker termination also releases pending.
+    Manager cancellation or an inactive phase clears the prompt. *)
 
 (** {1 Observation and helpers} *)
 
@@ -82,6 +83,7 @@ type phase = private
 val scope : t -> scope option
 val phase : t -> phase
 val pending : t -> bool
+val advertised_challenge : t -> Unlock.unlock_challenge option
 val challenge_ready : t -> bool
 val error : t -> string option
 

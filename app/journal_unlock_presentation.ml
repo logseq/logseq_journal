@@ -25,8 +25,8 @@ type t =
 
 type input_event =
   | Manager_updated of scope * Unlock.unlock_phase
-  | Password_submitted of string
-  | Submission_rejected of scope
+  | Password_submitted of Unlock.unlock_challenge * string
+  | Submission_rejected of scope * Unlock.unlock_challenge
   | Worker_terminated
 
 type output_instruction = Send_password of Unlock.unlock_challenge * string
@@ -37,7 +37,8 @@ type transition = { next : t; effects : output_instruction list }
 let initial () = Ok { scope = None; advertised_challenge = None; phase = Idle }
 let scope state = state.scope
 let phase state = state.phase
-let challenge_ready state = Option.is_some state.advertised_challenge
+let advertised_challenge state = state.advertised_challenge
+let challenge_ready state = Option.is_some (advertised_challenge state)
 
 let pending state =
   match state.phase with
@@ -113,15 +114,21 @@ let step state = function
     in
     without_effects
       { scope = Some scope; advertised_challenge; phase = manager_phase scope previous unlock }
-  | Password_submitted password ->
-    (match state.advertised_challenge with
-     | Some challenge when not (pending state) && String.trim password <> "" ->
+  | Password_submitted (challenge, password) ->
+    (match advertised_challenge state with
+     | Some current
+       when Unlock.equal_unlock_challenge challenge current
+            && not (pending state) && String.trim password <> "" ->
        { next = { state with phase = Queued challenge }
        ; effects = [ Send_password (challenge, password) ]
        }
      | None | Some _ -> without_effects state)
-  | Submission_rejected scope ->
-    without_effects (if Option.exists (same_scope scope) state.scope then reject state else state)
+  | Submission_rejected (scope, challenge) ->
+    let matches =
+      Option.exists (same_scope scope) state.scope
+      && Option.exists (Unlock.equal_unlock_challenge challenge) (pending_challenge state.phase)
+    in
+    without_effects (if matches then reject state else state)
   | Worker_terminated -> without_effects (reject state)
 ;;
 
@@ -167,7 +174,7 @@ end) = struct
   ;;
 
   let precond _ = function
-    | Submission_rejected scope -> Option.is_some scope.selected_graph
+    | Submission_rejected (scope, _) -> Option.is_some scope.selected_graph
     | Manager_updated _ | Password_submitted _ | Worker_terminated -> true
   ;;
 
@@ -236,10 +243,15 @@ end) = struct
         | _ -> false)
   ;;
 
+  let accepts_password state challenge password =
+    not (pending state) && String.trim password <> ""
+    && Option.exists (Unlock.equal_unlock_challenge challenge) (advertised_challenge state)
+  ;;
+
   let postcond state event { next; effects } =
     match event, effects with
-    | Password_submitted password, [ Send_password (sent_challenge, sent_password) ] ->
-      challenge_ready state && not (pending state) && String.trim password <> ""
+    | Password_submitted (challenge, password), [ Send_password (sent_challenge, sent_password) ] ->
+      accepts_password state challenge password
       && scope next = scope state && pending next && error next = None
       && sent_password = password
       && (match phase state, phase next with
@@ -247,29 +259,39 @@ end) = struct
             Unlock.equal_unlock_challenge offered queued
             && Unlock.equal_unlock_challenge offered sent_challenge
           | _ -> false)
-    | Password_submitted password, [] ->
-      (not (challenge_ready state) || pending state || String.trim password = "")
-      && unchanged state next
-    | Submission_rejected owner, [] ->
-      if scope state = Some owner then check_rejection state next else unchanged state next
+    | Password_submitted (challenge, password), [] ->
+      not (accepts_password state challenge password) && unchanged state next
+    | Submission_rejected (owner, challenge), [] ->
+      if scope state = Some owner && pending_for state challenge
+      then check_rejection state next else unchanged state next
     | Worker_terminated, [] -> check_rejection state next
     | Manager_updated (owner, update), [] -> check_manager state next owner update
     | _ -> false
   ;;
 
-  let valid_password = Password_submitted " synthetic password "
-  let supplied_updates =
-    List.map (fun (scope, update) -> Manager_updated (scope, update)) Fixture.manager_updates
+  let password_inputs challenge =
+    [ Password_submitted (challenge, " synthetic password ")
+    ; Password_submitted (challenge, " \t")
+    ]
+  ;;
+
+  let supplied_inputs =
+    List.concat_map (fun (scope, update) ->
+      let observed = Manager_updated (scope, update) in
+      match Unlock.unlock_challenge update with
+      | Some challenge -> observed :: Submission_rejected (scope, challenge) :: password_inputs challenge
+      | None -> [ observed ]) Fixture.manager_updates
   ;;
 
   let follow_ups state owner =
     let advertise challenge = Manager_updated (owner, Unlock.Unlock_challenge challenge) in
-    let reject = Submission_rejected owner in
+    let pending_inputs challenge =
+      Submission_rejected (owner, challenge) :: advertise challenge :: password_inputs challenge
+    in
     match phase state with
-    | Waiting challenge | Retry (challenge, _) -> [ valid_password; advertise challenge ]
-    | Queued challenge -> [ valid_password; reject; advertise challenge ]
-    | Active submission ->
-      [ valid_password; reject; advertise (Unlock.unlock_submission_challenge submission) ]
+    | Waiting challenge | Retry (challenge, _) -> advertise challenge :: password_inputs challenge
+    | Queued challenge -> pending_inputs challenge
+    | Active submission -> pending_inputs (Unlock.unlock_submission_challenge submission)
     | Downloading submission -> [ Manager_updated (owner, Unlock_cancelled submission) ]
     | Complete receipt ->
       [ Manager_updated (owner, Unlock_running (Unlock.unlock_attached_submission receipt)) ]
@@ -278,14 +300,7 @@ end) = struct
 
   let arb_input_event state =
     let follow_ups = Option.fold ~none:[] ~some:(follow_ups state) (scope state) in
-    let events =
-      [ valid_password
-      ; Password_submitted " \t"
-      ; Worker_terminated
-      ]
-      @ follow_ups @ supplied_updates
-      |> List.filter (precond state)
-    in
+    let events = Worker_terminated :: (follow_ups @ supplied_inputs) |> List.filter (precond state) in
     QCheck.oneof_list ~print:show_input_event events
   ;;
 end
