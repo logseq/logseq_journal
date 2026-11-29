@@ -1742,136 +1742,429 @@ module Registration_retirement = struct
 end
 
 module Host_handoff = struct
-  module S=Logseq_sync_pure_reducer.Core
-  module G=Logseq_db_types.Graph_types
-  module Ids=Set.Make(G.Uuid)
-  module Receipts=Map.Make(G.Uuid)
-  module Scopes=Set.Make(Writer_fence.Scope)
-  type mode=Normal|Force
-  type change=Close_graph of G.Uuid.t|Remove_graph of G.Uuid.t * mode|Replace_account|Stop_connection
-  type facts={authenticated:bool;version:int64;registration:int64 option;account:S.account_scope option;scopes:S.graph_scope Rrbvec.t;catalog:G.Uuid.t Rrbvec.t}
-  type request={version:int64;id:G.Uuid.t;registration:int64;owner:S.account_scope;change:change;
-    expected:S.graph_scope Rrbvec.t;captured:S.graph_scope Rrbvec.t}
-  type attempt={lifetime:G.Uuid.t;serial:int64;id:G.Uuid.t}
-  type receipt={attempt:attempt;request:request;copy_generation:Logseq_overlay_db.Types.mirror_generation option}
-  type error=Busy|Retired|Mismatch|Owner_changed|Scopes_changed|Baseline_changed|Full|Missing_copy_witness|Not_settled
-  type phase=Preparing|Safe of receipt|Consumed of receipt|Failed of error
-  type entry={attempt:attempt;request:request;keys:Scopes.t;phase:phase;settlement_pending:bool}
-  type t={lifetime:G.Uuid.t;next:int64;active:entry option;retired:Ids.t;consumed_receipts:receipt Receipts.t;retained_cost:int}
-  type admission=Start of attempt|Existing of phase|Refused of error
-  let empty ~lifetime={lifetime;next=0L;active=None;retired=Ids.empty;consumed_receipts=Receipts.empty;retained_cost=0}
-  let receipt_request (receipt:receipt)=receipt.request
-  let receipt_copy_generation (receipt:receipt)=receipt.copy_generation
-  let same_attempt (a:attempt)(b:attempt)=a.lifetime=b.lifetime && a.serial=b.serial && a.id=b.id
-  let same_logical (a:S.account_scope)(b:S.account_scope)=
-    Uri.equal a.managed_sync_origin b.managed_sync_origin && a.user_id=b.user_id
-  let same_owner a b=same_logical a b && a.S.account_generation=b.S.account_generation
-    && a.lifecycle_generation=b.lifecycle_generation
-  let affects change (scope:S.graph_scope)=match change with
-    |Close_graph id|Remove_graph(id,_)->scope.graph_id=id
-    |Replace_account|Stop_connection->true
-  let capture ~owner ~change scopes=Rrbvec.filter(fun (scope:S.graph_scope)->
-    affects change scope && (change=Stop_connection || same_logical owner scope.account))scopes
-  let all predicate values=Rrbvec.fold_left(fun ok value->ok && predicate value)true values
-  let any predicate values=Rrbvec.fold_left(fun yes value->yes || predicate value)false values
-  let keys values=Rrbvec.fold_left(fun keys scope->Scopes.add scope keys)Scopes.empty values
-  let frame_error (facts:facts)(entry:entry)=
-    if facts.registration<>Some entry.request.registration
-      || not(Option.exists(same_owner entry.request.owner)facts.account)
-    then Some Owner_changed
-    else if (match entry.request.change with Remove_graph(id,_)->not facts.authenticated || not(any((=)id)facts.catalog)|_->false)
-    then Some Owner_changed
-    else if not(all(fun scope->not(affects entry.request.change scope) || Scopes.mem scope entry.keys)facts.scopes)
-    then Some Scopes_changed else None
-  let observe state facts=match state.active with
-    |Some({phase=(Preparing|Safe _);_}as entry)->
-      (match frame_error facts entry with None->state
-       |Some error->{state with active=Some{entry with phase=Failed error}})
-    |_->state
-  let equivalent (a:request)(b:request)=a.id=b.id && a.version=b.version && a.registration=b.registration
-    && same_owner a.owner b.owner && a.change=b.change && Scopes.equal(keys a.expected)(keys b.expected)
-  let prepare state (facts:facts) (request:request)=
-    let state=observe state facts in
-    if Ids.mem request.id state.retired then state,Refused Retired else
-    match state.active with
-    |Some entry when entry.request.id=request.id->
-      state,(if equivalent entry.request request then Existing entry.phase else Refused Mismatch)
-    |Some{settlement_pending=true;_}|Some{phase=(Preparing|Safe _|Consumed _);_}->state,Refused Busy
-    |Some entry when entry.request.change<>request.change || not(same_owner entry.request.owner request.owner)->state,Refused Busy
-    |previous->
-      if state.next=Int64.max_int || Ids.cardinal state.retired + (if previous=None then 1 else 2)>8192
-        || Rrbvec.length request.captured>8192 || Rrbvec.length request.expected>8192
-        || state.retained_cost + 1 + Rrbvec.length request.expected + Rrbvec.length request.captured > 32768
-      then state,Refused Full else
-      if request.version<>facts.version then state,Refused Baseline_changed else
-      let catalog_allows=match request.change with
-        |Remove_graph(id,_)->facts.authenticated && any((=)id)facts.catalog
-        |Close_graph id->any((=)id)facts.catalog || any(fun (scope:S.graph_scope)->scope.graph_id=id)request.captured
-        |Replace_account|Stop_connection->true in
-      let owned_scope(scope:S.graph_scope)=affects request.change scope
-        && (request.change=Stop_connection || same_logical scope.account request.owner) in
-      if request.registration<=0L || facts.registration<>Some request.registration
-        || not(Option.exists(same_owner request.owner)facts.account) || not catalog_allows
-        || not(all owned_scope request.expected) || not(all owned_scope request.captured)
-      then state,Refused Owner_changed else
-      let expected=keys request.expected and captured=keys request.captured in
-      if not(all(fun scope->not(affects request.change scope)
-        || (Scopes.mem scope expected && Scopes.mem scope captured))facts.scopes)
-      then state,Refused Scopes_changed else
-      let serial=Int64.succ state.next in
-      let attempt={lifetime=state.lifetime;serial;id=request.id} in
-      let retired=Option.fold ~none:state.retired ~some:(fun entry->Ids.add entry.request.id state.retired)previous in
-      let entry={attempt;request;keys=captured;phase=Preparing;settlement_pending=true} in
-      {state with next=serial;retired;active=Some entry},Start attempt
-  let released_registration state registration=match state.active with
-    |Some entry when entry.request.registration=registration && not entry.settlement_pending->
-      (match entry.phase,entry.request.change with Consumed _,(Stop_connection|Replace_account)->state,None|_->
-        {state with active=None;retired=Ids.add entry.request.id state.retired},Some entry.request.id)
-    |_->state,None
-  let phase state id=Option.bind state.active(fun entry->if entry.request.id=id then Some entry.phase else None)
-  let settled state attempt ~copy_generation=match state.active with
-    |Some({phase=Preparing;_}as entry) when same_attempt entry.attempt attempt->
-      let phase=match entry.request.change,copy_generation with
-        |Remove_graph _,None->Failed Missing_copy_witness
-        |(Close_graph _|Replace_account|Stop_connection),Some _->Failed Mismatch
-        |_->Safe{attempt;request=entry.request;copy_generation} in
-      {state with active=Some{entry with phase;settlement_pending=false}}
-    |Some entry when same_attempt entry.attempt attempt->
-      {state with active=Some{entry with settlement_pending=false}}
-    |_->state
-  let current state=Option.map(fun entry->entry.request,entry.phase)state.active
-  let completed state receipt=match state.active with
-    |Some{phase=Consumed actual;_}when actual=receipt->
-      {state with active=None;retired=Ids.add receipt.request.id state.retired}
-    |_->state
-  let failed state attempt=match state.active with
-    |Some{phase=Consumed _;_}->state
-    |Some entry when same_attempt entry.attempt attempt->{state with active=Some{entry with phase=Failed Not_settled;settlement_pending=false}}
-    |_->state
-  let consumed state (receipt:receipt)=
-    if receipt.attempt.lifetime<>state.lifetime then Error Mismatch else
-    match Receipts.find_opt receipt.request.id state.consumed_receipts with
-    |Some actual when actual=receipt->Ok true
-    |Some _->Error Mismatch
-    |None->
-    match receipt.request.change,state.active with
-    |(Replace_account|Stop_connection),Some{phase=Consumed actual;_} when actual=receipt->Ok true
-    |(Replace_account|Stop_connection),Some{phase=Safe actual;_} when actual=receipt->Ok false
-    |(Replace_account|Stop_connection),Some{phase=Failed _;attempt;request;_}
-       when same_attempt attempt receipt.attempt && request=receipt.request && receipt.copy_generation=None->Ok false
-    |_->Error Not_settled
-  let consume state (facts:facts) (receipt:receipt)=
-    let state=observe state facts in
-    if receipt.attempt.lifetime<>state.lifetime then state,Error Mismatch else
-    match state.active with
-    |Some{phase=Safe actual;_}when actual=receipt->
-      let consumed_receipts,retained_cost=match receipt.request.change with
-        |Replace_account|Stop_connection->Receipts.add receipt.request.id receipt state.consumed_receipts,
-          state.retained_cost+1+Rrbvec.length receipt.request.expected+Rrbvec.length receipt.request.captured
-        |Close_graph _|Remove_graph _->state.consumed_receipts,state.retained_cost in
-      {state with active=Some{(Option.get state.active)with phase=Consumed actual};consumed_receipts;retained_cost},Ok receipt.request.change
-    |Some{phase=Failed error;_}->state,Error error
-    |_->state,Error(if Ids.mem receipt.request.id state.retired then Retired else Not_settled)
+  module Machine = struct
+    module S=Logseq_sync_pure_reducer.Core
+    module G=Logseq_db_types.Graph_types
+    module Ids=Set.Make(G.Uuid)
+    module Receipts=Map.Make(G.Uuid)
+    module Scopes=Set.Make(Writer_fence.Scope)
+    type mode=Normal|Force
+    type change=Close_graph of G.Uuid.t|Remove_graph of G.Uuid.t * mode|Replace_account|Stop_connection
+    type facts={authenticated:bool;version:int64;registration:int64 option;account:S.account_scope option;scopes:S.graph_scope Rrbvec.t;catalog:G.Uuid.t Rrbvec.t}
+    type request={version:int64;id:G.Uuid.t;registration:int64;owner:S.account_scope;change:change;
+      expected:S.graph_scope Rrbvec.t;captured:S.graph_scope Rrbvec.t}
+    type attempt={lifetime:G.Uuid.t;serial:int64;id:G.Uuid.t}
+    type receipt={attempt:attempt;request:request;copy_generation:Logseq_overlay_db.Types.mirror_generation option}
+    type error=Busy|Retired|Mismatch|Owner_changed|Scopes_changed|Baseline_changed|Full|Missing_copy_witness|Not_settled
+    type phase=Preparing|Safe of receipt|Consumed of receipt|Failed of error
+    type entry={attempt:attempt;request:request;keys:Scopes.t;phase:phase;settlement_pending:bool}
+    type t={lifetime:G.Uuid.t;next:int64;active:entry option;retired:Ids.t;consumed_receipts:receipt Receipts.t;retained_cost:int}
+    type admission=Start of attempt|Existing of phase|Refused of error
+    type config = G.Uuid.t
+    type init_error = |
+
+    type input_event =
+      | Facts_observed of facts
+      | Prepare_requested of facts * request
+      | Preparation_finished of facts * attempt * Logseq_overlay_db.Types.mirror_generation option
+      | Preparation_failed of facts * attempt
+      | Consume_requested of facts * receipt
+      | Action_completed of receipt
+      | Registration_released of int64
+
+    type output_instruction =
+      | Admission of admission
+      | Settlement of (receipt, error) result
+      | Consumption of (change, error) result
+      | Complete_account_handoff of receipt
+      | Release_fence of G.Uuid.t
+
+    type transition = { next : t; effects : output_instruction list }
+
+    let initial lifetime =
+      Ok {lifetime;next=0L;active=None;retired=Ids.empty;consumed_receipts=Receipts.empty;retained_cost=0}
+
+    let receipt_request (receipt:receipt)=receipt.request
+    let receipt_copy_generation (receipt:receipt)=receipt.copy_generation
+    let same_attempt (a:attempt)(b:attempt)=a.lifetime=b.lifetime && a.serial=b.serial && a.id=b.id
+    let same_logical (a:S.account_scope)(b:S.account_scope)=
+      Uri.equal a.managed_sync_origin b.managed_sync_origin && a.user_id=b.user_id
+    let same_owner a b=same_logical a b && a.S.account_generation=b.S.account_generation
+      && a.lifecycle_generation=b.lifecycle_generation
+    let affects change (scope:S.graph_scope)=match change with
+      |Close_graph id|Remove_graph(id,_)->scope.graph_id=id
+      |Replace_account|Stop_connection->true
+    let capture ~owner ~change scopes=Rrbvec.filter(fun (scope:S.graph_scope)->
+      affects change scope && (change=Stop_connection || same_logical owner scope.account))scopes
+    let all predicate values=Rrbvec.fold_left(fun ok value->ok && predicate value)true values
+    let any predicate values=Rrbvec.fold_left(fun yes value->yes || predicate value)false values
+    let keys values=Rrbvec.fold_left(fun keys scope->Scopes.add scope keys)Scopes.empty values
+    let frame_error (facts:facts)(entry:entry)=
+      if facts.registration<>Some entry.request.registration
+        || not(Option.exists(same_owner entry.request.owner)facts.account)
+      then Some Owner_changed
+      else if (match entry.request.change with Remove_graph(id,_)->not facts.authenticated || not(any((=)id)facts.catalog)|_->false)
+      then Some Owner_changed
+      else if not(all(fun scope->not(affects entry.request.change scope) || Scopes.mem scope entry.keys)facts.scopes)
+      then Some Scopes_changed else None
+    let observe state facts=match state.active with
+      |Some({phase=(Preparing|Safe _);_}as entry)->
+        (match frame_error facts entry with None->state
+         |Some error->{state with active=Some{entry with phase=Failed error}})
+      |_->state
+    let equivalent (a:request)(b:request)=a.id=b.id && a.version=b.version && a.registration=b.registration
+      && same_owner a.owner b.owner && a.change=b.change && Scopes.equal(keys a.expected)(keys b.expected)
+    let prepare state (facts:facts) (request:request)=
+      let state=observe state facts in
+      if Ids.mem request.id state.retired then state,Refused Retired else
+      match state.active with
+      |Some entry when entry.request.id=request.id->
+        state,(if equivalent entry.request request then Existing entry.phase else Refused Mismatch)
+      |Some{settlement_pending=true;_}|Some{phase=(Preparing|Safe _|Consumed _);_}->state,Refused Busy
+      |Some entry when entry.request.change<>request.change || not(same_owner entry.request.owner request.owner)->state,Refused Busy
+      |previous->
+        if state.next=Int64.max_int || Ids.cardinal state.retired + (if previous=None then 1 else 2)>8192
+          || Rrbvec.length request.captured>8192 || Rrbvec.length request.expected>8192
+          || state.retained_cost + 1 + Rrbvec.length request.expected + Rrbvec.length request.captured > 32768
+        then state,Refused Full else
+        if request.version<>facts.version then state,Refused Baseline_changed else
+        let catalog_allows=match request.change with
+          |Remove_graph(id,_)->facts.authenticated && any((=)id)facts.catalog
+          |Close_graph id->any((=)id)facts.catalog || any(fun (scope:S.graph_scope)->scope.graph_id=id)request.captured
+          |Replace_account|Stop_connection->true in
+        let owned_scope(scope:S.graph_scope)=affects request.change scope
+          && (request.change=Stop_connection || same_logical scope.account request.owner) in
+        if request.registration<=0L || facts.registration<>Some request.registration
+          || not(Option.exists(same_owner request.owner)facts.account) || not catalog_allows
+          || not(all owned_scope request.expected) || not(all owned_scope request.captured)
+        then state,Refused Owner_changed else
+        let expected=keys request.expected and captured=keys request.captured in
+        if not(all(fun scope->not(affects request.change scope)
+          || (Scopes.mem scope expected && Scopes.mem scope captured))facts.scopes)
+        then state,Refused Scopes_changed else
+        let serial=Int64.succ state.next in
+        let attempt={lifetime=state.lifetime;serial;id=request.id} in
+        let retired=Option.fold ~none:state.retired ~some:(fun entry->Ids.add entry.request.id state.retired)previous in
+        let entry={attempt;request;keys=captured;phase=Preparing;settlement_pending=true} in
+        {state with next=serial;retired;active=Some entry},Start attempt
+    let released_registration state registration=match state.active with
+      |Some entry when entry.request.registration=registration && not entry.settlement_pending->
+        (match entry.phase,entry.request.change with Consumed _,(Stop_connection|Replace_account)->state,None|_->
+          {state with active=None;retired=Ids.add entry.request.id state.retired},Some entry.request.id)
+      |_->state,None
+    let phase state id=Option.bind state.active(fun entry->if entry.request.id=id then Some entry.phase else None)
+    let settled state attempt copy_generation =
+      match state.active with
+      | Some entry when same_attempt entry.attempt attempt ->
+        let phase =
+          match entry.phase with
+          | Preparing ->
+            (match entry.request.change, copy_generation with
+             | Remove_graph _, None -> Failed Missing_copy_witness
+             | (Close_graph _ | Replace_account | Stop_connection), Some _ -> Failed Mismatch
+             | _ -> Safe {attempt; request=entry.request; copy_generation})
+          | phase -> phase
+        in
+        let effects =
+          match phase with
+          | Safe receipt -> [Settlement (Ok receipt)]
+          | Failed error -> [Settlement (Error error)]
+          | Preparing | Consumed _ -> []
+        in
+        { next = {state with active=Some {entry with phase; settlement_pending=false}}; effects }
+      | _ -> { next = state; effects = [] }
+
+    let current state=Option.map(fun entry->entry.request,entry.phase)state.active
+    let failed state attempt=match state.active with
+      |Some{phase=Consumed _;_}->state
+      |Some entry when same_attempt entry.attempt attempt->{state with active=Some{entry with phase=Failed Not_settled;settlement_pending=false}}
+      |_->state
+    let consumed state (receipt:receipt)=
+      if receipt.attempt.lifetime<>state.lifetime then Error Mismatch else
+      match Receipts.find_opt receipt.request.id state.consumed_receipts with
+      |Some actual when actual=receipt->Ok true
+      |Some _->Error Mismatch
+      |None->
+      match receipt.request.change,state.active with
+      |(Replace_account|Stop_connection),Some{phase=Consumed actual;_} when actual=receipt->Ok true
+      |(Replace_account|Stop_connection),Some{phase=Safe actual;_} when actual=receipt->Ok false
+      |(Replace_account|Stop_connection),Some{phase=Failed _;attempt;request;_}
+         when same_attempt attempt receipt.attempt && request=receipt.request && receipt.copy_generation=None->Ok false
+      |_->Error Not_settled
+    let consume state (facts:facts) (receipt:receipt)=
+      let state=observe state facts in
+      if receipt.attempt.lifetime<>state.lifetime then state,Error Mismatch else
+      match state.active with
+      |Some({phase=Safe actual;_}as entry) when actual=receipt->
+        let consumed_receipts,retained_cost=match receipt.request.change with
+          |Replace_account|Stop_connection->Receipts.add receipt.request.id receipt state.consumed_receipts,
+            state.retained_cost+1+Rrbvec.length receipt.request.expected+Rrbvec.length receipt.request.captured
+          |Close_graph _|Remove_graph _->state.consumed_receipts,state.retained_cost in
+        {state with active=Some{entry with phase=Consumed actual};consumed_receipts;retained_cost},Ok receipt.request.change
+      |Some{phase=Failed error;_}->state,Error error
+      |_->state,Error(if Ids.mem receipt.request.id state.retired then Retired else Not_settled)
+
+    let step state = function
+      | Facts_observed facts ->
+        let next = observe state facts in
+        let effects =
+          match next.active with
+          | Some {request; phase=Consumed receipt; _} when request.change=Replace_account
+              && not (Option.exists (same_owner request.owner) facts.account) ->
+            [Complete_account_handoff receipt]
+          | _ -> []
+        in
+        {next; effects}
+      | Prepare_requested (facts, request) ->
+        let next, admission = prepare state facts request in
+        {next; effects=[Admission admission]}
+      | Preparation_finished (facts, attempt, copy_generation) ->
+        settled (observe state facts) attempt copy_generation
+      | Preparation_failed (facts, attempt) ->
+        {next=failed (observe state facts) attempt; effects=[]}
+      | Consume_requested (facts, receipt) ->
+        let next, result = consume state facts receipt in
+        {next; effects=[Consumption result]}
+      | Action_completed receipt ->
+        (match state.active with
+         | Some {phase=Consumed actual; _} when actual=receipt ->
+           let id = receipt.request.id in
+           {next={state with active=None; retired=Ids.add id state.retired}; effects=[Release_fence id]}
+         | _ -> {next=state; effects=[]})
+      | Registration_released registration ->
+        let next, retired = released_registration state registration in
+        {next; effects=Option.to_list (Option.map (fun id -> Release_fence id) retired)}
+
+    let show_input_event = function
+      | Facts_observed _ -> "facts observed"
+      | Prepare_requested _ -> "prepare requested"
+      | Preparation_finished (_, _, None) -> "preparation finished without copy witness"
+      | Preparation_finished (_, _, Some _) -> "preparation finished with copy witness"
+      | Preparation_failed _ -> "preparation failed"
+      | Consume_requested _ -> "consume requested"
+      | Action_completed _ -> "action completed"
+      | Registration_released _ -> "registration released"
+
+    let show state =
+      let phase = match state.active with
+        | None -> "idle"
+        | Some {phase=Preparing; _} -> "preparing"
+        | Some {phase=Safe _; _} -> "safe"
+        | Some {phase=Consumed _; _} -> "consumed"
+        | Some {phase=Failed _; settlement_pending=true; _} -> "failed, awaiting settlement"
+        | Some {phase=Failed _; settlement_pending=false; _} -> "failed, settled"
+      in
+      Printf.sprintf "host handoff %s (retired: %d)" phase (Ids.cardinal state.retired)
+  end
+
+  include Machine
+
+  module Test = struct
+    include Machine
+
+    let precond state = function
+      | Prepare_requested (_, request) -> request.registration > 0L
+      | Preparation_finished (_, attempt, _) | Preparation_failed (_, attempt) ->
+        attempt.serial > 0L
+      | Action_completed receipt ->
+        (match current state with
+         | Some (_, Consumed actual) when actual=receipt -> true
+         | _ -> receipt.attempt.lifetime=state.lifetime && Ids.mem receipt.request.id state.retired)
+      | Registration_released registration -> registration > 0L
+      | Facts_observed _ | Consume_requested _ -> true
+
+    let same_round before after =
+      before.attempt=after.attempt && before.request=after.request
+
+    let only_invalidates before after =
+      match before, after with
+      | None, None -> true
+      | Some old, Some now ->
+        same_round old now && old.settlement_pending=now.settlement_pending
+        && (old.phase=now.phase
+            || match old.phase, now.phase with
+               | (Preparing | Safe _), Failed (Owner_changed | Scopes_changed) -> true
+               | _ -> false)
+      | _ -> false
+
+    let released state next effects =
+      match state.active with
+      | Some entry when next.active=None ->
+        Ids.mem entry.request.id next.retired && effects=[Release_fence entry.request.id]
+      | _ -> false
+
+    let owns_frame (facts : facts) (request : request) =
+      facts.registration=Some request.registration
+      && Option.exists (same_owner request.owner) facts.account
+      && (match request.change with
+          | Remove_graph (id, _) -> facts.authenticated && any (G.Uuid.equal id) facts.catalog
+          | _ -> true)
+      && all (fun (scope : S.graph_scope) ->
+        let in_target = match request.change with
+          | Close_graph id | Remove_graph (id, _) -> id=scope.graph_id
+          | Replace_account | Stop_connection -> true
+        in
+        not in_target || any (Writer_fence.same_incarnation scope) request.captured)
+        facts.scopes
+
+    let postcond state event {next; effects} =
+      let preserves_receipts =
+        Receipts.for_all
+          (fun id receipt -> Receipts.find_opt id next.consumed_receipts=Some receipt)
+          state.consumed_receipts
+      in
+      next.lifetime=state.lifetime && preserves_receipts && Ids.subset state.retired next.retired
+      && (match event, current next with
+          | (Facts_observed facts | Prepare_requested (facts, _) | Preparation_finished (facts, _, _)
+            | Preparation_failed (facts, _) | Consume_requested (facts, _)),
+            Some (request, (Preparing | Safe _)) -> owns_frame facts request
+          | _ -> true)
+      && (match event, effects with
+          | Prepare_requested (facts, request), [Admission (Start attempt)] ->
+            next.next=Int64.succ state.next && attempt.serial=next.next
+            && attempt.lifetime=state.lifetime && attempt.id=request.id
+            && not (Ids.mem request.id state.retired)
+            && facts.registration=Some request.registration && facts.version=request.version
+            && Option.exists (same_owner request.owner) facts.account
+            && (match state.active with
+                | None -> true
+                | Some old ->
+                  not old.settlement_pending
+                  && (match old.phase with Failed _ -> true | _ -> false)
+                  && Ids.mem old.request.id next.retired)
+            && (match next.active with
+                | Some entry -> entry.request=request && entry.attempt=attempt
+                  && entry.phase=Preparing && entry.settlement_pending
+                | None -> false)
+          | _, _ -> next.next=state.next)
+      && match event, effects with
+      | Prepare_requested _, [Admission (Start _)] -> true
+      | Prepare_requested (_, request), [Admission (Existing existing_phase)] ->
+        only_invalidates state.active next.active && phase next request.id=Some existing_phase
+      | Prepare_requested _, [Admission (Refused _)] -> only_invalidates state.active next.active
+      | Facts_observed facts, _ ->
+        only_invalidates state.active next.active
+        && (match current state with
+            | Some (request, Consumed receipt) when request.change=Replace_account
+                && not (Option.exists (same_owner request.owner) facts.account) ->
+              effects=[Complete_account_handoff receipt]
+            | _ -> effects=[])
+      | Preparation_finished (_, attempt, witness), _ ->
+        (match state.active, next.active with
+         | Some old, Some now when same_attempt old.attempt attempt ->
+           same_round old now && not now.settlement_pending
+           && (match old.phase, now.phase with
+               | Preparing, Safe receipt ->
+                 receipt.attempt=attempt && receipt.request=old.request
+                 && receipt.copy_generation=witness
+                 && Option.is_some witness=(match old.request.change with Remove_graph _ -> true | _ -> false)
+                 && effects=[Settlement (Ok receipt)]
+               | Safe original, Safe receipt ->
+                 original=receipt && effects=[Settlement (Ok receipt)]
+               | Failed prior, Failed error -> prior=error && effects=[Settlement (Error error)]
+               | (Preparing | Safe _), Failed error -> effects=[Settlement (Error error)]
+               | Consumed original, Consumed receipt -> original=receipt && effects=[]
+               | _ -> false)
+         | _ -> effects=[] && only_invalidates state.active next.active)
+      | Preparation_failed (_, attempt), [] ->
+        (match state.active, next.active with
+         | Some old, Some now when same_attempt old.attempt attempt ->
+           same_round old now && not now.settlement_pending
+           && (match old.phase with Consumed _ -> now.phase=old.phase | _ -> now.phase=Failed Not_settled)
+         | _ -> only_invalidates state.active next.active)
+      | Consume_requested (facts, receipt), [Consumption (Ok change)] ->
+        current state=Some (receipt.request, Safe receipt)
+        && current next=Some (receipt.request, Consumed receipt)
+        && owns_frame facts receipt.request
+        && change=receipt.request.change
+        && (match change with
+            | Replace_account | Stop_connection -> consumed state receipt=Ok false && consumed next receipt=Ok true
+            | Close_graph _ | Remove_graph _ -> true)
+      | Consume_requested (_, _), [Consumption (Error _)] -> only_invalidates state.active next.active
+      | Action_completed receipt, _ ->
+        (match current state with
+         | Some (_, Consumed actual) when actual=receipt -> released state next effects
+         | _ -> next=state && effects=[])
+      | Registration_released registration, _ ->
+        (match state.active with
+         | Some entry when entry.request.registration=registration && not entry.settlement_pending ->
+           (match entry.phase, entry.request.change with
+            | Consumed _, (Stop_connection | Replace_account) -> next=state && effects=[]
+            | _ -> released state next effects)
+         | _ -> next=state && effects=[])
+      | _ -> false
+
+    let uuid value = G.Uuid.of_string value |> Result.get_ok
+
+    let fixture_request =
+      let graph_id = uuid "8e73d8c0-3093-401b-801f-848725c0adc3" in
+      let owner : S.account_scope =
+        { managed_sync_origin=Uri.of_string "https://handoff.example.invalid"
+        ; user_id="host-handoff-fixture"
+        ; account_generation=1
+        ; presentation_generation=1
+        ; lifecycle_generation=1L
+        }
+      in
+      let scope : S.graph_scope = { account=owner; graph_id; graph_generation=1 } in
+      let scopes = Rrbvec.singleton scope in
+      { version=1L; id=graph_id; registration=1L; owner; change=Close_graph graph_id;
+        expected=scopes; captured=scopes }
+
+    let witness =
+      Logseq_overlay_db.Types.Mirror_generation.of_string "mirror-generation:v1:host-handoff-fixture"
+      |> Result.get_ok
+
+    let arb_input_event state =
+      let request = match state.active with None -> fixture_request | Some entry -> entry.request in
+      let graph_id = match request.change with
+        | Close_graph id | Remove_graph (id, _) -> id
+        | Replace_account | Stop_connection -> fixture_request.id
+      in
+      let facts : facts =
+        {authenticated=true; version=request.version; registration=Some request.registration;
+         account=Some request.owner; scopes=request.captured; catalog=Rrbvec.singleton graph_id}
+      in
+      let stale_owner = {facts with account=None; registration=None} in
+      let reopened =
+        {facts with scopes=Rrbvec.map (fun (scope : S.graph_scope) ->
+           {scope with graph_generation=scope.graph_generation+1}) facts.scopes}
+      in
+      let serial = Printf.sprintf "%016Lx" (Int64.succ state.next) in
+      let id = uuid (Printf.sprintf "8e73d8c0-3093-%s-801f-%s" (String.sub serial 0 4) (String.sub serial 4 12)) in
+      let fresh = {request with id} in
+      let events =
+        match state.active with
+        | None ->
+          [Prepare_requested (facts, fresh);
+           Prepare_requested (facts, {fresh with change=Remove_graph (graph_id, Force)});
+           Prepare_requested (facts, {fresh with change=Replace_account});
+           Prepare_requested (facts, {fresh with change=Stop_connection})]
+        | Some entry ->
+          let attempt = entry.attempt in
+          let stale_attempt = {attempt with serial=Int64.succ attempt.serial} in
+          let base =
+            [Prepare_requested (facts, request); Prepare_requested (facts, fresh);
+             Prepare_requested (facts, {request with version=Int64.succ request.version});
+             Facts_observed stale_owner; Facts_observed reopened;
+             Preparation_finished (facts, attempt, None);
+             Preparation_finished (facts, attempt, Some witness);
+             Preparation_finished (stale_owner, attempt, None);
+             Preparation_finished (facts, stale_attempt, None);
+             Preparation_failed (facts, attempt); Registration_released request.registration]
+          in
+          (match entry.phase with
+           | Preparing | Failed _ -> base
+           | Safe receipt -> Consume_requested (facts, receipt) :: Consume_requested (reopened, receipt) :: base
+           | Consumed receipt -> Action_completed receipt :: Consume_requested (facts, receipt) :: base)
+      in
+      let retained =
+        match Receipts.min_binding_opt state.consumed_receipts with
+        | None -> events
+        | Some (_, receipt) -> Consume_requested (facts, receipt) :: events
+      in
+      QCheck.oneof_list ~print:show_input_event (List.filter (precond state) (Facts_observed facts :: retained))
+  end
 end
 
 let host_fence_blocks state id=Logseq_sync_pure_reducer.Core.host_fence_blocks state.sync_core id

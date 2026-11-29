@@ -32,6 +32,17 @@ let ready binding projection =
 
 (* Only a deterministic codec fixture. Real physical settlement is separately
    exercised through Service/DB/Sync; this helper cannot supply that evidence. *)
+let settled_host_receipt ~lifetime facts request =
+  let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
+  let initial=H.Test.initial (uuid lifetime) |> Result.get_ok in
+  let {H.next; effects}=H.Test.step initial (H.Prepare_requested (facts,request)) in
+  let attempt=match effects with [H.Admission (H.Start attempt)]->attempt
+    |_->failwith "invalid pure host admission fixture" in
+  match (H.Test.step next (H.Preparation_finished (facts,attempt,None))).effects with
+  | [H.Settlement (Ok receipt)] -> receipt
+  | _ -> failwith "invalid pure host settlement fixture"
+;;
+
 let pure_host_receipt_fixture issuer plan =
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
   let request=match I.handoff_request plan |> Result.get_ok with
@@ -42,10 +53,7 @@ let pure_host_receipt_fixture issuer plan =
     account=Some request.owner;scopes=request.expected;catalog} in
   let backend:H.request={version=request.version;id=request.id;registration=request.registration;
     owner=request.owner;change=request.change;expected=request.expected;captured=request.expected} in
-  let pending,admission=H.prepare(H.empty ~lifetime:(uuid "98000000-0000-4000-8000-000000009899"))facts backend in
-  let attempt=match admission with H.Start value->value|_->failwith "invalid pure host codec fixture" in
-  let safe=H.settled pending attempt ~copy_generation:None in
-  let receipt=match H.phase safe request.id with Some(H.Safe value)->value|_->failwith "invalid pure settlement input" in
+  let receipt=settled_host_receipt ~lifetime:"98000000-0000-4000-8000-000000009899" facts backend in
   I.handoff_receipt plan(S.Coordination_host_prepared receipt) |> Result.get_ok
 ;;
 
@@ -903,10 +911,7 @@ let test_host_consumption_keeps_old_execution_retired () =
     account=Some request.owner;scopes=request.expected;catalog=Rrbvec.singleton(W.graph_id session)} in
   let backend:H.request={version=request.version;id=request.id;registration=request.registration;
     owner=request.owner;change=request.change;expected=request.expected;captured=request.expected} in
-  let pending,admission=H.prepare(H.empty ~lifetime:(uuid "98000000-0000-4000-8000-000000009873"))facts backend in
-  let attempt=match admission with H.Start value->value|_->assert false in
-  let safe=H.settled pending attempt ~copy_generation:None in
-  let actual=match H.phase safe request.id with Some(H.Safe value)->value|_->assert false in
+  let actual=settled_host_receipt ~lifetime:"98000000-0000-4000-8000-000000009873" facts backend in
   let receipt=I.handoff_receipt plan(S.Coordination_host_prepared actual) |> Result.get_ok in
   let retiring=(C.step prepared.next C.Shutdown_requested).next in
   let late=(C.step retiring(C.Handoff_completed(id,W.Safe_to_proceed receipt))).next in
@@ -1053,9 +1058,7 @@ let test_account_host_unknown_requires_original_consumption_readback () =
       account=Some request.owner;scopes=request.expected;catalog=Rrbvec.empty} in
     let backend:H.request={version=request.version;id=request.id;registration=request.registration;
       owner=request.owner;change=request.change;expected=request.expected;captured=request.expected} in
-    let pending,admission=H.prepare(H.empty ~lifetime:(uuid "98000000-0000-4000-8000-000000009878"))facts backend in
-    let safe=H.settled pending (match admission with H.Start value->value|_->assert false) ~copy_generation:None in
-    let actual=match H.phase safe request.id with Some(H.Safe value)->value|_->assert false in
+    let actual=settled_host_receipt ~lifetime:"98000000-0000-4000-8000-000000009878" facts backend in
     let receipt=I.handoff_receipt plan(S.Coordination_host_prepared actual) |> Result.get_ok in
     let safe=(C.step prepared.next(C.Handoff_completed(id,W.Safe_to_proceed receipt))).next in
     let consuming=C.authorize_host_change safe receipt |> Result.get_ok in
@@ -1118,10 +1121,7 @@ let test_host_plan_pins_original_authoritative_frame () =
     account=Some request.owner;scopes=request.expected;catalog=Rrbvec.singleton(W.graph_id session)} in
   let backend:H.request={version=request.version;id=request.id;registration=request.registration;
     owner=request.owner;change=request.change;expected=request.expected;captured=request.expected} in
-  let pending,admission=H.prepare(H.empty ~lifetime:(uuid "98000000-0000-4000-8000-000000009870"))facts backend in
-  let attempt=match admission with H.Start value->value|_->failwith "invalid pure host validation fixture" in
-  let safe=H.settled pending attempt ~copy_generation:None in
-  let actual=match H.phase safe request.id with Some(H.Safe value)->value|_->assert false in
+  let actual=settled_host_receipt ~lifetime:"98000000-0000-4000-8000-000000009870" facts backend in
   let receipt=I.handoff_receipt plan(S.Coordination_host_prepared actual) |> Result.get_ok in
   check(W.valid_handoff_receipt plan receipt)"matching actual backend receipt was rejected";
   check(W.equal_handoff_id id(W.handoff_receipt_id receipt))"handoff identity drifted";

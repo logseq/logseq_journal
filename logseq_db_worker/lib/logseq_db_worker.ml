@@ -141,6 +141,11 @@ let host_error=function
   |Not_settled->"The physical host change has not settled."
 ;;
 
+let step_host t event =
+  let {Host.next; effects} = Host.step t.host_handoff event in
+  t.host_handoff <- next;
+  effects
+
 let dispatch t event =
   let refused_deletion=ref None in
   let before = !(t.state) in
@@ -158,16 +163,12 @@ let dispatch t event =
     Option.iter (fun (_,notify)->notify t.coordination) t.coordination_notify);
   t.coordination_retirement<-Pure_reducer.Registration_retirement.observe t.coordination_retirement
     ~registration:(Option.map fst t.coordination_notify) ~account:t.coordination.state.sync.account;
-  t.host_handoff<-Host.observe t.host_handoff(host_facts t);
-  (match Host.current t.host_handoff with
-   |Some(request,Host.Consumed receipt) when request.change=Host.Replace_account
-      && (match (host_facts t).account with
-          |None->true|Some account->account.user_id<>request.owner.user_id
-            || not(Uri.equal account.managed_sync_origin request.owner.managed_sync_origin)
-            || account.account_generation<>request.owner.account_generation
-            || account.lifecycle_generation<>request.owner.lifecycle_generation)->
-     let _,resolve=Eio.Promise.create() in Queue.add(Host_complete(receipt,resolve))t.followups
-   |_->());
+  List.iter (function
+    | Host.Complete_account_handoff receipt ->
+      let _,resolve=Eio.Promise.create() in
+      Queue.add (Host_complete (receipt,resolve)) t.followups
+    | _ -> assert false)
+    (step_host t (Host.Facts_observed (host_facts t)));
   (match t.local_deletion_waiter with
    | None -> ()
    | Some waiter ->
@@ -230,6 +231,12 @@ let route_event t event =
 let coordination_live t registration=not t.stopped && Option.fold ~none:false
   ~some:(fun(id,_)->id=registration)t.coordination_notify
 
+let release_host_fences t event =
+  List.iter (function
+    | Host.Release_fence id -> dispatch t (Pure_reducer.Sync_event (Sync.Host_fence_released id))
+    | _ -> assert false)
+    (step_host t event)
+
 let dispatch_queued t = function
   |Host_begin(plan,resolve)->
     let result=if t.stopped then Error "Worker stopped before host preparation." else
@@ -237,8 +244,9 @@ let dispatch_queued t = function
         (Rrbvec.append (host_facts t).scopes (Effect_runner.physical_host_scopes t.runner)) in
       let request:Host.request={version=plan.version;id=plan.id;registration=plan.registration;
         owner=plan.owner;change=plan.change;expected=plan.expected;captured} in
-      let next,decision=Host.prepare t.host_handoff(host_facts t)request in
-      t.host_handoff<-next;
+      let decision = match step_host t (Host.Prepare_requested (host_facts t,request)) with
+        | [Host.Admission decision] -> decision
+        | _ -> assert false in
       (match decision with
        |Host.Start _->
          Hashtbl.add t.host_tasks plan.id(plan.registration,Eio.Promise.create());
@@ -251,32 +259,31 @@ let dispatch_queued t = function
        |_->Ok(request,decision)) in
     ignore(Eio.Promise.try_resolve resolve result:bool)
   |Host_settled(attempt,result,resolve)->
-    t.host_handoff<-Host.observe t.host_handoff(host_facts t);
-    t.host_handoff<-(match result with Ok copy_generation->Host.settled t.host_handoff attempt ~copy_generation
-      |Error _->Host.failed t.host_handoff attempt);
-    let result=match result,Host.current t.host_handoff with
-      |Error message,_->Error message
-      |Ok _,Some(_,Host.Safe receipt)->Ok receipt
-      |Ok _,Some(_,Host.Failed error)->Error(host_error error)
-      |_->Error "The physical host settlement retired before acknowledgement." in
+    let facts = host_facts t in
+    let result = match result with
+      | Error message ->
+        ignore (step_host t (Host.Preparation_failed (facts,attempt)) : Host.output_instruction list);
+        Error message
+      | Ok copy_generation ->
+        (match step_host t (Host.Preparation_finished (facts,attempt,copy_generation)) with
+         | [Host.Settlement outcome] -> Result.map_error host_error outcome
+         | [] -> Error "The physical host settlement retired before acknowledgement."
+         | _ -> assert false) in
     ignore(Eio.Promise.try_resolve resolve result:bool)
   |Host_consume(receipt,resolve)->
-    let next,result=Host.consume t.host_handoff(host_facts t)receipt in
-    t.host_handoff<-next;
+    let result = match step_host t (Host.Consume_requested (host_facts t,receipt)) with
+      | [Host.Consumption result] -> result
+      | _ -> assert false in
     (match result with Ok _->let request=Host.receipt_request receipt in
       Hashtbl.add t.host_tasks request.id(request.registration,Eio.Promise.create())|Error _->());
     ignore(Eio.Promise.try_resolve resolve(Result.map_error host_error result):bool)
   |Host_confirm(receipt,resolve)->
     ignore(Eio.Promise.try_resolve resolve(Result.map_error host_error(Host.consumed t.host_handoff receipt)):bool)
   |Host_complete(receipt,resolve)->
-    t.host_handoff<-Host.completed t.host_handoff receipt;
-    let id=(Host.receipt_request receipt).id in
-    dispatch t(Pure_reducer.Sync_event(Sync.Host_fence_released id));
+    release_host_fences t (Host.Action_completed receipt);
     ignore(Eio.Promise.try_resolve resolve(Ok()):bool)
   |Host_release_registration(registration,resolve)->
-    let next,retired=Host.released_registration t.host_handoff registration in
-    t.host_handoff<-next;
-    Option.iter(fun id->dispatch t(Pure_reducer.Sync_event(Sync.Host_fence_released id)))retired;
+    release_host_fences t (Host.Registration_released registration);
     ignore(Eio.Promise.try_resolve resolve(Ok()):bool)
   | Event event -> dispatch t event
   | Asset_command_barrier{serial;event;owner;data;resolve}->
@@ -334,7 +341,7 @@ let create ~sw ~config ~runner_dependencies =
          ; local_deletion_waiter = None
          ; coordination={version=0L;presentation=0L;state=Pure_reducer.coordination_state state}
          ; coordination_registration=0L;coordination_notify=None;coordination_retirement=Pure_reducer.Registration_retirement.empty
-         ; host_handoff=Host.empty ~lifetime:(fresh_host_lifetime());host_stopped=Eio.Promise.create();host_tasks=Hashtbl.create 2
+         ; host_handoff=Result.get_ok (Host.initial (fresh_host_lifetime()));host_stopped=Eio.Promise.create();host_tasks=Hashtbl.create 2
          ; demand_registry=Pure_reducer.Demand_registry.empty;next_asset_command_barrier=0L
          ; asset_command_waiters=Hashtbl.create 16 }
        in
