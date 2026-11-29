@@ -17,67 +17,174 @@ let clipboard_payload ~text =
 
 module Graph = Logseq_db_types.Graph_types
 module Worker = Journal_worker_coordination.Worker_api
-module Keys = Set.Make (String)
+module Keys = Set.Make (Graph.Uuid)
+
+type graph_version =
+  { graph_uuid : Graph.Uuid.t
+  ; generation : string
+  ; projection_revision : string
+  }
+
+type block_text =
+  { uuid : Graph.block_uuid
+  ; parent : Graph.Uuid.t
+  ; page : Graph.page_uuid
+  ; title : string
+  }
+
+type cursor = Worker_pure_data.child_member Worker.continuation
+
+type child_page =
+  { parent : Graph.Uuid.t
+  ; revision_scope : Worker_pure_data.revision_scope
+  ; scope_revision : string
+  ; items : block_text list
+  ; next : cursor option
+  }
+
+type read_result =
+  | Info_result of graph_version
+  | Block_result of block_text
+  | Missing_block of Graph.block_uuid
+  | Page_result of (Graph.page_uuid * string) option
+  | Children_result of child_page
+
+type input_event =
+  | Start of Graph.block_uuid
+  | Completed of int64 * read_result
+  | Read_failed of int64 * string
+  | Cancel
+
+type output_instruction =
+  | Read : int64 * 'a Worker.query * ('a -> read_result) -> output_instruction
+  | Copied of string
+  | Failed of string
 
 type frame =
   { parent : Graph.Uuid.t
   ; depth : int
-  ; cursor : Worker_pure_data.child_member Worker.continuation option
+  ; cursor : cursor option
   ; revision : string option
-  ; cursors : Worker_pure_data.child_member Worker.continuation Rrbvec.t
-  ; gathered : Worker_pure_data.child_member Rrbvec.t
+  ; cursors : cursor Rrbvec.t
+  ; gathered : block_text Rrbvec.t
   ; gathered_bytes : int
-  ; remaining : int option
   }
 
-type phase =
-  | Before
-  | Root
-  | Page_root
-  | Children
-  | After
+type remaining_children =
+  { depth : int
+  ; items : block_text Rrbvec.t
+  ; offset : int
+  }
 
-type job =
-  { root : Graph.block_uuid
-  ; page : Graph.page_uuid option
-  ; version : (Graph.Uuid.t * string * string) option
-  ; phase : phase
-  ; frames : frame list
+type outline =
+  { version : graph_version
+  ; page : Graph.page_uuid
   ; visited : Keys.t
   ; fragments : string Rrbvec.t
   ; bytes : int
   }
 
-type t =
-  { next_ticket : int64
-  ; awaiting : int64 option
-  ; job : job option
+type traversal =
+  { outline : outline
+  ; current : frame
+  ; parents : remaining_children list
   }
 
-type result =
-  | Info_result of Worker.graph_info
-  | Block_result of Worker_pure_data.block_lookup
-  | Page_result of Worker_pure_data.page_lookup
-  | Children_result of Worker.children
+type selected_root =
+  { root : Graph.block_uuid
+  ; version : graph_version
+  }
 
-type event =
-  | Start of Graph.block_uuid
-  | Completed of int64 * result
-  | Read_failed of int64 * string
-  | Cancel
+type pending_read =
+  | Graph_before of Graph.block_uuid
+  | Outline_root of selected_root
+  | Page_root of selected_root
+  | Child_page of traversal
+  | Graph_after of outline
 
-type output_action =
-  | Read : int64 * 'a Worker.query * ('a -> result) -> output_action
-  | Copied of string
-  | Failed of string
+type pending =
+  { ticket : int64
+  ; read : pending_read
+  }
 
-let initial = { next_ticket = 1L; awaiting = None; job = None }
-let fail t message = { t with awaiting = None; job = None }, [ Failed message ]
+type t =
+  { next_ticket : int64
+  ; pending : pending option
+  }
 
-let read t job query result =
+type config = unit
+type init_error = |
+
+type transition =
+  { next : t
+  ; effects : output_instruction list
+  }
+
+let initial () = Ok { next_ticket = 1L; pending = None }
+let stop t effects = { next = { t with pending = None }; effects }
+let fail t message = stop t [ Failed message ]
+
+let block_text (block : Graph.block) =
+  { uuid = block.uuid; parent = block.parent; page = block.page; title = block.title }
+;;
+
+let info_result (info : Worker.graph_info) =
+  Info_result
+    { graph_uuid = info.graph_uuid
+    ; generation = info.generation
+    ; projection_revision = info.projection_revision
+    }
+;;
+
+let same_version first second =
+  Graph.Uuid.equal first.graph_uuid second.graph_uuid
+  && String.equal first.generation second.generation
+  && String.equal first.projection_revision second.projection_revision
+;;
+
+let block_result = function
+  | Worker_pure_data.V2_present_block { value; _ } -> Block_result (block_text value.block)
+  | V2_missing_block { uuid; _ } -> Missing_block uuid
+;;
+
+let page_result = function
+  | Worker_pure_data.V2_present_page { page; _ } when not page.recycled ->
+    Page_result (Some (page.uuid, page.title))
+  | V2_present_page _ | V2_missing_page _ -> Page_result None
+;;
+
+let children_result (reply : Worker.children) =
+  let items =
+    List.map (fun (child : Worker_pure_data.child_member) -> block_text child.value.block)
+      reply.items
+  in
+  Children_result
+    { parent = reply.parent
+    ; revision_scope = reply.revision_scope
+    ; scope_revision = reply.scope_revision
+    ; items
+    ; next = reply.next
+    }
+;;
+
+let read t pending_read =
   let ticket = t.next_ticket in
-  ( { next_ticket = Int64.succ ticket; awaiting = Some ticket; job = Some job }
-  , [ Read (ticket, query, result) ] )
+  let instruction =
+    match pending_read with
+    | Graph_before _ | Graph_after _ -> Read (ticket, Worker.Graph_info, info_result)
+    | Outline_root { root; _ } ->
+      Read (ticket, Worker.Outline_block { uuid = root; revision = None }, block_result)
+    | Page_root { root; _ } ->
+      Read (ticket, Worker.Page { uuid = root; revision = None }, page_result)
+    | Child_page { current; _ } ->
+      Read
+        ( ticket
+        , Worker.Child_members { parent = current.parent; revision = None; after = current.cursor }
+        , children_result )
+  in
+  { next = { next_ticket = Int64.succ ticket; pending = Some { ticket; read = pending_read } }
+  ; effects = [ instruction ]
+  }
 ;;
 
 let frame parent depth =
@@ -88,23 +195,16 @@ let frame parent depth =
   ; cursors = Rrbvec.empty
   ; gathered = Rrbvec.empty
   ; gathered_bytes = 0
-  ; remaining = None
   }
 ;;
 
-let read_children t job current =
-  read t job
-    (Worker.Child_members { parent = current.parent; revision = None; after = current.cursor })
-    (fun children -> Children_result children)
-;;
-
-let add_text job text =
-  let bytes = job.bytes + String.length text in
+let add_text outline text =
+  let bytes = outline.bytes + String.length text in
   if bytes > maximum_text_bytes
   then Error "The selected block is too large to copy."
   else if not (Journal_validation.is_valid_utf_8 text)
   then Error "The block text is invalid."
-  else Ok { job with bytes; fragments = Rrbvec.push_back job.fragments text }
+  else Ok { outline with bytes; fragments = Rrbvec.push_back outline.fragments text }
 ;;
 
 let child_text depth source =
@@ -115,164 +215,368 @@ let child_text depth source =
   ^ String.concat ("\n" ^ indent ^ "  ") (String.split_on_char '\n' source)
 ;;
 
-let rec advance t job =
-  match job.frames with
-  | [] -> read t { job with phase = After } Worker.Graph_info (fun info -> Info_result info)
-  | current :: parents ->
-    (match current.remaining with
-     | None -> read_children t { job with phase = Children } current
-     | Some index when index >= Rrbvec.length current.gathered ->
-       advance t { job with frames = parents }
-     | Some index ->
-       let child = Rrbvec.nth current.gathered index in
-       if current.depth > maximum_text_bytes / 2
-       then fail t "The selected outline is too deep to copy."
-       else (
-         match
-           add_text job (child_text current.depth child.Worker_pure_data.value.block.title)
-         with
-         | Error message -> fail t message
-         | Ok job ->
-           let next = frame child.value.block.uuid (current.depth + 1) in
-           read_children
-             t
-             { job with
-               phase = Children
-             ; frames = next :: { current with remaining = Some (index + 1) } :: parents
-             }
-             next))
+let read_root_children t { root; version } ~page ~title =
+  let outline =
+    { version; page; visited = Keys.singleton root; fragments = Rrbvec.empty; bytes = 0 }
+  in
+  match add_text outline title with
+  | Error message -> fail t message
+  | Ok outline -> read t (Child_page { outline; current = frame root 1; parents = [] })
 ;;
 
-let complete t job outcome =
-  match job.phase, outcome with
-  | Before, Info_result info ->
-    read
-      t
-      { job with
-        phase = Root
-      ; version = Some (info.graph_uuid, info.generation, info.projection_revision)
-      }
-      (Worker.Outline_block { uuid = job.root; revision = None })
-      (fun block -> Block_result block)
-  | Root, Block_result (Worker_pure_data.V2_present_block { value; _ })
-    when Graph.Uuid.equal value.block.uuid job.root ->
-    (match add_text job value.block.title with
-     | Error message -> fail t message
-     | Ok job ->
-       let current = frame job.root 1 in
-       read_children
-         t
-         { job with
-           page = Some value.block.page
-         ; phase = Children
-         ; frames = [ current ]
-         }
-         current)
-  | Root, Block_result (Worker_pure_data.V2_missing_block { uuid; _ })
-    when Graph.Uuid.equal uuid job.root ->
-    read t { job with phase = Page_root }
-      (Worker.Page { uuid = job.root; revision = None }) (fun page -> Page_result page)
-  | Page_root, Page_result (Worker_pure_data.V2_present_page { page; _ })
-    when Graph.Uuid.equal page.uuid job.root && not page.recycled ->
-    (match add_text job page.title with
-     | Error message -> fail t message
-     | Ok job ->
-       let current = frame job.root 1 in
-       read_children
-         t
-         { job with page = Some page.uuid; phase = Children; frames = [ current ] }
-         current)
-  | Page_root, Page_result _ -> fail t "The selected page is unavailable."
-  | Children, Children_result result ->
-    (match job.frames with
-     | current :: parents
-       when Graph.Uuid.equal current.parent result.parent
-            && result.revision_scope = Worker_pure_data.V2_children_revision current.parent
-            && (current.revision = None || current.revision = Some result.scope_revision)
-       ->
-       let rec validate visited = function
-         | [] -> Some visited
-         | (child : Worker_pure_data.child_member) :: rest ->
-           let id = Graph.Uuid.to_string child.value.block.uuid in
-           if
-             Keys.mem id visited
-             || (not (Graph.Uuid.equal child.value.block.parent current.parent))
-             || Some child.value.block.page <> job.page
-           then None
-           else validate (Keys.add id visited) rest
-       in
-       (match validate job.visited result.items with
-        | None -> fail t "The selected outline changed or contains invalid children."
-        | Some visited ->
-          let gathered = Rrbvec.append current.gathered (Rrbvec.of_list result.items) in
-          let gathered_bytes =
-            current.gathered_bytes
-            + List.fold_left
-                (fun n (child : Worker_pure_data.child_member) ->
-                   n + String.length (child_text current.depth child.value.block.title))
-                0
-                result.items
+let rec advance t outline = function
+  | [] -> read t (Graph_after outline)
+  | current :: parents when current.offset >= Rrbvec.length current.items ->
+    advance t outline parents
+  | current :: parents ->
+    let child = Rrbvec.nth current.items current.offset in
+    if current.depth > maximum_text_bytes / 2
+    then fail t "The selected outline is too deep to copy."
+    else (
+      match add_text outline (child_text current.depth child.title) with
+      | Error message -> fail t message
+      | Ok outline ->
+        read t (Child_page
+          { outline
+          ; current = frame child.uuid (current.depth + 1)
+          ; parents = { current with offset = current.offset + 1 } :: parents
+          }))
+;;
+
+let gather_children t { outline; current; parents } (reply : child_page) =
+  if not (Graph.Uuid.equal current.parent reply.parent)
+     || reply.revision_scope <> Worker_pure_data.V2_children_revision current.parent
+     || Option.exists (( <> ) reply.scope_revision) current.revision
+  then fail t "The selected outline changed while copying."
+  else
+    let rec validate visited = function
+      | [] -> Some visited
+      | (child : block_text) :: rest ->
+        if Keys.mem child.uuid visited
+           || not (Graph.Uuid.equal child.parent current.parent)
+           || not (Graph.Uuid.equal child.page outline.page)
+        then None
+        else validate (Keys.add child.uuid visited) rest
+    in
+    match validate outline.visited reply.items with
+    | None -> fail t "The selected outline changed or contains invalid children."
+    | Some visited ->
+      let gathered = Rrbvec.append current.gathered (Rrbvec.of_list reply.items) in
+      let gathered_bytes =
+        List.fold_left
+          (fun n (child : block_text) ->
+             n + String.length (child_text current.depth child.title))
+          current.gathered_bytes
+          reply.items
+      in
+      if outline.bytes + gathered_bytes > maximum_text_bytes
+      then fail t "The selected block is too large to copy."
+      else (
+        let outline = { outline with visited } in
+        match reply.next with
+        | Some cursor when Rrbvec.fold_left
+                             (fun found previous -> found || previous = cursor)
+                             false current.cursors ->
+          fail t "The child continuation did not advance."
+        | Some cursor ->
+          let current =
+            { current with
+              cursor = Some cursor
+            ; revision = Some reply.scope_revision
+            ; cursors = Rrbvec.push_back current.cursors cursor
+            ; gathered
+            ; gathered_bytes
+            }
           in
-          if job.bytes + gathered_bytes > maximum_text_bytes
-          then fail t "The selected block is too large to copy."
-          else (
-            match result.next with
-            | Some cursor
-              when Rrbvec.fold_left
-                     (fun found previous -> found || previous = cursor)
-                     false
-                     current.cursors -> fail t "The child continuation did not advance."
-            | Some cursor ->
-              let current =
-                { current with
-                  cursor = Some cursor
-                ; revision = Some result.scope_revision
-                ; cursors = Rrbvec.push_back current.cursors cursor
-                ; gathered
-                ; gathered_bytes
-                }
-              in
-              read_children t { job with visited; frames = current :: parents } current
-            | None ->
-              let current =
-                { current with gathered; gathered_bytes; remaining = Some 0 }
-              in
-              advance t { job with visited; frames = current :: parents }))
-     | _ -> fail t "The selected outline changed while copying.")
-  | After, Info_result info
-    when job.version = Some (info.graph_uuid, info.generation, info.projection_revision)
-    ->
-    let buffer = Buffer.create job.bytes in
-    Rrbvec.iter (Buffer.add_string buffer) job.fragments;
-    let text = Buffer.contents buffer in
-    (match clipboard_payload ~text with
-     | Ok _ -> { t with awaiting = None; job = None }, [ Copied text ]
-     | Error _ -> fail t "The selected block is too large to copy.")
-  | Root, Block_result (Worker_pure_data.V2_missing_block _) ->
-    fail t "The selected block no longer exists."
+          read t (Child_page { outline; current; parents })
+        | None -> advance t outline ({ depth = current.depth; items = gathered; offset = 0 } :: parents))
+;;
+
+let finish t outline =
+  let buffer = Buffer.create outline.bytes in
+  Rrbvec.iter (Buffer.add_string buffer) outline.fragments;
+  let text = Buffer.contents buffer in
+  match clipboard_payload ~text with
+  | Ok _ -> stop t [ Copied text ]
+  | Error _ -> fail t "The selected block is too large to copy."
+;;
+
+let complete t read_stage result =
+  match read_stage, result with
+  | Graph_before root, Info_result version -> read t (Outline_root { root; version })
+  | Outline_root selected, Block_result block when Graph.Uuid.equal block.uuid selected.root ->
+    read_root_children t selected ~page:block.page ~title:block.title
+  | Outline_root selected, Missing_block uuid when Graph.Uuid.equal uuid selected.root ->
+    read t (Page_root selected)
+  | Outline_root _, Missing_block _ -> fail t "The selected block no longer exists."
+  | Page_root selected, Page_result (Some (uuid, title)) when Graph.Uuid.equal uuid selected.root ->
+    read_root_children t selected ~page:uuid ~title
+  | Page_root _, Page_result _ -> fail t "The selected page is unavailable."
+  | Child_page traversal, Children_result reply -> gather_children t traversal reply
+  | Graph_after outline, Info_result version when same_version version outline.version ->
+    finish t outline
   | _ -> fail t "The graph changed or returned an unexpected copy result. Try again."
 ;;
 
 let step t = function
-  | Cancel -> { t with awaiting = None; job = None }, []
-  | Start root ->
-    let job =
-      { root
-      ; page = None
-      ; version = None
-      ; phase = Before
-      ; frames = []
-      ; visited = Keys.singleton (Graph.Uuid.to_string root)
-      ; fragments = Rrbvec.empty
-      ; bytes = 0
-      }
-    in
-    read t job Worker.Graph_info (fun info -> Info_result info)
-  | Completed (ticket, outcome) when t.awaiting = Some ticket ->
-    (match t.job with
-     | Some job -> complete t job outcome
-     | None -> t, [])
-  | Read_failed (ticket, message) when t.awaiting = Some ticket ->
-    fail t ("Unable to copy block: " ^ message)
-  | Completed _ | Read_failed _ -> t, []
+  | Cancel -> stop t []
+  | Start root -> read t (Graph_before root)
+  | Completed (ticket, result) ->
+    (match t.pending with
+     | Some pending when pending.ticket = ticket -> complete t pending.read result
+     | _ -> { next = t; effects = [] })
+  | Read_failed (ticket, message) ->
+    (match t.pending with
+     | Some pending when pending.ticket = ticket -> fail t ("Unable to copy block: " ^ message)
+     | _ -> { next = t; effects = [] })
 ;;
+
+let show_input_event = function
+  | Start _ -> "Start"
+  | Cancel -> "Cancel"
+  | Read_failed (ticket, _) -> Printf.sprintf "Read_failed(%Ld)" ticket
+  | Completed (ticket, result) ->
+    let kind = match result with
+      | Info_result _ -> "Graph_info"
+      | Block_result _ -> "Outline_block"
+      | Missing_block _ -> "Missing_block"
+      | Page_result _ -> "Page"
+      | Children_result _ -> "Child_members"
+    in
+    Printf.sprintf "Completed(%Ld, %s)" ticket kind
+;;
+
+let show t =
+  match t.pending with
+  | None -> "Idle"
+  | Some { ticket; read } ->
+    let stage = match read with
+      | Graph_before _ -> "Graph_before"
+      | Outline_root _ -> "Outline_root"
+      | Page_root _ -> "Page_root"
+      | Child_page _ -> "Child_page"
+      | Graph_after _ -> "Graph_after"
+    in
+    Printf.sprintf "%s(%Ld)" stage ticket
+;;
+
+module Test : Stm_spec.TEST
+  with type t = t
+   and type input_event = input_event
+   and type output_instruction = output_instruction
+   and type transition = transition
+   and type config = config
+   and type init_error = init_error = struct
+  type nonrec t = t
+  type nonrec input_event = input_event
+  type nonrec output_instruction = output_instruction
+  type nonrec transition = transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+  type nonrec config = config
+  type nonrec init_error = init_error
+
+  let initial = initial
+  let step = step
+  let show_input_event = show_input_event
+  let show = show
+
+  let precond state = function
+    | Cancel | Start _ -> true
+    | Completed (ticket, _) | Read_failed (ticket, _) ->
+      ticket >= 1L && ticket < state.next_ticket
+  ;;
+
+  let query_matches : type a. pending_read -> a Worker.query -> bool = fun stage query ->
+    match stage, query with
+    | (Graph_before _ | Graph_after _), Worker.Graph_info -> true
+    | Outline_root { root; _ }, Worker.Outline_block { uuid; revision = None }
+    | Page_root { root; _ }, Worker.Page { uuid; revision = None } -> Graph.Uuid.equal root uuid
+    | Child_page { current; _ }, Worker.Child_members { parent; revision = None; after } ->
+      Graph.Uuid.equal current.parent parent && current.cursor = after
+    | _ -> false
+  ;;
+
+  let checked_terminal state { next; _ } =
+    next.pending = None && next.next_ticket = state.next_ticket
+  ;;
+
+  let valid_text text =
+    String.length text <= maximum_text_bytes && Journal_validation.is_valid_utf_8 text
+  ;;
+
+  let postcond state event ({ next; effects } as transition) =
+    let fresh_read matches =
+      match next.pending, effects with
+      | Some { ticket; read }, [ Read (emitted, query, _) ] ->
+        ticket = state.next_ticket && emitted = ticket
+        && next.next_ticket = Int64.succ ticket && query_matches read query && matches read
+      | _ -> false
+    in
+    let terminal = checked_terminal state transition in
+    let failed = terminal && match effects with [ Failed message ] -> message <> "" | _ -> false in
+    let unchanged = next = state && effects = [] in
+    let root_children selected page title =
+      if not (valid_text title) then failed
+      else
+        fresh_read (function
+          | Child_page { outline; current; parents = [] } ->
+            current.parent = selected.root && current.cursor = None
+            && outline.page = page && outline.version = selected.version
+            && Rrbvec.to_list outline.fragments = [ title ]
+          | _ -> false)
+    in
+    let child_page { outline; current; parents } (reply : child_page) =
+      (* Detect invalid membership independently of the reducer's incremental walk. *)
+      let ids = List.map (fun (child : block_text) -> child.uuid) reply.items in
+      let unique = Keys.of_list ids in
+      let valid_membership =
+        Keys.cardinal unique = List.length ids && Keys.disjoint unique outline.visited
+        && List.for_all (fun (child : block_text) ->
+          child.parent = current.parent && child.page = outline.page) reply.items
+      in
+      let valid_scope =
+        reply.parent = current.parent
+        && reply.revision_scope = Worker_pure_data.V2_children_revision current.parent
+        && Option.fold ~none:true ~some:(String.equal reply.scope_revision) current.revision
+      in
+      let repeated_cursor = match reply.next with
+        | None -> false
+        | Some cursor -> List.mem cursor (Rrbvec.to_list current.cursors)
+      in
+      let page_bytes =
+        List.fold_left (fun n (child : block_text) ->
+          n + String.length (child_text current.depth child.title))
+          current.gathered_bytes reply.items
+      in
+      if not valid_membership || not valid_scope || repeated_cursor
+         || outline.bytes + page_bytes > maximum_text_bytes
+      then failed
+      else
+        match reply.next with
+        | Some cursor ->
+          fresh_read (function
+            | Child_page { outline = updated; current = continued; _ } ->
+              continued.parent = current.parent && continued.cursor = Some cursor
+              && continued.revision = Some reply.scope_revision
+              && Rrbvec.to_list continued.gathered = Rrbvec.to_list current.gathered @ reply.items
+              && Rrbvec.to_list updated.fragments = Rrbvec.to_list outline.fragments
+            | _ -> false)
+        | None ->
+          let candidate =
+            match Rrbvec.to_list current.gathered @ reply.items with
+            | child :: _ -> Some (current.depth, child)
+            | [] -> List.find_map (fun siblings ->
+                if siblings.offset < Rrbvec.length siblings.items
+                then Some (siblings.depth, Rrbvec.nth siblings.items siblings.offset)
+                else None) parents
+          in
+          let fragments = Rrbvec.to_list outline.fragments in
+          match candidate with
+          | None ->
+            fresh_read (function
+              | Graph_after updated ->
+                updated.version = outline.version && Rrbvec.to_list updated.fragments = fragments
+              | _ -> false)
+          | Some (depth, child) ->
+            let fragment = child_text depth child.title in
+            if depth > maximum_text_bytes / 2 || not (valid_text fragment)
+               || outline.bytes + String.length fragment > maximum_text_bytes
+            then failed
+            else
+              fresh_read (function
+                | Child_page { outline = updated; current = below; _ } ->
+                  below.parent = child.uuid && below.depth = depth + 1 && below.cursor = None
+                  && updated.version = outline.version
+                  && Rrbvec.to_list updated.fragments = fragments @ [ fragment ]
+                | _ -> false)
+    in
+    match event, state.pending with
+    | Cancel, _ -> terminal && effects = []
+    | Start root, _ -> fresh_read (function Graph_before target -> target = root | _ -> false)
+    | Read_failed (ticket, _), Some pending when pending.ticket = ticket -> failed
+    | Completed (ticket, result), Some pending when pending.ticket = ticket ->
+      (match pending.read, result with
+       | Graph_before root, Info_result version ->
+         fresh_read (function Outline_root selected -> selected = { root; version } | _ -> false)
+       | Outline_root selected, Block_result block when block.uuid = selected.root ->
+         root_children selected block.page block.title
+       | Outline_root selected, Missing_block uuid when uuid = selected.root ->
+         fresh_read (function Page_root target -> target = selected | _ -> false)
+       | Page_root selected, Page_result (Some (uuid, title)) when uuid = selected.root ->
+         root_children selected uuid title
+       | Child_page traversal, Children_result reply -> child_page traversal reply
+       | Graph_after outline, Info_result version when version = outline.version ->
+         let expected = String.concat "" (Rrbvec.to_list outline.fragments) in
+         (match clipboard_payload ~text:expected with
+          | Ok _ -> terminal && effects = [ Copied expected ]
+          | Error _ -> failed)
+       | _ -> failed)
+    | (Completed _ | Read_failed _), _ -> unchanged
+  ;;
+
+  let uuid serial =
+    Graph.Uuid.of_string (Printf.sprintf "a2000000-0000-4000-9000-%012Lx" serial)
+    |> Result.get_ok
+  ;;
+
+  let graph_version =
+    { graph_uuid = uuid 0L; generation = "generation"; projection_revision = "projection" }
+  ;;
+
+  let arb_input_event state =
+    let root = uuid state.next_ticket in
+    let other = [ 2, Start root; 1, Cancel ] in
+    let stale = match state.pending with
+      | None -> Int64.pred state.next_ticket
+      | Some pending -> Int64.pred pending.ticket
+    in
+    let other =
+      if stale < 1L then other
+      else (2, Completed (stale, Info_result graph_version)) :: other
+    in
+    let events = match state.pending with
+      | None -> other
+      | Some { ticket; read } ->
+        let complete weight result = weight, Completed (ticket, result) in
+        let replies = match read with
+          | Graph_before _ -> [ complete 24 (Info_result graph_version) ]
+          | Outline_root selected ->
+            [ complete 18 (Block_result
+                { uuid = selected.root; parent = selected.root; page = uuid 0L; title = "Block" })
+            ; complete 8 (Missing_block selected.root)
+            ; complete 1 (Missing_block root)
+            ]
+          | Page_root selected ->
+            [ complete 20 (Page_result (Some (selected.root, "Page")))
+            ; complete 2 (Page_result None)
+            ]
+          | Child_page { outline; current; _ } ->
+            let reply =
+              { parent = current.parent
+              ; revision_scope = Worker_pure_data.V2_children_revision current.parent
+              ; scope_revision = Option.value ~default:"children" current.revision
+              ; items = []
+              ; next = None
+              }
+            in
+            let child =
+              { uuid = root; parent = current.parent; page = outline.page; title = "Line 1\nLine 2" }
+            in
+            [ complete 16 (Children_result reply)
+            ; complete 7 (Children_result { reply with items = [ child ] })
+            ; complete 1 (Children_result { reply with items = [ child; child ] })
+            ]
+          | Graph_after outline ->
+            [ complete 20 (Info_result outline.version)
+            ; complete 3 (Info_result { outline.version with projection_revision = "changed" })
+            ]
+        in
+        (1, Read_failed (ticket, "synthetic read failure")) :: (replies @ other)
+    in
+    QCheck.make ~print:show_input_event
+      (QCheck.Gen.oneof_weighted
+         (List.map (fun (weight, event) -> weight, QCheck.Gen.return event) events))
+  ;;
+end
