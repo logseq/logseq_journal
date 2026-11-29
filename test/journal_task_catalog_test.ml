@@ -135,6 +135,52 @@ let test_resync_failure_and_overflow () =
   let reset = step state Reset in
   require "reset removes the previous graph's default" (Catalog.default_status reset.next = None)
 
+let continue_page state page payload =
+  match step state (Page_received (page, payload)) with
+  | { next; effects = [ Read_page (following, Some _) ] } -> next, following
+  | _ -> Alcotest.fail "expected a continuation"
+
+let test_retired_point_keeps_advertised_default () =
+  let state, page = first_page (initial 8) (Graph_ready 1L) in
+  let next = fixture_continuation () in
+  let state, _ = continue_page state page (result ~next ~default_status:c [definition b "b" "b"]) in
+  let pending = step state (Changes { first_epoch = 3L; ids = [c] }) in
+  let state, page = first_page pending.next (Reload 4L) in
+  let state, _ = continue_page state page (result ~next ~default_status:c []) in
+  let older = step state (Definitions_received { epoch = 3L; slots = [c, None]; next_epoch = 6L }) in
+  require "an older owned point read leaves the newer advertised default intact"
+    (older.effects = [] && Catalog.default_status older.next = Some c);
+  let pending = step older.next (Changes { first_epoch = 6L; ids = [c] }) in
+  let resynced = (step pending.next Resync).next in
+  let late = step resynced (Definitions_received { epoch = 6L; slots = [c, None]; next_epoch = 7L }) in
+  require "a retired point read leaves the advertised default intact"
+    (late.effects = [] && Catalog.default_status late.next = Some c)
+
+let test_deleted_default_stays_absent_on_late_page_failure () =
+  let state, page = first_page (initial 8) (Graph_ready 1L) in
+  let next = fixture_continuation () in
+  let state, following =
+    continue_page state page (result ~next ~default_status:c [definition b "b" "b"])
+  in
+  let pending = step state (Changes { first_epoch = 3L; ids = [c] }) in
+  let deleted = step pending.next (Definitions_received { epoch = 3L; slots = [c, None]; next_epoch = 4L }) in
+  let state, tail =
+    continue_page deleted.next following (result ~next ~default_status:c [definition c "c" "stale-c"])
+  in
+  let message = "tail page failed" in
+  let error = Logseq_db_worker.Error.create ~code:Storage_busy ~message ~details:[] |> Result.get_ok in
+  let failed = step state (Failed { read = Catalog_page tail; request_id = uuid 10; error; message }) in
+  (match failed.effects with
+   | [ Publish_failure (value, _) ] ->
+     require "failure retains the deletion fence for the default"
+       (value.default_status = None && snapshot_titles value = ["b"])
+   | _ -> Alcotest.fail "expected the tail-page failure");
+  match deleted.effects with
+  | [ Publish value ] ->
+    require "the deletion publishes the change to the default alone"
+      (value.default_status = None && snapshot_titles value = ["b"])
+  | _ -> Alcotest.fail "expected publication for a default-only change"
+
 let check_generated_traces () =
   let property =
     QCheck.Test.make ~count:200 ~name:"state-dependent catalog transitions" QCheck.int
@@ -156,6 +202,9 @@ let () =
     [ "pure reducer"
     , [ Alcotest.test_case "paged delta and prune fences" `Quick test_paged_delta_fences
       ; Alcotest.test_case "overflow, failure, resync and reset" `Quick test_resync_failure_and_overflow
+      ; Alcotest.test_case "retired point keeps the advertised default" `Quick test_retired_point_keeps_advertised_default
+      ; Alcotest.test_case "late page failure keeps a deleted default absent" `Quick
+          test_deleted_default_stays_absent_on_late_page_failure
       ; Alcotest.test_case "generated legal traces" `Quick check_generated_traces
       ]
     ]

@@ -66,7 +66,7 @@ type t =
   ; definitions : (int64 * Graph.task_status_definition) Ids.t
   ; lookup_epochs : int64 Ids.t
   ; property_uuid : Graph.Uuid.t option
-  ; default_status : Graph.Uuid.t option
+  ; default : (int64 * Graph.Uuid.t) option
   }
 
 type transition = { next : t; effects : output_instruction list }
@@ -79,7 +79,7 @@ let empty_catalog config =
   ; definitions = Ids.empty
   ; lookup_epochs = Ids.empty
   ; property_uuid = None
-  ; default_status = None
+  ; default = None
   }
 
 let initial config =
@@ -88,7 +88,7 @@ let initial config =
 
 let id = Graph.Uuid.to_string
 let status_available t uuid = t.phase <> Complete || Ids.mem uuid t.definitions
-let default_status t = t.default_status
+let default_status t = Option.map snd t.default
 
 let compare_definitions (a : Graph.task_status_definition) (b : Graph.task_status_definition) =
   let by_order = String.compare a.order b.order in
@@ -99,7 +99,7 @@ let snapshot t =
               |> Array.of_seq in
   Array.sort compare_definitions items;
   { items = Array.to_seq items |> Seq.fold_left Rrbvec.push_back Rrbvec.empty
-  ; default_status = t.default_status
+  ; default_status = default_status t
   ; complete = t.phase = Complete
   }
 
@@ -151,12 +151,13 @@ let receive_page t (page : page_read) (catalog : page_result) =
   match current_page t page with
   | None -> quiet t
   | Some scan ->
+    let deleted_since_scan key = newer_than page.epoch (Ids.find_opt key scan.deletions) in
     let definitions, seen =
       List.fold_left
         (fun (definitions, seen) (definition : Graph.task_status_definition) ->
            let key = id definition.uuid in
            let definitions =
-             if newer_than page.epoch (Ids.find_opt key scan.deletions)
+             if deleted_since_scan key
                 || newer_than page.epoch (Option.map fst (Ids.find_opt key definitions))
              then definitions
              else Ids.add key (page.epoch, definition) definitions
@@ -165,7 +166,11 @@ let receive_page t (page : page_read) (catalog : page_result) =
         (t.definitions, scan.seen)
         catalog.items
     in
-    let t = { t with definitions; property_uuid = catalog.property_uuid; default_status = catalog.default_status } in
+    let default =
+      Option.bind catalog.default_status (fun uuid ->
+        if deleted_since_scan (id uuid) then None else Some (page.epoch, uuid))
+    in
+    let t = { t with definitions; property_uuid = catalog.property_uuid; default } in
     match catalog.next with
     | Some cursor ->
       let page = { page with index = page.index + 1 } in
@@ -181,9 +186,9 @@ let receive_page t (page : page_read) (catalog : page_result) =
           phase = Complete
         ; definitions
         ; lookup_epochs = Ids.filter (fun _ epoch -> epoch >= page.epoch) t.lookup_epochs
-        ; default_status =
-            Option.bind t.default_status (fun uuid ->
-              if Ids.mem (id uuid) definitions then Some uuid else None)
+        ; default =
+            Option.bind t.default (fun ((_, uuid) as default) ->
+              if Ids.mem (id uuid) definitions then Some default else None)
         }
       in
       { next; effects = [ Publish (snapshot next) ] }
@@ -219,20 +224,17 @@ let receive_definitions t ~epoch ~slots ~next_epoch =
                { next with definitions = Ids.add key (epoch, value) next.definitions }, changed, restart
              | None ->
                let phase, overflow = remember_deletion next.config next.phase key epoch in
-               { next with phase; definitions = Ids.remove key next.definitions }, changed, restart || overflow)))
+               let default =
+                 match next.default with
+                 | Some (advertised, status) when advertised <= epoch && Graph.Uuid.equal uuid status -> None
+                 | current -> current
+               in
+               { next with phase; definitions = Ids.remove key next.definitions; default }, changed, restart || overflow)))
       (t, false, false)
       slots
   in
-  let default_status =
-    Option.bind next.default_status (fun uuid ->
-      if Ids.mem (id uuid) next.definitions
-         || not (List.exists (fun (key, _) -> Graph.Uuid.equal uuid key) slots)
-      then Some uuid
-      else None)
-  in
-  let next = { next with default_status } in
   let transition = if restart then start next next_epoch else quiet next in
-  if changed then
+  if changed || default_status next <> default_status t then
     { transition with effects = transition.effects @ [ Publish (snapshot transition.next) ] }
   else transition
 
@@ -342,7 +344,7 @@ module TEST = struct
       && items = List.sort_uniq compare_definitions items
       && List.for_all (fun (d : Graph.task_status_definition) ->
         Option.map snd (Ids.find_opt (id d.uuid) next.definitions) = Some d) items
-      && value.default_status = next.default_status
+      && value.default_status = default_status next
       && value.complete = (next.phase = Complete)
     in
     let valid_scan =
@@ -362,10 +364,10 @@ module TEST = struct
     match event with
     | Reset ->
       quiet && next.phase = Awaiting_graph && Ids.is_empty next.definitions
-      && Ids.is_empty next.lookup_epochs && next.default_status = None && next.property_uuid = None
+      && Ids.is_empty next.lookup_epochs && next.default = None && next.property_uuid = None
     | Resync ->
       quiet && next.phase = Awaiting_graph && next.definitions = t.definitions
-      && Ids.is_empty next.lookup_epochs && next.default_status = t.default_status
+      && Ids.is_empty next.lookup_epochs && next.default = t.default
     | Graph_ready epoch -> if t.phase = Awaiting_graph then started epoch else same
     | Reload epoch -> started epoch
     | Changes { first_epoch; ids } ->
@@ -399,20 +401,23 @@ module TEST = struct
         | _ -> false)
     | Definitions_received { epoch; slots; next_epoch } ->
       let touched = List.filter (fun (uuid, _) -> Ids.find_opt (id uuid) t.lookup_epochs = Some epoch) slots in
-      let changed =
-        List.exists (fun (uuid, _) ->
-          let definition state = Option.map snd (Ids.find_opt (id uuid) state.definitions) in
-          definition t <> definition next) touched
-      in
-      List.for_all (fun (uuid, _) -> Ids.find_opt (id uuid) next.lookup_epochs <> Some epoch) touched
-      && (match effects with
-          | [] -> not changed
-          | [ Publish value ] -> changed && published value
-          | [ Read_page ({ epoch; index = 0 }, None) ] ->
-            not changed && epoch = next_epoch && is_scan epoch
-          | [ Read_page ({ epoch; index = 0 }, None); Publish value ] ->
-            changed && epoch = next_epoch && is_scan epoch && published value
-          | _ -> false)
+      if touched = [] then same
+      else (
+        let changed =
+          default_status next <> default_status t
+          || List.exists (fun (uuid, _) ->
+            let definition state = Option.map snd (Ids.find_opt (id uuid) state.definitions) in
+            definition t <> definition next) touched
+        in
+        List.for_all (fun (uuid, _) -> Ids.find_opt (id uuid) next.lookup_epochs <> Some epoch) touched
+        && (match effects with
+            | [] -> not changed
+            | [ Publish value ] -> changed && published value
+            | [ Read_page ({ epoch; index = 0 }, None) ] ->
+              not changed && epoch = next_epoch && is_scan epoch
+            | [ Read_page ({ epoch; index = 0 }, None); Publish value ] ->
+              changed && epoch = next_epoch && is_scan epoch && published value
+            | _ -> false))
     | Abandoned read -> if current read then quiet && retired read else same
     | Failed failure ->
       if current failure.read
@@ -426,6 +431,7 @@ module TEST = struct
     let latest = match t.phase with Loading scan -> scan.page.epoch | _ -> 0L in
     let latest = Ids.fold (fun _ epoch acc -> max acc epoch) t.lookup_epochs latest in
     let latest = Ids.fold (fun _ (epoch, _) acc -> max acc epoch) t.definitions latest in
+    let latest = Option.fold ~none:latest ~some:(fun (epoch, _) -> max epoch latest) t.default in
     let epoch = Int64.succ latest in
     let uuid n =
       Printf.sprintf "a6200000-0000-4000-8000-%012d" n |> Graph.Uuid.of_string |> Result.get_ok
