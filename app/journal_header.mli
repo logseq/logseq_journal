@@ -91,11 +91,18 @@ val feedback
 
 val date_header : ?relative_label:string -> title:string -> unit -> Journal_view.View.t
 
-val detail_text : ?title:Journal_model.Title.t -> id:string -> depth:int -> string -> Journal_view.View.t
-val bounded_text : child:bool -> Journal_model.Title.t -> Journal_view.View.t
+val detail_text
+  :  ?title:Journal_model.Title.t
+  -> ?quoted:bool
+  -> id:string
+  -> depth:int
+  -> string
+  -> Journal_view.View.t
+val bounded_text : ?quoted:bool -> child:bool -> Journal_model.Title.t -> Journal_view.View.t
 
-(** Build a native code card for a standalone fenced block, or return [None]. *)
-val code_block : id:string -> string -> Journal_view.View.t option
+(** Show the original source of a block with the [code] tag in a native code
+    card. A [quote] tag also gives the card a quote rail. *)
+val code_block : Journal_model.t -> Journal_view.View.t option
 
 val detail_row : depth:int -> Journal_view.View.t -> Journal_view.View.t
 

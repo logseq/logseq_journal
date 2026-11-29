@@ -204,20 +204,28 @@ let view
                     then Some p.title else None) (Journal_model.properties parent))))
           in
           let property_value = Option.is_some (created_from block) in
-          let field ~key name value =
+          let field name content =
             V.column ~spacing:4. ~alignment:Leading
               [ V.of_lui (Lui_elements.text ~value:name ~style_class:"caption" ~foreground:"secondary" [])
-              ; Journal_header.detail_text ~title:(render_title value)
-                  ~id:key ~depth:2 value ]
+              ; content ]
+          in
+          let text_depth = if property_value then 2 else depth in
+          let text =
+            match Journal_header.code_block block with
+            | Some card -> card
+            | None ->
+              Journal_header.detail_text ~title:(render_title source)
+                ~quoted:(Journal_model.has_tag block ~name:"quote") ~id ~depth:text_depth source
           in
           let text =
-            if property_value then field ~key:id (Option.value property_name ~default:"Property") source
-            else match Journal_header.code_block ~id source with
-              | Some card -> card
-              | None -> Journal_header.detail_text ~title:(render_title source) ~id ~depth source
+            if property_value then field (Option.value property_name ~default:"Property") text else text
           in
-          let fields = List.map (fun (name, value) ->
-            field ~key:("detail-property:" ^ Journal_model.id block ^ ":" ^ name) name value) named_sources in
+          let fields =
+            List.map (fun (name, value) ->
+              let key = "detail-property:" ^ Journal_model.id block ^ ":" ^ name in
+              field name (Journal_header.detail_text ~title:(render_title value) ~id:key ~depth:2 value))
+              named_sources
+          in
           V.column ~spacing:8. ~alignment:Leading
             ((text :: Journal_row.metadata ~status_name:status_name block)
              @ fields)
