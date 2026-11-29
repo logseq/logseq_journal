@@ -1,4 +1,4 @@
 (test
  (name test_mirror_deletion)
- (modules mirror_deletion_contract test_mirror_deletion)
- (libraries logseq_overlay_db_mirror_deletion qcheck-core stm_spec))
+ (modules test_mirror_deletion)
+ (libraries logseq_overlay_db_mirror_deletion qcheck-core))

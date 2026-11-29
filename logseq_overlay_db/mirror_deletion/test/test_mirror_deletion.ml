@@ -1,19 +1,51 @@
-module Contract = Mirror_deletion_contract
-open Contract
+type generation =
+  | Original
+  | Replacement
+
+type receipt =
+  | Original_receipt
+  | Observed_receipt
+
+type error =
+  | Stale
+  | Rename_failed
+
+module Machine = Logseq_overlay_db_mirror_deletion.Mirror_deletion.Make (struct
+    type nonrec generation = generation
+    type nonrec receipt = receipt
+    type nonrec error = error
+
+    let equal_generation = ( = )
+    let stale = Stale
+  end)
+
+module Contract = Machine.Test (struct
+    let different_generation = function
+      | Original -> Replacement
+      | Replacement -> Original
+    ;;
+
+    let renamed_receipt = Original_receipt
+    let observed_receipt = Observed_receipt
+    let rename_error = Rename_failed
+    let equal_receipt = ( = )
+    let equal_error = ( = )
+  end)
+
 open Machine
 
 let check_trace config trace =
   List.fold_left
     (fun state (event, expected_effects, expected_durable) ->
-       let ({ next; effects } as transition) = step state event in
+       let ({ next; effects } as transition) = Contract.step state event in
        if
          not
-           (postcond state event transition
+           (Contract.postcond state event transition
             && effects = expected_effects
             && is_durable next = expected_durable)
        then failwith (show state ^ ": " ^ show_input_event event);
        next)
-    (Result.get_ok (initial config))
+    (Result.get_ok (Contract.initial config))
     trace
   |> ignore
 ;;
@@ -93,13 +125,16 @@ let check_generated_traces () =
          if remaining = 0
          then true
          else (
-           let event = QCheck.Gen.generate1 ~rand:random (arb_input_event state).gen in
-           let transition = step state event in
-           if not (precond state event && postcond state event transition)
+           let event =
+             QCheck.Gen.generate1 ~rand:random (Contract.arb_input_event state).gen
+           in
+           let transition = Contract.step state event in
+           if
+             not (Contract.precond state event && Contract.postcond state event transition)
            then QCheck.Test.fail_reportf "%s: %s" (show state) (show_input_event event)
            else run transition.next (remaining - 1))
        in
-       run (Result.get_ok (initial config)) 32)
+       run (Result.get_ok (Contract.initial config)) 32)
   |> QCheck.Test.check_exn ~rand:(Random.State.make [| 0x41A |])
 ;;
 
