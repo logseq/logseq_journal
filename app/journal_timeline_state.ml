@@ -14,6 +14,34 @@ type slot =
       }
   | Feed_continuation of { cursor : Journal_graph_projection.feed_cursor }
 
+type input_event =
+  | Reset of { today : int }
+  | Set_today of { today : int }
+  | Begin_request of { generation : int64; request : request }
+  | Apply_feed of { generation : int64; feed : Journal_graph_projection.feed }
+  | Refresh_feed of
+      { generation : int64; complete : bool; feed : Journal_graph_projection.feed }
+  | Apply_timeline_entry_page of
+      { generation : int64; value : Journal_graph_projection.timeline_entry_page }
+  | Fail_feed_request of { generation : int64 }
+  | Fail_day_request of
+      { generation : int64; day : int; stale_cursor : bool; message : string }
+  | Retry_day of { day : int }
+  | Replace_block of Journal_model.t
+  | Remove_block of { block_id : string }
+  | Replace_timeline_entry of Journal_graph_projection.timeline_entry
+  | Replace_timeline_entry_page of
+      { page : Journal_graph_projection.page; value : Journal_graph_projection.timeline_entry_page }
+  | Prepend_timeline_entry of Journal_graph_projection.timeline_entry
+  | Observe_visible_range of { first_index : int; last_exclusive : int }
+  | Request_top
+  | Cancel_scroll
+  | Complete_scroll of { token : int64; outcome : Journal_view.View.Native_list.outcome }
+
+type config = { today : int }
+type init_error = |
+type output_instruction = |
+
 module Days = Map.Make (Int)
 module Entries = Map.Make (String)
 
@@ -51,6 +79,11 @@ type t =
   ; day_failures : (int * string) list
   }
 
+type transition =
+  { next : t
+  ; effects : output_instruction list
+  }
+
 let maximum_hidden_days = 512
 let maximum_recovery_packet = 512
 let initial_visible_count = 40
@@ -71,6 +104,8 @@ let empty ~today =
   ; day_failures = []
   }
 ;;
+
+let initial ({ today } : config) = Ok (empty ~today)
 
 let reset (state : t) ~today =
   { (empty ~today) with
@@ -1832,3 +1867,333 @@ let complete_scroll state ~token ~outcome =
     { state with scroll_target = None; scroll_outcome = Some outcome }
   | None | Some _ -> state
 ;;
+
+let step state event =
+  let next =
+    match event with
+    | Reset { today } -> reset state ~today
+    | Set_today { today } -> set_today state ~today
+    | Begin_request { generation; request } -> begin_request state ~generation request
+    | Apply_feed { generation; feed } -> apply_feed state ~generation feed
+    | Refresh_feed { generation; complete; feed } ->
+      refresh_feed state ~generation ~complete feed
+    | Apply_timeline_entry_page { generation; value } ->
+      apply_timeline_entry_page state ~generation value
+    | Fail_feed_request { generation } -> fail_feed_request state ~generation
+    | Fail_day_request { generation; day; stale_cursor; message } ->
+      fail_day_request state ~generation ~day ~stale_cursor ~message
+    | Retry_day { day } -> retry_day state ~day
+    | Replace_block block -> replace_block state block
+    | Remove_block { block_id } -> remove_block state ~block_id
+    | Replace_timeline_entry entry -> replace_timeline_entry state entry
+    | Replace_timeline_entry_page { page; value } ->
+      replace_timeline_entry_page state ~page value
+    | Prepend_timeline_entry entry -> prepend_timeline_entry state entry
+    | Observe_visible_range { first_index; last_exclusive } ->
+      observe_visible_range state ~first_index ~last_exclusive
+    | Request_top -> request_top state
+    | Cancel_scroll -> cancel_scroll state
+    | Complete_scroll { token; outcome } -> complete_scroll state ~token ~outcome
+  in
+  { next; effects = [] }
+;;
+
+let show_input_event = function
+  | Reset _ -> "Reset"
+  | Set_today _ -> "Set_today"
+  | Begin_request { generation; request } ->
+    let kind = match request with
+      | Feed { cursor = None } -> "initial feed"
+      | Feed { cursor = Some _ } -> "older feed"
+      | Day _ -> "day"
+    in
+    Printf.sprintf "Begin_request(%Ld, %s)" generation kind
+  | Apply_feed { generation; _ } -> Printf.sprintf "Apply_feed(%Ld)" generation
+  | Refresh_feed { generation; complete; _ } ->
+    Printf.sprintf "Refresh_feed(%Ld, complete=%b)" generation complete
+  | Apply_timeline_entry_page { generation; _ } ->
+    Printf.sprintf "Apply_timeline_entry_page(%Ld)" generation
+  | Fail_feed_request { generation } -> Printf.sprintf "Fail_feed_request(%Ld)" generation
+  | Fail_day_request { generation; stale_cursor; _ } ->
+    Printf.sprintf "Fail_day_request(%Ld, stale_cursor=%b)" generation stale_cursor
+  | Retry_day _ -> "Retry_day"
+  | Replace_block _ -> "Replace_block"
+  | Remove_block _ -> "Remove_block"
+  | Replace_timeline_entry _ -> "Replace_timeline_entry"
+  | Replace_timeline_entry_page _ -> "Replace_timeline_entry_page"
+  | Prepend_timeline_entry _ -> "Prepend_timeline_entry"
+  | Observe_visible_range { first_index; last_exclusive } ->
+    Printf.sprintf "Observe_visible_range(%d, %d)" first_index last_exclusive
+  | Request_top -> "Request_top"
+  | Cancel_scroll -> "Cancel_scroll"
+  | Complete_scroll { token; _ } -> Printf.sprintf "Complete_scroll(%Ld)" token
+;;
+
+let show state =
+  Printf.sprintf
+    "Timeline(slots=%d, visible=[%d,%d), pending=%b, recovery=%b, failed_days=%d, scroll=%Ld, target=%b)"
+    (total_count state)
+    state.visible_first
+    state.visible_last_exclusive
+    (Option.is_some state.pending)
+    (Option.is_some state.recovery)
+    (List.length state.day_failures)
+    state.scroll_generation
+    (Option.is_some state.scroll_target)
+;;
+
+module Test = struct
+  type nonrec t = t
+  type nonrec config = config
+  type nonrec init_error = init_error
+  type nonrec input_event = input_event
+  type nonrec output_instruction = output_instruction
+  type nonrec transition = transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  let initial = initial
+  let step = step
+  let show = show
+  let show_input_event = show_input_event
+
+  let precond state = function
+    | Begin_request { generation; request = Feed { cursor = None } } ->
+      (match pending_request state with
+       | None -> true
+       | Some (active, _) -> Int64.compare generation active > 0)
+    | Begin_request { request; _ } -> next_request state = Some request
+    | Retry_day { day } -> pending_request state = None && day_error state ~day <> None
+    | _ -> true
+  ;;
+
+  let same_scroll before after =
+    scroll_generation after = scroll_generation before
+    && scroll_target after = scroll_target before
+    && scroll_outcome after = scroll_outcome before
+  ;;
+
+  let retains_continuation state request =
+    fold_slots
+      (fun retained slot ->
+         retained
+         || match slot, request with
+            | Day_continuation slot, Day request ->
+              slot.day = request.day && slot.after = request.after
+            | Feed_continuation slot, Feed { cursor = Some cursor } -> slot.cursor = cursor
+            | _ -> false)
+      false
+      state
+  ;;
+
+  let postcond state event { next; effects } =
+    let pending = pending_request state in
+    let idle = pending_request next = None in
+    let same_rows = state.slots == next.slots in
+    let retains_scroll =
+      match event with
+      | Request_top | Cancel_scroll | Complete_scroll _ | Prepend_timeline_entry _ -> true
+      | _ -> same_scroll state next
+    in
+    let expected_day = match event with Reset { today } | Set_today { today } -> today | _ -> today state in
+    effects = []
+    && today next = expected_day
+    && (idle || next_request next = None)
+    && retains_scroll
+    && match event with
+       | Reset _ ->
+         idle && next_request next = None && not (has_retained next) && total_count next = 0
+       | Set_today _ -> same_rows && pending_request next = pending
+       | Begin_request { generation; request } ->
+         (match pending, request with
+          | None, _ -> pending_request next = Some (generation, request) && same_rows
+          | Some (active, _), Feed { cursor = None } when Int64.compare generation active > 0 ->
+            pending_request next = Some (generation, request) && same_rows
+          | _ -> next == state)
+       | Refresh_feed { generation; _ } ->
+         (match pending with
+          | Some (active, Feed { cursor = None }) when active = generation -> idle
+          | _ -> next == state)
+       | Apply_feed { generation; _ }
+       | Apply_timeline_entry_page { generation; _ } ->
+         (match pending, event with
+          | Some (active, Feed { cursor = None }), Apply_feed _ when active = generation -> idle
+          | Some (active, (Feed _ as request)), Apply_feed _ when active = generation ->
+            if retains_continuation state request then idle else next == state
+          | Some (active, (Day { day; _ } as request)), _ when active = generation ->
+            let can_complete =
+              match state.recovery with
+              | Some recovery -> recovery.day = day
+              | None -> retains_continuation state request
+            in
+            if can_complete then idle else next == state
+          | _ -> next == state)
+       | Fail_feed_request { generation } ->
+         (match pending with
+          | Some (active, Feed _) when active = generation ->
+            let demand =
+              Option.map (fun r -> Day { day = r.day; after = r.next_cursor }) state.recovery
+            in
+            idle && same_rows && next_request next = demand
+          | _ -> next == state)
+       | Fail_day_request { generation; day; stale_cursor; message } ->
+         (match pending with
+          | Some (active, Day request) when active = generation && request.day = day ->
+            idle
+            && same_rows
+            && (if stale_cursor && request.after <> None && state.recovery = None
+                then day_error next ~day = None && next_request next = Some (Day { day; after = None })
+                else day_error next ~day = Some message)
+          | _ -> next == state)
+       | Retry_day { day } ->
+         if precond state event
+         then idle && same_rows && day_error next ~day = None
+              && next_request next = Some (Day { day; after = None })
+         else next == state
+       | Observe_visible_range { first_index; last_exclusive } ->
+         let first = max 0 (min (total_count state) first_index) in
+         let last = max first (min (total_count state) last_exclusive) in
+         same_rows && pending_request next = pending
+         && first_visible_index next = first && next.visible_last_exclusive = last
+       | Request_top ->
+         (match scroll_target state with
+          | Some _ -> next == state
+          | None ->
+            let token = Int64.succ (scroll_generation state) in
+            same_rows && pending_request next = pending
+            && scroll_generation next = token && scroll_outcome next = None
+            && scroll_target next = Some (token, today state, "day:" ^ string_of_int (today state)))
+       | Cancel_scroll ->
+         (match scroll_target state with
+          | None -> next == state
+          | Some _ ->
+            same_rows && pending_request next = pending
+            && scroll_generation next = scroll_generation state
+            && scroll_target next = None && scroll_outcome next = Some Cancelled)
+       | Complete_scroll { token; outcome } ->
+         (match scroll_target state with
+          | Some (active, _, _) when active = token ->
+            same_rows && pending_request next = pending
+            && scroll_generation next = scroll_generation state
+            && scroll_target next = None && scroll_outcome next = Some outcome
+          | _ -> next == state)
+       | Prepend_timeline_entry _ ->
+         let token = Int64.succ (scroll_generation state) in
+         scroll_generation next = token && scroll_outcome next = None
+         && first_visible_index next = 0
+         && Option.fold ~none:true ~some:(fun (active, _, _) -> active = token) (scroll_target next)
+       | Replace_block _ | Remove_block _ | Replace_timeline_entry _
+       | Replace_timeline_entry_page _ -> true
+  ;;
+
+  let fixture_day = 20260809
+  let fixture_page : Journal_graph_projection.page =
+    { id = "00000002-0000-4000-8000-000000000001"; day = fixture_day; title = "Fixture day" }
+  ;;
+
+  let fixture_entry index =
+    let creation_time =
+      Journal_time.create
+        ~instant_unix_ms:1_786_237_200_000L
+        ~local_day:fixture_day
+        ~local_minute_of_day:540
+      |> Result.get_ok
+    in
+    let block =
+      Journal_model.create
+        ~id:(Printf.sprintf "00000001-0000-4000-8000-%012d" index)
+        ~page_id:fixture_page.id
+        ~journal_day:fixture_day
+        ~parent_id:None
+        ~sibling_order:(Printf.sprintf "%012d" index)
+        ~source:"Fixture block"
+        ~task_state:No_status
+        ~child_count:0
+        ~creation_time
+        ~revision:"fixture-1"
+        ~last_mutation_id:"00000003-0000-4000-8000-000000000001"
+      |> Result.get_ok
+    in
+    { Journal_graph_projection.block; child_summaries = [] }
+  ;;
+
+  let fixture_feed (first : Journal_graph_projection.timeline_entry) : Journal_graph_projection.feed =
+    let day_cursor =
+      { Journal_graph_projection.after_sibling_order = Journal_model.sibling_order first.block
+      ; after_block_id = Journal_model.id first.block
+      ; protocol_cursor = None
+      }
+    in
+    { days =
+        [ { page = fixture_page
+          ; entries = [ first ]
+          ; has_more_entries = true
+          ; continuation = Some day_cursor
+          }
+        ]
+    ; slot_count = 3
+    ; continuation = Some { before_day = Some fixture_day; skipped_day = None }
+    ; prioritized_day = None
+    }
+  ;;
+
+  let arb_input_event state =
+    let open QCheck in
+    let first = fixture_entry 1 in
+    let count = total_count state in
+    let initial generation = Begin_request { generation; request = Feed { cursor = None } } in
+    let supersede generation events =
+      if generation = Int64.max_int then events else initial (Int64.succ generation) :: events
+    in
+    let scroll =
+      match scroll_target state with
+      | None -> [ Request_top ]
+      | Some (token, _, _) ->
+        [ Request_top
+        ; Cancel_scroll
+        ; Complete_scroll { token; outcome = Succeeded }
+        ; Complete_scroll { token = Int64.pred token; outcome = Cancelled }
+        ]
+    in
+    let paging =
+      match pending_request state with
+      | None ->
+        let demanded = Option.map (fun request -> Begin_request { generation = 2L; request }) (next_request state) in
+        let retry = Option.map (fun _ -> Retry_day { day = fixture_day }) (day_error state ~day:fixture_day) in
+        initial 1L :: (Option.to_list demanded @ Option.to_list retry)
+      | Some (generation, Feed { cursor }) ->
+        let feed = fixture_feed first in
+        let completions =
+          match cursor with
+          | None ->
+            [ Apply_feed { generation; feed }; Refresh_feed { generation; feed; complete = true } ]
+          | Some _ ->
+            [ Apply_feed { generation; feed = { feed with days = []; slot_count = 0; continuation = None } } ]
+        in
+        supersede generation
+          (Fail_feed_request { generation }
+           :: Fail_feed_request { generation = Int64.pred generation }
+           :: completions)
+      | Some (generation, Day { day; after }) ->
+        let entries =
+          if day <> fixture_day then []
+          else if after = None then [ first; fixture_entry 2 ]
+          else [ fixture_entry 2 ]
+        in
+        let value = { Journal_graph_projection.entries; continuation = None } in
+        supersede generation
+          [ Apply_timeline_entry_page { generation; value }
+          ; Fail_day_request { generation; day; stale_cursor = true; message = "Fixture failure" }
+          ; Fail_day_request
+              { generation = Int64.pred generation; day; stale_cursor = false; message = "Fixture failure" }
+          ]
+    in
+    oneof_list ~print:show_input_event
+      (Observe_visible_range { first_index = 0; last_exclusive = count }
+       :: Observe_visible_range { first_index = count; last_exclusive = count }
+       :: Prepend_timeline_entry first
+       :: Reset { today = fixture_day }
+       :: (paging @ scroll))
+  ;;
+end

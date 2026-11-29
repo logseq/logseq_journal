@@ -6198,9 +6198,10 @@ let test_timeline_relative_date_headers () =
           ; entries = [{block=block day; child_summaries=[]}]; has_more_entries = false; continuation = None }) days
       ; slot_count = 5; continuation = None; prioritized_day = None }
     in
-    let state = T.empty ~today
-      |> fun state -> T.begin_request state ~generation:1L (Feed { cursor = None })
-      |> fun state -> T.apply_feed state ~generation:1L feed
+    let advance state event = (T.step state event).next in
+    let state = T.initial { today } |> Result.get_ok
+      |> fun state -> advance state (Begin_request { generation = 1L; request = Feed { cursor = None } })
+      |> fun state -> advance state (Apply_feed { generation = 1L; feed })
     in
     let build state = Journal_timeline.view ~state
       ~render_source:Fun.id ~render_media:(fun ~title:_ ~root:_ ~image_children:_ child -> child)
@@ -6229,7 +6230,7 @@ let test_timeline_relative_date_headers () =
       assert_label today (Some "today");
       assert_label yesterday (Some "yesterday");
       assert_label other None;
-      ignore (Lui_app.send app (T.set_today state ~today:yesterday));
+      ignore (Lui_app.send app (advance state (Set_today { today = yesterday })));
       ignore (Lui_app.flush app);
       assert_label yesterday (Some "today");
       assert_label today None)

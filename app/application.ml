@@ -7,6 +7,14 @@ module Worker = Logseq_db_worker_lui.Journal_worker
 module Journal_worker_runtime = Logseq_db_worker_lui.Journal_worker_runtime
 module Journal_worker_ids = Journal_worker_ids
 
+let initial_timeline ~today =
+  match Journal_timeline_state.initial { today } with
+  | Ok timeline -> timeline
+  | Error _ -> .
+;;
+
+let advance_timeline timeline event = (Journal_timeline_state.step timeline event).next
+
 let unlock_log_count = Atomic.make 0
 
 let unlock_log format =
@@ -453,13 +461,13 @@ let select_destination state destination =
        && state.modal = No_modal
        && state.graph_ready
     then
-      let timeline = Journal_timeline_state.request_top state.timeline in
+      let timeline = advance_timeline state.timeline Request_top in
       if timeline == state.timeline then state else { state with timeline }
     else state)
   else
     { state with
       routes = Journal_routes.select_destination state.routes destination
-    ; timeline = Journal_timeline_state.cancel_scroll state.timeline
+    ; timeline = advance_timeline state.timeline Cancel_scroll
     }
     |> fun state ->
     favorites_event state (Select (destination = Journal_routes.Favorites))
@@ -503,7 +511,7 @@ let root_startup_state =
   ; filters = initial_filters
   ; filter_error = None
   ; filters_restored = false
-  ; timeline = Journal_timeline_state.empty ~today:0
+  ; timeline = initial_timeline ~today:0
   ; timeline_structure_revision = 0
   ; next_request_generation = 1L
   ; next_local_sequence = 1L
@@ -734,7 +742,7 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
   ; filters = initial_filters
   ; filter_error = None
   ; filters_restored = false
-  ; timeline = Journal_timeline_state.empty ~today:0
+  ; timeline = initial_timeline ~today:0
   ; feed_loaded = false
   ; task_catalog = Task_catalog.empty
   ; task_status_page = 0
@@ -999,7 +1007,7 @@ let open_detail_state state detail request_generation =
         else Option.map Journal_detail.root after) in
     let timeline=match accepted with
       | Some root when Journal_model.id root<>Journal_model.page_id root
-          && Journal_model.journal_day_opt root<>None->Journal_timeline_state.replace_block state.timeline root
+          && Journal_model.journal_day_opt root<>None->advance_timeline state.timeline (Replace_block root)
       | _->state.timeline in
     {state with routes;timeline}
 ;;
@@ -1015,7 +1023,7 @@ let commit_deleted ~discard state block_id =
   favorites_event
     { state with
       routes
-    ; timeline = Journal_timeline_state.remove_block state.timeline ~block_id
+    ; timeline = advance_timeline state.timeline (Remove_block { block_id })
     }
     (Hide_target block_id)
 ;;
@@ -1284,7 +1292,7 @@ let back_state state =
   let timeline =
     match detail_root, Journal_routes.route routes with
     | Some root, Journal_routes.Timeline when Journal_model.journal_day_opt root <> None
-      -> Journal_timeline_state.replace_block state.timeline root
+      -> advance_timeline state.timeline (Replace_block root)
     | _ -> state.timeline
   in
   { state with routes; timeline }
@@ -1309,7 +1317,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     if not(owns_capture state command) then state else
     let timeline=match result with
       | Block_captured{timeline_entry_update=Some entry;_}->
-        Journal_timeline_state.prepend_timeline_entry state.timeline entry
+        advance_timeline state.timeline (Prepend_timeline_entry entry)
       | _->state.timeline in
     let state=Option.fold ~none:state ~some:(report_coordination_error state
       ~operation:"appendJournal" ~phase:"presentation") failure in
@@ -1456,8 +1464,9 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        state
      | Some calendar, _ when state.graph_ready ->
        { state with
-         timeline = Journal_timeline_state.begin_request state.timeline
-           ~generation:request_generation (Feed {cursor=None})
+         timeline =
+           advance_timeline state.timeline
+             (Begin_request { generation = request_generation; request = Feed { cursor = None } })
        ; feed_refresh =
            Some
              { generation = request_generation
@@ -1480,27 +1489,24 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        then (
          let today = refresh.context.local_day in
          let timeline =
-           Journal_timeline_state.set_today state.timeline ~today
+           advance_timeline state.timeline (Set_today { today })
            |> fun timeline ->
-           Journal_timeline_state.begin_request timeline
-             ~generation:request_generation (Feed { cursor = None })
+           advance_timeline timeline
+             (Begin_request { generation = request_generation; request = Feed { cursor = None } })
          in
          let timeline =
            match refresh.cause with
            | Calendar_refresh ->
-             Journal_timeline_state.apply_feed timeline ~generation:request_generation feed
+             advance_timeline timeline (Apply_feed { generation = request_generation; feed })
            | Sync_refresh ->
-             Journal_timeline_state.refresh_feed timeline
-               ~generation:request_generation ~complete feed
+             advance_timeline timeline (Refresh_feed { generation = request_generation; complete; feed })
          in
          let timeline =
            if complete
            then timeline
            else
-             Journal_timeline_state.begin_request
-               timeline
-               ~generation:request_generation
-               (Feed { cursor = None })
+             advance_timeline timeline
+               (Begin_request { generation = request_generation; request = Feed { cursor = None } })
          in
          let next_feed_loaded = state.feed_loaded || complete in
          if (not state.feed_loaded) && next_feed_loaded
@@ -1531,19 +1537,14 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
          | Some (_, Feed { cursor = Some _ }) | Some (_, Day _) | None -> false
        in
        let timeline =
-         Journal_timeline_state.apply_feed
-           state.timeline
-           ~generation:request_generation
-           feed
+         advance_timeline state.timeline (Apply_feed { generation = request_generation; feed })
        in
        let timeline =
          if complete || not accepted_initial_feed
          then timeline
          else
-           Journal_timeline_state.begin_request
-             timeline
-             ~generation:request_generation
-             (Feed { cursor = None })
+           advance_timeline timeline
+             (Begin_request { generation = request_generation; request = Feed { cursor = None } })
        in
        let next_feed_loaded = state.feed_loaded || (accepted_initial_feed && complete) in
        if (not state.feed_loaded) && next_feed_loaded
@@ -1574,12 +1575,13 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        let state = if stale_cursor then state else record_failure_source state failure in
        { state with
          timeline =
-           Journal_timeline_state.fail_day_request
-             state.timeline
-             ~generation:request_generation
-             ~day
-             ~stale_cursor
-             ~message:(failure_source_message failure)
+           advance_timeline state.timeline
+             (Fail_day_request
+                { generation = request_generation
+                ; day
+                ; stale_cursor
+                ; message = failure_source_message failure
+                })
        }
      | _ -> state)
   | Detail_loaded { request_generation; detail } ->
@@ -1602,8 +1604,8 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     let accept_failure state =
       let state =
         { state with
-          timeline = Journal_timeline_state.fail_feed_request state.timeline
-            ~generation:request_generation
+          timeline =
+            advance_timeline state.timeline (Fail_feed_request { generation = request_generation })
         ; feed_refresh =
             (match state.feed_refresh with
              | Some refresh when refresh.generation = request_generation -> None
@@ -1670,7 +1672,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     ; timeline =
         Option.fold
           ~none:state.timeline
-          ~some:(Journal_timeline_state.prepend_timeline_entry state.timeline)
+          ~some:(fun entry -> advance_timeline state.timeline (Prepend_timeline_entry entry))
           timeline_entry_update
     }
   | Block_updated { block; timeline_entry_update } ->
@@ -1697,19 +1699,19 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
           ~none:
             (if Journal_model.journal_day_opt block = None
              then state.timeline
-             else Journal_timeline_state.replace_block state.timeline block)
-          ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+             else advance_timeline state.timeline (Replace_block block))
+          ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
           timeline_entry_update
     }
   | Block_removed { block_id } -> commit_deleted ~discard state block_id
   | Block_observed_missing { block_id } ->
     favorites_event
-      {state with timeline=Journal_timeline_state.remove_block state.timeline ~block_id}
+      { state with timeline = advance_timeline state.timeline (Remove_block { block_id }) }
       Invalidate
   | Page_tree_reconciled { page; value } ->
     { state with
       timeline =
-        Journal_timeline_state.replace_timeline_entry_page state.timeline ~page value
+        advance_timeline state.timeline (Replace_timeline_entry_page { page; value })
     }
   | Projection_unavailable operation ->
     let operation, message = match operation with
@@ -1735,12 +1737,12 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     in
     let state = { state with routes;
       timeline=Option.fold ~none:state.timeline
-        ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+        ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
         timeline_entry_update } in
     (match state.pending_status with
      | Some pending when String.equal pending.block_id (Journal_model.id latest) ->
        { state with
-         timeline = Journal_timeline_state.replace_block state.timeline latest
+         timeline = advance_timeline state.timeline (Replace_block latest)
        ; pending_status = None
        ; timeline_notice = Some (Status_failed "Status changed elsewhere. Try again.")
        }
@@ -1789,7 +1791,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     ; timeline =
         Option.fold
           ~none:state.timeline
-          ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+          ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
           timeline_entry_update
     }
   | Block_found _ -> state
@@ -1803,9 +1805,9 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
              ~none:
                (Option.fold
                   ~none:state.timeline
-                  ~some:(Journal_timeline_state.replace_block state.timeline)
+                  ~some:(fun block -> advance_timeline state.timeline (Replace_block block))
                   parent)
-             ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+             ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
              timeline_entry_update
        ; pending_delete = None
        ; timeline_notice = None
@@ -1829,8 +1831,8 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
            (if Journal_model.journal_day_opt latest = None
             then state.timeline
             else Option.fold
-              ~none:(Journal_timeline_state.replace_block state.timeline latest)
-              ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+              ~none:(advance_timeline state.timeline (Replace_block latest))
+              ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
               timeline_entry_update)
        ; pending_delete = None
        ; timeline_notice =
@@ -1970,7 +1972,7 @@ module Root_navigation_machine = struct
     ; favorites_requests = []
     ; pending_delete = None
     ; pending_status = None
-    ; timeline = Journal_timeline_state.empty ~today:0
+    ; timeline = initial_timeline ~today:0
     ; task_catalog = Task_catalog.empty
     ; task_status_page = 0
     ; reference_sources = Reference_sources.empty
@@ -4080,7 +4082,7 @@ let start
         then restored
         else
           { restored with feed_loaded = false; feed_refresh = None
-          ; timeline = Journal_timeline_state.empty ~today:(Journal_calendar.local_day calendar)
+          ; timeline = initial_timeline ~today:(Journal_calendar.local_day calendar)
           ; timeline_structure_revision = state.timeline_structure_revision + 1
           ; presented_feed_context = None } in
       let warning = match List.assoc_opt (graph_filter_key id) !filter_preferences with
@@ -5874,12 +5876,8 @@ let start
                 let context = feed_projection_context calendar in
                 { state with
                   timeline =
-                    (Journal_timeline_state.empty ~today:context.local_day
-                     |> fun timeline ->
-                     Journal_timeline_state.begin_request
-                       timeline
-                       ~generation:feed_generation
-                       (Feed { cursor = None }))
+                    advance_timeline (initial_timeline ~today:context.local_day)
+                      (Begin_request { generation = feed_generation; request = Feed { cursor = None } })
                 ; next_request_generation = Int64.succ feed_generation
                 })
           in
@@ -6773,9 +6771,8 @@ let start
           else
             { state with
               timeline =
-                (Journal_timeline_state.empty ~today:context.local_day
-                 |> fun timeline ->
-                 Journal_timeline_state.begin_request timeline ~generation request)
+                advance_timeline (initial_timeline ~today:context.local_day)
+                  (Begin_request { generation; request })
             ; feed_loaded = false
             ; presented_feed_context = None
             ; feed_refresh = None
@@ -6853,7 +6850,7 @@ let start
            then
              { state with
                timeline =
-                 Journal_timeline_state.begin_request state.timeline ~generation request
+                 advance_timeline state.timeline (Begin_request { generation; request })
              ; next_request_generation = Int64.succ generation
              }
            else state))
@@ -6867,12 +6864,8 @@ let start
                 | Some message, Journal_timeline_state.Day { day; _ } ->
                   { state with
                     timeline =
-                      Journal_timeline_state.fail_day_request
-                        state.timeline
-                        ~generation
-                        ~day
-                        ~stale_cursor:false
-                        ~message
+                      advance_timeline state.timeline
+                        (Fail_day_request { generation; day; stale_cursor = false; message })
                   }
                 | _ -> state)))
   in
@@ -7123,7 +7116,7 @@ let start
       with_direct_request
         { snapshot with
           routes
-        ; timeline = Journal_timeline_state.cancel_scroll snapshot.timeline
+        ; timeline = advance_timeline snapshot.timeline Cancel_scroll
         ; next_request_generation = Int64.succ generation
         }
         (Journal_graph_request.Load_detail
@@ -7468,7 +7461,7 @@ let start
         in
         let first_index = bounded range.first_index in
         let last_exclusive = bounded range.last_exclusive in
-        Journal_timeline_state.observe_visible_range timeline ~first_index ~last_exclusive
+        advance_timeline timeline (Observe_visible_range { first_index; last_exclusive })
       in
       (* Redelivery does not change the pure timeline. Avoid scheduling a
              no-op model update, which would recreate native menu bindings. *)
@@ -7877,7 +7870,7 @@ let start
                let next = { state with modal; filters; filter_error = None } in
                if applied filters = applied state.filters then next else
                { next with feed_loaded = false; feed_refresh = None
-               ; timeline = Journal_timeline_state.empty ~today
+               ; timeline = initial_timeline ~today
                ; timeline_structure_revision = state.timeline_structure_revision + 1
                ; presented_feed_context = None })
         | _, _, { effects = [Submitted (Error error)]; _ } ->
@@ -8015,7 +8008,7 @@ let start
        | None -> Effect.ignore
        | Some day ->
          update (fun state ->
-           { state with timeline = Journal_timeline_state.retry_day state.timeline ~day }))
+           { state with timeline = advance_timeline state.timeline (Retry_day { day }) }))
     | Detail_open value -> open_block value
     | Detail_visible_range (first, last) ->
       detail_event (Observe_visible_range (first, last))
@@ -9463,7 +9456,10 @@ let start
       let scroll=Ui.Event.Handler.create(fun value->
         match V.Native_list.completion_of_payload value with
         | None->() | Some completion -> owned_update (fun state->
-          let timeline=Journal_timeline_state.complete_scroll state.timeline ~token:completion.token ~outcome:completion.outcome in
+          let timeline =
+            advance_timeline state.timeline
+              (Complete_scroll { token = completion.token; outcome = completion.outcome })
+          in
           if timeline==state.timeline then state else {state with timeline}) ()) in
       Hashtbl.replace refreshers key update;
       update (root ());
@@ -9924,7 +9920,7 @@ module For_testing = struct
       ~on_select_destination:handler
       ~on_favorites_visible_range:handler
       ~on_favorites_retry:handler
-      ~timeline_state:(Journal_timeline_state.empty ~today:20260908)
+      ~timeline_state:(initial_timeline ~today:20260908)
       ~current_day:None
       ~loading:false
       ~graph_error:None

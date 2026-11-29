@@ -4,6 +4,9 @@ module Graph = Logseq_db_types.Graph_types
 module Production_runtime = Journal_graph_runtime
 module W = Journal_worker_coordination.Worker_api
 
+let initial_timeline today = Journal_timeline_state.initial { today } |> Result.get_ok
+let advance_timeline state event = (Journal_timeline_state.step state event).next
+
 let query_sample produce = function
   | S.Coordination_query r -> S.Coordination_queried
       {registration=r.registration;owner=r.owner;request_id=r.request_id;answer=produce r.read}
@@ -4835,10 +4838,10 @@ let check_parent_visibility roots entries =
     }
   in
   let state =
-    Journal_timeline_state.empty ~today:20260902
+    initial_timeline 20260902
     |> fun s ->
-    Journal_timeline_state.begin_request s ~generation:1L (Feed { cursor = None })
-    |> fun s -> Journal_timeline_state.apply_feed s ~generation:1L feed
+    advance_timeline s (Begin_request { generation = 1L; request = Feed { cursor = None } })
+    |> fun s -> advance_timeline s (Apply_feed { generation = 1L; feed })
   in
   let shown =
     Journal_timeline_state.fold_slots
@@ -7303,10 +7306,10 @@ let test_today_date_traversal_survives_recovery () =
               let first, _ = drive_roots runtime !fixtures (initial_roots runtime 601L) in
               let state =
                 ref
-                  (T.empty ~today:20260901
+                  (initial_timeline 20260901
                    |> fun state ->
-                   T.begin_request state ~generation:601L (Feed { cursor = None })
-                   |> fun state -> T.apply_feed state ~generation:601L first)
+                   advance_timeline state (Begin_request { generation = 601L; request = Feed { cursor = None } })
+                   |> fun state -> advance_timeline state (Apply_feed { generation = 601L; feed = first }))
               in
               let generation = ref 602L
               and day = ref 20260901 in
@@ -7319,17 +7322,15 @@ let test_today_date_traversal_survives_recovery () =
                 let new_today = normal_journal_fixture 28 today_count 0 in
                 fixtures := [ future; new_today; original_today; older ];
                 day := 20260902;
-                state := T.set_today !state ~today:!day;
+                state := advance_timeline !state (Set_today { today = !day });
                 let feed, _ =
                   drive_roots runtime !fixtures (initial_roots runtime !generation)
                 in
                 (state
-                 := T.begin_request
-                      !state
-                      ~generation:!generation
-                      (Feed { cursor = None })
+                 := advance_timeline !state
+                      (Begin_request { generation = !generation; request = Feed { cursor = None } })
                     |> fun state ->
-                    T.refresh_feed state ~generation:!generation ~complete:true feed);
+                    advance_timeline state (Refresh_feed { generation = !generation; complete = true; feed }));
                 generation := Int64.succ !generation);
               let current =
                 List.find
@@ -7399,11 +7400,11 @@ let test_today_date_traversal_survives_recovery () =
                     outputs
                   |> Option.get
                 in
-                state := T.replace_timeline_entry_page !state ~page value)
+                state := advance_timeline !state (Replace_timeline_entry_page { page; value }))
               else (
                 let count = T.retained_slot_count !state in
                 state
-                := T.observe_visible_range !state ~first_index:0 ~last_exclusive:count;
+                := advance_timeline !state (Observe_visible_range { first_index = 0; last_exclusive = count });
                 let request = T.next_request !state |> Option.get in
                 let command =
                   match request with
@@ -7412,7 +7413,7 @@ let test_today_date_traversal_survives_recovery () =
                       { day; after; limit = 30; request_generation = !generation }
                   | _ -> Alcotest.fail "Today continuation missing"
                 in
-                state := T.begin_request !state ~generation:!generation request;
+                state := advance_timeline !state (Begin_request { generation = !generation; request });
                 let root =
                   only "one continued root read" (Runtime.submit runtime command).requests
                 in
@@ -7428,15 +7429,12 @@ let test_today_date_traversal_survives_recovery () =
                      match r.payload with
                      | Day_blocks_failed { request_generation; day; stale_cursor; _ } ->
                        state
-                       := T.fail_day_request
-                            !state
-                            ~generation:request_generation
-                            ~day
-                            ~stale_cursor
-                            ~message:"Remote update"
+                       := advance_timeline !state
+                            (Fail_day_request
+                               { generation = request_generation; day; stale_cursor; message = "Remote update" })
                      | _ -> ())
                   failed.responses;
-                if mode = "retry" then state := T.retry_day !state ~day:!day;
+                if mode = "retry" then state := advance_timeline !state (Retry_day { day = !day });
                 (match T.next_request !state with
                  | Some (Day { after = None; _ }) -> ()
                  | _ ->
@@ -7449,7 +7447,7 @@ let test_today_date_traversal_survives_recovery () =
                 if !iterations > 15 then Alcotest.fail "recovery did not settle";
                 let size = T.retained_slot_count !state in
                 state
-                := T.observe_visible_range !state ~first_index:0 ~last_exclusive:size;
+                := advance_timeline !state (Observe_visible_range { first_index = 0; last_exclusive = size });
                 match T.next_request !state with
                 | None -> ()
                 | Some request ->
@@ -7466,12 +7464,12 @@ let test_today_date_traversal_survives_recovery () =
                         ; request_generation = !generation
                         }
                   in
-                  state := T.begin_request !state ~generation:!generation request;
+                  state := advance_timeline !state (Begin_request { generation = !generation; request });
                   let feed, _ =
                     drive_roots runtime !fixtures (Runtime.submit runtime command)
                   in
                   let anchor = T.retained_slot !state (T.first_visible_index !state) in
-                  state := T.apply_feed !state ~generation:!generation feed;
+                  state := advance_timeline !state (Apply_feed { generation = !generation; feed });
                   (match anchor with
                    | Some (T.Top_level old) ->
                      let fresh = T.retained_slot !state (T.first_visible_index !state) in
@@ -8718,10 +8716,9 @@ let probe_receipts runtime =
 ;;
 
 let retained_feed feed =
-  let module T = Journal_timeline_state in
-  T.empty ~today:20260901
-  |> fun state -> T.begin_request state ~generation:989L (T.Feed {cursor=None})
-  |> fun state -> T.apply_feed state ~generation:989L feed
+  initial_timeline 20260901
+  |> fun state -> advance_timeline state (Begin_request { generation = 989L; request = Feed { cursor = None } })
+  |> fun state -> advance_timeline state (Apply_feed { generation = 989L; feed })
 ;;
 
 let test_retirement_preserves_hidden_rows () =
@@ -8737,18 +8734,20 @@ let test_retirement_preserves_hidden_rows () =
   let hidden = Journal_graph_projection.block ~page:second_page.page ~revision:"hidden"
       ~child_count:0 ~time_context:{localtime=Unix.gmtime}
       {(List.hd second.roots).block with title=""} |> Result.get_ok in
-  let after = T.replace_block before hidden
-    |> fun state -> T.remove_block state ~block_id:(Graph.Uuid.to_string (List.hd first.roots).block.uuid) in
+  let after = advance_timeline before (Replace_block hidden)
+    |> fun state ->
+    let block_id = Graph.Uuid.to_string (List.hd first.roots).block.uuid in
+    advance_timeline state (Remove_block { block_id }) in
   ignore (Runtime.retire_timeline runtime ~before ~after);
   Alcotest.(check bool) "hidden placeholder remains addressable" true
     (Option.is_some (T.find_block after ~block_id:(Journal_model.id hidden)));
   Alcotest.(check int) "only the removed root preview is retired" 5 (probe_receipts runtime);
-  ignore (Runtime.retire_timeline runtime ~before:after ~after:(T.observe_visible_range after ~first_index:0 ~last_exclusive:1));
+  let observed = advance_timeline after (Observe_visible_range { first_index = 0; last_exclusive = 1 }) in
+  ignore (Runtime.retire_timeline runtime ~before:after ~after:observed);
   Alcotest.(check int) "scroll demand preserves retained proofs" 5 (probe_receipts runtime)
 ;;
 
 let test_retirement_removes_pages_and_late_installs () =
-  let module T = Journal_timeline_state in
   let runtime = Runtime.create ~localtime:Unix.gmtime () in
   set_calendar runtime;
   let first = root_fixture 0 1 0 and second = root_fixture 1 1 0 in
@@ -8756,7 +8755,7 @@ let test_retirement_removes_pages_and_late_installs () =
   let before = retained_feed feed in
   let old = pending_retained_assembly_check runtime first in
   let reply = Worker_producer.transport runtime old |> Result.get_ok |> check_sample in
-  let after = T.empty ~today:20260901 in
+  let after = initial_timeline 20260901 in
   ignore (Runtime.retire_timeline runtime ~before ~after);
   let probe = retirement_probe runtime in
   Alcotest.(check int) "all receipts retire with the absent window" 0 (receipt_count runtime probe);
@@ -8858,7 +8857,7 @@ let test_full_retirement_revokes_catalog kind () =
       only "reused prefix publication check" output.requests,check_sample
   in
   let reply = hold_retirement_reply runtime old produce in
-  ignore (Runtime.retire_timeline runtime ~before ~after:(Journal_timeline_state.empty ~today:20260901));
+  ignore (Runtime.retire_timeline runtime ~before ~after:(initial_timeline 20260901));
   Alcotest.(check bool) "full retirement releases the original request and payload" true
     (Runtime.worker_read runtime old=None);
   let late = Runtime.receive_worker_read runtime ~request_id:old reply in
@@ -8887,7 +8886,7 @@ let test_retirement_preserves_cross_page_observations () =
   let entry = List.find (fun (entry:Journal_graph_projection.timeline_entry) ->
     Journal_model.id entry.block=Graph.Uuid.to_string original.block.uuid)
     (List.concat_map (fun (day:Journal_graph_projection.day_feed)->day.entries) fresh.days) in
-  let after = T.replace_timeline_entry before entry in
+  let after = advance_timeline before (Replace_timeline_entry entry) in
   ignore (Runtime.retire_timeline runtime ~before ~after);
   Alcotest.(check bool) "moved root remains retained on B" true
     (Option.exists (fun block -> Journal_model.page_id block=Graph.Uuid.to_string second.owner.uuid)
@@ -8907,7 +8906,7 @@ let test_retirement_removes_preview_only_observations () =
   let entry = List.hd (List.hd feed.days).entries in
   let removed = List.hd entry.child_summaries in
   let replacement = {entry with child_summaries=List.tl entry.child_summaries} in
-  let after = T.replace_timeline_entry before replacement in
+  let after = advance_timeline before (Replace_timeline_entry replacement) in
   ignore (Runtime.retire_timeline runtime ~before ~after);
   Alcotest.(check int) "retained parent keeps current preview receipt coverage" 3 (probe_receipts runtime);
   Alcotest.(check bool) "preview replacement keeps the parent" true
@@ -8965,7 +8964,7 @@ let test_retirement_releases_queued_consumers () =
   let roots = Rrbvec.filter (fun id -> match Runtime.worker_read runtime id with
     | Some (Runtime.Read {query=W.Timeline_read {query=W.Timeline.Roots _;_};_})->true|_->false) children in
   Alcotest.(check int) "four root reads are active before retirement" 4 (Rrbvec.length roots);
-  ignore (Runtime.retire_timeline runtime ~before:(retained_feed feed) ~after:(Journal_timeline_state.empty ~today:20260901));
+  ignore (Runtime.retire_timeline runtime ~before:(retained_feed feed) ~after:(initial_timeline 20260901));
   let retired = List.filter_map (function C.Change_consumer_retired (actual,id) when actual=token->Some id|_->None) !events in
   Alcotest.(check int) "all eight active and queued Feed consumers retire" 8 (List.length retired);
   Alcotest.(check bool) "active Feed payloads are released" true
@@ -8992,8 +8991,9 @@ let test_retirement_single_entry_allocation () =
       ({block;child_summaries=[]}:Journal_graph_projection.timeline_entry)) in
     let before = retained_feed {feed with days=[{day with entries}];slot_count=count+1} in
     let entry = List.hd entries in
-    let after = Journal_timeline_state.replace_timeline_entry before
-      {entry with block=Journal_model.with_tag_titles entry.block ~tag_titles:["Changed"]} in
+    let after = advance_timeline before
+      (Replace_timeline_entry
+         {entry with block=Journal_model.with_tag_titles entry.block ~tag_titles:["Changed"]}) in
     let start = Gc.allocated_bytes () in
     ignore (Journal_timeline_state.retired ~before ~after);
     Gc.allocated_bytes () -. start

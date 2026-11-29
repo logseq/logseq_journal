@@ -1,4 +1,29 @@
-module Timeline = Journal_timeline_state
+module Timeline = struct
+  include Journal_timeline_state
+
+  let empty ~today = Test.initial { today } |> Result.get_ok
+  let advance state event = (Test.step state event).next
+  let reset state ~today = advance state (Reset { today })
+  let begin_request state ~generation request = advance state (Begin_request { generation; request })
+  let apply_feed state ~generation feed = advance state (Apply_feed { generation; feed })
+  let refresh_feed state ~generation ~complete feed =
+    advance state (Refresh_feed { generation; complete; feed })
+  let apply_timeline_entry_page state ~generation value =
+    advance state (Apply_timeline_entry_page { generation; value })
+  let fail_feed_request state ~generation = advance state (Fail_feed_request { generation })
+  let fail_day_request state ~generation ~day ~stale_cursor ~message =
+    advance state (Fail_day_request { generation; day; stale_cursor; message })
+  let retry_day state ~day = advance state (Retry_day { day })
+  let replace_block state block = advance state (Replace_block block)
+  let remove_block state ~block_id = advance state (Remove_block { block_id })
+  let replace_timeline_entry state entry = advance state (Replace_timeline_entry entry)
+  let replace_timeline_entry_page state ~page value =
+    advance state (Replace_timeline_entry_page { page; value })
+  let prepend_timeline_entry state entry = advance state (Prepend_timeline_entry entry)
+  let observe_visible_range state ~first_index ~last_exclusive =
+    advance state (Observe_visible_range { first_index; last_exclusive })
+  let complete_scroll state ~token ~outcome = advance state (Complete_scroll { token; outcome })
+end
 
 let retained_slots state =
   Timeline.fold_slots (fun slots slot -> slot :: slots) [] state |> List.rev
@@ -2932,7 +2957,37 @@ let test_child_preview_point_updates () =
   if !failures <> [] then fail "%s" (String.concat "\n" (List.rev !failures))
 ;;
 
+let test_transition_contract () =
+  let module Machine = Timeline.Test in
+  let test =
+    QCheck.Test.make
+      ~name:"Timeline transition contract"
+      ~count:150
+      QCheck.nat_small
+      (fun seed ->
+         let rand = Random.State.make [| seed |] in
+         let rec run remaining state =
+           if remaining = 0
+           then true
+           else (
+             let domain = Machine.arb_input_event state in
+             let event = QCheck.Gen.generate1 ~rand domain.gen in
+             if not (Machine.precond state event)
+             then QCheck.Test.fail_reportf "Invalid generated event %s in %s"
+                    (Machine.show_input_event event) (Machine.show state);
+             let transition = Machine.step state event in
+             if not (Machine.postcond state event transition)
+             then QCheck.Test.fail_reportf "Invalid transition %s from %s to %s"
+                    (Machine.show_input_event event) (Machine.show state) (Machine.show transition.next);
+             run (remaining - 1) transition.next)
+         in
+         run 80 (Timeline.empty ~today:20260809))
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 20260809 |]) test
+;;
+
 let () =
+  test_transition_contract ();
   test_child_preview_point_updates ();
   test_cross_page_ownership ();
   test_today_priority_projection_and_refresh ();
