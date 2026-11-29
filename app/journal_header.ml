@@ -114,11 +114,12 @@ let bottom_controls ~key ~controls body =
 ;;
 
 (* The same wire representation drives bounded previews and unbounded Detail. *)
-let title_text ~mode ?id ~level ?max_lines title =
+let title_text ~mode ?id ~level ?max_lines ?(quoted = false) title =
   let fields = ["mode", `String mode; "text", `String (Journal_model.Title.plain title);
     "runs", Journal_model.Title.to_yojson title; "level", `Int level]
     @ Option.to_list (Option.map (fun id -> "id", `String id) id)
-    @ Option.to_list (Option.map (fun n -> "maxLines", `Int n) max_lines) in
+    @ Option.to_list (Option.map (fun n -> "maxLines", `Int n) max_lines)
+    @ (if quoted then ["quoted", `Bool true] else []) in
   V.of_lui (Journal_lui_native.mount ?key:(Option.map (fun id -> "detail-label:" ^ id) id)
     ~payload:(Yojson.Safe.to_string (`Assoc fields)) ~children:[]
     Journal_lui_native.chrome_identifier)
@@ -131,7 +132,9 @@ let detail_text ?title ~id ~depth text =
 
 let bounded_text ~child title =
   title_text ~mode:"bounded-text" ~level:(if child then 1 else 0)
-    ~max_lines:(if child then 2 else 4) title
+    ~max_lines:(if child then 2 else 4)
+    ~quoted:(not child && Journal_model.Title.is_standalone_quote title)
+    title
 ;;
 
 let detail_row ~depth body =

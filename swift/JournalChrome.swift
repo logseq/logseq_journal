@@ -386,6 +386,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let creator: TimelineCreator?
     let tags: [String]?
     let runs: [TitleRun]?
+    let quoted: Bool?
     let maxLines: Int?
     let id: String?
     let level: Int?
@@ -1453,6 +1454,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let text: String
     let styles: [String]
     let url: String?
+    let quotePath: [Int]?
   }
 
   private static func attributed(_ runs: [TitleRun]?, fallback: String) -> AttributedString {
@@ -1476,14 +1478,24 @@ struct JournalSheetDismissButton: SwiftUI.View {
     return result
   }
 
+  private static func quoteText(_ text: AttributedString) -> AttributedString? {
+    let characters = text.characters
+    // Quote containers supply spacing at their edges. Keep interior line breaks.
+    guard characters.contains(where: { !$0.isWhitespace }),
+          let start = characters.firstIndex(where: { !$0.isNewline }),
+          let end = characters.lastIndex(where: { !$0.isNewline })
+    else { return nil }
+    return AttributedString(text[start..<characters.index(after: end)])
+  }
+
   private struct DetailText: SwiftUI.View {
     let text: AttributedString
-    let id: String
+    let id: String?
     let level: Int
     @ScaledMetric(relativeTo: .body) private var size: CGFloat = 17
     @ScaledMetric(relativeTo: .body) private var targetLineHeight: CGFloat = 27
 
-    init(text: AttributedString, id: String, level: Int) {
+    init(text: AttributedString, id: String? = nil, level: Int) {
       self.text = text
       self.id = id
       let tier = min(2, max(0, level))
@@ -1500,15 +1512,78 @@ struct JournalSheetDismissButton: SwiftUI.View {
       #endif
     }
 
-    var body: some SwiftUI.View {
-      Text(text)
+    @ViewBuilder var body: some SwiftUI.View {
+      let label = Text(text)
         .font(.system(size: size, weight: level == 0 ? .bold : level == 1 ? .semibold : .regular))
         .foregroundStyle(.primary)
         .lineSpacing(lineSpacing)
         .multilineTextAlignment(.leading)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier(id)
+      if let id {
+        label.accessibilityIdentifier(id)
+      } else {
+        label
+      }
+    }
+  }
+
+  private struct QuoteRail<Content: SwiftUI.View>: SwiftUI.View {
+    let depth: Int
+    let content: Content
+
+    var body: some SwiftUI.View {
+      content
+        .padding(.leading, depth == 0 ? 12 : 9)
+        .overlay(alignment: .leading) {
+          Capsule()
+            .fill(Color.secondary.opacity(depth == 0 ? 0.65 : 0.45))
+            .frame(width: depth == 0 ? 3 : 2)
+            .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Quote")
+    }
+  }
+
+  private struct DetailQuoteSections: SwiftUI.View {
+    private struct Section: Identifiable {
+      var range: Range<Int>
+      let quoteID: Int?
+      var id: Int { range.lowerBound }
+    }
+
+    let runs: ArraySlice<TitleRun>
+    let level: Int
+    var depth = 0
+
+    private var sections: [Section] {
+      var sections: [Section] = []
+      for index in runs.indices {
+        // Cap visible insets so distant nesting cannot consume the text width.
+        let path = runs[index].quotePath ?? []
+        let quoteID = depth < min(path.count, 4) ? path[depth] : nil
+        if let last = sections.last, last.quoteID == quoteID {
+          sections[sections.count - 1].range = last.range.lowerBound..<(index + 1)
+        } else {
+          sections.append(Section(range: index..<(index + 1), quoteID: quoteID))
+        }
+      }
+      return sections
+    }
+
+    var body: some SwiftUI.View {
+      VStack(alignment: .leading, spacing: 6) {
+        ForEach(sections) { section in
+          let content = runs[section.range]
+          if section.quoteID != nil {
+            QuoteRail(depth: depth,
+                      content: DetailQuoteSections(runs: content, level: level, depth: depth + 1))
+          } else if let text = JournalChrome.quoteText(JournalChrome.attributed(Array(content), fallback: "")) {
+            DetailText(text: text, level: level)
+          }
+        }
+      }
     }
   }
 
@@ -2059,7 +2134,9 @@ struct JournalSheetDismissButton: SwiftUI.View {
       case .boundedText:
         if let text = properties?.text, let maxLines = properties?.maxLines,
           maxLines > 0, context.childIDs.isEmpty {
-          Text(JournalChrome.attributed(properties?.runs, fallback: text))
+          let attributed = JournalChrome.attributed(properties?.runs, fallback: text)
+          let quoted = properties?.quoted == true
+          let label = Text(quoted ? JournalChrome.quoteText(attributed) ?? attributed : attributed)
             .font(properties?.level == 1 ? .subheadline : .body)
             .foregroundStyle(properties?.level == 1 ? .secondary : .primary)
             .multilineTextAlignment(.leading)
@@ -2067,11 +2144,22 @@ struct JournalSheetDismissButton: SwiftUI.View {
             .truncationMode(.tail)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+          if quoted {
+            QuoteRail(depth: 0, content: label)
+          } else {
+            label
+          }
         }
       case .detailText:
         if let properties, let text = properties.text, let id = properties.id,
           let level = properties.level, context.childIDs.isEmpty {
-          DetailText(text: JournalChrome.attributed(properties.runs, fallback: text), id: id, level: level)
+          if let runs = properties.runs, runs.contains(where: { $0.quotePath?.isEmpty == false }) {
+            DetailQuoteSections(runs: runs[...], level: level)
+              .accessibilityElement(children: .contain)
+              .accessibilityIdentifier(id)
+          } else {
+            DetailText(text: JournalChrome.attributed(properties.runs, fallback: text), id: id, level: level)
+          }
         }
       case .bottomBar:
         #if os(iOS)
