@@ -132,10 +132,21 @@
   journal_app_business
   worker_effect_authority))
 
+(library
+ (name unlock_test_fixture)
+ (modules unlock_test_fixture)
+ (libraries logseq_db_types logseq_sync.pure_reducer uri))
+
+(test
+ (name journal_unlock_presentation_test)
+ (modules journal_unlock_presentation_test)
+ (libraries app logseq_db_types logseq_overlay_db logseq_sync.pure_reducer
+  qcheck-core stm_spec unlock_test_fixture))
+
 (test
  (name application_view_test)
  (modules application_view_test)
- (libraries datascript-ocaml-native logseq_db_worker.typed_read logseq_db_worker.identity coordination_test_fixture alcotest app
+ (libraries datascript-ocaml-native logseq_db_worker.typed_read logseq_db_worker.identity coordination_test_fixture unlock_test_fixture alcotest app
   logseq_journal.worker_coordination worker_effect_authority
   eio
   logseq_db_types

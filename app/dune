@@ -75,6 +75,7 @@
   journal_title
   journal_timeline
   journal_timeline_state
+  journal_unlock_presentation
   journal_visual_tokens
   journal_symbols)
  (libraries logseq_db_worker.identity
@@ -101,6 +102,7 @@
   yojson
   angstrom
   logseq_db_worker.pure_reducer
+  stm_spec
   mtime
   uri
   logseq_db_worker.typed_data)
