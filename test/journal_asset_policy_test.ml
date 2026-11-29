@@ -1,8 +1,49 @@
-module P = Journal_asset_policy
 module G = Logseq_db_types.Graph_types
 module A = Logseq_db_types.Asset_descriptor
 
 let check value message = if not value then failwith message
+
+module Test_policy (Cursor : sig type t end) = struct
+  include Journal_asset_policy
+  module Machine = Make (Cursor)
+  module Contract = Machine.Test
+
+  let empty =
+    match Contract.initial () with
+    | Ok state -> state
+    | Error _ -> .
+  ;;
+
+  let checked_transition state event =
+    let transition = Contract.step state event in
+    if not (Contract.postcond state event transition)
+    then
+      failwith
+        (Printf.sprintf "%s violates the asset policy contract from %s"
+           (Contract.show_input_event event) (Contract.show state));
+    transition
+  ;;
+
+  let step state event =
+    let transition = checked_transition state event in
+    transition.next, transition.effects
+  ;;
+
+  let step_with_dependencies state event =
+    let transition = checked_transition state event in
+    transition.next, transition.effects, Machine.planned_reads state event transition
+  ;;
+
+  let completed_deferred_reads state event =
+    Machine.completed_deferred_reads state (checked_transition state event)
+  ;;
+
+  let refresh state =
+    step state (Refresh { graph_generation = 1; today = 20260301; settings = default_settings })
+  ;;
+end
+
+module P = Test_policy (G.Cursor)
 
 let uuid n =
   G.Uuid.of_string (Printf.sprintf "00000000-0000-4000-8000-%012d" n) |> Result.get_ok
@@ -20,11 +61,7 @@ let asset n =
 
 let cursor = G.Cursor.of_string "next" |> Result.get_ok
 
-let refresh state =
-  P.step
-    state
-    (Refresh { graph_generation = 1; today = 20260301; settings = P.default_settings })
-;;
+let refresh = P.refresh
 
 let read reason instructions =
   List.find_map
@@ -1259,8 +1296,9 @@ let runtime_dependency_failure rejected () =
 ;;
 
 let repeated_cursor_fails () =
+  let module P = Test_policy (struct type t = int * string end) in
   let cursor n = n, "opaque" in
-  let state, instructions = refresh P.empty in
+  let state, instructions = P.refresh P.empty in
   let first = read Favorites instructions in
   let state, instructions = P.step state (Roots_loaded (first, [], Some (cursor 1))) in
   check
@@ -1277,7 +1315,7 @@ let repeated_cursor_fails () =
   check
     (P.progress failed Favorites = Failed && instructions = [])
     "cyclic catalog More must fail";
-  let state, instructions = refresh P.empty in
+  let state, instructions = P.refresh P.empty in
   let state, instructions =
     P.step state (Roots_loaded (read Favorites instructions, [ uuid 1 ], None))
   in
@@ -1343,6 +1381,7 @@ let deferred_read_identity () =
 ;;
 
 let opaque_cursor_properties () =
+  let module P = Test_policy (struct type t = int * int * string end) in
   let snapshot state =
     ( P.offline state Recent
     , P.offline state Favorites
@@ -1489,6 +1528,28 @@ let opaque_cursor_properties () =
   done
 ;;
 
+let generated_machine_contract () =
+  let module Contract = P.Contract in
+  for seed = 1 to 200 do
+    let random = Random.State.make [| 0x5EED; seed |] in
+    let state = ref P.empty in
+    for turn = 1 to 64 do
+      let event = (Contract.arb_input_event !state).gen random in
+      if not (Contract.precond !state event)
+      then
+        failwith
+          (Printf.sprintf "seed=%d turn=%d: generator produced inadmissible %s from %s"
+             seed turn (Contract.show_input_event event) (Contract.show !state));
+      let transition =
+        try P.checked_transition !state event with
+        | Failure message ->
+          failwith (Printf.sprintf "seed=%d turn=%d: %s" seed turn message)
+      in
+      state := transition.next
+    done
+  done
+;;
+
 let () =
   let failed = ref 0 in
   List.iter
@@ -1503,6 +1564,7 @@ let () =
     [ "deferred read identity and resource-independent final page", deferred_read_identity
     ; "repeated and cyclic opaque More", repeated_cursor_fails
     ; "opaque cursor 200 seeded traces and shrinking", opaque_cursor_properties
+    ; "state-dependent asset policy contract", generated_machine_contract
     ; "runtime never configured changes", runtime_unconfigured_changes false
     ; "runtime shutdown changes", runtime_unconfigured_changes true
     ; "runtime unknown old parent", runtime_unknown_old_parent
