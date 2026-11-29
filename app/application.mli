@@ -18,24 +18,92 @@ module Admission_refresh = Journal_admission_refresh
 val format_bytes : int -> string
 val admission_rows : Admission_refresh.observation -> (string * string) list
 
-(** Pure account admission while previous runtime/resource owners retire.
-    Verified native frames are inputs; only a real retirement fact releases the
-    latest pending identity. Auth/catalog remain Application-owned. *)
 module Account_pure_lifecycle : sig
-  type verification={ticket:Journal_startup.Presentation.ticket;user_id:string option}
+  (** {1 TLDR}
+
+      Admit verified native accounts while previous runtime and worker owners
+      retire. This process-local machine is pure. Application verifies native
+      frames and interprets the returned instructions. *)
+
+  type verification =
+    { ticket : Journal_startup.Presentation.ticket
+    ; user_id : string option
+    }
+
   type claim
-  type instruction=Revoke of claim|Retire_previous|Install of claim
   type t
-  val initial:t
-  val waiting:t -> bool
-  val verification:claim -> verification
-  (** Recheck on the actual queued interpretation turn, including None/ABA and stop. *)
-  val current:t -> claim -> bool
-  val invalidate:t -> t
-  val stop:t -> t
-  val resume:t -> t
-  val observe:t -> needs_retirement:bool -> verification -> t * instruction list
-  val retired:t -> t * instruction list
+
+  type input_event =
+    | Verified of { verification : verification; needs_retirement : bool }
+    | Previous_retired
+    | Invalidate
+    | Stop
+    | Resume
+
+  type output_instruction = Revoke of claim | Retire_previous | Install of claim
+  type config = unit
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
+  (** {1 Minimal usage example}
+
+      The caller supplies a checked [verification], the [needs_retirement]
+      fact and an instruction interpreter [interpret]. Install the new state
+      before interpreting effects in order. Recheck each claim with {!current}
+      when interpreting it, including on later queued turns.
+      {[
+        let admit ~interpret ~verification ~needs_retirement =
+          match initial () with
+          | Ok initial_state ->
+            let state = ref initial_state in
+            let dispatch event =
+              let transition = step !state event in
+              state := transition.next;
+              List.iter (interpret ~state) transition.effects
+            in
+            dispatch (Verified { verification; needs_retirement });
+            dispatch
+          | Error _ -> .
+      ]}
+      Queue [Previous_retired] in a later serialized turn after the old owners
+      have actually retired. *)
+
+  (** {1 Lifecycle and recovery}
+
+      During retirement, verification revokes current authority without
+      installing the new account. Further frames replace the pending claim
+      without requesting retirement again. Only the latest signed-in claim
+      can install on retirement. A verification with [user_id = None] revokes
+      immediately.
+
+      [Invalidate], [Stop] and [Resume] clear claims without canceling
+      retirement. [Stop] also suppresses signed-in verifications until
+      [Resume]. Duplicate retirement confirmations after cleanup are ignored.
+      An exhausted claim serial forces revocation in place of installation. *)
+
+  (** {1 Observation and helpers} *)
+
+  val waiting : t -> bool
+  val verification : claim -> verification
+  val current : t -> claim -> bool
+  (** Claims are bound to a verification ticket and a process-local serial.
+      Check against the latest state before granting or revoking authority.
+      A repeated verification can supersede a queued claim for the same
+      account. Claims do not survive process restart. *)
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error
 end
 
 module For_testing : sig

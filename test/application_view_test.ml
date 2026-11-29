@@ -7552,69 +7552,137 @@ let test_picker_presence_native_patch_lifecycle () =
 ;;
 
 let test_account_pure_lifecycle_latest_after_actual_retirement () =
-  let module A=Application.Account_pure_lifecycle in
-  let ticket=Journal_startup.Presentation.create() |> Journal_startup.Presentation.account_ticket in
-  let verified user_id:A.verification={ticket;user_id} in
-  let waiting,effects=A.observe A.initial ~needs_retirement:true(verified(Some "B")) in
+  let module A = Application.Account_pure_lifecycle in
+  let module T = A.Test in
+  let ticket =
+    Journal_startup.Presentation.create () |> Journal_startup.Presentation.account_ticket
+  in
+  let verified user_id : A.verification = { ticket; user_id } in
+  let step state input =
+    Alcotest.(check bool) "admissible event" true (T.precond state input);
+    let transition = T.step state input in
+    Alcotest.(check bool) (T.show_input_event input) true (T.postcond state input transition);
+    transition.next, transition.effects
+  in
+  let verify state ~needs_retirement user_id =
+    step state (A.Verified { verification = verified user_id; needs_retirement })
+  in
+  let initial = Result.get_ok (T.initial ()) in
+  let waiting, effects = verify initial ~needs_retirement:true (Some "B") in
   Alcotest.(check bool) "new account revokes old authority before joining" true
-    (List.exists(function A.Revoke _->true|_->false)effects);
-  Alcotest.(check bool) "old resource owner must retire" true(List.mem A.Retire_previous effects);
+    (List.exists (function A.Revoke _ -> true | _ -> false) effects);
+  Alcotest.(check bool) "old resource owner must retire" true (List.mem A.Retire_previous effects);
   Alcotest.(check bool) "new authority not installed before real retirement" false
-    (List.exists(function A.Install _->true|_->false)effects);
-  let latest,effects=A.observe waiting ~needs_retirement:true(verified(Some "C")) in
-  Alcotest.(check bool) "later verification does not repeat in-flight retirement" false(List.mem A.Retire_previous effects);
-  let settled,effects=A.retired latest in
-  let claim=match effects with [A.Install claim]->claim|_->Alcotest.fail "latest claim missing" in
+    (List.exists (function A.Install _ -> true | _ -> false) effects);
+  let latest, effects = verify waiting ~needs_retirement:true (Some "C") in
+  Alcotest.(check bool) "later verification does not repeat in-flight retirement" false
+    (List.mem A.Retire_previous effects);
+  let settled, effects = step latest A.Previous_retired in
+  let claim =
+    match effects with
+    | [ A.Install claim ] -> claim
+    | _ -> Alcotest.fail "latest claim missing"
+  in
   Alcotest.(check bool) "only latest verified account installs after actual retirement" true
-    (A.verification claim=verified(Some "C") && A.current settled claim && not(A.waiting settled));
-  let revoked,_=A.observe settled ~needs_retirement:false(verified None) in
-  Alcotest.(check bool) "queued old install cannot undo a newer None" false(A.current revoked claim);
-  let changed,_=A.observe settled ~needs_retirement:false(verified(Some "D")) in
-  Alcotest.(check bool) "queued old install cannot undo a newer identity" false(A.current changed claim);
-  Alcotest.(check bool) "termination revokes queued install" false(A.current(A.stop settled)claim);
-  let stopped,pending=A.retired(A.stop latest) in
-  Alcotest.(check bool) "retirement during termination cannot emit an install" true(pending=[] && not(A.waiting stopped));
-  let revoked,effects=A.observe waiting ~needs_retirement:true(verified None) in
-  Alcotest.(check bool) "None revokes immediately during cleanup" true(List.exists(function A.Revoke _->true|_->false)effects);
-  let _,effects=A.retired revoked in
-  Alcotest.(check int) "late cleanup cannot resurrect prior pending account" 0(List.length effects)
+    (A.verification claim = verified (Some "C") && A.current settled claim && not (A.waiting settled));
+  let revoked, _ = verify settled ~needs_retirement:false None in
+  Alcotest.(check bool) "queued old install cannot undo a newer None" false (A.current revoked claim);
+  let changed, _ = verify settled ~needs_retirement:false (Some "D") in
+  Alcotest.(check bool) "queued old install cannot undo a newer identity" false (A.current changed claim);
+  let repeated, _ = verify changed ~needs_retirement:false (Some "C") in
+  Alcotest.(check bool) "same identity and ticket require a fresh claim" false (A.current repeated claim);
+  let stopping, _ = step settled A.Stop in
+  Alcotest.(check bool) "termination revokes queued install" false (A.current stopping claim);
+  let stopping_with_retirement, _ = step latest A.Stop in
+  let stopped, pending = step stopping_with_retirement A.Previous_retired in
+  Alcotest.(check bool) "retirement during termination cannot emit an install" true
+    (pending = [] && not (A.waiting stopped));
+  let revoked, effects = verify waiting ~needs_retirement:true None in
+  Alcotest.(check bool) "None revokes immediately during cleanup" true
+    (List.exists (function A.Revoke _ -> true | _ -> false) effects);
+  let _, effects = step revoked A.Previous_retired in
+  Alcotest.(check int) "late cleanup cannot resurrect prior pending account" 0 (List.length effects)
 ;;
 
 let test_account_pure_lifecycle_properties () =
-  let module A=Application.Account_pure_lifecycle in
-  let ticket=Journal_startup.Presentation.create() |> Journal_startup.Presentation.account_ticket in
-  let run actions=
-    let state=ref A.initial and latest=ref None and stopping=ref false and queued=ref [] in
-    let accept instructions=List.iter(function A.Install claim->queued:=claim::!queued|_->())instructions in
-    List.iter(fun action->
-      let before= !state in
-      let immutable=List.map(fun claim->claim,A.current before claim)!queued in
-      (match action mod 8 with
-       |0|1|2|3->
-         let verification:A.verification={ticket;user_id=(match action mod 3 with 0->None|1->Some "A"|_->Some "B")} in
-         if not !stopping || verification.user_id=None then latest:=Some verification;
-         let next,instructions=A.observe before ~needs_retirement:(action mod 2=0) verification in
-         if verification.user_id=None then Alcotest.(check bool) "None revokes immediately" true
-           (List.exists(function A.Revoke _->true|_->false)instructions);
-         state:=next;accept instructions
-       |4->let next,instructions=A.retired before in state:=next;accept instructions
-       |5->state:=A.stop before;stopping:=true;latest:=None
-       |6->state:=A.resume before;stopping:=false;latest:=None
-       |_->state:=A.invalidate before;latest:=None);
-      List.iter(fun(claim,was_current)->Alcotest.(check bool) "old pure account state remains immutable" was_current(A.current before claim))immutable;
-      List.iter(fun claim->if A.current !state claim then (
-        Alcotest.(check bool) "delayed install belongs to latest native verification" true(!latest=Some(A.verification claim));
-        Alcotest.(check bool) "delayed install cannot reopen a stopping application" false !stopping))!queued)actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=let rec drop prefix=function []->actions
-    |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-    |head::rest->drop(head::prefix)rest in drop [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0x41555448;seed|] in
-    let actions=[2;1;4;0;4;5;4;6;2;4;7;4] @ List.init 80(fun _->Random.State.int random 128) in
-    if fails actions then Alcotest.failf "account lifecycle seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let module A = Application.Account_pure_lifecycle in
+  let module T = A.Test in
+  let initial = Result.get_ok (T.initial ()) in
+  let ticket =
+    Journal_startup.Presentation.create () |> Journal_startup.Presentation.account_ticket
+  in
+  let verify needs_retirement user_id : A.input_event =
+    Verified { verification = { ticket; user_id }; needs_retirement }
+  in
+  let prefix =
+    [ verify true (Some "B"); verify false (Some "A"); A.Previous_retired
+    ; verify true None; A.Previous_retired; A.Stop; A.Previous_retired
+    ; A.Resume; verify true (Some "B"); A.Previous_retired; A.Invalidate; A.Previous_retired
+    ]
+  in
+  let advance state input = (T.step state input).next in
+  let generate random =
+    let rec tail state remaining inputs =
+      if remaining = 0 then List.rev inputs
+      else
+        let input = QCheck.Gen.generate1 ~rand:random (T.arb_input_event state).gen in
+        tail (advance state input) (remaining - 1) (input :: inputs)
+    in
+    tail (List.fold_left advance initial prefix) 80 (List.rev prefix)
+  in
+  let admissible inputs =
+    let rec loop state = function
+      | [] -> true
+      | input :: rest -> T.precond state input && loop (advance state input) rest
+    in
+    loop initial inputs
+  in
+  let run inputs =
+    let state = ref initial and latest = ref None and stopping = ref false and queued = ref [] in
+    List.iter
+      (fun input ->
+        let before = !state in
+        let immutable = List.map (fun claim -> claim, A.current before claim) !queued in
+        let transition = T.step before input in
+        Alcotest.(check bool) "generated event is admissible" true (T.precond before input);
+        Alcotest.(check bool) (T.show_input_event input) true (T.postcond before input transition);
+        (match input with
+         | A.Verified { verification; _ } ->
+           if not !stopping || verification.user_id = None then latest := Some verification;
+           if verification.user_id = None then
+             Alcotest.(check bool) "None revokes immediately" true
+               (List.exists (function A.Revoke _ -> true | _ -> false) transition.effects)
+         | A.Previous_retired -> ()
+         | A.Stop -> stopping := true; latest := None
+         | A.Resume -> stopping := false; latest := None
+         | A.Invalidate -> latest := None);
+        state := transition.next;
+        List.iter
+          (function A.Install claim -> queued := claim :: !queued | _ -> ())
+          transition.effects;
+        List.iter
+          (fun (claim, was_current) ->
+            Alcotest.(check bool) "old pure account state remains immutable"
+              was_current (A.current before claim))
+          immutable;
+        List.iter
+          (fun claim ->
+            if A.current !state claim then (
+              Alcotest.(check bool) "delayed install belongs to latest native verification" true
+                (!latest = Some (A.verification claim));
+              Alcotest.(check bool) "delayed install cannot reopen a stopping application"
+                false !stopping))
+          !queued)
+      inputs;
+    true
+  in
+  let arbitrary =
+    QCheck.make ~print:(QCheck.Print.list T.show_input_event)
+      ~shrink:(QCheck.Shrink.filter admissible QCheck.Shrink.list_spine)
+      generate
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0x41555448 |])
+    (QCheck.Test.make ~count:100 ~name:"account revocation and retirement" arbitrary run)
 ;;
 
 let test_graph_picker_controls scenario () =
