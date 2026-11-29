@@ -10,6 +10,7 @@
   melange-transit-native
   persistent_sorted_set_ocaml
   sqlite3
+  stm_spec
   unix
   ppx_deriving_yojson.runtime
   yojson)
