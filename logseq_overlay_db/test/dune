@@ -72,3 +72,8 @@
  (flags
   (:standard
    -I logseq_overlay_db/lib/.logseq_overlay_db_impl.objs/byte)))
+
+(test
+ (name test_overlay_lifecycle)
+ (modules test_overlay_lifecycle)
+ (libraries alcotest datascript_ocaml logseq_overlay_db qcheck-core stm_spec))

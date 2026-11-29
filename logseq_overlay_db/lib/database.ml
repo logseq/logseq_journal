@@ -423,9 +423,270 @@ type outbox_record = Persistence_outbox_v16.t =
   ; mutable stale_conflicts : Types.delete_conflict_kind list
   }
 
-type lifecycle =
-  | Active
-  | Unlistened
+module Snapshot_lease = struct
+  type t =
+    | Open of int
+    | Released of int
+
+  type input_event =
+    | Begin_read of { owner_closed : bool }
+    | Finish_read
+    | Release
+    | Close_owner
+
+  type output_instruction =
+    | Capture_roots
+    | Reject_read of Types.read_error
+    | Unregister
+    | Clear_roots
+    | Register_drain
+    | Resolve_drains
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = unit
+  type init_error = |
+
+  let initial () : (t, init_error) result = Ok (Open 0)
+
+  let step state event =
+    let release_roots = function
+      | 0 -> Clear_roots
+      | _ -> Register_drain
+    in
+    match state, event with
+    | _, Begin_read { owner_closed = true } ->
+      { next = state; effects = [ Reject_read Types.Database_closed ] }
+    | Released _, Begin_read { owner_closed = false } ->
+      { next = state; effects = [ Reject_read Types.Snapshot_released ] }
+    | Open reads, Begin_read { owner_closed = false } ->
+      { next = Open (reads + 1); effects = [ Capture_roots ] }
+    | Open reads, Release ->
+      { next = Released reads; effects = [ Unregister; release_roots reads ] }
+    | (Open reads | Released reads), Close_owner ->
+      { next = Released reads; effects = [ release_roots reads ] }
+    | Open reads, Finish_read when reads > 0 ->
+      { next = Open (reads - 1); effects = [] }
+    | Released 1, Finish_read ->
+      { next = Released 0; effects = [ Clear_roots; Resolve_drains ] }
+    | Released reads, Finish_read when reads > 1 ->
+      { next = Released (reads - 1); effects = [] }
+    | Released _, Release | _, Finish_read -> { next = state; effects = [] }
+  ;;
+
+  let show_input_event = function
+    | Begin_read { owner_closed } -> Printf.sprintf "Begin_read(closed=%b)" owner_closed
+    | Finish_read -> "Finish_read"
+    | Release -> "Release"
+    | Close_owner -> "Close_owner"
+  ;;
+
+  let show = function
+    | Open reads -> Printf.sprintf "Open(%d)" reads
+    | Released reads -> Printf.sprintf "Released(%d)" reads
+  ;;
+end
+
+module Live_subscription = struct
+  type t =
+    | Paused
+    | Listening
+    | Calling
+    | Stopped
+    | Draining_callback
+
+  type input_event =
+    | Activate of { owner_closed : bool }
+    | Admit_callback
+    | Finish_callback
+    | Unlisten of { from_callback : bool }
+    | Close_owner of { from_callback : bool }
+
+  type output_instruction =
+    | Start_delivery
+    | Reject_activation of Types.listen_error
+    | Invoke_callback
+    | Clear_notify
+    | Register_callback_drain
+    | Resolve_callback_drains
+    | Stop_delivery
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = unit
+  type init_error = |
+
+  let initial () : (t, init_error) result = Ok Paused
+
+  let is_live = function
+    | Paused | Listening | Calling -> true
+    | Stopped | Draining_callback -> false
+  ;;
+
+  let step state event =
+    let stop ~from_callback ~close_owner =
+      let callback_running = state = Calling || state = Draining_callback in
+      let next = if callback_running then Draining_callback else Stopped in
+      let drain =
+        if callback_running && not from_callback then [ Register_callback_drain ] else []
+      in
+      let stop_delivery =
+        if close_owner || is_live state then [ Stop_delivery ] else []
+      in
+      { next; effects = Clear_notify :: (drain @ stop_delivery) }
+    in
+    match state, event with
+    | _, Activate { owner_closed = true } ->
+      { next = state; effects = [ Reject_activation Types.Listen_database_closed ] }
+    | Paused, Activate { owner_closed = false } ->
+      { next = Listening; effects = [ Start_delivery ] }
+    | (Listening | Calling), Activate { owner_closed = false } ->
+      { next = state; effects = [ Reject_activation Types.Subscription_already_active ] }
+    | (Stopped | Draining_callback), Activate { owner_closed = false } ->
+      { next = state; effects = [ Reject_activation Types.Subscription_inactive ] }
+    | Listening, Admit_callback -> { next = Calling; effects = [ Invoke_callback ] }
+    | Calling, Finish_callback ->
+      { next = Listening; effects = [ Resolve_callback_drains ] }
+    | Draining_callback, Finish_callback ->
+      { next = Stopped; effects = [ Resolve_callback_drains ] }
+    | _, (Admit_callback | Finish_callback) -> { next = state; effects = [] }
+    | _, Unlisten { from_callback } -> stop ~from_callback ~close_owner:false
+    | _, Close_owner { from_callback } -> stop ~from_callback ~close_owner:true
+  ;;
+
+  let show_input_event = function
+    | Activate { owner_closed } -> Printf.sprintf "Activate(closed=%b)" owner_closed
+    | Admit_callback -> "Admit_callback"
+    | Finish_callback -> "Finish_callback"
+    | Unlisten { from_callback } ->
+      Printf.sprintf "Unlisten(from_callback=%b)" from_callback
+    | Close_owner { from_callback } ->
+      Printf.sprintf "Close_owner(from_callback=%b)" from_callback
+  ;;
+
+  let show = function
+    | Paused -> "Paused"
+    | Listening -> "Listening"
+    | Calling -> "Calling"
+    | Stopped -> "Stopped"
+    | Draining_callback -> "Draining_callback"
+  ;;
+end
+
+module Test = struct
+  module Snapshot_lease = struct
+    include Snapshot_lease
+
+    let counts = function
+      | Open reads -> false, reads
+      | Released reads -> true, reads
+    ;;
+
+    let precond state event =
+      let released, reads = counts state in
+      match event with
+      | Finish_read -> reads > 0
+      | Close_owner -> not released
+      | Begin_read _ | Release -> true
+    ;;
+
+    let postcond state event { next; effects } =
+      let released, reads = counts state in
+      let next_released, next_reads = counts next in
+      match event with
+      | Begin_read { owner_closed } ->
+        if owner_closed
+        then next = state && effects = [ Reject_read Types.Database_closed ]
+        else if released
+        then next = state && effects = [ Reject_read Types.Snapshot_released ]
+        else next = Open (reads + 1) && effects = [ Capture_roots ]
+      | Release when released -> next = state && effects = []
+      | Release | Close_owner ->
+        let prefix = if event = Release then [ Unregister ] else [] in
+        next_released
+        && next_reads = reads
+        && effects = prefix @ [ (if reads = 0 then Clear_roots else Register_drain) ]
+      | Finish_read ->
+        next_released = released
+        && next_reads = max 0 (reads - 1)
+        && effects = (if released && reads = 1 then [ Clear_roots; Resolve_drains ] else [])
+    ;;
+
+    let arb_input_event state =
+      [ Begin_read { owner_closed = false }; Begin_read { owner_closed = true }
+      ; Finish_read; Release; Close_owner
+      ]
+      |> List.filter (precond state)
+      |> QCheck.Gen.oneof_list
+      |> QCheck.make ~print:show_input_event
+    ;;
+  end
+
+  module Live_subscription = struct
+    include Live_subscription
+
+    let callback_in_flight = function
+      | Calling | Draining_callback -> true
+      | Paused | Listening | Stopped -> false
+    ;;
+
+    let precond state = function
+      | Finish_callback | Unlisten { from_callback = true } | Close_owner { from_callback = true } ->
+        callback_in_flight state
+      | Activate _ | Admit_callback | Unlisten _ | Close_owner _ -> true
+    ;;
+
+    let postcond state event { next; effects } =
+      let denied error = next = state && effects = [ Reject_activation error ] in
+      match event with
+      | Activate { owner_closed = true } -> denied Types.Listen_database_closed
+      | Activate { owner_closed = false } ->
+        (match state with
+         | Paused -> next = Listening && effects = [ Start_delivery ]
+         | Listening | Calling -> denied Types.Subscription_already_active
+         | Stopped | Draining_callback -> denied Types.Subscription_inactive)
+      | Admit_callback ->
+        if state = Listening
+        then next = Calling && effects = [ Invoke_callback ]
+        else next = state && effects = []
+      | Finish_callback ->
+        if callback_in_flight state
+        then
+          next = (if state = Calling then Listening else Stopped)
+          && effects = [ Resolve_callback_drains ]
+        else next = state && effects = []
+      | Unlisten { from_callback } | Close_owner { from_callback } ->
+        let in_flight = callback_in_flight state in
+        let status = if in_flight then Draining_callback else Stopped in
+        let stop_stream = is_live state || event = Close_owner { from_callback } in
+        let expected =
+          match in_flight && not from_callback, stop_stream with
+          | true, true -> [ Clear_notify; Register_callback_drain; Stop_delivery ]
+          | true, false -> [ Clear_notify; Register_callback_drain ]
+          | false, true -> [ Clear_notify; Stop_delivery ]
+          | false, false -> [ Clear_notify ]
+        in
+        next = status && effects = expected
+    ;;
+
+    let arb_input_event state =
+      [ Activate { owner_closed = false }; Activate { owner_closed = true }
+      ; Admit_callback; Finish_callback
+      ; Unlisten { from_callback = false }; Unlisten { from_callback = true }
+      ; Close_owner { from_callback = false }; Close_owner { from_callback = true }
+      ]
+      |> List.filter (precond state)
+      |> QCheck.Gen.oneof_list
+      |> QCheck.make ~print:show_input_event
+    ;;
+  end
+end
 
 type receipt_entry = Persistence_receipt_v1.entry =
   | Commit_receipt of Types.local_commit
@@ -545,17 +806,15 @@ and snapshot =
   ; mutable block_effects : outbox_record Rrbvec.t Uuid_map.t option
   ; mutable page_effects : outbox_record Rrbvec.t Uuid_map.t option
   ; mutable children_effects : outbox_record list Uuid_map.t option
-  ; mutable released : bool
-  ; mutable active_reads : int
+  ; mutable read_lease : Snapshot_lease.t
   ; mutable drain_waiters : unit Eio.Promise.u list
   }
 
 and subscription =
   { owner : t
   ; events : Types.projection_change option Eio.Stream.t
-  ; mutable lifecycle : lifecycle
+  ; mutable subscription_state : Live_subscription.t
   ; mutable notify : (Types.projection_change -> unit) option
-  ; mutable callback_running : bool
   ; mutable callback_waiters : unit Eio.Promise.u list
   }
 
@@ -2505,61 +2764,112 @@ let clear_snapshot_roots (snapshot : snapshot) =
   snapshot.children_effects <- None
 ;;
 
+let initial_snapshot_lease () =
+  match Snapshot_lease.initial () with
+  | Ok state -> state
+  | Error _ -> .
+;;
+
+let step_snapshot_lease_locked (snapshot : snapshot) event =
+  let transition = Snapshot_lease.step snapshot.read_lease event in
+  snapshot.read_lease <- transition.next;
+  transition.effects
+;;
+
+let run_snapshot_drain_locked (snapshot : snapshot) event =
+  List.fold_left
+    (fun waiter -> function
+       | Snapshot_lease.Unregister ->
+         snapshot.owner.snapshots
+         <- List.filter (fun candidate -> candidate != snapshot) snapshot.owner.snapshots;
+         waiter
+       | Clear_roots ->
+         clear_snapshot_roots snapshot;
+         waiter
+       | Register_drain ->
+         let promise, resolver = Eio.Promise.create () in
+         snapshot.drain_waiters <- resolver :: snapshot.drain_waiters;
+         Some promise
+       | Resolve_drains ->
+         let waiters = snapshot.drain_waiters in
+         snapshot.drain_waiters <- [];
+         List.iter (fun resolver -> Eio.Promise.resolve resolver ()) waiters;
+         waiter
+       | Capture_roots | Reject_read _ -> assert false)
+    None
+    (step_snapshot_lease_locked snapshot event)
+;;
+
+let initial_subscription_state () =
+  match Live_subscription.initial () with
+  | Ok state -> state
+  | Error _ -> .
+;;
+
+let step_subscription_locked (subscription : subscription) event =
+  let transition = Live_subscription.step subscription.subscription_state event in
+  subscription.subscription_state <- transition.next;
+  transition.effects
+;;
+
+(* Stream changes happen outside the lock. Install the waiter and clear the
+   callback here, then return the remaining work to the caller. *)
+let stop_subscription_locked subscription event =
+  List.fold_left
+    (fun (signal, waiter) -> function
+       | Live_subscription.Clear_notify ->
+         subscription.notify <- None;
+         signal, waiter
+       | Register_callback_drain ->
+         let promise, resolver = Eio.Promise.create () in
+         subscription.callback_waiters <- resolver :: subscription.callback_waiters;
+         signal, Some promise
+       | Stop_delivery -> true, waiter
+       | Start_delivery | Reject_activation _ | Invoke_callback | Resolve_callback_drains ->
+         assert false)
+    (false, None)
+    (step_subscription_locked subscription event)
+;;
+
+let signal_subscription_stop subscription =
+  while Option.is_some (Eio.Stream.take_nonblocking subscription.events) do
+    ()
+  done;
+  Eio.Stream.add subscription.events None
+;;
+
 let close database =
   let current_callback = Eio.Fiber.get current_callback_subscription in
-  let stopped, stopped_subscriptions, snapshot_waiters, callback_waiters =
+  let stopped, stopped_subscriptions, snapshot_waiters =
     Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
       if database.closed
-      then false, [], [], []
+      then false, [], []
       else (
         database.closed <- true;
         database.timeline_versions <- empty_timeline_history ();
         database.release_slot := None;
-        let callback_waiters =
-          List.filter_map
-            (fun (subscription : subscription) ->
-               subscription.lifecycle <- Unlistened;
-               subscription.notify <- None;
-               if
-                 subscription.callback_running
-                 && not
-                      (match current_callback with
-                       | Some current -> current == subscription
-                       | None -> false)
-               then (
-                 let waiter, resolver = Eio.Promise.create () in
-                 subscription.callback_waiters
-                 <- resolver :: subscription.callback_waiters;
-                 Some waiter)
-               else None)
+        let stopped_subscriptions =
+          List.map
+            (fun subscription ->
+               let from_callback =
+                 Option.exists (fun current -> current == subscription) current_callback
+               in
+               subscription, stop_subscription_locked subscription (Close_owner { from_callback }))
             database.subscriptions
         in
         let snapshot_waiters =
           List.filter_map
-            (fun (snapshot : snapshot) ->
-               snapshot.released <- true;
-               if snapshot.active_reads = 0
-               then (
-                 clear_snapshot_roots snapshot;
-                 None)
-               else (
-                 let waiter, resolver = Eio.Promise.create () in
-                 snapshot.drain_waiters <- resolver :: snapshot.drain_waiters;
-                 Some waiter))
+            (fun snapshot -> run_snapshot_drain_locked snapshot Close_owner)
             database.snapshots
         in
         database.snapshots <- [];
         Datascript.unlisten
           database.authoritative_connection
           database.authoritative_listener;
-        true, database.subscriptions, snapshot_waiters, callback_waiters))
+        true, stopped_subscriptions, snapshot_waiters))
   in
   List.iter
-    (fun (subscription : subscription) ->
-       while Option.is_some (Eio.Stream.take_nonblocking subscription.events) do
-         ()
-       done;
-       Eio.Stream.add subscription.events None)
+    (fun (subscription, (signal, _)) -> if signal then signal_subscription_stop subscription)
     stopped_subscriptions;
   if stopped
   then (
@@ -2575,7 +2885,9 @@ let close database =
     done;
     Eio.Stream.add database.dispatch_stream Stop_dispatch);
   List.iter Eio.Promise.await snapshot_waiters;
-  List.iter Eio.Promise.await callback_waiters;
+  List.iter
+    (fun (_, (_, waiter)) -> Option.iter Eio.Promise.await waiter)
+    stopped_subscriptions;
   if stopped
   then (
     let storage_result =
@@ -2682,8 +2994,7 @@ let snapshot_of_database database =
   ; block_effects = Some database.queryable_block_effects
   ; page_effects = Some database.queryable_page_effects
   ; children_effects = Some database.queryable_children_effects
-  ; released = false
-  ; active_reads = 0
+  ; read_lease = initial_snapshot_lease ()
   ; drain_waiters = []
   }
 ;;
@@ -2704,8 +3015,7 @@ let snapshot_for_sources database authoritative_database outbox =
   ; block_effects = Some block_effects
   ; page_effects = Some page_effects
   ; children_effects = Some children_effects
-  ; released = false
-  ; active_reads = 0
+  ; read_lease = initial_snapshot_lease ()
   ; drain_waiters = []
   }
 ;;
@@ -2722,46 +3032,23 @@ let current_snapshot database =
 
 let snapshot_version snapshot = snapshot.version
 
-let release_snapshot snapshot =
+let release_snapshot (snapshot : snapshot) =
   let waiter =
     Eio.Mutex.use_rw ~protect:true snapshot.owner.lock (fun () ->
-      if not snapshot.released
-      then (
-        snapshot.released <- true;
-        snapshot.owner.snapshots
-        <- List.filter (fun candidate -> candidate != snapshot) snapshot.owner.snapshots;
-        if snapshot.active_reads = 0
-        then (
-          clear_snapshot_roots snapshot;
-          None)
-        else (
-          let waiter, resolver = Eio.Promise.create () in
-          snapshot.drain_waiters <- resolver :: snapshot.drain_waiters;
-          Some waiter))
-      else None)
+      run_snapshot_drain_locked snapshot Release)
   in
   Option.iter Eio.Promise.await waiter
 ;;
 
-let with_snapshot_read snapshot read =
+let with_snapshot_read (snapshot : snapshot) read =
   let captured =
     Eio.Mutex.use_rw ~protect:true snapshot.owner.lock (fun () ->
-      if snapshot.owner.closed
-      then Error Types.Database_closed
-      else if snapshot.released
-      then Error Types.Snapshot_released
-      else (
-        snapshot.active_reads <- snapshot.active_reads + 1;
-        Ok
-          { snapshot with
-            authoritative_database = snapshot.authoritative_database
-          ; outbox = snapshot.outbox
-          ; block_effects = snapshot.block_effects
-          ; page_effects = snapshot.page_effects
-          ; children_effects = snapshot.children_effects
-          ; active_reads = 0
-          ; drain_waiters = []
-          }))
+      let event = Snapshot_lease.Begin_read { owner_closed = snapshot.owner.closed } in
+      match step_snapshot_lease_locked snapshot event with
+      | [ Reject_read error ] -> Error error
+      | [ Capture_roots ] ->
+        Ok { snapshot with read_lease = initial_snapshot_lease (); drain_waiters = [] }
+      | _ -> assert false)
   in
   match captured with
   | Error _ as error -> error
@@ -2769,14 +3056,7 @@ let with_snapshot_read snapshot read =
     Fun.protect
       ~finally:(fun () ->
         Eio.Mutex.use_rw ~protect:true snapshot.owner.lock (fun () ->
-          snapshot.active_reads <- snapshot.active_reads - 1;
-          if snapshot.active_reads = 0 && snapshot.drain_waiters <> []
-          then (
-            if snapshot.released || snapshot.owner.closed
-            then clear_snapshot_roots snapshot;
-            let waiters = snapshot.drain_waiters in
-            snapshot.drain_waiters <- [];
-            List.iter (fun resolver -> Eio.Promise.resolve resolver ()) waiters)))
+          ignore (run_snapshot_drain_locked snapshot Finish_read)))
       (fun () -> read captured)
 ;;
 
@@ -5490,9 +5770,8 @@ let listen database =
       let subscription =
         { owner = database
         ; events = Eio.Stream.create database.dependencies.limits.dispatcher_capacity
-        ; lifecycle = Active
+        ; subscription_state = initial_subscription_state ()
         ; notify = None
-        ; callback_running = false
         ; callback_waiters = []
         }
       in
@@ -5502,83 +5781,66 @@ let listen database =
       Ok (subscription, snapshot)))
 ;;
 
+let finish_subscription_callback (subscription : subscription) =
+  let waiters =
+    Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
+      match step_subscription_locked subscription Finish_callback with
+      | [ Resolve_callback_drains ] ->
+        let waiters = subscription.callback_waiters in
+        subscription.callback_waiters <- [];
+        waiters
+      | _ -> assert false)
+  in
+  List.iter (fun resolver -> Eio.Promise.resolve resolver ()) waiters
+;;
+
+let rec deliver_subscription subscription =
+  match Eio.Stream.take subscription.events with
+  | None -> ()
+  | Some change ->
+    let callback =
+      Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
+        match step_subscription_locked subscription Admit_callback with
+        | [ Invoke_callback ] -> Some (Option.get subscription.notify)
+        | [] -> None
+        | _ -> assert false)
+    in
+    Option.iter
+      (fun callback ->
+         Fun.protect ~finally:(fun () -> finish_subscription_callback subscription) (fun () ->
+           Eio.Fiber.with_binding current_callback_subscription subscription (fun () ->
+             try callback change with
+             | _ -> ())))
+      callback;
+    if Live_subscription.is_live subscription.subscription_state
+    then deliver_subscription subscription
+;;
+
 let activate_subscription (subscription : subscription) ~notify =
   Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
-    if subscription.owner.closed
-    then Error Types.Listen_database_closed
-    else (
-      match subscription.lifecycle, subscription.notify with
-      | Unlistened, _ -> Error Types.Subscription_inactive
-      | Active, Some _ -> Error Types.Subscription_already_active
-      | Active, None ->
-        subscription.notify <- Some notify;
-        Eio.Fiber.fork_daemon ~sw:subscription.owner.sw (fun () ->
-          let rec deliver () =
-            match Eio.Stream.take subscription.events with
-            | None -> ()
-            | Some change ->
-              let callback =
-                Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
-                  match subscription.lifecycle, subscription.notify with
-                  | Active, Some callback ->
-                    subscription.callback_running <- true;
-                    Some callback
-                  | Active, None | Unlistened, _ -> None)
-              in
-              Option.iter
-                (fun callback ->
-                   let finish_callback () =
-                     let waiters =
-                       Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
-                         subscription.callback_running <- false;
-                         let waiters = subscription.callback_waiters in
-                         subscription.callback_waiters <- [];
-                         waiters)
-                     in
-                     List.iter (fun resolve -> Eio.Promise.resolve resolve ()) waiters
-                   in
-                   Fun.protect ~finally:finish_callback (fun () ->
-                     Eio.Fiber.with_binding
-                       current_callback_subscription
-                       subscription
-                       (fun () ->
-                          try callback change with
-                          | _ -> ())))
-                callback;
-              if subscription.lifecycle = Active then deliver ()
-          in
-          deliver ();
-          `Stop_daemon);
-        Ok ()))
+    let event = Live_subscription.Activate { owner_closed = subscription.owner.closed } in
+    match step_subscription_locked subscription event with
+    | [ Reject_activation error ] -> Error error
+    | [ Start_delivery ] ->
+      subscription.notify <- Some notify;
+      Eio.Fiber.fork_daemon ~sw:subscription.owner.sw (fun () ->
+        deliver_subscription subscription;
+        `Stop_daemon);
+      Ok ()
+    | _ -> assert false)
 ;;
 
 let unlisten (subscription : subscription) =
-  let self_unlisten =
-    match Eio.Fiber.get current_callback_subscription with
-    | Some current -> current == subscription
-    | None -> false
+  let from_callback =
+    Option.exists
+      (fun current -> current == subscription)
+      (Eio.Fiber.get current_callback_subscription)
   in
-  let stopped, waiter =
+  let signal, waiter =
     Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
-      let stopped = subscription.lifecycle = Active in
-      subscription.lifecycle <- Unlistened;
-      subscription.notify <- None;
-      let waiter =
-        if subscription.callback_running && not self_unlisten
-        then (
-          let waiter, resolver = Eio.Promise.create () in
-          subscription.callback_waiters <- resolver :: subscription.callback_waiters;
-          Some waiter)
-        else None
-      in
-      stopped, waiter)
+      stop_subscription_locked subscription (Unlisten { from_callback }))
   in
-  if stopped
-  then (
-    while Option.is_some (Eio.Stream.take_nonblocking subscription.events) do
-      ()
-    done;
-    Eio.Stream.add subscription.events None);
+  if signal then signal_subscription_stop subscription;
   Option.iter Eio.Promise.await waiter
 ;;
 
@@ -7191,7 +7453,7 @@ let open_owned ~sw dependencies inspection ~graph_name ownership =
                            Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
                              List.filter
                                (fun (subscription : subscription) ->
-                                  subscription.lifecycle = Active)
+                                  Live_subscription.is_live subscription.subscription_state)
                                database.subscriptions)
                          in
                          let after_revision =
@@ -10079,8 +10341,7 @@ let replan_queued_ordinary database authoritative_database records =
            ; children_effects = Some children_effects
            ; timeline_versions = database.timeline_versions
            ; timeline_proof_available = database.timeline_proof_available
-           ; released = false
-           ; active_reads = 0
+           ; read_lease = initial_snapshot_lease ()
            ; drain_waiters = []
            }
          in
