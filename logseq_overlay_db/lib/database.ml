@@ -7582,7 +7582,7 @@ let inspect_intent_locked database (intent : local_intent) =
         |> Result.map_error (fun message -> Types.Local_commit_persistence_failed message))
 ;;
 
-let persist_outbox ?(terminal_batches = []) ?intent_commit database =
+let persist_outbox ?(terminal_batches = []) ?intent_commit ?committed database =
   let delta, durable_outbox =
     outbox_write_set database ~revision:database.sync_revision database.outbox
   in
@@ -7647,6 +7647,7 @@ let persist_outbox ?(terminal_batches = []) ?intent_commit database =
                      | Ok () ->
                        (match rc_result (Sqlite3.exec sqlite "COMMIT") with
                         | Ok () ->
+                          Option.iter (fun committed -> committed := true) committed;
                           database.durable_outbox <- durable_outbox;
                           database.durable_sync_revision <- database.sync_revision;
                           Ok ()
@@ -10614,7 +10615,8 @@ let add_commit_receipts database ~status records receipts =
 ;;
 
 let apply_outbox_transition database preparation ~encrypted =
-  serialize_commit database (fun () ->
+  let persistence_exception = ref None in
+  let operation () =
     let change, outcome =
       Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
         let admission =
@@ -10874,7 +10876,26 @@ let apply_outbox_transition database preparation ~encrypted =
                 | Reject_stale_plan _ | Duplicate_plan -> []
               in
               database.sync_revision <- database.sync_revision + 1;
-              let persisted = persist_outbox ~terminal_batches database in
+              let committed = ref false in
+              let persisted =
+                match persist_outbox ~terminal_batches ~committed database with
+                | result -> result
+                | exception exn ->
+                  let backtrace = Printexc.get_raw_backtrace () in
+                  if !committed
+                  then (
+                    (* Finish publishing even if handle cleanup failed after COMMIT. *)
+                    persistence_exception := Some (exn, backtrace);
+                    Ok ())
+                  else (
+                    match exn with
+                    | Sqlite3.Error message
+                    | Sqlite3.SqliteError message
+                    | Sqlite3.InternalError message -> Error message
+                    | _ ->
+                      persistence_exception := Some (exn, backtrace);
+                      Error (Printexc.to_string exn))
+              in
               let completed =
                 Transition.Machine.step preparation.transition_state
                   (Persistence_finished persisted)
@@ -10948,7 +10969,12 @@ let apply_outbox_transition database preparation ~encrypted =
           | _ -> assert false)
         | _ -> assert false)
     in
-    change, outcome)
+    change, outcome
+  in
+  let outcome = serialize_commit database operation in
+  match !persistence_exception with
+  | None -> outcome
+  | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
 ;;
 
 let changed_entity_uuids before after transaction_data =
