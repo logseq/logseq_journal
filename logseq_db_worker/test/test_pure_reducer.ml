@@ -1982,68 +1982,86 @@ let test_demand_registry_properties () =
 ;;
 
 let test_writer_fence_physical_completion () =
-  let module F=Core.Writer_fence in
-  let _,scope=worker_open_graph() in
-  let focus={scope with account={scope.account with presentation_generation=99;lifecycle_generation=99L}} in
-  let reopened={scope with graph_generation=scope.graph_generation+1} in
-  let state,first=F.admit F.empty scope in
-  let first=Result.get_ok first in
-  let state,second=F.admit state scope in
-  let second=Result.get_ok second in
-  let frozen,fence=F.freeze state scope in
-  let fence=Result.get_ok fence in
-  let frozen,cleanup=F.admit_cleanup frozen scope in
-  let cleanup=Result.get_ok cleanup in
-  Alcotest.(check bool) "freeze cannot assert physical completion" false(F.drained frozen fence);
-  let unchanged,denied=F.admit frozen focus in
+  let module F = Core.Writer_fence in
+  let step state event =
+    let transition = F.Test.step state event in
+    if not (F.Test.precond state event && F.Test.postcond state event transition) then
+      Alcotest.failf "%s: %s" (F.Test.show state) (F.Test.show_input_event event);
+    transition
+  in
+  let admit state admission scope =
+    match step state (F.Admit (admission, scope)) with
+    | { next; effects = [ F.Admission_result outcome ] } -> next, outcome
+    | _ -> Alcotest.fail "expected one admission result"
+  in
+  let freeze state scope =
+    match step state (F.Freeze scope) with
+    | { next; effects = [ F.Freeze_result (Ok fence) ] } -> next, fence
+    | _ -> Alcotest.fail "expected one successful freeze result"
+  in
+  let finish state operation = (step state (F.Finish operation)).next in
+  let _, scope = worker_open_graph () in
+  let focus =
+    { scope with
+      account = { scope.account with presentation_generation = 99; lifecycle_generation = 99L }
+    }
+  in
+  let reopened = { scope with graph_generation = scope.graph_generation + 1 } in
+  let initial = Result.get_ok (F.Test.initial ()) in
+  let state, first = admit initial F.Data scope in
+  let first = Result.get_ok first in
+  let state, second = admit state F.Data scope in
+  let second = Result.get_ok second in
+  let frozen, fence = freeze state scope in
+  let _, foreign_fence = freeze state focus in
+  let frozen, cleanup = admit frozen F.Cleanup scope in
+  let cleanup = Result.get_ok cleanup in
+  Alcotest.(check bool) "freeze cannot assert physical completion" false (F.drained frozen fence);
+  let unchanged, denied = admit frozen F.Data focus in
   Alcotest.(check bool) "focus/lifecycle change cannot bypass closed incarnation" true
-    (denied=Error F.Fenced && unchanged=frozen);
-  let elsewhere,accepted=F.admit frozen reopened in
-  Alcotest.(check bool) "new graph incarnation is independent" true(Result.is_ok accepted);
-  let partial=F.finish elsewhere first in
-  Alcotest.(check bool) "one completion does not settle another writer" false(F.drained partial fence);
-  Alcotest.(check bool) "duplicate completion is inert" true(F.finish partial first=partial);
-  let drained=F.finish (F.finish partial second) cleanup in
-  Alcotest.(check bool) "only actual captured writers must finish" true(F.drained drained fence);
-  Alcotest.(check bool) "previous immutable state still pending" false(F.drained frozen fence);
-  let _,same=F.freeze drained focus in
-  Alcotest.(check bool) "repeat fence keeps exact physical obligation" true(same=Ok fence)
+    (denied = Error F.Fenced && unchanged = frozen);
+  let elsewhere, accepted = admit frozen F.Data reopened in
+  Alcotest.(check bool) "new graph incarnation is independent" true (Result.is_ok accepted);
+  let _, foreign = admit initial F.Data focus in
+  let foreign = Result.get_ok foreign in
+  Alcotest.(check bool) "completion requires the exact token, even for an alias of its scope" true
+    (F.operation_id foreign = F.operation_id first && finish elsewhere foreign = elsewhere);
+  let partial = finish elsewhere first in
+  Alcotest.(check bool) "one completion does not settle another writer" false (F.drained partial fence);
+  Alcotest.(check bool) "duplicate completion is inert" true (finish partial first = partial);
+  let drained = finish (finish partial second) cleanup in
+  Alcotest.(check bool) "only writers of the frozen incarnation must finish" true (F.drained drained fence);
+  Alcotest.(check bool) "drain requires the exact fence token" false (F.drained drained foreign_fence);
+  Alcotest.(check bool) "previous immutable state still pending" false (F.drained frozen fence);
+  let _, same = freeze drained focus in
+  Alcotest.(check bool) "repeat fence keeps exact physical obligation" true (same = fence)
 ;;
 
 let test_writer_fence_properties () =
-  let module F=Core.Writer_fence in
-  let _,base=worker_open_graph() in
-  let run actions=
-    let scopes=Array.init 4(fun n->{base with graph_generation=base.graph_generation+n}) in
-    let blocked=Array.make 4 false and pending=Array.make 4 0 in
-    let operations=ref [] and fences=Array.make 4 None and state=ref F.empty in
-    List.iter(fun action->
-      let n=(action/5)mod 4 in
-      let scope=scopes.(n) and before= !state in
-      (match action mod 5 with
-       |0|1->let next,outcome=F.admit before scope in state:=next;
-         if blocked.(n) then Alcotest.(check bool) "fenced never admits" true(outcome=Error F.Fenced)
-         else (let token=Result.get_ok outcome in operations:=(token,n,false)::!operations;pending.(n)<-pending.(n)+1)
-       |2->let next,outcome=F.freeze before scope in state:=next;blocked.(n)<-true;fences.(n)<-Some(Result.get_ok outcome)
-       |_->(match List.find_opt(fun(_,owner,done_)->owner=n && (action mod 5=4 || not done_))!operations with
-         |None->()|Some(token,_,done_)->state:=F.finish before token;
-           if not done_ then pending.(n)<-pending.(n)-1;
-           operations:=List.map(fun(actual,owner,settled)->actual,owner,settled || actual=token)!operations));
-      Array.iteri(fun n _->Option.iter(fun fence->
-        Alcotest.(check bool) "matching completion set controls drain" (pending.(n)=0)(F.drained !state fence))fences.(n))scopes;
-      (* Retaining and rereading the prior persistent value must not mutate it. *)
-      let _=F.pending before scopes.(n) in ())actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec remove prefix=function []->actions
-      |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      |action::rest->remove(action::prefix)rest in remove [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0xF3AC;seed|] in
-    let actions=[0;0;2;3;4;3;0;5;7;8] @ List.init 80(fun _->Random.State.int random 20) in
-    if fails actions then Alcotest.failf "writer fence seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let module Test = Core.Writer_fence.Test in
+  let initial = Result.get_ok (Test.initial ()) in
+  let generate random =
+    let rec loop left state events =
+      if left = 0 then List.rev events
+      else
+        let event = (Test.arb_input_event state).gen random in
+        loop (left - 1) (Test.step state event).next (event :: events)
+    in
+    loop 90 initial []
+  in
+  let rec check state = function
+    | [] -> true
+    | event :: rest ->
+      Test.precond state event
+      && (let transition = Test.step state event in
+          Test.postcond state event transition && check transition.next rest)
+  in
+  let traces =
+    QCheck.make ~print:(QCheck.Print.list Test.show_input_event)
+      ~shrink:QCheck.Shrink.list_spine generate
+  in
+  let property = QCheck.Test.make ~count:100 ~name:"writer fence traces" traces (check initial) in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0xF3AC |]) property
 ;;
 
 let test_host_gate_keeps_other_graph_live () =

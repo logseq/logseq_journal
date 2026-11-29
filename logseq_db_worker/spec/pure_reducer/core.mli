@@ -456,25 +456,89 @@ module Demand_registry : sig
   val forget_settled:t -> registration:int64 -> t
 end
 
-(** Pure admission and completion ledger for physical graph operations. A fence
-    blocks that graph incarnation across focus/foreground changes. Finishing an
-    operation is an interpreter input after its actual I/O and callback posting.
-    Drained is only a writer fact: it grants no resource, deletion or host permit. *)
 module Writer_fence : sig
+  (** {3 TLDR}
+
+      Track process-local admission, fences and physical writer completion
+      without performing I/O. The runner installs [next] before acting on
+      [effects]. Freezing an incarnation blocks data admission across focus and
+      foreground changes while still allowing cleanup. *)
+
   type t
   type operation
   type fence
+  type admission = Data | Cleanup
   type error = Fenced | Full
-  val empty : t
-  val admit : t -> Logseq_sync_pure_reducer.Core.graph_scope -> t * (operation,error) result
-  val admit_cleanup : t -> Logseq_sync_pure_reducer.Core.graph_scope -> t * (operation,error) result
-  val finish : t -> operation -> t
-  val freeze : t -> Logseq_sync_pure_reducer.Core.graph_scope -> t * (fence,error) result
+  type config = unit
+  type init_error = |
+
+  type input_event =
+    | Admit of admission * Logseq_sync_pure_reducer.Core.graph_scope
+    | Finish of operation
+    | Freeze of Logseq_sync_pure_reducer.Core.graph_scope
+
+  type output_instruction =
+    | Admission_result of (operation, error) result
+    | Freeze_result of (fence, error) result
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
+  (** {3 Minimal usage example}
+
+      Given the runner's [state] reference, requested [event] and [interpret]
+      function:
+      {[
+        let transition = step !state event in
+        state := transition.next;
+        List.iter interpret transition.effects
+      ]}
+      For [Admit], the runner starts work only after receiving
+      [Admission_result (Ok operation)]. It sends [Finish operation] after the
+      actual I/O and callback posting. For [Freeze], the runner uses the
+      returned fence to check {!drained} after joining physical work. *)
+
+  (** {3 Lifecycle and recovery}
+
+      Each [Admit] or [Freeze] returns exactly one corresponding result.
+      [Finish] has no effects. Duplicate and unrelated completions are inert.
+      A repeated freeze of the same incarnation returns its original fence.
+      Use operation and fence tokens with their issuing ledger. Tokens are
+      process-local and cannot be restored across restarts.
+
+      Data admission requires fewer than 256 live operations and cleanup
+      admission requires fewer than 512 live operations, across all scopes.
+      At most 8192 incarnations can be frozen per ledger. New tokens share
+      a monotonic serial and return [Full] if that serial is exhausted. *)
+
+  (** {3 Observation and helpers} *)
+
+  (** True only for the exact fence when every operation in its incarnation has
+      physically finished. This fact carries no resource, deletion or host permit. *)
   val drained : t -> fence -> bool
   val fenced : t -> Logseq_sync_pure_reducer.Core.graph_scope -> bool
   val pending : t -> Logseq_sync_pure_reducer.Core.graph_scope -> int
   val operation_id : operation -> int64
+
+  (** An incarnation is identified by managed origin, user, account generation,
+      graph identity and graph generation. Presentation and lifecycle
+      generations do not affect this comparison. *)
   val same_incarnation : Logseq_sync_pure_reducer.Core.graph_scope -> Logseq_sync_pure_reducer.Core.graph_scope -> bool
+
+  (** Generate and check pure traces using the same events, tokens and transition
+      as the runner. Denied admissions and stale completions are valid inputs. *)
+  module Test :
+    Stm_spec.TEST
+      with type t = t
+       and type input_event = input_event
+       and type output_instruction = output_instruction
+       and type config = config
+       and type init_error = init_error
+       and type transition = transition
 end
 
 (** Pure unregister roster. The first authoritative account stays immutable

@@ -1658,49 +1658,243 @@ end
 
 module Writer_fence = struct
   module Scope = struct
-    type t=Logseq_sync_pure_reducer.Core.graph_scope
-    let key (scope:t)=
-      (Uri.to_string scope.account.managed_sync_origin,scope.account.user_id,
-       scope.account.account_generation,scope.graph_id,scope.graph_generation)
-    let compare a b=Stdlib.compare(key a)(key b)
+    type t = Sync.graph_scope
+
+    let key (scope : t) =
+      ( Uri.to_string scope.account.managed_sync_origin
+      , scope.account.user_id
+      , scope.account.account_generation
+      , scope.graph_id
+      , scope.graph_generation )
+
+    let compare a b = Stdlib.compare (key a) (key b)
   end
-  module Scopes=Map.Make(Scope)
-  module Operations=Map.Make(Int64)
-  type operation={serial:int64;scope:Scope.t}
-  type fence={scope:Scope.t;serial:int64}
-  type error=Fenced|Full
-  type t={next:int64;operations:operation Operations.t;fences:fence Scopes.t}
-  let empty={next=0L;operations=Operations.empty;fences=Scopes.empty}
-  let same_incarnation a b=Scope.compare a b=0
-  let operation_id (operation:operation)=operation.serial
-  let pending state scope=Operations.fold(fun _ (op:operation) count->
-    count+(if same_incarnation op.scope scope then 1 else 0))state.operations 0
-  let fenced state scope=Scopes.mem scope state.fences
-  let admit state scope=
-    if fenced state scope then state,Error Fenced
-    else if Operations.cardinal state.operations>=256 || state.next=Int64.max_int then state,Error Full
-    else let serial=Int64.succ state.next in
-      let operation:operation={serial;scope} in
-      {state with next=serial;operations=Operations.add serial operation state.operations},Ok operation
-  let admit_cleanup state scope=
-    if Operations.cardinal state.operations>=512 || state.next=Int64.max_int then state,Error Full
-    else let serial=Int64.succ state.next in
-      let operation:operation={serial;scope} in
-      {state with next=serial;operations=Operations.add serial operation state.operations},Ok operation
-  let finish state (operation:operation)=
-    match Operations.find_opt operation.serial state.operations with
-    |Some actual when actual=operation->{state with operations=Operations.remove operation.serial state.operations}
-    |_->state
-  let freeze state scope=
-    match Scopes.find_opt scope state.fences with
-    |Some fence->state,Ok fence
-    |None when Scopes.cardinal state.fences>=8192 || state.next=Int64.max_int->state,Error Full
-    |None->let serial=Int64.succ state.next in
-      let fence:fence={scope;serial} in
-      {state with next=serial;fences=Scopes.add scope fence state.fences},Ok fence
-  let drained state (fence:fence)=
-    Option.exists(fun (actual:fence)->actual.serial=fence.serial && actual.scope=fence.scope)
-      (Scopes.find_opt fence.scope state.fences) && pending state fence.scope=0
+
+  module Machine = struct
+    module Scopes = Map.Make (Scope)
+    module Operations = Map.Make (Int64)
+
+    type operation = { serial : int64; scope : Scope.t }
+    type fence = { scope : Scope.t; serial : int64 }
+    type admission = Data | Cleanup
+    type error = Fenced | Full
+
+    type t =
+      { serial : int64
+      ; operations : operation Operations.t
+      ; fences : fence Scopes.t
+      }
+
+    type config = unit
+    type init_error = |
+
+    type input_event =
+      | Admit of admission * Scope.t
+      | Finish of operation
+      | Freeze of Scope.t
+
+    type output_instruction =
+      | Admission_result of (operation, error) result
+      | Freeze_result of (fence, error) result
+
+    type transition =
+      { next : t
+      ; effects : output_instruction list
+      }
+
+    let data_limit = 256
+    let cleanup_limit = 512
+    let fence_limit = 8192
+
+    let initial () = Ok { serial = 0L; operations = Operations.empty; fences = Scopes.empty }
+    let same_incarnation a b = Scope.compare a b = 0
+    let operation_id (operation : operation) = operation.serial
+    let fenced state scope = Scopes.mem scope state.fences
+
+    let pending state scope =
+      Operations.fold
+        (fun _ (operation : operation) count ->
+          if same_incarnation operation.scope scope then count + 1 else count)
+        state.operations 0
+
+    let drained state fence =
+      Scopes.find_opt fence.scope state.fences = Some fence && pending state fence.scope = 0
+
+    let step state = function
+      | Admit (admission, scope) ->
+        let limit = match admission with Data -> data_limit | Cleanup -> cleanup_limit in
+        if admission = Data && fenced state scope then
+          { next = state; effects = [ Admission_result (Error Fenced) ] }
+        else if Operations.cardinal state.operations >= limit || state.serial = Int64.max_int then
+          { next = state; effects = [ Admission_result (Error Full) ] }
+        else
+          let serial = Int64.succ state.serial in
+          let operation : operation = { serial; scope } in
+          let operations = Operations.add serial operation state.operations in
+          { next = { state with serial; operations }; effects = [ Admission_result (Ok operation) ] }
+      | Finish operation ->
+        let next =
+          if Operations.find_opt operation.serial state.operations = Some operation then
+            { state with operations = Operations.remove operation.serial state.operations }
+          else state
+        in
+        { next; effects = [] }
+      | Freeze scope ->
+        (match Scopes.find_opt scope state.fences with
+         | Some fence -> { next = state; effects = [ Freeze_result (Ok fence) ] }
+         | None when Scopes.cardinal state.fences >= fence_limit || state.serial = Int64.max_int ->
+           { next = state; effects = [ Freeze_result (Error Full) ] }
+         | None ->
+           let serial = Int64.succ state.serial in
+           let fence : fence = { scope; serial } in
+           let fences = Scopes.add scope fence state.fences in
+           { next = { state with serial; fences }; effects = [ Freeze_result (Ok fence) ] })
+
+    let show_scope (scope : Scope.t) =
+      Printf.sprintf "%s/%d (account %d, presentation %d, lifecycle %Ld)"
+        (Logseq_db_types.Graph_types.Uuid.to_string scope.graph_id)
+        scope.graph_generation scope.account.account_generation
+        scope.account.presentation_generation scope.account.lifecycle_generation
+
+    let show_input_event = function
+      | Admit (Data, scope) -> "Admit data " ^ show_scope scope
+      | Admit (Cleanup, scope) -> "Admit cleanup " ^ show_scope scope
+      | Finish operation -> Printf.sprintf "Finish %Ld for %s" operation.serial (show_scope operation.scope)
+      | Freeze scope -> "Freeze " ^ show_scope scope
+
+    let show state =
+      Printf.sprintf "Writer fence at %Ld (%d pending, %d frozen)" state.serial
+        (Operations.cardinal state.operations) (Scopes.cardinal state.fences)
+  end
+
+  include Machine
+
+  module Test = struct
+    include Machine
+
+    (* Any event may arrive. Rejected admissions and stale finishes are part of
+       the contract, so the generator and the checker both allow them. *)
+    let precond _ _ = true
+
+    let same_operations = Operations.equal ( = )
+    let same_fences = Scopes.equal ( = )
+
+    let unchanged state next =
+      next.serial = state.serial
+      && same_operations next.operations state.operations
+      && same_fences next.fences state.fences
+
+    let admission_postcond state admission scope next outcome =
+      let blocked = admission = Data && fenced state scope in
+      let limit = match admission with Data -> data_limit | Cleanup -> cleanup_limit in
+      let capacity = Operations.cardinal state.operations < limit && state.serial < Int64.max_int in
+      match outcome with
+      | Error Fenced -> blocked && unchanged state next
+      | Error Full -> not blocked && not capacity && unchanged state next
+      | Ok operation ->
+        let serial = operation_id operation in
+        not blocked && capacity
+        && serial = Int64.succ state.serial
+        && next.serial = serial
+        && operation.scope = scope
+        && Operations.find_opt serial next.operations = Some operation
+        && same_operations (Operations.remove serial next.operations) state.operations
+        && same_fences next.fences state.fences
+        && pending next scope = pending state scope + 1
+
+    let freeze_postcond state scope next outcome =
+      match Scopes.find_opt scope state.fences, outcome with
+      | Some previous, Ok fence ->
+        fence = previous && unchanged state next
+      | None, Error Full ->
+        (Scopes.cardinal state.fences >= fence_limit || state.serial = Int64.max_int)
+        && unchanged state next
+      | None, Ok fence ->
+        Scopes.cardinal state.fences < fence_limit
+        && state.serial < Int64.max_int
+        && fence.scope = scope
+        && fence.serial = Int64.succ state.serial
+        && next.serial = fence.serial
+        && Scopes.find_opt scope next.fences = Some fence
+        && same_fences (Scopes.remove scope next.fences) state.fences
+        && same_operations next.operations state.operations
+        && fenced next scope
+        && drained next fence = (pending state scope = 0)
+      | _ -> false
+
+    let postcond state event { next; effects } =
+      match event, effects with
+      | Admit (admission, scope), [ Admission_result outcome ] ->
+        admission_postcond state admission scope next outcome
+      | Freeze scope, [ Freeze_result outcome ] ->
+        freeze_postcond state scope next outcome
+      | Finish operation, [] ->
+        let serial = operation_id operation in
+        if Operations.find_opt serial state.operations = Some operation then
+          next.serial = state.serial
+          && same_fences next.fences state.fences
+          && not (Operations.mem serial next.operations)
+          && same_operations (Operations.add serial operation next.operations) state.operations
+          && pending next operation.scope = pending state operation.scope - 1
+          && (match Scopes.find_opt operation.scope next.fences with
+              | None -> true
+              | Some fence -> drained next fence = (pending state operation.scope = 1))
+        else unchanged state next
+      | _ -> false
+
+    let example_scope : Scope.t =
+      { account =
+          { managed_sync_origin = Uri.of_string "https://sync.example"
+          ; user_id = "writer-fence-test"
+          ; account_generation = 1
+          ; presentation_generation = 0
+          ; lifecycle_generation = 0L
+          }
+      ; graph_id =
+          Result.get_ok
+            (Logseq_db_types.Graph_types.Uuid.of_string "00000000-0000-4000-8000-000000000001")
+      ; graph_generation = 1
+      }
+
+    let refocus (scope : Scope.t) =
+      { scope with
+        account =
+          { scope.account with
+            presentation_generation = scope.account.presentation_generation lxor 1
+          ; lifecycle_generation = Int64.logxor scope.account.lifecycle_generation 1L
+          }
+      }
+
+    let arb_input_event state =
+      let open QCheck.Gen in
+      let operations = List.of_seq (Operations.to_seq state.operations) |> List.map snd in
+      let fresh_scope =
+        map (fun generation -> { example_scope with graph_generation = generation }) (1 -- 4)
+      in
+      let known_scopes =
+        List.map (fun (operation : operation) -> operation.scope) operations
+        @ List.of_seq (Scopes.to_seq state.fences |> Seq.take 128 |> Seq.map fst)
+      in
+      let scope =
+        match known_scopes with
+        | [] -> fresh_scope
+        | _ ->
+          let known = oneof_list known_scopes in
+          oneof_weighted [ 2, fresh_scope; 3, known; 2, map refocus known ]
+      in
+      let inputs =
+        [ 3, map (fun scope -> Admit (Data, scope)) scope
+        ; 3, map (fun scope -> Admit (Cleanup, scope)) scope
+        ; 2, map (fun scope -> Freeze scope) scope
+        ]
+      in
+      let inputs =
+        match operations with
+        | [] -> inputs
+        | _ -> (4, map (fun operation -> Finish operation) (oneof_list operations)) :: inputs
+      in
+      QCheck.make ~print:show_input_event (oneof_weighted inputs)
+  end
 end
 
 module Registration_retirement = struct
