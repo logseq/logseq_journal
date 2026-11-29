@@ -48,6 +48,7 @@
   eio
   logseq_db_storage
   logseq_db_types
+  logseq_overlay_db_mirror_deletion
   melange-transit-core
   melange-transit-native
   ppx_deriving_yojson.runtime
