@@ -468,6 +468,7 @@ let feed_root_limit = 30
 let sync_error_card_lifetime = 5.
 
 let initial_state =
+  let (Ok startup_presentation) = Journal_startup.Presentation.initial () in
   { resident_states = Graph_drafts.empty
   ; graph_preview = None
   ; resident_replacement = None
@@ -535,12 +536,16 @@ let initial_state =
   ; modal = No_modal
   ; confirmation_sequence = 0L
   ; environment = Journal_environment.fallback
-  ; startup_presentation = Journal_startup.Presentation.create ()
+  ; startup_presentation
   }
 ;;
 
+let step_startup_presentation presentation event =
+  (Journal_startup.Presentation.step presentation event).next
+;;
+
 let sync_startup_presentation state =
-  let startup_presentation = Journal_startup.Presentation.step state.startup_presentation
+  let startup_presentation = step_startup_presentation state.startup_presentation
     (Observe {manager=state.manager;graph=state.graph_state;graph_ready=state.graph_ready;
       feed_loaded=state.feed_loaded;password_pending=(unlock_pending state.unlock);
       graph_error=Option.is_some state.graph_error}) in
@@ -6102,12 +6107,12 @@ let start
       !flush_restart_drafts ();
       calendar_foreground := false;
       Effect.bind (set_state (fun state -> {state with startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Foreground false)}))
+        step_startup_presentation state.startup_presentation (Foreground false)}))
         ~f:(fun () -> send_manager (Graph_service.Set_foreground false))
     | Ok (Foreground_resumed _) ->
       calendar_foreground := true;
       Effect.bind (set_state (fun state -> {state with startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Foreground true)}))
+        step_startup_presentation state.startup_presentation (Foreground true)}))
       ~f:(fun () -> Effect.bind (sample_calendar ()) ~f:(function
         | Error error ->
           Effect.many
@@ -6128,7 +6133,7 @@ let start
         if not(Account_pure_lifecycle.current !account_lifecycle claim)then state else
         let ticket=Journal_startup.Presentation.account_ticket state.startup_presentation in
         {state with account_user_id=Option.bind user_id timeline_account_id;
-          startup_presentation=Journal_startup.Presentation.step state.startup_presentation
+          startup_presentation=step_startup_presentation state.startup_presentation
           (Account(ticket,if user_id=None then No_user else User))}))
         ~f:(fun()->if Account_pure_lifecycle.current !account_lifecycle claim
           then send_manager(Graph_service.Reconcile_authenticated_user{user_id})else Effect.ignore)))) in
@@ -6150,7 +6155,7 @@ let start
       || Journal_platform.decode_authenticated_scope payload<>Ok(startup_scope !state_ref) then Effect.ignore else
     match Journal_platform.decode_authenticated_user payload with
     |Error _->set_root_state(fun state->{state with startup_presentation=
-      Journal_startup.Presentation.step state.startup_presentation(Account_error key)})
+      step_startup_presentation state.startup_presentation(Account_error key)})
     |Ok user_id->
       coordination_sdk_seen:=true;
       let needs_retirement=Rrbvec.exists(fun host->
@@ -6176,19 +6181,19 @@ let start
     let unavailable () =
       coordination_account := Some None;
       Effect.bind (set_state (fun state -> {state with account_user_id=None;startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Account(ticket,No_local))}))
+        step_startup_presentation state.startup_presentation (Account(ticket,No_local))}))
         ~f:(fun () -> send_manager (Graph_service.Local_account_unavailable (startup_scope !state_ref,No_local_account))) in
     match decoded with
     | Error _ ->
       set_state (fun state -> {state with startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Account_error ticket)})
+        step_startup_presentation state.startup_presentation (Account_error ticket)})
     | Ok None -> unavailable ()
     | Ok (Some binding) ->
       if String.equal binding.managed_sync_origin !managed_sync_origin
          && ticket = Journal_startup.Presentation.account_ticket !state_ref.startup_presentation
       then Effect.bind (set_state (fun state -> {state with
         account_user_id=timeline_account_id binding.user_id;startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Account(ticket,Local))}))
+        step_startup_presentation state.startup_presentation (Account(ticket,Local))}))
         ~f:(fun () -> cancel_copy();shutdown_coordination();
           coordination_account := Some (Some binding.user_id);
           send_manager (Graph_service.Restore_local_account {user_id=binding.user_id}))
@@ -6574,7 +6579,7 @@ let start
     let started = Mtime_clock.counter () in
     schedule_after delay (fun () -> Effect.run (set_root_state (fun state ->
       let elapsed = Mtime.Span.to_float_ns (Mtime_clock.count started) *. 1e-9 in
-      let next = Journal_startup.Presentation.step state.startup_presentation (Elapsed(key,elapsed)) in
+      let next = step_startup_presentation state.startup_presentation (Elapsed(key,elapsed)) in
       if next == state.startup_presentation then state else {state with startup_presentation=next})))
   in
   let detail_loading_key state =
@@ -6854,7 +6859,7 @@ let start
     | Startup_retry ->
       account_lifecycle:=Account_pure_lifecycle.invalidate !account_lifecycle;
       Effect.bind (update (fun state -> {state with startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation Retry})) ~f:(fun () -> managed_startup)
+        step_startup_presentation state.startup_presentation Retry})) ~f:(fun () -> managed_startup)
     | Open_asset_settings ->
       update (fun state -> { state with asset_settings_open = true })
     | Open_feature_demos ->
@@ -7227,7 +7232,7 @@ let start
                       |head::rest->head::insert(index-1)rest in
                     let ids=if List.mem graph_id kept then kept else insert index kept in
                     Effect.bind(set_root_state(fun state->{state with resident_replacement=None;
-                      startup_presentation=Journal_startup.Presentation.step state.startup_presentation Begin_operation;
+                      startup_presentation=step_startup_presentation state.startup_presentation Begin_operation;
                       graph_picker_open=false;local_copy_message=None})) ~f:(fun()->
                       Effect.bind(send_manager(Graph_service.Configure_resident_graphs ids))
                         ~f:(fun()->send_manager(Graph_service.Focus_resident_graph graph_id))))))
@@ -7247,13 +7252,13 @@ let start
              error.recovery=Some Journal_startup.Retry_graph_open)
              (Journal_startup.derive ~snapshot:m ~graph:snapshot.graph_state).error) snapshot.manager in
          if retry_local then
-           Effect.bind (update (fun state->{state with startup_presentation=Journal_startup.Presentation.step state.startup_presentation Begin_operation;
+           Effect.bind (update (fun state->{state with startup_presentation=step_startup_presentation state.startup_presentation Begin_operation;
            graph_picker_open=false;resident_replacement=None;
              local_copy_check=None;local_copy_message=None;modal=No_modal}))
              ~f:(fun ()->send_manager (Graph_service.Select_graph graph_id))
          else if not (List.mem graph_id ids) && List.length ids>=3 then
            update (fun state->{state with resident_replacement=Some value})
-         else Effect.bind (update (fun state->{state with startup_presentation=Journal_startup.Presentation.step state.startup_presentation Begin_operation;
+         else Effect.bind (update (fun state->{state with startup_presentation=step_startup_presentation state.startup_presentation Begin_operation;
            graph_picker_open=false;resident_replacement=None;
            local_copy_check=None;local_copy_message=None;modal=No_modal})) ~f:(fun ()->
              let configured=if List.mem graph_id ids then ids else ids @ [graph_id] in
@@ -7532,7 +7537,7 @@ let start
           cancel_copy();retire_graph_scope();started_graph_generation:=None;
           sign_out_in_flight:=true;
           Effect.bind(set_root_state(fun state->let state=step_root state Account_cleared in
-            {state with startup_presentation=Journal_startup.Presentation.step state.startup_presentation Signed_out}))
+            {state with startup_presentation=step_startup_presentation state.startup_presentation Signed_out}))
             ~f:(fun()->Effect.bind(send_manager(Graph_service.Reconcile_authenticated_user{user_id=None}))
               ~f:(fun()->shutdown_coordination();Effect.ignore)))
     | Submit_e2ee_password ->
