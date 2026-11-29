@@ -37,12 +37,15 @@ type send_result =
   | Not_ready
   | Stopping
 
+let stopped_during_initialization = "Worker session stopped during initialization"
+
 module Lifecycle = struct
   type phase = Starting | Ready | Stopping | Stopped | Terminal
 
   type t =
     { phase : phase
     ; stop_requested : bool
+    ; startup_pending : bool
     }
 
   type input_event =
@@ -53,6 +56,7 @@ module Lifecycle = struct
     | Terminal_published
 
   type output_instruction =
+    | Report_startup of (unit, string) result
     | Clear_service_controls
     | Close_request_mailbox
     | Wake_coordinator
@@ -67,11 +71,13 @@ module Lifecycle = struct
     ; effects : output_instruction list
     }
 
-  let initial () : (t, init_error) result = Ok { phase = Starting; stop_requested = false }
+  let initial () : (t, init_error) result =
+    Ok { phase = Starting; stop_requested = false; startup_pending = true }
+  ;;
 
   let step state event =
     let finish phase =
-      { next = { state with phase }
+      { next = { state with phase; startup_pending = false }
       ; effects = [ Clear_service_controls; Acknowledge_stopped; Wake_output_waiters ]
       }
     in
@@ -82,13 +88,19 @@ module Lifecycle = struct
         | Starting | Ready -> Stopping
         | Stopping | Stopped | Terminal -> phase
       in
-      { next = { phase; stop_requested = true }
+      { next = { state with phase; stop_requested = true }
       ; effects = [ Clear_service_controls; Close_request_mailbox; Wake_coordinator ]
       }
-    | Startup_completed, Starting ->
-      { next = { state with phase = Ready }; effects = [] }
-    | Startup_failed, (Starting | Stopping) | Shutdown_completed, Stopping ->
-      finish Stopped
+    | Startup_completed, Starting when state.startup_pending ->
+      { next = { state with phase = Ready; startup_pending = false }
+      ; effects = [ Report_startup (Ok ()) ]
+      }
+    | Startup_completed, Stopping when state.startup_pending ->
+      { next = { state with startup_pending = false }
+      ; effects = [ Report_startup (Error stopped_during_initialization) ]
+      }
+    | Startup_failed, (Starting | Stopping) when state.startup_pending -> finish Stopped
+    | Shutdown_completed, Stopping when not state.startup_pending -> finish Stopped
     | Terminal_published, (Stopping | Stopped | Terminal) when state.stop_requested ->
       finish Terminal
     | (Startup_completed | Startup_failed | Shutdown_completed | Terminal_published), _ ->
@@ -103,7 +115,7 @@ module Lifecycle = struct
     | Terminal_published -> "terminal published"
   ;;
 
-  let show { phase; stop_requested } =
+  let show { phase; stop_requested; startup_pending } =
     let phase_name =
       match phase with
       | Starting -> "starting"
@@ -112,7 +124,11 @@ module Lifecycle = struct
       | Stopped -> "stopped"
       | Terminal -> "terminal"
     in
-    Printf.sprintf "%s (stop requested: %b)" phase_name stop_requested
+    Printf.sprintf
+      "%s (stop requested: %b, startup pending: %b)"
+      phase_name
+      stop_requested
+      startup_pending
   ;;
 end
 
@@ -120,10 +136,9 @@ module Test = struct
   include Lifecycle
 
   let precond state = function
-    | Stop_requested -> true
-    | Startup_completed -> state.phase <> Ready
-    | Startup_failed -> state.phase = Starting || state.phase = Stopping
-    | Shutdown_completed -> state.phase = Stopping
+    | Stop_requested | Startup_completed -> true
+    | Startup_failed -> state.startup_pending
+    | Shutdown_completed -> state.phase = Stopping && not state.startup_pending
     | Terminal_published -> state.stop_requested
   ;;
 
@@ -142,12 +157,20 @@ module Test = struct
         | Stopping | Stopped | Terminal -> next.phase = before.phase
       in
       phase_closed
+      && next.startup_pending = before.startup_pending
       && effects = [ Clear_service_controls; Close_request_mailbox; Wake_coordinator ]
+    | Startup_completed when not before.startup_pending -> next = before && effects = []
     | Startup_completed ->
-      effects = []
-      && (if before.phase = Starting then next.phase = Ready else next = before)
-    | Startup_failed | Shutdown_completed -> next.phase = Stopped && acknowledges_stop
-    | Terminal_published -> next.phase = Terminal && acknowledges_stop
+      not next.startup_pending
+      && (if before.stop_requested
+          then
+            next.phase = Stopping
+            && (match effects with [ Report_startup (Error _) ] -> true | _ -> false)
+          else next.phase = Ready && effects = [ Report_startup (Ok ()) ])
+    | Startup_failed | Shutdown_completed ->
+      next.phase = Stopped && not next.startup_pending && acknowledges_stop
+    | Terminal_published ->
+      next.phase = Terminal && not next.startup_pending && acknowledges_stop
   ;;
 
   let arb_input_event state =
@@ -931,7 +954,11 @@ let acknowledge_stopped client =
   Mutex.unlock client.stopped_mutex
 ;;
 
-let advance_lifecycle client event =
+let advance_lifecycle
+      ?(on_startup = fun _ -> failwith "Unexpected Worker startup reply")
+      client
+      event
+  =
   (* Competing startup and stop calls commit one transition at a time. Effects
      run only after the successful commit, outside the atomic retry loop. *)
   let rec commit () =
@@ -943,7 +970,8 @@ let advance_lifecycle client event =
   in
   List.iter
     (function
-      | Lifecycle.Clear_service_controls -> clear_service_controls client
+      | Lifecycle.Report_startup result -> on_startup result
+      | Clear_service_controls -> clear_service_controls client
       | Close_request_mailbox -> Journal_bounded_mailbox.Fifo.close client.requests
       | Wake_coordinator -> Eio.Condition.broadcast client.wake
       | Acknowledge_stopped -> acknowledge_stopped client
@@ -1195,29 +1223,35 @@ let run_direct_session
             callbacks.init session_context config)
         with
         | Request_shutdown | Eio.Cancel.Cancelled Request_shutdown ->
-          Error "Worker session stopped during initialization"
+          Error stopped_during_initialization
         | exception_ -> Error (exception_message exception_)
       in
       ignore (Eio.Promise.try_resolve resolve_init result : bool);
       Eio.Condition.broadcast client.wake);
     let rec cancel_initialization () =
-      match !init_switch with
-      | Some switch -> Eio.Switch.fail switch Request_shutdown
-      | None ->
-        Eio.Fiber.yield ();
-        cancel_initialization ()
+      if not (Eio.Promise.is_resolved init_result)
+      then (
+        match !init_switch with
+        | Some switch -> Eio.Switch.fail switch Request_shutdown
+        | None ->
+          Eio.Fiber.yield ();
+          cancel_initialization ())
     in
     let rec await_initialization () =
       if Option.is_some !fatal_error
       then (
         cancel_initialization ();
         Error (Option.get !fatal_error))
-      else if stop_requested client
-      then (
-        cancel_initialization ();
-        Error "Worker session stopped during initialization")
-      else (
+      else
         match Eio.Promise.peek init_result with
+        (* A completed service belongs to the shutdown path even when stop won
+           the race to publish readiness. *)
+        | Some (Ok _ as result) -> result
+        | _ when stop_requested client ->
+          cancel_initialization ();
+          (match Eio.Promise.peek init_result with
+           | Some (Ok _ as result) -> result
+           | None | Some (Error _) -> Error stopped_during_initialization)
         | Some result -> result
         | None ->
           on_idle_wait ();
@@ -1228,7 +1262,7 @@ let run_direct_session
               || Eio.Promise.is_resolved init_result
             then Some ()
             else None);
-          await_initialization ())
+          await_initialization ()
     in
     (match await_initialization () with
      | Error error ->
@@ -1237,8 +1271,7 @@ let run_direct_session
        advance_lifecycle client Startup_failed;
        Session_startup_failed error
      | Ok state ->
-       advance_lifecycle client Startup_completed;
-       on_startup (Ok ());
+       advance_lifecycle ~on_startup client Startup_completed;
        let handler_slots =
          match callbacks.concurrency with
          | Service.Serial -> Eio.Semaphore.make 1
