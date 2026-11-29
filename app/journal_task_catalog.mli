@@ -108,6 +108,11 @@ val limits : page_size:int -> max_deletions:int -> config
     A resync keeps the last definitions and default until refreshed; a reset
     clears them. A new scan supersedes the previous one. Recent point results
     fence older pages and are retained when the final page prunes old entries.
+    A page may advertise a default before its definition arrives. A point
+    deletion can clear it when the lookup still owns the UUID and its epoch is
+    at least the epoch that advertised the default. Newer deletion fences
+    suppress defaults advertised by older pages. A point deletion publishes
+    a default change even when the definition list stays the same.
     If too many deletions arrive during a scan, the reducer restarts it before
     publishing the delta. *)
 
