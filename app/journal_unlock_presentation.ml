@@ -89,7 +89,11 @@ let manager_phase scope previous = function
   | Unlock_presentable receipt when owns_graph scope (Unlock.unlock_attached_scope receipt) ->
     Complete receipt
   | Unlock_failed (Retry_password (challenge, message)) when owns_challenge scope challenge ->
-    Retry (challenge, message)
+    (* A fresh password failure advertises a new challenge, even if the
+       worker coalesced away its running snapshot. *)
+    if Option.exists (Unlock.equal_unlock_challenge challenge) (pending_challenge previous)
+    then previous
+    else Retry (challenge, message)
   | Unlock_failed (Retry_preparation message) -> Preparation_error message
   | Unlock_inactive | Unlock_cancelled _ | Unlock_challenge _ | Unlock_running _
   | Unlock_bootstrapping _ | Unlock_presentable _ | Unlock_failed (Retry_password _) -> Idle
@@ -231,8 +235,12 @@ end) = struct
           && Unlock.equal_unlock_submission running actual
         | Unlock_presentable receipt, Complete actual ->
           scope_contains owner (Unlock.unlock_attached_scope receipt) && receipt = actual
-        | Unlock_failed (Retry_password (offered, message)), Retry (actual, error) ->
-          belongs offered && Unlock.equal_unlock_challenge offered actual && message = error
+        | Unlock_failed (Retry_password (offered, message)), _ when belongs offered ->
+          if scope state = Some owner && pending_for state offered
+          then phase next = phase state
+          else (match phase next with
+                | Retry (actual, error) -> Unlock.equal_unlock_challenge offered actual && message = error
+                | _ -> false)
         | Unlock_failed (Retry_preparation message), Preparation_error error -> message = error
         | (Unlock_inactive | Unlock_cancelled _), Idle -> true
         | (Unlock_challenge offered | Unlock_failed (Retry_password (offered, _))), Idle ->

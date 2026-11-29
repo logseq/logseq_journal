@@ -11,6 +11,16 @@ let other_graph =
   |> Result.get_ok
 ;;
 
+let wrong_password = "Wrong fixture password."
+
+let fail_password (running : Core.transition) =
+  List.find_map (function
+    | Core.Run (Core.Request (ticket, Core.Unlock_private_key _)) ->
+      Some (Core.step running.next
+        (Core.Runner_completed (Core.Completion (ticket, Error (Core.Effect_failed wrong_password)))))
+    | _ -> None) running.effects |> Option.get
+;;
+
 let fixture () =
   let prompt = Unlock_test_fixture.synthetic_unlock_prompt graph_id in
   let challenge = Core.unlock_challenge (Core.state prompt.next).snapshot.unlock |> Option.get in
@@ -22,6 +32,12 @@ let fixture () =
     }
   in
   let running = Core.step prompt.next (Core.E2ee_password_submitted (challenge, "synthetic")) in
+  let failed = fail_password running in
+  let failure = (Core.state failed.next).snapshot.unlock in
+  let retry = Core.unlock_challenge failure |> Option.get in
+  let retried = Core.step failed.next (Core.E2ee_password_submitted (retry, "synthetic")) in
+  let failed_again = fail_password retried in
+  let second_failure = (Core.state failed_again.next).snapshot.unlock in
   let submission =
     match (Core.state running.next).snapshot.unlock with
     | Unlock_running submission -> submission
@@ -50,14 +66,13 @@ let fixture () =
   let attached = Core.step graph_key.next (Core.Graph_attached { scope = attach.scope; sync }) in
   let presentable = (Core.state attached.next).snapshot.unlock in
   (match presentable with Unlock_presentable _ -> () | _ -> failwith "Expected an attachment receipt");
-  scope, challenge, replacement, submission, presentable
+  scope, challenge, replacement, submission, presentable, (retry, failure, second_failure)
 ;;
 
-let owner, challenge, replacement, submission, presentable = fixture ()
+let owner, challenge, replacement, submission, presentable, (retry, failure, second_failure) = fixture ()
 let changed_account = { owner with account_generation = owner.account_generation + 1 }
 let changed_generation = { owner with graph_generation = owner.graph_generation + 1 }
 let different_graph = { owner with selected_graph = Some other_graph }
-let wrong_password = "Wrong fixture password."
 let preparation_failed = "Fixture preparation failed."
 
 module Contract = Machine.Test (struct
@@ -68,7 +83,8 @@ module Contract = Machine.Test (struct
       ; Unlock_running submission
       ; Unlock_bootstrapping submission
       ; presentable
-      ; Unlock_failed (Retry_password (challenge, wrong_password))
+      ; failure
+      ; second_failure
       ; Unlock_failed (Retry_preparation preparation_failed)
       ; Unlock_cancelled submission
       ; Unlock_inactive
@@ -95,6 +111,18 @@ let () =
   let attached = Machine.Manager_updated (owner, presentable) in
   let replacement_prompt = Machine.Manager_updated (owner, Unlock_challenge replacement) in
   let submit_replacement = Machine.Password_submitted (replacement, " synthetic password ") in
+  let previous_failure = Machine.Manager_updated (owner, failure) in
+  let retried = List.fold_left check_step initial
+    [ prompt; submit; running; previous_failure; Password_submitted (retry, "synthetic") ] in
+  let after_replay = check_step retried previous_failure in
+  if not (Machine.pending after_replay)
+  then failwith "The previous password failure released its queued retry";
+  let after_failure = check_step after_replay (Manager_updated (owner, second_failure)) in
+  if Machine.pending after_failure || Machine.error after_failure <> Some wrong_password
+  then failwith "A new password failure must release a queued retry without a running snapshot";
+  let obsolete_submit = check_step after_failure (Password_submitted (retry, "synthetic")) in
+  if Machine.pending obsolete_submit
+  then failwith "The failed attempt's submit action survived its replacement challenge";
   let before_rejection = List.fold_left check_step initial
     [ prompt; submit; replacement_prompt; submit; submit_replacement ] in
   let after_rejection = check_step before_rejection (Submission_rejected (owner, challenge)) in

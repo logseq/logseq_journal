@@ -66,6 +66,8 @@ include Stm_spec.S
 
     A rejection releases the pending submission to retry only when both its
     scope and challenge match. A worker termination also releases pending.
+    The manager advertises a fresh challenge after a password failure. A
+    repeated failure for the pending challenge leaves that attempt pending.
     Manager cancellation or an inactive phase clears the prompt. *)
 
 (** {1 Observation and helpers} *)
