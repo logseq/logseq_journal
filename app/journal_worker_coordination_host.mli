@@ -39,7 +39,11 @@ module Pure_source_recovery : sig
     | Request_read of read
     | Report_failure of Worker.session * Worker.error
 
-  type config = unit
+  type config =
+    { coordinator : Core.t
+    ; sample_inputs : (Core.t * Worker.asset_import_intent Rrbvec.t) list
+    }
+
   type init_error = |
 
   include Stm_spec.S
@@ -53,7 +57,7 @@ module Pure_source_recovery : sig
 
       The caller supplies [pending], [coordinator], and [interpret].
       {[
-        let state = ref (Result.get_ok (initial ())) in
+        let state = ref (Result.get_ok (initial { coordinator; sample_inputs = [] })) in
         let dispatch event =
           let transition = step !state event in
           state := transition.next;
@@ -64,6 +68,12 @@ module Pure_source_recovery : sig
       For an asynchronous read, retain the issued [read] and dispatch
       [Read_completed] on a later serialized turn with the latest coordinator
       snapshot. A synchronous admission error may settle on the current turn. *)
+
+  (** {1 Construction and validation}
+
+      [initial] starts with no reads. The initial coordinator and optional
+      [sample_inputs] supply snapshots and pending imports for {!Test}'s input
+      generator. Each production event supplies its own coordinator snapshot. *)
 
   (** {1 Lifecycle and recovery}
 
@@ -77,6 +87,16 @@ module Pure_source_recovery : sig
       The first service failure may retry once while its session is current.
       Success, scope errors, and completions for revoked sessions settle without
       reporting a failure. Other final failures report once while current. *)
+
+  (** {1 Observation and helpers} *)
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition
 end
 
 type t
