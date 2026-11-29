@@ -11,7 +11,9 @@ end
 
 let cleanup_paths plan =
   List.map (function
-    | Application.Discard_staged_file staged -> Journal_asset_import.staged_path staged)
+    | Root_state.Cleanup (Application.Discard_staged_file staged) ->
+      Journal_asset_import.staged_path staged
+    | Record_feed_loaded _ -> failwith "unexpected feed telemetry in cleanup plan")
     plan
 ;;
 
@@ -4320,8 +4322,10 @@ let test_root_cleanup_plan_contract () =
         require (R.capture next = None) "Discard did not change state";
         require (Sys.file_exists path) "public reducer performed unlink before adapter";
         expect [staged] plan;
-        List.iter (function Application.Discard_staged_file item ->
-          Journal_asset_import.discard_staged_file item) plan;
+        List.iter (function
+          | R.Cleanup (Application.Discard_staged_file item) ->
+            Journal_asset_import.discard_staged_file item
+          | Record_feed_loaded _ -> fail "unexpected feed telemetry in cleanup plan") plan;
         require (not (Sys.file_exists path)) "adapter did not apply returned plan"));
   check "ordinary no-op has empty plan and stable identity" (fun () ->
     let state = R.create ~graph_generation:1 in
@@ -4354,6 +4358,46 @@ let test_root_navigation_properties () =
       in
       run 48 (Result.get_ok (Test.initial config)))
   |> QCheck.Test.check_exn ~rand:(Random.State.make [| 710 |])
+;;
+
+let test_root_feed_loaded_instruction () =
+  let module Root = Application.Root_navigation in
+  let module Test = Root.Test in
+  let graph_generation = 7 in
+  let request_generation = 9L in
+  let day = 20260809 in
+  let feed : Journal_graph_projection.feed =
+    { days =
+        [ { page = { id = "71000000-0000-4000-b000-000000000001"; day; title = "Journal" }
+          ; entries = [{ block = block (); child_summaries = [] }]
+          ; has_more_entries = false
+          ; continuation = None
+          } ]
+    ; slot_count = 1
+    ; continuation = None
+    ; prioritized_day = Some day
+    }
+  in
+  let complete request_generation complete =
+    Root.Completed { payload = Feed_loaded { request_generation; feed; complete } }
+  in
+  let check state event expected =
+    let transition = Test.step state event in
+    let event_name = Test.show_input_event event in
+    require (Test.precond state event) "%s is outside the feed test contract" event_name;
+    require (transition.effects = expected) "%s emitted the wrong telemetry" event_name;
+    require (Test.postcond state event transition) "%s violated the feed test contract" event_name;
+    transition.next
+  in
+  let initial = Result.get_ok (Test.initial (Graph_generation graph_generation)) in
+  let started =
+    check initial
+      (Initial_feed_started { request_generation; local_day = Some day }) []
+  in
+  let partial = check started (complete request_generation false) [] in
+  let stale = check partial (complete (Int64.pred request_generation) true) [] in
+  let loaded = check stale (complete request_generation true) [Record_feed_loaded { days = 1; entries = 1 }] in
+  ignore (check loaded (complete request_generation true) [] : Root.t)
 ;;
 
 let test_staged_file_adapter_guard_and_failures () =
@@ -5453,6 +5497,7 @@ let tests =
   ; "Child choice retained/retry pure generated traces",test_child_choice_traces
   ; "pure Root cleanup plan contract", test_root_cleanup_plan_contract
   ; "pure Root navigation properties", test_root_navigation_properties
+  ; "pure Root first feed telemetry", test_root_feed_loaded_instruction
   ; "staging adapter guard and failures", test_staged_file_adapter_guard_and_failures
   ; "Page append exact page ownership", test_page_detail_append_matches_exact_page
   ; ( "Initial staging refresh and delete review regressions"
