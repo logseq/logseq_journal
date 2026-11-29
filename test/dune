@@ -274,7 +274,7 @@
 (test
  (name journal_task_catalog_test)
  (modules journal_task_catalog_test)
- (libraries app alcotest coordination_test_fixture logseq_db_worker.typed_read
+ (libraries app alcotest coordination_test_fixture logseq_db_worker logseq_db_worker.typed_read
   qcheck-core rrbvec))
 
 (test
