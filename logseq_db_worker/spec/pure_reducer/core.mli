@@ -263,7 +263,15 @@ val import_context_for_scope : state -> Logseq_sync_pure_reducer.Core.graph_scop
     released logical ID cannot allocate later if Cancel overtook registration.
     This registry never infers a physical release ACK. *)
 module Observation_registry : sig
+  (** {3 TLDR}
+
+      Track query admission, publication epochs and retirement by registration
+      and logical ID. The runner owns this process-local state and the physical
+      listeners and read leases. Install [step]'s [next] before acting on its
+      decision. Only a matching physical completion releases active capacity. *)
+
   type t
+  type key = int64 * Logseq_db_types.Graph_types.Uuid.t
 
   type decision =
     | Start
@@ -280,7 +288,60 @@ module Observation_registry : sig
     | Release_full
     | Wrong_owner
 
+  type input_event =
+    | Reserve_requested of
+        key * Logseq_sync_pure_reducer.Core.graph_scope * Worker_pure_read.packed_query
+    | Release_requested of key * Logseq_sync_pure_reducer.Core.graph_scope
+    | Unallocated_release_requested of key * Logseq_sync_pure_reducer.Core.timeline_scope
+    | Physical_release_completed of key * Logseq_sync_pure_reducer.Core.graph_scope
+    | Advance_requested of key
+    | Creator_completed of key
+    | Finalize_requested of key * Logseq_sync_pure_reducer.Core.timeline_scope
+    | Registration_retired of int64
+
+  (** Synchronous decisions for the requesting caller. Completion and retirement
+      events produce no instructions. *)
+  type output_instruction =
+    | Reserved of decision
+    | Release_decided of release
+    | Epoch_advanced of int64 option
+    | Finalized of (unit, string) result
+
+  include
+    Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config = unit
+
+  (** {3 Minimal usage example}
+
+      The runner supplies [state], the subscription [key] and original [scope].
+      It closes the listener and joins outstanding reads in [close_listener]:
+      {[
+        let decision = step !state (Release_requested (key, scope)) in
+        state := decision.next;
+        match decision.effects with
+        | [ Release_decided (Release | Already_released | Unknown) ] ->
+          close_listener key;
+          state := (step !state (Physical_release_completed (key, scope))).next;
+          Ok ()
+        | [ Release_decided (Release_full | Wrong_owner) ] ->
+          Error "Observation cleanup was refused"
+        | _ -> assert false
+      ]}
+      Use [Creator_completed] after the accepted creator exits. Once the caller
+      consumes the successful release and returns its capability,
+      [Finalize_requested] joins the recorded creator and release facts. *)
+
+  (** {3 Construction and validation} *)
+
   val empty : t
+
+  (** {3 Lifecycle and recovery}
+
+      The operation-specific entry points apply the same transitions as [step].
+      Installation and interpretation remain the caller's responsibility. *)
 
   val reserve
     :  t
@@ -300,8 +361,11 @@ module Observation_registry : sig
   (** Fence an unallocated logical ID even after its graph owner has disappeared.
       This cannot release a known live/closing resource or grant a graph fence. *)
   val release_unallocated
-    : t -> registration:int64 -> id:Logseq_db_types.Graph_types.Uuid.t
-    -> owner:Logseq_sync_pure_reducer.Core.timeline_scope -> t * release
+    :  t
+    -> registration:int64
+    -> id:Logseq_db_types.Graph_types.Uuid.t
+    -> owner:Logseq_sync_pure_reducer.Core.timeline_scope
+    -> t * release
 
   (** External completion after physical listener/read cleanup; only then is
       its active-resource capacity reusable. *)
@@ -317,6 +381,33 @@ module Observation_registry : sig
     -> registration:int64
     -> id:Logseq_db_types.Graph_types.Uuid.t
     -> t * int64 option
+
+  (** Applied only after the unique Accepted creator has exited its actual
+      request Switch and discarded-result handling, including no-handler cancel.
+      This is not a physical cleanup ACK. *)
+  val creator_finished
+    :  t
+    -> registration:int64
+    -> id:Logseq_db_types.Graph_types.Uuid.t
+    -> t
+
+  (** Forget only after the caller consumed release success and returned its
+      capability. Existing entries require the original owner, creator completion
+      and physical settlement. Already absent is a non-allocating no-op; it grants
+      no release or host fence. Failures retain the same finalization obligation. *)
+  val finalize
+    :  t
+    -> registration:int64
+    -> id:Logseq_db_types.Graph_types.Uuid.t
+    -> owner:Logseq_sync_pure_reducer.Core.timeline_scope
+    -> t * (unit, string) result
+
+  (** Authoritative monotonic registration retirement, only after its physical
+      listeners/read leases settled. Fences this and older creator callbacks;
+      resources of another registration retain their own cleanup ledger. *)
+  val retire_registration : t -> registration:int64 -> t
+
+  (** {3 Observation and helpers} *)
 
   val current
     :  t
@@ -337,25 +428,17 @@ module Observation_registry : sig
     -> id:Logseq_db_types.Graph_types.Uuid.t
     -> int64 option
 
-  (** Applied only after the unique Accepted creator has exited its actual
-      request Switch and discarded-result handling, including no-handler cancel.
-      This is not a physical cleanup ACK. *)
-  val creator_finished : t -> registration:int64 -> id:Logseq_db_types.Graph_types.Uuid.t -> t
-
-  (** Forget only after the caller consumed release success and returned its
-      capability. Existing entries require the original owner, creator completion
-      and physical settlement. Already absent is a non-allocating no-op; it grants
-      no release or host fence. Failures retain the same finalization obligation. *)
-  val finalize : t -> registration:int64 -> id:Logseq_db_types.Graph_types.Uuid.t
-    -> owner:Logseq_sync_pure_reducer.Core.timeline_scope -> t * (unit,string) result
-
   val active : t -> int
   val retained : t -> int
 
-  (** Authoritative monotonic registration retirement, only after its physical
-      listeners/read leases settled. Fences this and older creator callbacks;
-      resources of another registration retain their own cleanup ledger. *)
-  val retire_registration : t -> registration:int64 -> t
+  module Test :
+    Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error
 end
 
 (** {2 Changefeed ownership} *)

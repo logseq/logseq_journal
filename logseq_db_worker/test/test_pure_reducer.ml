@@ -1466,146 +1466,76 @@ let test_observation_registry () =
   Alcotest.(check int) "binding cleanup retires bounded tombstones" 0 (O.retained scoped)
 ;;
 
-type observation_model =
-  | Fresh
-  | Opened of bool * int64
-  | Closing of bool
-  | Gone of bool
-
 let test_observation_registry_traces () =
   let module O = Core.Observation_registry in
+  let module T = O.Test in
   let _, scope = worker_open_graph () in
   let other = { scope with graph_generation = scope.graph_generation + 1 } in
   let focused =
     { scope with account = { scope.account with presentation_generation = 99 } }
   in
   let id = uuid "10000000-0000-4000-8000-000000007002" in
-  let check trace condition message =
-    if not condition
-    then
+  let key = 71L, id in
+  let reserve_event ((registration, _) as key) scope =
+    O.Reserve_requested
+      (key, scope, observation_read scope registration Read.Graph_info 16384)
+  in
+  let events : O.input_event list =
+    [ reserve_event key scope
+    ; reserve_event key other
+    ; Release_requested (key, scope)
+    ; Release_requested (key, other)
+    ; Advance_requested key
+    ; Physical_release_completed (key, scope)
+    ; Physical_release_completed (key, other)
+    ; Reserve_requested (key, scope, observation_read scope 71L Read.Admission 0)
+    ; reserve_event key focused
+    ; Registration_retired 70L
+    ]
+  in
+  let step trace state event =
+    let fail reason =
       Alcotest.failf
-        "minimal observation trace [%s]: %s"
-        (List.rev trace |> List.map string_of_int |> String.concat ",")
-        message
+        "%s from %s after [%s]"
+        reason
+        (T.show state)
+        (List.rev_map T.show_input_event (event :: trace) |> String.concat "; ")
+    in
+    if not (T.precond state event) then fail "observation input is inadmissible";
+    let transition = T.step state event in
+    if not (T.postcond state event transition)
+    then fail "observation transition violates contract";
+    transition.next
   in
-  let verify trace state model =
-    let active =
-      match model with
-      | Opened _ | Closing _ -> 1
-      | Fresh | Gone _ -> 0
-    in
-    let retained = if model = Fresh then 0 else 1 in
-    check
-      trace
-      (O.active state = active && O.retained state = retained)
-      "bounded ownership/ACK accounting";
-    let epoch =
-      match model with
-      | Opened (_, epoch) -> epoch
-      | _ -> 0L
-    in
-    check
-      trace
-      (O.current state ~registration:71L ~id ~epoch
-       =
-       match model with
-       | Opened _ -> true
-       | _ -> false)
-      "retirement or exact epoch publication fence"
-  in
-  let step trace state model op =
-    let chosen = op = 1 || op = 3 || op = 6 in
-    let owner = if chosen then other else if op = 8 then focused else scope in
-    let model_owner =
-      match model with
-      | Opened (owner, _) | Closing owner | Gone owner -> Some owner
-      | Fresh -> None
-    in
-    let matches = model_owner = Some chosen in
-    let next, next_model =
-      match op with
-      | 0 | 1 | 8 ->
-        let next, actual =
-          O.reserve
-            state
-            ~registration:71L
-            ~id
-            ~scope:owner
-            ~read:(observation_read owner 71L Read.Graph_info 16384)
-        in
-        let expected =
-          match model with
-          | Fresh -> O.Start
-          | Opened _ when matches -> Existing
-          | (Closing _ | Gone _) when matches -> Retired
-          | _ -> Mismatch
-        in
-        check trace (actual = expected) "registration ownership or duplicate identity";
-        next, if model = Fresh then Opened (chosen, 0L) else model
-      | 2 | 3 ->
-        let next, actual = O.release state ~registration:71L ~id ~scope:owner in
-        let expected =
-          match model with
-          | Fresh -> O.Unknown
-          | (Opened _ | Closing _) when matches -> Release
-          | Gone _ when matches -> Already_released
-          | _ -> Wrong_owner
-        in
-        check trace (actual = expected) "release ordering or wrong-owner cleanup";
-        ( next
-        , (match model with
-           | Fresh -> Gone chosen
-           | Opened (owner, _) when matches -> Closing owner
-           | _ -> model) )
-      | 4 ->
-        let next, epoch = O.advance state ~registration:71L ~id in
-        let expected =
-          match model with
-          | Opened (_, epoch) -> Some (Int64.succ epoch)
-          | _ -> None
-        in
-        check trace (epoch = expected) "epoch advance after cancel or stale scope";
-        ( next
-        , (match model with
-           | Opened (owner, epoch) -> Opened (owner, Int64.succ epoch)
-           | _ -> model) )
-      | 5 | 6 ->
-        ( O.released state ~registration:71L ~id ~scope:owner
-        , (match model with
-           | Closing owner when matches -> Gone owner
-           | _ -> model) )
-      | 7 ->
-        let next, decision =
-          O.reserve
-            state
-            ~registration:71L
-            ~id
-            ~scope:owner
-            ~read:(observation_read owner 71L Read.Admission 0)
-        in
-        check trace (decision = O.Invalid) "invalid request allocated a listener";
-        next, model
-      | _ -> O.retire_registration state ~registration:70L, model
-    in
-    verify trace state model;
-    verify trace next next_model;
-    next, next_model
-  in
-  (* An older registration may finish retirement while current 71 is live.
-     A future unregistered ID is not a lifecycle completion from the owner.
-     First failure in these breadth-first histories is a shortest trace. *)
+  let initial = T.initial () |> Result.get_ok in
+  (* Enumerate by length so any deterministic failure reports a shortest trace. *)
   for length = 0 to 5 do
-    let rec walk trace state model remaining =
-      verify trace state model;
+    let rec walk trace state remaining =
       if remaining > 0
       then
-        for op = 0 to 9 do
-          let trace = op :: trace in
-          let next, model = step trace state model op in
-          walk trace next model (remaining - 1)
-        done
+        List.iter
+          (fun event ->
+             let next = step trace state event in
+             walk (event :: trace) next (remaining - 1))
+          events
     in
-    walk [] O.empty Fresh length
+    walk [] initial length
+  done;
+  (* Use real typed read evidence to seed two bindings. Generation can then
+     select exact owners, foreign owners and ACKs from the current ledger. *)
+  let first = reserve_event key scope in
+  let second = reserve_event (72L, id) other in
+  let seeded = step [ first ] (step [] initial first) second in
+  for seed = 0 to 199 do
+    let rand = Random.State.make [| 0x0b5; seed |] in
+    let rec walk trace state remaining =
+      if remaining > 0
+      then (
+        let event = QCheck.Gen.generate1 ~rand (T.arb_input_event state).gen in
+        let next = step trace state event in
+        walk (event :: trace) next (remaining - 1))
+    in
+    walk [ second; first ] seeded 50
   done
 ;;
 
