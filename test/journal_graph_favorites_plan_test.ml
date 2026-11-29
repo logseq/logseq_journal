@@ -59,6 +59,26 @@ let test_pending_target_recheck () =
   let retired = (step replacement.next Reset).next in
   let late = step retired (Page_completed (retry, V2_missing_page { uuid = target; revision = "synthetic" })) in
   if late.effects <> [] then failwith "A retired target read produced instructions.";
+  let abandoned = step changed.next (Abandoned held) in
+  let refreshed =
+    step abandoned.next (Changes { blocks = []; pages = [ target ]; structures = [] })
+  in
+  let fresh_read =
+    match refreshed.effects with
+    | [ Planner.Read { operation; demand = Background; query = Worker.Page { uuid; _ }; _ } ]
+      when Uuid.equal uuid target -> operation
+    | _ -> failwith "A change after abandonment must issue a new target read."
+  in
+  let duplicate = step refreshed.next (Abandoned held) in
+  let old_reply = step duplicate.next reply in
+  if old_reply.effects <> [] then failwith "A cancelled target read produced instructions.";
+  let fresh_reply =
+    step old_reply.next
+      (Page_completed (fresh_read, V2_missing_page { uuid = target; revision = "synthetic" }))
+  in
+  (match fresh_reply.effects with
+   | [ Planner.Respond Favorites_invalidated ] -> ()
+   | _ -> failwith "An old cancellation must leave the replacement able to complete.");
   let random = Random.State.make [| 41; 8 |] in
   let rec generated state remaining =
     if remaining > 0 then (
