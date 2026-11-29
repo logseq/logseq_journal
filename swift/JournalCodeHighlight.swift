@@ -13,10 +13,15 @@ actor JournalCodeHighlight {
   }
 
   private lazy var context: JSContext? = {
-    guard let context = JSContext() else { return nil }
+    guard let resources = Bundle.main.resourceURL, let context = JSContext() else { return nil }
+    // SwiftPM nests these resources in its own bundle. The Xcode target copies them directly.
+    let direct = resources.appendingPathComponent("HighlightJS", isDirectory: true)
+    let directory = FileManager.default.fileExists(atPath: direct.path) ? direct :
+      resources.appendingPathComponent("JournalApp_JournalApp.bundle", isDirectory: true)
+        .appendingPathComponent("HighlightJS", isDirectory: true)
     for name in ["highlight.min", "clojure.min", "ocaml.min"] {
-      guard let url = Bundle.module.url(forResource: name, withExtension: "js", subdirectory: "HighlightJS"),
-            let script = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+      let url = directory.appendingPathComponent(name).appendingPathExtension("js")
+      guard let script = try? String(contentsOf: url, encoding: .utf8) else { return nil }
       context.evaluateScript(script, withSourceURL: url)
       guard context.exception == nil else { return nil }
     }
