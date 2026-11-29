@@ -179,16 +179,15 @@ let parse_code_block source =
   opening 0
 ;;
 
-let code_block ~id ~fallback source =
-  match parse_code_block source with
-  | None -> fallback ()
-  | Some (language, text) ->
+let code_block ~id source =
+  Option.map (fun (language, text) ->
     let code = `Assoc
         [ "language", Option.fold ~none:`Null ~some:(fun name -> `String name) language
         ; "text", `String text ] in
     let payload = Yojson.Safe.to_string (`Assoc [ "mode", `String "code-block"; "code", code ]) in
     V.of_lui (Journal_lui_native.mount ~key:("code-block:" ^ id) ~payload ~children:[]
-      Journal_lui_native.chrome_identifier)
+      Journal_lui_native.chrome_identifier))
+    (parse_code_block source)
 ;;
 
 let detail_row ~depth body =

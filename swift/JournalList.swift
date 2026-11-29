@@ -65,8 +65,9 @@ extension EnvironmentValues {
 ///
 /// Rows carry arbitrary content: each row's `content_index` (and each
 /// section's `header_index`/`footer_index`) indexes `context.childIDs` and is
-/// rendered via `context.content(for:)` without wrapping embedded controls in
-/// a Button. Primary row actions and context actions share the event path:
+/// rendered via `context.content(for:)`. Row activation is handled inside
+/// lui (the content mounts `Navigation_link`-style nodes); this view only
+/// emits the auxiliary events:
 ///
 ///   { "type": "visible_range", "first": <pos>, "last": <pos> }
 ///   { "type": "scroll_completed", "token": "<int64>", "outcome": "<outcome>" }
@@ -888,21 +889,22 @@ extension EnvironmentValues {
     }
 
     @ViewBuilder private func rowActions(_ row: Row) -> some SwiftUI.View {
-      let actions = row.context_menu?.actions ?? []
-      let primaryAction = actions.first { $0.key == "activate" }
       let branchAction = properties?.style == "detail"
-        ? actions.first { $0.key == "expand" || $0.key == "collapse" }
+        ? row.context_menu?.actions.first(where: { $0.key == "expand" || $0.key == "collapse" })
         : nil
       Group {
-        if let action = primaryAction ?? branchAction, actionInteractive(action) {
+        if let branchAction {
           childContent(row.content_index)
             .contentShape(Rectangle())
-            .onTapGesture { rowEvent(action: action.key, row: row.key) }
-            .accessibilityHint(action.title)
-            .accessibilityAction(named: Text(action.title)) { rowEvent(action: action.key, row: row.key) }
+            .onTapGesture {
+              if actionInteractive(branchAction) { rowEvent(action: branchAction.key, row: row.key) }
+            }
+            .accessibilityHint(branchAction.title)
+            .accessibilityAction(named: Text(branchAction.title)) {
+              if actionInteractive(branchAction) { rowEvent(action: branchAction.key, row: row.key) }
+            }
         } else {
           childContent(row.content_index)
-            .disabled(primaryAction != nil)
         }
       }
         .id(row.key)
@@ -910,7 +912,7 @@ extension EnvironmentValues {
           ? EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20) : nil)
         .listRowSeparator(separatorVisibility(row.separator))
         .accessibilityIdentifier(row.test_id ?? row.key)
-        .modifier(RowContextMenuModifier(actions: actions) { action in
+        .modifier(RowContextMenuModifier(actions: row.context_menu?.actions ?? []) { action in
           Button(role: action.role == "destructive" ? .destructive : nil) {
             rowEvent(action: action.key, row: row.key)
           } label: {

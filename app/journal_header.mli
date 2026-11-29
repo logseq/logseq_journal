@@ -94,8 +94,8 @@ val date_header : ?relative_label:string -> title:string -> unit -> Journal_view
 val detail_text : ?title:Journal_model.Title.t -> id:string -> depth:int -> string -> Journal_view.View.t
 val bounded_text : child:bool -> Journal_model.Title.t -> Journal_view.View.t
 
-(** Mount a code card for a standalone fenced block. Call [fallback ()] for other sources. *)
-val code_block : id:string -> fallback:(unit -> Journal_view.View.t) -> string -> Journal_view.View.t
+(** Build a native code card for a standalone fenced block, or return [None]. *)
+val code_block : id:string -> string -> Journal_view.View.t option
 
 val detail_row : depth:int -> Journal_view.View.t -> Journal_view.View.t
 

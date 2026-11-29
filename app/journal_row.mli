@@ -14,13 +14,19 @@
     ]}
     Pass the returned view to the Timeline row container.
 
-    {1 Capability details} *)
+    {1 Capability details}
+
+    Provide [on_open] to open the row's block with a [Text] payload containing
+    its ID. Code rows keep the card controls separately interactive.
+    [actions_enabled] controls interaction with the row when [on_open] is provided. *)
 
 val view
   :  ?status_name:(Journal_model.task_state -> string)
   -> ?creator_name:(Lui_ui.ui_context -> string -> string Signal.signal option)
   -> ?render_source:(string -> string)
   -> ?render_title:(string -> Journal_model.Title.t)
+  -> ?on_open:Journal_view.Event.Handler.t
+  -> ?actions_enabled:bool
   -> render_media:
        (title:string
         -> root:string

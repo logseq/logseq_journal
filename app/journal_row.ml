@@ -53,6 +53,8 @@ let view
       ?(creator_name = fun _ _ -> None)
       ?(render_source = Fun.id)
       ?render_title
+      ?on_open
+      ?(actions_enabled = true)
       ~render_media
       (entry : Journal_graph_projection.timeline_entry)
   =
@@ -85,9 +87,14 @@ let view
     | Some render -> render source
     | None -> Journal_model.Title.render (render_source source) in
   let source = Journal_model.source block in
+  let image = is_image_asset (Journal_model.asset_file_type block) in
+  let code =
+    if image then None else Journal_header.code_block ~id source
+  in
   let label =
-    if is_image_asset (Journal_model.asset_file_type block) then body []
-    else Journal_header.code_block ~id ~fallback:(fun () -> body (render source)) source
+    match code with
+    | Some card -> card
+    | None -> if image then body [] else body (render source)
   in
   let content =
     V.column
@@ -116,6 +123,17 @@ let view
   let fields =
     [ "mode", `String "timeline-row"; "text", `String time
     ; "tags", `List (List.map (fun tag -> `String tag) (Journal_model.tag_titles block)) ]
+    @ (match code, on_open with
+       | Some _, Some _ -> [ "enabled", `Bool actions_enabled ]
+       | _ -> [])
+  in
+  let on_event =
+    match code, on_open with
+    | Some _, Some handler when actions_enabled ->
+      Some (fun (event : Journal_lui_native.event) ->
+        if String.equal event.payload "open-block"
+        then Ui.Event.Handler.Private.invoke handler (Ui.Event.Payload.Text id))
+    | _ -> None
   in
   let content = Ui.mount (V.column ~spacing:12. ~alignment:Leading preview_labels) in
   let details (context : Lui_ui.ui_context) parent =
@@ -136,9 +154,15 @@ let view
         encode (Signal.sample name), Some payload_signal
     in
     Journal_lui_native.mount
-      ~payload ?payload_signal ~children:[ content ] Journal_lui_native.chrome_identifier
+      ~payload ?payload_signal ~children:[ content ] ?on_event Journal_lui_native.chrome_identifier
       context parent
   in
-  V.column ~spacing:12. ~alignment:Leading [ V.of_lui details ]
-  |> V.with_test_id (Ui.Test_id.string ("journal-row-label:" ^ id))
+  let label =
+    V.column ~spacing:12. ~alignment:Leading [ V.of_lui details ]
+    |> V.with_test_id (Ui.Test_id.string ("journal-row-label:" ^ id))
+  in
+  match code, on_open with
+  | None, Some on_open ->
+    Journal_native_collection.open_link ~enabled:actions_enabled ~on_open ~id label
+  | _ -> label
 ;;

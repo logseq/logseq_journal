@@ -14,6 +14,17 @@ let action handler id =
     Ui.Event.Handler.Private.invoke handler (Ui.Event.Payload.Text id))
 ;;
 
+let open_link ~enabled ~on_open ~id label =
+  V.Navigation_link.create
+    ~key:(Ui.Key.string ("open:" ^ id))
+    ~activation_id:id
+    ~disclosure:false
+    ~enabled
+    ~on_activate:(action on_open id)
+    ~label
+    ()
+;;
+
 let view
       ~key
       ~test_id
@@ -22,6 +33,7 @@ let view
       ?scroll_target_signal
       ?on_sync
       ?empty_state
+      ?(link_rows = true)
       ~on_scroll_completed
       ~actions_enabled
       ~on_visible_range
@@ -64,13 +76,6 @@ let view
         V.Context_menu.create
           ~actions:
             [ V.Context_menu.action
-                ~key:(Ui.Key.string "activate")
-                ~enabled:actions_enabled
-                ~title:"Open block"
-                ~symbol:"arrow.up.right.square"
-                ~on_press:(action on_open id)
-                ()
-            ; V.Context_menu.action
                 ~key:(Ui.Key.string "status")
                 ~enabled:actions_enabled
                 ~title:"Change status"
@@ -94,6 +99,9 @@ let view
                 ()
             ]
           ()
+      in
+      let child =
+        if link_rows then open_link ~enabled:actions_enabled ~on_open ~id child else child
       in
       V.Native_list.row ~key:row_key ~separator:Hidden ~context_menu child
   in

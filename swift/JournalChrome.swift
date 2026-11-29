@@ -1880,6 +1880,21 @@ struct JournalSheetDismissButton: SwiftUI.View {
       return context.content(for: context.childIDs[index])
     }
 
+    @ViewBuilder private func timelineRowContent(enabled: Bool?) -> some SwiftUI.View {
+      if enabled == true && context.isUserInteractionEnabled {
+        child(0)
+          .contentShape(Rectangle())
+          .onTapGesture { openTimelineBlock() }
+          .accessibilityAction(named: Text("Open block")) { openTimelineBlock() }
+      } else {
+        child(0).disabled(enabled == false)
+      }
+    }
+
+    private func openTimelineBlock() {
+      JournalExtensions.emit(context: context, payload: Data("open-block".utf8))
+    }
+
     var body: some SwiftUI.View {
       let properties = self.properties
       switch properties?.mode {
@@ -1929,7 +1944,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         if let details = timelineDetails, let time = properties?.text, context.childIDs.count == 1 {
           let detailed = details.wrappedValue
           TimelineRowLayout(detailProgress: detailed ? 1 : 0) {
-            child(0)
+            timelineRowContent(enabled: properties?.enabled)
             TimelineMetadata(time: time, creator: properties?.creator, tags: properties?.tags ?? [])
               // Reveal the portion of the rail that the body has made room for.
               .mask {
@@ -1941,7 +1956,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           }
           .animation(timelineModeAnimation, value: detailed)
         } else {
-          child(0)
+          timelineRowContent(enabled: properties?.enabled)
         }
       case .filterOverlay:
         #if os(iOS)
