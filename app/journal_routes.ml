@@ -465,8 +465,8 @@ let update_detail_at t ~entry_id detail =
 let load_initial t =
   match active_entry_id t, current_view t with
   | Some entry_id, Detail_loading_view { staged_detail = Some detail; _ } ->
-    let next, requests = Journal_detail.step detail Load_initial_next in
-    update_detail_at t ~entry_id next, requests
+    let { Journal_detail.next; effects } = Journal_detail.step detail Load_initial_next in
+    update_detail_at t ~entry_id next, effects
   | _ -> t, []
 ;;
 
@@ -547,12 +547,12 @@ let apply_detail_response t ~request_generation projection =
            }
            ~entry_id
        | Detail_loading_view { staged_detail = Some detail; _ } ->
-         let next, _ =
+         let { Journal_detail.next; _ } =
            Journal_detail.step detail (Loaded (request_generation, projection))
          in
          update_detail_at t ~entry_id next
        | Detail_view { detail; _ } ->
-         let next, _ =
+         let { Journal_detail.next; _ } =
            Journal_detail.step detail (Loaded (request_generation, projection))
          in
          update_detail_at t ~entry_id next
@@ -587,7 +587,7 @@ let apply_detail_failure
          in
          { t with owners = Owners.add entry_id view t.owners }
        | Detail_loading_view ({ staged_detail = Some detail; _ } as loading) ->
-         let next, _ =
+         let { Journal_detail.next; _ } =
            Journal_detail.step detail
              (Load_failed (request_generation, stale_cursor, message))
          in
@@ -605,7 +605,7 @@ let apply_detail_failure
                t.owners
            }
        | Detail_view { detail; _ } ->
-         let next, _ =
+         let { Journal_detail.next; _ } =
            Journal_detail.step
              detail
              (Load_failed (request_generation, stale_cursor, message))
@@ -646,7 +646,7 @@ let apply_child_failure t ~block_id ~message =
   in
   let t = if drafts = t.drafts then t else { t with drafts } in
   map_details t ~f:(fun detail ->
-    fst (Journal_detail.step detail (Append_failed (block_id, message))))
+    (Journal_detail.step detail (Append_failed (block_id, message))).next)
 ;;
 
 let await_child_confirmation t ~block_id =

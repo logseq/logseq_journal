@@ -6887,7 +6887,9 @@ let start
         match Journal_routes.detail state.routes with
         | Some detail when state.graph_ready && Journal_detail.session_id detail = session
             && Journal_detail.next_automatic_load detail = Some block_id ->
-          let detail, requests = Journal_detail.step detail Load_next in
+          let { Journal_detail.next = detail; effects = requests } =
+            Journal_detail.step detail Load_next
+          in
           ( { state with routes = Journal_routes.update_detail state.routes detail }
           , Effect.many (List.map send requests) )
         | _ -> state, Effect.ignore)
@@ -7141,7 +7143,9 @@ let start
       match Journal_routes.detail snapshot.routes with
       | None -> Effect.ignore
       | Some previous ->
-        let detail, requests = Journal_detail.step previous event in
+        let { Journal_detail.next = detail; effects = requests } =
+          Journal_detail.step previous event
+        in
         if detail == previous && requests = []
         then Effect.ignore
         else Effect.bind
