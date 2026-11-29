@@ -37,29 +37,125 @@ type send_result =
   | Not_ready
   | Stopping
 
-type client_status =
-  | Starting_status
-  | Ready_status
-  | Stopping_status
-  | Stopped_status
-  | Terminal_status
+module Lifecycle = struct
+  type phase = Starting | Ready | Stopping | Stopped | Terminal
 
-let status_code = function
-  | Starting_status -> 0
-  | Ready_status -> 1
-  | Stopping_status -> 2
-  | Stopped_status -> 3
-  | Terminal_status -> 4
-;;
+  type t =
+    { phase : phase
+    ; stop_requested : bool
+    }
 
-let status_of_code = function
-  | 0 -> Starting_status
-  | 1 -> Ready_status
-  | 2 -> Stopping_status
-  | 3 -> Stopped_status
-  | 4 -> Terminal_status
-  | _ -> failwith "Worker client status invariant failed"
-;;
+  type input_event =
+    | Startup_completed
+    | Startup_failed
+    | Stop_requested
+    | Shutdown_completed
+    | Terminal_published
+
+  type output_instruction =
+    | Clear_service_controls
+    | Close_request_mailbox
+    | Wake_coordinator
+    | Acknowledge_stopped
+    | Wake_output_waiters
+
+  type config = unit
+  type init_error = |
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  let initial () : (t, init_error) result = Ok { phase = Starting; stop_requested = false }
+
+  let step state event =
+    let finish phase =
+      { next = { state with phase }
+      ; effects = [ Clear_service_controls; Acknowledge_stopped; Wake_output_waiters ]
+      }
+    in
+    match event, state.phase with
+    | Stop_requested, phase ->
+      let phase =
+        match phase with
+        | Starting | Ready -> Stopping
+        | Stopping | Stopped | Terminal -> phase
+      in
+      { next = { phase; stop_requested = true }
+      ; effects = [ Clear_service_controls; Close_request_mailbox; Wake_coordinator ]
+      }
+    | Startup_completed, Starting ->
+      { next = { state with phase = Ready }; effects = [] }
+    | Startup_failed, (Starting | Stopping) | Shutdown_completed, Stopping ->
+      finish Stopped
+    | Terminal_published, (Stopping | Stopped | Terminal) when state.stop_requested ->
+      finish Terminal
+    | (Startup_completed | Startup_failed | Shutdown_completed | Terminal_published), _ ->
+      { next = state; effects = [] }
+  ;;
+
+  let show_input_event = function
+    | Startup_completed -> "startup completed"
+    | Startup_failed -> "startup failed"
+    | Stop_requested -> "stop requested"
+    | Shutdown_completed -> "shutdown completed"
+    | Terminal_published -> "terminal published"
+  ;;
+
+  let show { phase; stop_requested } =
+    let phase_name =
+      match phase with
+      | Starting -> "starting"
+      | Ready -> "ready"
+      | Stopping -> "stopping"
+      | Stopped -> "stopped"
+      | Terminal -> "terminal"
+    in
+    Printf.sprintf "%s (stop requested: %b)" phase_name stop_requested
+  ;;
+end
+
+module Test = struct
+  include Lifecycle
+
+  let precond state = function
+    | Stop_requested -> true
+    | Startup_completed -> state.phase <> Ready
+    | Startup_failed -> state.phase = Starting || state.phase = Stopping
+    | Shutdown_completed -> state.phase = Stopping
+    | Terminal_published -> state.stop_requested
+  ;;
+
+  let postcond before event { next; effects } =
+    let acknowledges_stop =
+      effects = [ Clear_service_controls; Acknowledge_stopped; Wake_output_waiters ]
+    in
+    precond before event
+    && Bool.equal next.stop_requested (before.stop_requested || event = Stop_requested)
+    &&
+    match event with
+    | Stop_requested ->
+      let phase_closed =
+        match before.phase with
+        | Starting | Ready -> next.phase = Stopping
+        | Stopping | Stopped | Terminal -> next.phase = before.phase
+      in
+      phase_closed
+      && effects = [ Clear_service_controls; Close_request_mailbox; Wake_coordinator ]
+    | Startup_completed ->
+      effects = []
+      && (if before.phase = Starting then next.phase = Ready else next = before)
+    | Startup_failed | Shutdown_completed -> next.phase = Stopped && acknowledges_stop
+    | Terminal_published -> next.phase = Terminal && acknowledges_stop
+  ;;
+
+  let arb_input_event state =
+    [ Startup_completed; Startup_failed; Stop_requested; Shutdown_completed; Terminal_published ]
+    |> List.filter (precond state)
+    |> QCheck.oneof_list ~print:show_input_event
+  ;;
+end
 
 type control_ticket =
   { topic : int
@@ -249,8 +345,7 @@ type ('request, 'response, 'push) client =
   ; responses : ('response, 'push) event Journal_bounded_mailbox.Reserved.t
   ; pushes : ('response, 'push) event Journal_bounded_mailbox.Coalesced.t
   ; injected : ('response, 'push) event Journal_bounded_mailbox.Fifo.t
-  ; status : int Atomic.t
-  ; stop_requested : bool Atomic.t
+  ; lifecycle : Lifecycle.t Atomic.t
   ; cancellation_mutex : Mutex.t
   ; cancellations : (ID.Worker.request_id, unit) Hashtbl.t
   ; controls : control_message Queue.t
@@ -297,6 +392,9 @@ type packed_startup =
 
 type packed_client =
   | Packed_client : ('request, 'response, 'push) client -> packed_client
+
+let client_phase client = (Atomic.get client.lifecycle).phase
+let stop_requested client = (Atomic.get client.lifecycle).stop_requested
 
 let request_capacity = 32
 let response_capacity = 32
@@ -356,6 +454,7 @@ let prepare ~runtime_epoch ~worker_generation service config =
       , control_topic_count
       , classify_control )
   in
+  let lifecycle = match Lifecycle.initial () with Ok state -> state | Error _ -> . in
   let client =
     { runtime_epoch
     ; worker_generation
@@ -381,8 +480,7 @@ let prepare ~runtime_epoch ~worker_generation service config =
     ; responses = Journal_bounded_mailbox.Reserved.create ~capacity:response_capacity
     ; pushes = Journal_bounded_mailbox.Coalesced.create ~capacity:push_topic_count
     ; injected = Journal_bounded_mailbox.Fifo.create ~capacity:injected_capacity
-    ; status = Atomic.make (status_code Starting_status)
-    ; stop_requested = Atomic.make false
+    ; lifecycle = Atomic.make lifecycle
     ; cancellation_mutex = Mutex.create ()
     ; cancellations = Hashtbl.create request_capacity
     ; controls = Queue.create ()
@@ -479,12 +577,11 @@ let issue_control_ticket client ~topic =
     if Option.is_some slot.invalidation_target
     then invalid_arg "Latest state topics cannot issue reply tickets";
     if
-      Atomic.get client.stop_requested
-      || slot.blocked_by <> 0L
+      slot.blocked_by <> 0L
       ||
-      match status_of_code (Atomic.get client.status) with
-      | Starting_status | Ready_status -> false
-      | _ -> true
+      match client_phase client with
+      | Starting | Ready -> false
+      | Stopping | Stopped | Terminal -> true
     then None
     else (
       let ticket = { topic; identity = ref () } in
@@ -500,11 +597,10 @@ let issue_control_ticket client ~topic =
 let stage_control client admission payload =
   let result =
     with_control_lock client (fun () ->
-      match status_of_code (Atomic.get client.status) with
-      | Starting_status -> Control_not_ready
-      | Stopping_status | Stopped_status | Terminal_status -> Control_stopping
-      | Ready_status when Atomic.get client.stop_requested -> Control_stopping
-      | Ready_status ->
+      match client_phase client with
+      | Starting -> Control_not_ready
+      | Stopping | Stopped | Terminal -> Control_stopping
+      | Ready ->
         (match admission with
          | Reply ticket ->
            if ticket.topic < 0 || ticket.topic >= Array.length client.control_slots
@@ -601,10 +697,7 @@ let take_service_control client =
 let claim_service_control client (topic, version, control) =
   with_control_lock client (fun () ->
     let slot = control_slot client topic in
-    if
-      Atomic.get client.stop_requested
-      || status_of_code (Atomic.get client.status) <> Ready_status
-      || slot.version <> version
+    if client_phase client <> Ready || slot.version <> version
     then false
     else (
       match control with
@@ -645,10 +738,10 @@ let pending_control_count client =
 ;;
 
 let send client payload =
-  match status_of_code (Atomic.get client.status) with
-  | Starting_status -> Not_ready
-  | Stopping_status | Stopped_status | Terminal_status -> Stopping
-  | Ready_status ->
+  match client_phase client with
+  | Starting -> Not_ready
+  | Stopping | Stopped | Terminal -> Stopping
+  | Ready ->
     (* Latest control state is mirrored independently of admission of its data
        work. Replies use [send_control] and never reserve a data response. *)
     let control_barrier =
@@ -706,7 +799,7 @@ let cancel client ~request_id =
 ;;
 
 let is_cancelled client request_id =
-  Atomic.get client.stop_requested
+  stop_requested client
   || with_cancellations client (fun () -> Hashtbl.mem client.cancellations request_id)
 ;;
 
@@ -723,7 +816,7 @@ let attach_request_switch client request_id switch =
   with_cancellations client (fun () ->
     if Hashtbl.mem client.terminal_requests request_id
     then `Finished
-    else if Atomic.get client.stop_requested
+    else if stop_requested client
     then `Shutdown
     else if Hashtbl.mem client.cancellations request_id
     then `Cancelled
@@ -769,7 +862,7 @@ let claim_direct_outcome client request_id outcome =
       Hashtbl.add client.terminal_requests request_id ();
       Hashtbl.remove client.request_switches request_id;
       let outcome, cancellation_started =
-        if Atomic.get client.stop_requested
+        if stop_requested client
         then Shutdown, duration_option (Atomic.get client.stop_started_ns)
         else if Hashtbl.mem client.cancellations request_id
         then Cancelled, Hashtbl.find_opt client.cancellation_started_ns request_id
@@ -831,28 +924,38 @@ let set_terminal_event client error =
   notify_output client
 ;;
 
-let mark_stopped client status =
-  Atomic.set client.status (status_code status);
-  clear_service_controls client;
+let acknowledge_stopped client =
   Mutex.lock client.stopped_mutex;
   client.stopped <- true;
   Condition.broadcast client.stopped_condition;
-  Mutex.unlock client.stopped_mutex;
-  with_output_lock client (fun () -> Condition.broadcast client.output_condition)
+  Mutex.unlock client.stopped_mutex
+;;
+
+let advance_lifecycle client event =
+  (* Competing startup and stop calls commit one transition at a time. Effects
+     run only after the successful commit, outside the atomic retry loop. *)
+  let rec commit () =
+    let before = Atomic.get client.lifecycle in
+    let transition = Lifecycle.step before event in
+    if Atomic.compare_and_set client.lifecycle before transition.next
+    then transition.effects
+    else commit ()
+  in
+  List.iter
+    (function
+      | Lifecycle.Clear_service_controls -> clear_service_controls client
+      | Close_request_mailbox -> Journal_bounded_mailbox.Fifo.close client.requests
+      | Wake_coordinator -> Eio.Condition.broadcast client.wake
+      | Acknowledge_stopped -> acknowledge_stopped client
+      | Wake_output_waiters ->
+        with_output_lock client (fun () -> Condition.broadcast client.output_condition))
+    (commit ())
 ;;
 
 let request_stop client =
   let started = now_ns () in
   ignore (Atomic.compare_and_set client.stop_started_ns no_duration started : bool);
-  let status = status_of_code (Atomic.get client.status) in
-  (match status with
-   | Starting_status | Ready_status ->
-     Atomic.set client.status (status_code Stopping_status)
-   | Stopping_status | Stopped_status | Terminal_status -> ());
-  Atomic.set client.stop_requested true;
-  clear_service_controls client;
-  Journal_bounded_mailbox.Fifo.close client.requests;
-  Eio.Condition.broadcast client.wake
+  advance_lifecycle client Stop_requested
 ;;
 
 let await_stopped client =
@@ -910,7 +1013,7 @@ let metrics (Packed_client client) =
 let fail_unrecoverable (Packed_client client) error =
   request_stop client;
   set_terminal_event client error;
-  mark_stopped client Terminal_status
+  advance_lifecycle client Terminal_published
 ;;
 
 let exception_message exception_ =
@@ -1005,7 +1108,7 @@ let run_direct_session
   match directory_capability with
   | Error error ->
     on_startup (Error error);
-    mark_stopped client Stopped_status;
+    advance_lifecycle client Startup_failed;
     Session_startup_failed error
   | Ok directory_capability ->
     let fatal_error = ref None in
@@ -1109,7 +1212,7 @@ let run_direct_session
       then (
         cancel_initialization ();
         Error (Option.get !fatal_error))
-      else if Atomic.get client.stop_requested
+      else if stop_requested client
       then (
         cancel_initialization ();
         Error "Worker session stopped during initialization")
@@ -1120,7 +1223,7 @@ let run_direct_session
           on_idle_wait ();
           Eio.Condition.loop_no_mutex client.wake (fun () ->
             if
-              Atomic.get client.stop_requested
+              stop_requested client
               || Option.is_some !fatal_error
               || Eio.Promise.is_resolved init_result
             then Some ()
@@ -1131,10 +1234,10 @@ let run_direct_session
      | Error error ->
        stop_daemons ();
        on_startup (Error error);
-       mark_stopped client Stopped_status;
+       advance_lifecycle client Startup_failed;
        Session_startup_failed error
      | Ok state ->
-       Atomic.set client.status (status_code Ready_status);
+       advance_lifecycle client Startup_completed;
        on_startup (Ok ());
        let handler_slots =
          match callbacks.concurrency with
@@ -1242,7 +1345,7 @@ let run_direct_session
          then
            publish_direct
              request
-             (if Atomic.get client.stop_requested then Shutdown else Cancelled)
+             (if stop_requested client then Shutdown else Cancelled)
          else (
            Atomic.incr client.active_request_fibers;
            Eio.Fiber.fork ~sw:session_switch (fun () ->
@@ -1313,11 +1416,11 @@ let run_direct_session
          in
          match terminal_error with
          | None ->
-           mark_stopped client Stopped_status;
+           advance_lifecycle client Shutdown_completed;
            Session_stopped
          | Some error ->
            set_terminal_event client error;
-           mark_stopped client Terminal_status;
+           advance_lifecycle client Terminal_published;
            Session_callback_failed error
        in
        let run_service_control ((topic, version, control) as work) =
@@ -1350,7 +1453,7 @@ let run_direct_session
        let rec coordinate consecutive_controls consecutive_actions =
          match !fatal_error with
          | Some error -> stop_session (Some error)
-         | None when Atomic.get client.stop_requested -> stop_session None
+         | None when stop_requested client -> stop_session None
          | None when consecutive_actions >= 8 ->
            on_yield ();
            Eio.Fiber.yield ();
@@ -1373,7 +1476,7 @@ let run_direct_session
              | None ->
                on_idle_wait ();
                Eio.Condition.loop_no_mutex client.wake (fun () ->
-                 if Option.is_some !fatal_error || Atomic.get client.stop_requested
+                 if Option.is_some !fatal_error || stop_requested client
                  then Some None
                  else Option.map Option.some (take_action ()))
            in
@@ -1501,9 +1604,9 @@ let await_output client =
   while
     Atomic.get client.pending_output_count = 0
     &&
-    match status_of_code (Atomic.get client.status) with
-    | Starting_status | Ready_status | Stopping_status -> true
-    | Stopped_status | Terminal_status -> false
+    match client_phase client with
+    | Starting | Ready | Stopping -> true
+    | Stopped | Terminal -> false
   do
     Condition.wait client.output_condition client.output_mutex
   done;
@@ -1513,9 +1616,9 @@ let await_output client =
 let pending_output_count client = Atomic.get client.pending_output_count
 
 let is_stopping client =
-  match status_of_code (Atomic.get client.status) with
-  | Starting_status | Ready_status -> false
-  | Stopping_status | Stopped_status | Terminal_status -> true
+  match client_phase client with
+  | Starting | Ready -> false
+  | Stopping | Stopped | Terminal -> true
 ;;
 
 let inject_push client ~runtime_epoch ~worker_generation ~push_sequence ~topic payload =
