@@ -2840,10 +2840,10 @@ let signal_subscription_stop subscription =
 
 let close database =
   let current_callback = Eio.Fiber.get current_callback_subscription in
-  let stopped, stopped_subscriptions, snapshot_waiters =
+  let shutdown =
     Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
       if database.closed
-      then false, [], []
+      then None
       else (
         database.closed <- true;
         database.timeline_versions <- empty_timeline_history ();
@@ -2866,47 +2866,50 @@ let close database =
         Datascript.unlisten
           database.authoritative_connection
           database.authoritative_listener;
-        true, stopped_subscriptions, snapshot_waiters))
+        Some (stopped_subscriptions, snapshot_waiters)))
   in
-  List.iter
-    (fun (subscription, (signal, _)) -> if signal then signal_subscription_stop subscription)
-    stopped_subscriptions;
-  if stopped
-  then (
-    while
-      Eio.Stream.length database.dispatch_stream
-      >= database.dependencies.limits.dispatcher_capacity
-    do
-      match Eio.Stream.take_nonblocking database.dispatch_stream with
-      | Some (Dispatch_change (_, queued)) ->
-        Eio.Semaphore.release database.dispatch_slots;
-        Eio.Promise.resolve queued ()
-      | Some Stop_dispatch | None -> ()
-    done;
-    Eio.Stream.add database.dispatch_stream Stop_dispatch);
-  List.iter Eio.Promise.await snapshot_waiters;
-  List.iter
-    (fun (_, (_, waiter)) -> Option.iter Eio.Promise.await waiter)
-    stopped_subscriptions;
-  if stopped
-  then (
-    let storage_result =
-      Logseq_db_storage.Storage_session.close database.storage_session
-    in
-    let ownership_result = Ownership.release database.ownership in
-    match storage_result, ownership_result with
-    | Ok (), Ok () -> Ok ()
-    | Error error, _ ->
-      let reason,source=match error with
-        | Logseq_db_storage.Storage_session.Closed -> "databaseClosed",None
-        | Fatal s -> "fatalState",Some s | Stage_failed s -> "storageWriteFailed",Some s
-        | Persistence_failed s -> "closeFailed",Some s | Already_consumed -> "preparationConsumed",None in
-      let module D=Logseq_db_types.Failure_diagnostic in
-      let diagnostic=match source with None->D.create ~operation:"closeDatabase" ~reason ()
-        | Some source->D.of_source ~operation:"closeDatabase" ~reason source in
-      Error (Types.Close_failed(D.encode diagnostic))
-    | Ok (), Error message -> Error (Types.Close_failed message))
-  else Ok ()
+  match shutdown with
+  | None -> Ok ()
+  | Some (stopped_subscriptions, snapshot_waiters) ->
+    (* Once shutdown has been claimed, the first caller owns the drains and
+       cleanup even if cancelled. Reentrant closes return above so callbacks
+       can finish while the first caller is waiting for them. *)
+    Eio.Cancel.protect (fun () ->
+      List.iter
+        (fun (subscription, (signal, _)) ->
+           if signal then signal_subscription_stop subscription)
+        stopped_subscriptions;
+      while
+        Eio.Stream.length database.dispatch_stream
+        >= database.dependencies.limits.dispatcher_capacity
+      do
+        match Eio.Stream.take_nonblocking database.dispatch_stream with
+        | Some (Dispatch_change (_, queued)) ->
+          Eio.Semaphore.release database.dispatch_slots;
+          Eio.Promise.resolve queued ()
+        | Some Stop_dispatch | None -> ()
+      done;
+      Eio.Stream.add database.dispatch_stream Stop_dispatch;
+      List.iter Eio.Promise.await snapshot_waiters;
+      List.iter
+        (fun (_, (_, waiter)) -> Option.iter Eio.Promise.await waiter)
+        stopped_subscriptions;
+      let storage_result =
+        Logseq_db_storage.Storage_session.close database.storage_session
+      in
+      let ownership_result = Ownership.release database.ownership in
+      match storage_result, ownership_result with
+      | Ok (), Ok () -> Ok ()
+      | Error error, _ ->
+        let reason,source=match error with
+          | Logseq_db_storage.Storage_session.Closed -> "databaseClosed",None
+          | Fatal s -> "fatalState",Some s | Stage_failed s -> "storageWriteFailed",Some s
+          | Persistence_failed s -> "closeFailed",Some s | Already_consumed -> "preparationConsumed",None in
+        let module D=Logseq_db_types.Failure_diagnostic in
+        let diagnostic=match source with None->D.create ~operation:"closeDatabase" ~reason ()
+          | Some source->D.of_source ~operation:"closeDatabase" ~reason source in
+        Error (Types.Close_failed(D.encode diagnostic))
+      | Ok (), Error message -> Error (Types.Close_failed message))
 ;;
 
 let index_effects select records =
