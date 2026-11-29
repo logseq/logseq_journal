@@ -7582,7 +7582,7 @@ let inspect_intent_locked database (intent : local_intent) =
         |> Result.map_error (fun message -> Types.Local_commit_persistence_failed message))
 ;;
 
-let persist_outbox ?(terminal_batches = []) ?intent_commit ?committed database =
+let write_outbox ?(terminal_batches = []) ?intent_commit ~committed database =
   let delta, durable_outbox =
     outbox_write_set database ~revision:database.sync_revision database.outbox
   in
@@ -7595,7 +7595,11 @@ let persist_outbox ?(terminal_batches = []) ?intent_commit ?committed database =
   let sqlite = Sqlite3.db_open ~mode:`NO_CREATE database.database_path in
   Fun.protect
     ~finally:(fun () ->
-      if not (Sqlite3.db_close sqlite)
+      let closed =
+        try Sqlite3.db_close sqlite with
+        | Sqlite3.SqliteError _ -> false
+      in
+      if not closed
       then
         report_warning
           "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle \
@@ -7647,11 +7651,18 @@ let persist_outbox ?(terminal_batches = []) ?intent_commit ?committed database =
                      | Ok () ->
                        (match rc_result (Sqlite3.exec sqlite "COMMIT") with
                         | Ok () ->
-                          Option.iter (fun committed -> committed := true) committed;
+                          committed := true;
                           database.durable_outbox <- durable_outbox;
                           database.durable_sync_revision <- database.sync_revision;
                           Ok ()
                         | Error message -> rollback message))))))
+;;
+
+let persist_outbox ?terminal_batches ?intent_commit ?(committed = ref false) database =
+  try write_outbox ?terminal_batches ?intent_commit ~committed database with
+  | Sqlite3.Error message
+  | Sqlite3.SqliteError message
+  | Sqlite3.InternalError message when not !committed -> Error message
 ;;
 
 let serialize_commit database operation =
@@ -10882,19 +10893,9 @@ let apply_outbox_transition database preparation ~encrypted =
                 | result -> result
                 | exception exn ->
                   let backtrace = Printexc.get_raw_backtrace () in
-                  if !committed
-                  then (
-                    (* Finish publishing even if handle cleanup failed after COMMIT. *)
-                    persistence_exception := Some (exn, backtrace);
-                    Ok ())
-                  else (
-                    match exn with
-                    | Sqlite3.Error message
-                    | Sqlite3.SqliteError message
-                    | Sqlite3.InternalError message -> Error message
-                    | _ ->
-                      persistence_exception := Some (exn, backtrace);
-                      Error (Printexc.to_string exn))
+                  persistence_exception := Some (exn, backtrace);
+                  (* Finish publishing even if handle cleanup failed after COMMIT. *)
+                  if !committed then Ok () else Error (Printexc.to_string exn)
               in
               let completed =
                 Transition.Machine.step preparation.transition_state

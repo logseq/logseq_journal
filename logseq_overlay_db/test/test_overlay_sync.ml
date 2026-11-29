@@ -712,18 +712,21 @@ let protect request behavior =
   request, encrypted
 ;;
 
+let with_unavailable_outbox path run =
+  let hidden_path = path ^ ".unavailable" in
+  Unix.rename path hidden_path;
+  Fun.protect ~finally:(fun () -> Unix.rename hidden_path path) run
+;;
+
 let outbox_open_failure_is_atomic () =
   let behavior = "outbox SQLite open failure" in
   with_empty_authoritative_storage (fun path _open_database database ->
     let local = commit_insert database ~ordinal:210 ~uuid:T.block_uuid behavior in
     let prepared, request, before = prepare_submit database [ local.mutation_id ] behavior in
     let encrypted = Some (protect request behavior) in
-    let hidden_path = path ^ ".unavailable" in
-    Unix.rename path hidden_path;
     let failed =
-      Fun.protect
-        ~finally:(fun () -> Unix.rename hidden_path path)
-        (fun () -> Database.apply_outbox_transition database prepared ~encrypted)
+      with_unavailable_outbox path (fun () ->
+        Database.apply_outbox_transition database prepared ~encrypted)
     in
     (match failed with
      | Error (Outbox_commit_persistence_failed _) -> ()
@@ -1694,10 +1697,7 @@ let matching_state_does_not_replace_origin_evidence database =
   | Ok _ -> Alcotest.fail "matching fields replaced missing own-origin evidence"
 ;;
 
-let definitive_rejection_rolls_back_once database =
-  let behavior = "definitive rejection rolls back logical effect once" in
-  let commit = commit_insert database ~ordinal:270 ~uuid:T.block_uuid behavior in
-  let batch = submit_one database commit behavior in
+let definitively_reject_one database (commit : local_commit) batch behavior =
   let view = Database.inspect_sync database |> T.require_ok ~behavior in
   let partition =
     { accepted_prefix = []
@@ -1719,10 +1719,15 @@ let definitive_rejection_rolls_back_once database =
     |> T.require_ok ~behavior
   in
   T.require (Option.is_none crypto) "rejection requested crypto";
-  let rejected =
-    Database.apply_outbox_transition database prepared ~encrypted:None
-    |> T.require_ok ~behavior
-  in
+  Database.apply_outbox_transition database prepared ~encrypted:None
+  |> T.require_ok ~behavior
+;;
+
+let definitive_rejection_rolls_back_once database =
+  let behavior = "definitive rejection rolls back logical effect once" in
+  let commit = commit_insert database ~ordinal:270 ~uuid:T.block_uuid behavior in
+  let batch = submit_one database commit behavior in
+  let rejected = definitively_reject_one database commit batch behavior in
   T.require
     (not
        (Projection_revision.equal
@@ -1799,6 +1804,27 @@ let definitive_rejection_rolls_back_once database =
   | Local_existing (Existing_discarded existing)
     when Graph.Uuid.equal existing.mutation_id commit.mutation_id -> ()
   | _ -> Alcotest.fail "discarded same-ID lookup was not Existing_discarded"
+;;
+
+let discard_open_failure_is_atomic () =
+  let behavior = "blocked discard SQLite open failure" in
+  with_empty_authoritative_storage (fun path _open_database database ->
+    let commit = commit_insert database ~ordinal:271 ~uuid:T.block_uuid behavior in
+    let batch = submit_one database commit behavior in
+    ignore (definitively_reject_one database commit batch behavior);
+    let before = Database.inspect_sync database |> T.require_ok ~behavior in
+    let discard () = Database.discard_blocked database ~mutation_id:commit.mutation_id in
+    (match with_unavailable_outbox path discard with
+     | Error (Blocked_discard_persistence_failed _) -> ()
+     | _ -> Alcotest.fail "expected a blocked discard persistence failure");
+    let after = Database.inspect_sync database |> T.require_ok ~behavior in
+    T.require
+      (sync_token_equal (sync_view_token before) (sync_view_token after)
+       && sync_view_submissions before = sync_view_submissions after)
+      "failed discard changed the outbox or its sync token";
+    ignore (discard () |> T.require_ok ~behavior);
+    let discarded = Database.inspect_sync database |> T.require_ok ~behavior in
+    T.require (sync_view_submissions discarded = []) "successful retry left a blocked row")
 ;;
 
 let authoritative_batch_updates_the_logical_snapshot database =
@@ -4994,6 +5020,10 @@ let database_cases =
     ; T.database_case
         "definitive rejection rolls back once"
         definitive_rejection_rolls_back_once
+    ; Alcotest.test_case
+        "SQLite open failure rolls back blocked discard"
+        `Quick
+        discard_open_failure_is_atomic
     ; T.database_case
         "authoritative batch updates logical snapshot"
         authoritative_batch_updates_the_logical_snapshot
