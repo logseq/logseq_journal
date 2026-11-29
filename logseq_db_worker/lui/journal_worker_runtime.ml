@@ -8,6 +8,200 @@ type state =
   | Stopped
   | Terminal
 
+module Lifecycle = struct
+  type t =
+    | Before_spawn
+    | Spawning
+    | Running of [ `Idle | `Attached ]
+    | Shutting_down of [ `Stopping_session | `Joining | `Failed ]
+    | Finished
+    | Failed
+
+  type input_event =
+    | Start_requested
+    | Domain_spawned
+    | Domain_spawn_failed
+    | Attach_requested
+    | Session_finished
+    | Loop_failed
+    | Shutdown_requested
+    | Shutdown_finished
+
+  type start_error =
+    | Busy
+    | Not_running
+    | Already_stopped
+    | Unrecoverable
+
+  type output_instruction =
+    | Spawn_domain
+    | Await_spawn
+    | Start_ready
+    | Start_rejected of start_error
+    | Attach_session
+    | Join_domain
+    | Stop_session_and_join_domain
+    | Await_shutdown
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = unit
+  type init_error = |
+
+  let initial () = Ok Before_spawn
+
+  let phase = function
+    | Before_spawn | Spawning -> Not_started
+    | Running `Idle -> Idle
+    | Running `Attached -> Attached
+    | Shutting_down (`Stopping_session | `Joining) -> Stopping
+    | Finished -> Stopped
+    | Failed | Shutting_down `Failed -> Terminal
+  ;;
+
+  let step state event =
+    let stay instruction = { next = state; effects = [ instruction ] } in
+    let move next = { next; effects = [] } in
+    let reject error = stay (Start_rejected error) in
+    match event, state with
+    | Start_requested, Before_spawn -> { next = Spawning; effects = [ Spawn_domain ] }
+    | Start_requested, Spawning -> stay Await_spawn
+    | Start_requested, Running `Idle -> stay Start_ready
+    | Attach_requested, Running `Idle ->
+      { next = Running `Attached; effects = [ Attach_session ] }
+    | Attach_requested, (Before_spawn | Spawning) -> reject Not_running
+    | (Start_requested | Attach_requested),
+      (Running `Attached | Shutting_down (`Stopping_session | `Joining)) ->
+      reject Busy
+    | (Start_requested | Attach_requested), Finished -> reject Already_stopped
+    | (Start_requested | Attach_requested), (Failed | Shutting_down `Failed) ->
+      reject Unrecoverable
+    | Domain_spawned, Spawning | Session_finished, Running `Attached ->
+      move (Running `Idle)
+    | Domain_spawn_failed, Spawning | Loop_failed, Running _ -> move Failed
+    | Session_finished, Shutting_down `Stopping_session -> move (Shutting_down `Joining)
+    | Loop_failed, Shutting_down _ -> move (Shutting_down `Failed)
+    | Shutdown_requested, Before_spawn -> move Finished
+    | Shutdown_requested, Spawning -> stay Await_spawn
+    | Shutdown_requested, (Running `Idle | Failed) ->
+      { next = Shutting_down `Joining; effects = [ Join_domain ] }
+    | Shutdown_requested, Running `Attached ->
+      { next = Shutting_down `Stopping_session; effects = [ Stop_session_and_join_domain ] }
+    | Shutdown_requested, Shutting_down _ -> stay Await_shutdown
+    | Shutdown_requested, Finished -> move Finished
+    | Shutdown_finished, Shutting_down (`Joining | `Failed) -> move Finished
+    | (Domain_spawned | Domain_spawn_failed | Session_finished | Loop_failed | Shutdown_finished),
+      _ ->
+      move state
+  ;;
+
+  let show = function
+    | Before_spawn -> "not started"
+    | Spawning -> "spawning"
+    | Running `Idle -> "idle"
+    | Running `Attached -> "attached"
+    | Shutting_down `Joining -> "joining worker"
+    | Shutting_down `Stopping_session -> "stopping session"
+    | Shutting_down `Failed -> "joining failed worker"
+    | Finished -> "stopped"
+    | Failed -> "terminal"
+  ;;
+
+  let show_input_event = function
+    | Start_requested -> "start requested"
+    | Domain_spawned -> "domain spawned"
+    | Domain_spawn_failed -> "domain spawn failed"
+    | Attach_requested -> "attachment requested"
+    | Session_finished -> "session finished"
+    | Loop_failed -> "worker loop failed"
+    | Shutdown_requested -> "shutdown requested"
+    | Shutdown_finished -> "shutdown finished"
+  ;;
+end
+
+module Test = struct
+  include Lifecycle
+
+  let precond state = function
+    | Start_requested | Attach_requested | Shutdown_requested -> true
+    | Domain_spawned | Domain_spawn_failed -> state = Spawning
+    | Session_finished ->
+      state = Running `Attached || state = Shutting_down `Stopping_session
+    | Loop_failed ->
+      (match phase state with
+       | Idle | Attached | Stopping -> true
+       | Not_started | Stopped | Terminal -> false)
+    | Shutdown_finished -> state = Shutting_down `Joining || state = Shutting_down `Failed
+  ;;
+
+  let postcond before event { next; effects } =
+    let unchanged = before = next in
+    let observed = phase before in
+    let after = phase next in
+    let rejected_as error = unchanged && effects = [ Start_rejected error ] in
+    if not (precond before event)
+    then unchanged && effects = []
+    else
+      match event with
+      | Start_requested ->
+        (match observed with
+         | Not_started ->
+           if before = Spawning
+           then unchanged && effects = [ Await_spawn ]
+           else next = Spawning && effects = [ Spawn_domain ]
+         | Idle -> unchanged && effects = [ Start_ready ]
+         | Attached | Stopping -> rejected_as Busy
+         | Stopped -> rejected_as Already_stopped
+         | Terminal -> rejected_as Unrecoverable)
+      | Attach_requested ->
+        (match observed with
+         | Idle -> after = Attached && effects = [ Attach_session ]
+         | Not_started -> rejected_as Not_running
+         | Attached | Stopping -> rejected_as Busy
+         | Stopped -> rejected_as Already_stopped
+         | Terminal -> rejected_as Unrecoverable)
+      | Domain_spawned -> after = Idle && effects = []
+      | Domain_spawn_failed -> next = Failed && effects = []
+      | Session_finished ->
+        effects = []
+        && (if observed = Attached then after = Idle else next = Shutting_down `Joining)
+      | Loop_failed ->
+        effects = []
+        && (if observed = Stopping then next = Shutting_down `Failed else next = Failed)
+      | Shutdown_requested ->
+        (match effects with
+         | [] ->
+           (observed = Not_started && before <> Spawning || observed = Stopped)
+           && after = Stopped
+         | [ Await_spawn ] -> unchanged && before = Spawning
+         | [ Join_domain ] ->
+           (observed = Idle || before = Failed) && next = Shutting_down `Joining
+         | [ Stop_session_and_join_domain ] ->
+           observed = Attached && next = Shutting_down `Stopping_session
+         | [ Await_shutdown ] ->
+           unchanged && (observed = Stopping || before = Shutting_down `Failed)
+         | _ -> false)
+      | Shutdown_finished -> after = Stopped && effects = []
+  ;;
+
+  let arb_input_event state =
+    [ Start_requested
+    ; Domain_spawned
+    ; Domain_spawn_failed
+    ; Attach_requested
+    ; Session_finished
+    ; Loop_failed
+    ; Shutdown_requested
+    ; Shutdown_finished
+    ]
+    |> List.filter (precond state)
+    |> QCheck.oneof_list ~print:show_input_event
+  ;;
+end
+
 type diagnostics =
   { state : state
   ; spawn_count : int
@@ -58,10 +252,9 @@ type attachment =
 type control =
   { mutex : Mutex.t
   ; condition : Condition.t
-  ; mutable state : state
+  ; mutable lifecycle : Lifecycle.t
   ; mutable pending_attachment : attachment option
   ; mutable current_client : Journal_worker.Private.packed_client option
-  ; mutable final_stop : bool
   ; mutable crash_requested : bool
   ; mutable domain_handle : unit Domain.t option
   ; mutable worker_domain_id : ID.Worker.domain_id option
@@ -84,10 +277,9 @@ type control =
 let control =
   { mutex = Mutex.create ()
   ; condition = Condition.create ()
-  ; state = Not_started
+  ; lifecycle = Result.get_ok (Lifecycle.initial ())
   ; pending_attachment = None
   ; current_client = None
-  ; final_stop = false
   ; crash_requested = false
   ; domain_handle = None
   ; worker_domain_id = None
@@ -111,6 +303,29 @@ let control =
 let with_control f =
   Mutex.lock control.mutex;
   Fun.protect ~finally:(fun () -> Mutex.unlock control.mutex) f
+;;
+
+let phase () = Lifecycle.phase control.lifecycle
+
+(* The caller holds the control mutex and publishes any dependent resources
+   before waking waiters. *)
+let advance event =
+  let { Lifecycle.next; effects } = Lifecycle.step control.lifecycle event in
+  control.lifecycle <- next;
+  effects
+;;
+
+let report event =
+  match advance event with
+  | [] -> Condition.broadcast control.condition
+  | _ -> assert false
+;;
+
+let start_error = function
+  | Lifecycle.Busy -> "Worker Domain session is already attached"
+  | Not_running -> "Worker Domain did not start"
+  | Already_stopped -> "Worker Domain subsystem is stopped"
+  | Unrecoverable -> "Worker Domain subsystem is terminal"
 ;;
 
 let signal_reply (reply : startup_reply) result =
@@ -152,8 +367,7 @@ let set_terminal_from_loop exception_ =
     control.pending_attachment <- None;
     control.current_client <- None;
     control.active_sessions <- 0;
-    control.state <- Terminal;
-    Condition.broadcast control.condition)
+    report Loop_failed)
 ;;
 
 let coordinator_started () =
@@ -213,45 +427,51 @@ let worker_loop environment =
     control.worker_domain_id <- Some (ID.Worker.Domain_id.of_domain_id (Domain.self ()));
     Condition.broadcast control.condition);
   let rec await_action () =
-    Mutex.lock control.mutex;
-    while
-      Option.is_none control.pending_attachment
-      && (not control.final_stop)
-      && not control.crash_requested
-    do
-      Condition.wait control.condition control.mutex
-    done;
-    if control.crash_requested
-    then (
-      control.crash_requested <- false;
-      Mutex.unlock control.mutex;
-      failwith "Injected uncaught Worker Domain loop failure")
-    else if control.final_stop
-    then (
-      Mutex.unlock control.mutex;
-      ())
-    else (
-      let attachment = Option.get control.pending_attachment in
-      control.pending_attachment <- None;
-      Mutex.unlock control.mutex;
+    let attachment =
+      with_control (fun () ->
+        while
+          Option.is_none control.pending_attachment
+          && phase () <> Stopping
+          && not control.crash_requested
+        do
+          Condition.wait control.condition control.mutex
+        done;
+        if control.crash_requested
+        then (
+          control.crash_requested <- false;
+          failwith "Injected uncaught Worker Domain loop failure");
+        (* A shutdown can stop a client before this loop claims it. The session
+           still needs to settle startup and acknowledge that stop. *)
+        let attachment = control.pending_attachment in
+        control.pending_attachment <- None;
+        attachment)
+    in
+    match attachment with
+    | None -> ()
+    | Some attachment ->
       let result = run_session environment attachment in
       let session_metrics = Journal_worker.Private.metrics attachment.client in
       with_control (fun () ->
         control.last_session_metrics <- Some session_metrics;
         control.current_client <- None;
         control.active_sessions <- 0;
-        if control.final_stop then control.state <- Stopping else control.state <- Idle;
-        Condition.broadcast control.condition);
+        report Session_finished);
       (match result with
        | Journal_worker.Private.Session_startup_failed error ->
          signal_reply attachment.reply (Error error)
        | Session_stopped | Session_callback_failed _ -> ());
-      await_action ())
+      await_action ()
   in
   await_action ()
 ;;
 
 let worker_entrypoint () =
+  (* Wait for the spawner to publish the Domain handle before reporting any
+     backend activity or loop failure. *)
+  with_control (fun () ->
+    while phase () = Not_started do
+      Condition.wait control.condition control.mutex
+    done);
   try
     Journal_worker_eio_backend.run (fun environment ->
       backend_started ();
@@ -261,21 +481,21 @@ let worker_entrypoint () =
 ;;
 
 let ensure_started () =
-  let action =
-    with_control (fun () ->
-      match control.state with
-      | Not_started ->
-        let injected_failure = control.fail_next_spawn in
-        control.fail_next_spawn <- None;
-        `Spawn injected_failure
-      | Idle -> `Ready
-      | Attached | Stopping -> `Busy
-      | Stopped -> `Error "Worker Domain subsystem is stopped"
-      | Terminal -> `Error "Worker Domain subsystem is terminal")
+  let rec start_action () =
+    match advance Start_requested with
+    | [ Spawn_domain ] ->
+      let injected_failure = control.fail_next_spawn in
+      control.fail_next_spawn <- None;
+      `Spawn injected_failure
+    | [ Await_spawn ] ->
+      Condition.wait control.condition control.mutex;
+      start_action ()
+    | [ Start_ready ] -> `Ready
+    | [ Start_rejected error ] -> `Error (start_error error)
+    | _ -> assert false
   in
-  match action with
+  match with_control start_action with
   | `Ready -> Ok ()
-  | `Busy -> Error "Worker Domain session is already attached"
   | `Error error -> Error error
   | `Spawn injected_failure ->
     (try
@@ -284,8 +504,7 @@ let ensure_started () =
        with_control (fun () ->
          control.domain_handle <- Some domain;
          control.spawn_count <- control.spawn_count + 1;
-         control.state <- Idle;
-         Condition.broadcast control.condition);
+         report Domain_spawned);
        Ok ()
      with
      | exception_ ->
@@ -296,9 +515,7 @@ let ensure_started () =
          | Sys_error _ | Unix.Unix_error _ -> "worker.start.systemError"
          | Failure _ -> "worker.start.failure"
          | _ -> "worker.start.unknown" in
-       with_control (fun () ->
-         control.state <- Terminal;
-         Condition.broadcast control.condition);
+       with_control (fun () -> report Domain_spawn_failed);
        Error error)
 ;;
 
@@ -329,19 +546,16 @@ let start ~runtime_epoch service config =
     in
     let attached =
       with_control (fun () ->
-        match control.state with
-        | Idle ->
-          control.state <- Attached;
+        match advance Attach_requested with
+        | [ Attach_session ] ->
           control.current_client <- Some packed_client;
           control.pending_attachment <- Some { startup; client = packed_client; reply };
           control.active_sessions <- 1;
           control.peak_active_sessions <- Int.max control.peak_active_sessions 1;
           Condition.broadcast control.condition;
           Ok ()
-        | Attached | Stopping -> Error "Worker Domain session is already attached"
-        | Not_started -> Error "Worker Domain did not start"
-        | Stopped -> Error "Worker Domain subsystem is stopped"
-        | Terminal -> Error "Worker Domain subsystem is terminal")
+        | [ Start_rejected error ] -> Error (start_error error)
+        | _ -> assert false)
     in
     (match attached with
      | Error _ as error -> error
@@ -350,7 +564,7 @@ let start ~runtime_epoch service config =
         | Ok () -> Ok client
         | Error error ->
           with_control (fun () ->
-            while control.state = Attached do
+            while phase () = Attached do
               Condition.wait control.condition control.mutex
             done);
           Error error))
@@ -360,7 +574,7 @@ let stop client =
   Journal_worker.Private.request_stop client;
   Journal_worker.Private.await_stopped client;
   with_control (fun () ->
-    while control.state = Attached do
+    while phase () = Attached do
       Condition.wait control.condition control.mutex
     done)
 ;;
@@ -380,7 +594,7 @@ let diagnostics () =
     let active_background_fibers =
       metric (fun metrics -> metrics.active_background_fibers) 0
     in
-    { state = control.state
+    { state = phase ()
     ; spawn_count = control.spawn_count
     ; join_count = control.join_count
     ; worker_domain_id = control.worker_domain_id
@@ -431,7 +645,7 @@ let diagnostics () =
 
 let await_state state =
   with_control (fun () ->
-    while control.state <> state do
+    while phase () <> state do
       Condition.wait control.condition control.mutex
     done)
 ;;
@@ -444,48 +658,39 @@ let await_idle_wait_count count =
 ;;
 
 let final_shutdown () =
-  let handle, client =
-    with_control (fun () ->
-      match control.state with
-      | Stopped -> None, None
-      | Not_started ->
-        control.state <- Stopped;
-        Condition.broadcast control.condition;
-        None, None
-      | Idle | Terminal ->
-        control.final_stop <- true;
-        control.state <- Stopping;
-        Condition.broadcast control.condition;
-        control.domain_handle, None
-      | Attached ->
-        control.final_stop <- true;
-        control.state <- Stopping;
-        let client = control.current_client in
-        Option.iter Journal_worker.Private.request_stop_packed client;
-        Condition.broadcast control.condition;
-        control.domain_handle, client
-      | Stopping -> control.domain_handle, control.current_client)
+  let rec shutdown_action () =
+    let join client =
+      Option.iter Journal_worker.Private.request_stop_packed client;
+      Condition.broadcast control.condition;
+      Some (control.domain_handle, client)
+    in
+    match advance Shutdown_requested with
+    | [] ->
+      Condition.broadcast control.condition;
+      None
+    | [ Await_spawn ] | [ Await_shutdown ] ->
+      Condition.wait control.condition control.mutex;
+      shutdown_action ()
+    | [ Join_domain ] -> join None
+    | [ Stop_session_and_join_domain ] -> join control.current_client
+    | _ -> assert false
   in
-  Option.iter Journal_worker.Private.await_stopped_packed client;
-  Option.iter
-    (fun domain ->
-       let should_join = with_control (fun () -> control.join_count = 0) in
-       if should_join
-       then (
-         Domain.join domain;
-         with_control (fun () -> control.join_count <- 1)))
-    handle;
-  with_control (fun () ->
-    control.current_client <- None;
-    control.pending_attachment <- None;
-    control.active_sessions <- 0;
-    control.state <- Stopped;
-    Condition.broadcast control.condition)
+  match with_control shutdown_action with
+  | None -> ()
+  | Some (handle, client) ->
+    Option.iter Journal_worker.Private.await_stopped_packed client;
+    Option.iter Domain.join handle;
+    with_control (fun () ->
+      if Option.is_some handle then control.join_count <- 1;
+      control.current_client <- None;
+      control.pending_attachment <- None;
+      control.active_sessions <- 0;
+      report Shutdown_finished)
 ;;
 
 let crash_worker_loop () =
   with_control (fun () ->
-    match control.state with
+    match phase () with
     | Idle ->
       control.crash_requested <- true;
       Condition.broadcast control.condition
@@ -495,9 +700,9 @@ let crash_worker_loop () =
 
 let fail_next_spawn exception_ =
   with_control (fun () ->
-    match control.state with
-    | Not_started -> control.fail_next_spawn <- Some exception_
-    | Idle | Attached | Stopping | Stopped | Terminal ->
+    match control.lifecycle with
+    | Lifecycle.Before_spawn -> control.fail_next_spawn <- Some exception_
+    | _ ->
       invalid_arg
         "Journal_worker_runtime.For_testing.fail_next_spawn requires Not_started")
 ;;
