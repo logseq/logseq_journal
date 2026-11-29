@@ -7,14 +7,16 @@ extension EnvironmentValues {
 
 enum JournalCodeBlock {
   struct Source: Decodable, Hashable {
-    private enum CodingKeys: String, CodingKey { case text }
+    private enum CodingKeys: String, CodingKey { case text, language }
 
     let text: String
+    let language: String?
     let lines: [String]
 
     init(from decoder: any Decoder) throws {
       let props = try decoder.container(keyedBy: CodingKeys.self)
       text = try props.decode(String.self, forKey: .text)
+      language = try props.decodeIfPresent(String.self, forKey: .language)
       var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
       if lines.last == "" { lines.removeLast() }
       self.lines = lines
@@ -103,11 +105,11 @@ enum JournalCodeBlock {
           }
         }
         if !preview.isEmpty {
+          let numbered = NumberedLines(lines: preview, language: source.language)
           if expandable {
-            NumberedLines(lines: preview)
-              .onTapGesture { openCode?(source) }
+            numbered.onTapGesture { openCode?(source) }
           } else {
-            NumberedLines(lines: preview)
+            numbered
           }
         }
       }
@@ -130,7 +132,7 @@ enum JournalCodeBlock {
 
     var body: some View {
       ScrollView {
-        NumberedLines(lines: source.lines[...])
+        NumberedLines(lines: source.lines[...], language: source.language)
       }
       .background(.background)
       .navigationTitle("Code")
@@ -144,10 +146,18 @@ enum JournalCodeBlock {
 
   private struct NumberedLines: View {
     let lines: ArraySlice<String>
+    let language: String?
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var highlighted: (request: JournalCodeHighlight.Request, text: AttributedString)?
 
     var body: some View {
       let gutter = (1...lines.count).map { String($0) }.joined(separator: "\n")
       let code = lines.map { $0.isEmpty ? " " : $0 }.joined(separator: "\n")
+      let request = language.map {
+        JournalCodeHighlight.Request(code: code, language: $0, dark: colorScheme == .dark)
+      }
+      let text = highlighted.flatMap { $0.request == request ? $0.text : nil }
+        .map(Text.init) ?? Text(verbatim: code)
       HStack(alignment: .top, spacing: 0) {
         Text(verbatim: gutter)
           .multilineTextAlignment(.trailing)
@@ -159,7 +169,7 @@ enum JournalCodeBlock {
           .accessibilityHidden(true)
 
         ScrollView(.horizontal) {
-          Text(verbatim: code)
+          text
             .fixedSize()
             .padding(.vertical, 10)
             .padding(.horizontal, 10)
@@ -172,6 +182,15 @@ enum JournalCodeBlock {
       .font(.system(.footnote, design: .monospaced))
       .lineSpacing(4)
       .environment(\.layoutDirection, .leftToRight)
+      .task(id: request) {
+        guard let request else {
+          highlighted = nil
+          return
+        }
+        let text = await JournalCodeHighlight.shared.highlight(request)
+        guard !Task.isCancelled else { return }
+        highlighted = text.map { (request, $0) }
+      }
     }
   }
 }
