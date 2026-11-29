@@ -64,7 +64,6 @@ enum JournalCodeBlock {
         }
         .frame(minHeight: 32)
         if !preview.isEmpty {
-          Divider()
           if expandable {
             NumberedLines(lines: preview)
               .onTapGesture { openCode?(source) }
