@@ -200,6 +200,12 @@ val retain_retained_child_chain : retained_composer -> command:Journal_graph_pro
   Journal_graph_mutation_confirmation.Pure_insertion.t -> retained_composer
 
 module Pure_observation : sig
+  (** {1 TLDR}
+
+      Route Worker observation samples to the matching Detail presentation.
+      This reducer owns process-local presentation state and performs no I/O.
+      The Worker coordinator retains admission and resource authority. *)
+
   module Worker = Journal_worker_coordination.Worker_api
   module Core = Journal_worker_coordination.Worker_pure_coordinator
 
@@ -213,8 +219,16 @@ module Pure_observation : sig
     }
 
   type ticket = Worker_pure_data.block_lookup Worker.observed Core.ticket
+  (** An Observe ticket issued by Core for an outline block. The host passes it
+      to one presentation context. It is scoped to the coordinator binding and
+      has no authority after that binding is revoked or across a restart. *)
 
-  type instruction =
+  type input_event =
+    | Planned of context * ticket
+    | Retain of (string * int64 * Worker.Uuid.t) Rrbvec.t
+    | Inspect of Core.view
+
+  type output_instruction =
     | Cancel_initial of ticket
     | Forget_initial of ticket
     | Release of Worker_pure_data.block_lookup Worker.observation
@@ -223,25 +237,56 @@ module Pure_observation : sig
     | Failed of context * Worker.error
     | Rejected of context * Worker.error
 
-  type t
+  type init_error = |
 
-  val empty : t
+  include Stm_spec.S
+    with type config = unit
+     and type init_error := init_error
+     and type input_event := input_event
+     and type output_instruction := output_instruction
 
-  (** Retain presentation context, never a second admission or resource authority.
-      Replacement delegates cancellation/release to the Worker coordinator. *)
-  val planned : t -> context -> ticket -> t * instruction Rrbvec.t
+  (** {1 Minimal usage example}
 
-  (** Forward only coordinator-owned current samples. Missing values and failed
-      reads retain their observation; errors do not imply physical release. *)
-  val inspect : t -> Core.view -> t * instruction Rrbvec.t
+      The host supplies the Detail [state] reference, a current [context], the
+      [ticket] returned by Core, and its instruction interpreter:
+      {[
+        let apply event =
+          let transition = step !state event in
+          state := transition.next;
+          List.iter interpret transition.effects
+        in
+        apply (Planned (context, ticket))
+      ]}
+      Initialize the reference with [Result.get_ok (initial ())]. The interpreter
+      queues Worker callbacks for later serialized turns. *)
 
-  (** Native path identity includes the entry generation, even for the same UUID.
-      Cleanup ownership remains in Core until its actual physical ACK. *)
-  val retain : t -> (string * int64 * Worker.Uuid.t) Rrbvec.t -> t * instruction Rrbvec.t
+  (** {1 Lifecycle and recovery}
+
+      [Planned] associates the ticket with the current presentation generation.
+      Replacing a context retires its previous ticket or registered observation.
+      A competing claim on the same ticket cannot retire its current owner.
+      [Retain] keeps only exact entry, generation and root matches from the native
+      path. Process it before inspecting the Worker view for that turn.
+
+      [Inspect] consumes the coordinator's current view. It forwards newer
+      samples only and retains observations after missing values or read errors.
+      Forget acknowledges the initial reply slot. Retiring a pending entry
+      requests Cancel before Forget if due. Retiring a registered entry requests
+      Release. Core retains cleanup ownership until the physical acknowledgment. *)
+
+  (** {1 Observation and helpers} *)
 
   val context_count : t -> int
   val handle : t -> entry_id:string -> request_generation:int64 -> root:Worker.Uuid.t ->
     Worker_pure_data.block_lookup Worker.observation option
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type config = config
+     and type init_error = init_error
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
 
 end
 

@@ -964,7 +964,7 @@ let retain_retained_child_chain draft ~command chain =
   if next==draft.draft_capture then draft else {draft with draft_capture=next}
 ;;
 
-module Pure_observation = struct
+module Pure_observation_machine = struct
   module Worker = Journal_worker_coordination.Worker_api
   module Core = Journal_worker_coordination.Worker_pure_coordinator
   module Entries = Map.Make (String)
@@ -980,7 +980,12 @@ module Pure_observation = struct
 
   type ticket = Worker_pure_data.block_lookup Worker.observed Core.ticket
 
-  type instruction =
+  type input_event =
+    | Planned of context * ticket
+    | Retain of (string * int64 * Worker.Uuid.t) Rrbvec.t
+    | Inspect of Core.view
+
+  type output_instruction =
     | Cancel_initial of ticket
     | Forget_initial of ticket
     | Release of Worker_pure_data.block_lookup Worker.observation
@@ -1000,44 +1005,70 @@ module Pure_observation = struct
     }
 
   type t = entry Entries.t
+  type config = unit
+  type init_error = |
 
-  let empty = Entries.empty
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  let initial () = Ok Entries.empty
   let context_count = Entries.cardinal
 
   let retire entry =
     let cleanup = match entry.handle with
-      | Some handle -> Rrbvec.singleton (Release handle)
-      | None -> Rrbvec.singleton (Cancel_initial entry.ticket)
+      | Some handle -> Release handle
+      | None -> Cancel_initial entry.ticket
     in
-    if entry.forgotten then cleanup
-    else Rrbvec.push_back cleanup (Forget_initial entry.ticket)
+    if entry.forgotten then [ cleanup ] else [ cleanup; Forget_initial entry.ticket ]
   ;;
 
-  let planned t context ticket =
-    let claimed=Entries.exists(fun _ old->old.ticket=ticket && old.context<>context)t in
-    if claimed then t,Rrbvec.singleton(Rejected(context,Worker.Invalid_input
-      "This observation ticket already belongs to another Detail context.")) else
-    if context.maximum_children>0 && context.maximum_children<=Worker_pure_data.maximum_page_size then
-      (match Entries.find_opt context.entry_id t with
-       | Some old when old.context = context && Core.ticket_id old.ticket = Core.ticket_id ticket ->
-         t, Rrbvec.empty
-       | previous ->
-         let effects = Option.fold ~none:Rrbvec.empty ~some:retire previous in
-         let entry = { context; ticket; handle=None; forwarded_epoch=None;
-           reported=false; forgotten=false; error=None } in
-         Entries.add context.entry_id entry t, effects)
-    else t, Rrbvec.of_list [Cancel_initial ticket; Forget_initial ticket;
-        Rejected (context, Worker.Invalid_input "Detail observation has an invalid child budget.")]
+  let plan t context ticket =
+    let claimed =
+      Entries.exists (fun _ old -> old.ticket = ticket && old.context <> context) t
+    in
+    if claimed then
+      { next = t
+      ; effects = [ Rejected (context, Worker.Invalid_input
+          "This observation ticket already belongs to another Detail context.") ]
+      }
+    else if context.maximum_children <= 0
+         || context.maximum_children > Worker_pure_data.maximum_page_size then
+      { next = t
+      ; effects = [ Cancel_initial ticket; Forget_initial ticket
+                  ; Rejected (context, Worker.Invalid_input
+                      "Detail observation has an invalid child budget.") ]
+      }
+    else
+      match Entries.find_opt context.entry_id t with
+      | Some old when old.context = context && Core.ticket_id old.ticket = Core.ticket_id ticket ->
+        { next = t; effects = [] }
+      | previous ->
+        let entry =
+          { context; ticket; handle = None; forwarded_epoch = None
+          ; reported = false; forgotten = false; error = None
+          }
+        in
+        { next = Entries.add context.entry_id entry t
+        ; effects = Option.fold ~none:[] ~some:retire previous
+        }
   ;;
 
   let retain t wanted =
-    let wanted=Rrbvec.fold_left(fun wanted(id,generation,root)->Entries.add id(generation,root)wanted)
-      Entries.empty wanted in
-    let retained, effects = Entries.fold (fun id entry (retained,effects) ->
-      let current=Entries.find_opt id wanted=Some(entry.context.request_generation,entry.context.root) in
-      if current then retained,effects
-      else Entries.remove id retained,Rrbvec.append effects (retire entry)) t (t,Rrbvec.empty) in
-    retained,effects
+    let wanted =
+      Rrbvec.fold_left
+        (fun routes (id, generation, root) -> Entries.add id (generation, root) routes)
+        Entries.empty wanted
+    in
+    let next, reversed =
+      Entries.fold (fun id entry (next, reversed) ->
+        if Entries.find_opt id wanted = Some (entry.context.request_generation, entry.context.root)
+        then next, reversed
+        else Entries.remove id next, List.rev_append (retire entry) reversed)
+        t (t, [])
+    in
+    { next; effects = List.rev reversed }
   ;;
 
   let admission_error = function
@@ -1053,14 +1084,15 @@ module Pure_observation = struct
   ;;
 
   let inspect_entry view entry =
+    let registered = Core.observation_handle view entry.ticket in
     let handle = match entry.handle with
       | Some _ as handle -> handle
-      | None -> Core.observation_handle view entry.ticket
+      | None -> registered
     in
     let reply = Core.reply view entry.ticket in
     let forgotten,effects =
-      if entry.forgotten || (handle=None && reply=None) then entry.forgotten,Rrbvec.empty
-      else true,Rrbvec.singleton (Forget_initial entry.ticket)
+      if entry.forgotten || (handle=None && reply=None) then entry.forgotten,[]
+      else true,[Forget_initial entry.ticket]
     in
     let entry = {entry with handle;forgotten} in
     let result = Option.map (fun handle ->
@@ -1068,13 +1100,12 @@ module Pure_observation = struct
       let Worker.Outline_block {uuid;_}=Worker.observation_query handle in
       let query_matches=uuid=entry.context.root in
       if not query_matches then Error (Worker.Protocol_mismatch "Detail observation root changed.")
-      else if Core.observation_handle view entry.ticket=None
+      else if registered=None
            || not(Worker.matches_scope session entry.context.owner) then Error Worker.Revoked_session
       else Ok handle) handle in
     match result with
     | Some (Error error) ->
-      None,Rrbvec.append effects
-        (Rrbvec.push_back (retire entry) (Failed(entry.context,error)))
+      None, effects @ retire entry @ [Failed (entry.context, error)]
     | None | Some (Ok _) ->
       let sample = Option.bind handle (Core.observed view) in
       let error = match handle with
@@ -1089,26 +1120,208 @@ module Pure_observation = struct
          else
            let delivery = if entry.reported then Updated(entry.context,sample) else Initial(entry.context,sample) in
            Some {entry with forwarded_epoch=Some sample.epoch;reported=true;error=None},
-             Rrbvec.push_back effects delivery
+             effects @ [delivery]
        | _,Some error when entry.error<>Some error ->
-         Some {entry with reported=true;error=Some error},Rrbvec.push_back effects (Failed(entry.context,error))
+         Some {entry with reported=true;error=Some error}, effects @ [Failed (entry.context, error)]
        | _ -> Some entry,effects)
   ;;
 
   let inspect t view =
-    Entries.fold (fun id entry (next,effects) ->
-      let updated,produced = inspect_entry view entry in
-      let next = match updated with
-        | None -> Entries.remove id next
-        | Some updated when updated=entry -> next
-        | Some updated -> Entries.add id updated next
-      in
-      next,Rrbvec.append effects produced) t (t,Rrbvec.empty)
+    let next, reversed =
+      Entries.fold (fun id entry (next, reversed) ->
+        let updated, produced = inspect_entry view entry in
+        let next = match updated with
+          | None -> Entries.remove id next
+          | Some updated when updated = entry -> next
+          | Some updated -> Entries.add id updated next
+        in
+        next, List.rev_append produced reversed)
+        t (t, [])
+    in
+    { next; effects = List.rev reversed }
+  ;;
+
+  let step t = function
+    | Planned (context, ticket) -> plan t context ticket
+    | Retain wanted -> retain t wanted
+    | Inspect view -> inspect t view
+  ;;
+
+  let show t = Printf.sprintf "Detail_observation(contexts=%d)" (context_count t)
+
+  let show_input_event = function
+    | Planned _ -> "Planned"
+    | Retain _ -> "Retain"
+    | Inspect _ -> "Inspect"
   ;;
   let handle t ~entry_id ~request_generation ~root =
     Option.bind(Entries.find_opt entry_id t)(fun entry->
       if entry.context.request_generation=request_generation && entry.context.root=root then entry.handle else None)
 
+end
+
+module Pure_observation = struct
+  include Pure_observation_machine
+
+  module Test = struct
+    include Pure_observation_machine
+
+    let precond _state = function
+      | Planned _ | Inspect _ -> true
+      | Retain wanted ->
+        let entries = Rrbvec.fold_left
+          (fun ids (id, _, _) -> Entries.add id () ids) Entries.empty wanted in
+        Entries.cardinal entries = Rrbvec.length wanted
+    ;;
+
+    let take instruction = function
+      | actual :: rest when actual = instruction -> Some rest
+      | _ -> None
+    ;;
+
+    let take_retirement entry effects =
+      let stop = match entry.handle with
+        | None -> Cancel_initial entry.ticket
+        | Some handle -> Release handle
+      in
+      Option.bind (take stop effects) (fun rest ->
+        if entry.forgotten then Some rest else take (Forget_initial entry.ticket) rest)
+    ;;
+
+    let plan_postcond before context ticket { next; effects } =
+      let same_state = Entries.equal ( = ) before next in
+      let previous = Entries.find_opt context.entry_id before in
+      let foreign = Entries.exists
+        (fun _ old -> old.ticket = ticket && old.context <> context) before in
+      let valid_budget = 0 < context.maximum_children
+        && context.maximum_children <= Worker_pure_data.maximum_page_size in
+      match foreign, valid_budget, previous, effects with
+      | true, _, _, [Rejected (owner, Worker.Invalid_input _)] ->
+        same_state && owner = context
+      | false, false, _, [Cancel_initial cancelled; Forget_initial forgotten;
+                           Rejected (owner, Worker.Invalid_input _)] ->
+        same_state && cancelled = ticket && forgotten = ticket && owner = context
+      | true, _, _, _ | false, false, _, _ -> false
+      | false, true, Some old, _
+        when old.context = context && Core.ticket_id old.ticket = Core.ticket_id ticket ->
+        same_state && effects = []
+      | false, true, _, _ ->
+        let without_target = Entries.remove context.entry_id in
+        Entries.equal ( = ) (without_target before) (without_target next)
+        && (match Entries.find_opt context.entry_id next with
+            | Some replacement ->
+              replacement.context = context && replacement.ticket = ticket
+              && replacement.handle = None && replacement.forwarded_epoch = None
+              && not replacement.reported && not replacement.forgotten && replacement.error = None
+            | None -> false)
+        && Option.fold ~none:(effects = []) ~some:(fun old ->
+             take_retirement old effects = Some []) previous
+    ;;
+
+    (* Each pre-step entry consumes its own contiguous effects in path-map order.
+       This also rejects extra effects and any newly invented owner. *)
+    let check_entries before { next; effects } check =
+      Entries.for_all (fun id _ -> Entries.mem id before) next
+      && Entries.fold (fun id old remaining ->
+           Option.bind remaining (check id old (Entries.find_opt id next))) before
+           (Some effects) = Some []
+    ;;
+
+    let retain_postcond before wanted transition =
+      check_entries before transition (fun id old current effects ->
+        let still_wanted = Rrbvec.exists (fun (requested, generation, root) ->
+          id = requested && generation = old.context.request_generation
+          && root = old.context.root) wanted in
+        match still_wanted, current with
+        | true, Some actual when actual = old -> Some effects
+        | false, None -> take_retirement old effects
+        | _ -> None)
+    ;;
+
+    let check_report old current sample error effects =
+      match sample, error with
+      | _, Some error when old.error <> Some error ->
+        if current.reported && current.error = Some error
+           && current.forwarded_epoch = old.forwarded_epoch
+        then take (Failed (old.context, error)) effects
+        else None
+      | Some sample, None when Option.fold ~none:true
+          ~some:(fun epoch -> Worker.compare_observation_epoch sample.Worker.epoch epoch > 0)
+          old.forwarded_epoch ->
+        if current.reported && current.error = None && current.forwarded_epoch = Some sample.epoch
+        then take (if old.reported then Updated (old.context, sample) else Initial (old.context, sample)) effects
+        else None
+      | _ ->
+        if current.reported = old.reported && current.error = old.error
+           && current.forwarded_epoch = old.forwarded_epoch
+        then Some effects
+        else None
+    ;;
+
+    let inspect_postcond before view transition =
+      check_entries before transition (fun _ old current effects ->
+        let registered = Core.observation_handle view old.ticket in
+        let handle = match old.handle with Some _ -> old.handle | None -> registered in
+        let reply = Core.reply view old.ticket in
+        let forgotten = old.forgotten || Option.is_some handle || Option.is_some reply in
+        let after_forget =
+          if forgotten && not old.forgotten then take (Forget_initial old.ticket) effects
+          else Some effects
+        in
+        let may_forward handle =
+          let Worker.Outline_block { uuid; _ } = Worker.observation_query handle in
+          uuid = old.context.root && Option.is_some registered
+          && Worker.matches_scope (Worker.observation_session handle) old.context.owner
+        in
+        Option.bind after_forget (fun effects ->
+          match current, handle with
+          | None, Some handle when not (may_forward handle) ->
+            (match effects with
+             | Release actual :: Failed (context, error) :: rest
+               when actual = handle && context = old.context ->
+               let Worker.Outline_block { uuid; _ } = Worker.observation_query handle in
+               (match error with
+                | Worker.Revoked_session when uuid = old.context.root -> Some rest
+                | Worker.Protocol_mismatch _ when uuid <> old.context.root -> Some rest
+                | _ -> None)
+             | _ -> None)
+          | Some current, _ when current.context = old.context && current.ticket = old.ticket
+                              && current.forgotten = forgotten && current.handle = handle
+                              && Option.fold ~none:true ~some:may_forward handle ->
+            let sample, error = match handle with
+              | Some handle -> Core.observed view handle, Core.observation_error view handle
+              | None -> None, Option.bind reply admission_error
+            in
+            check_report old current sample error effects
+          | _ -> None))
+    ;;
+
+    let postcond before event transition =
+      precond before event &&
+      match event with
+      | Planned (context, ticket) -> plan_postcond before context ticket transition
+      | Retain wanted -> retain_postcond before wanted transition
+      | Inspect view -> inspect_postcond before view transition
+    ;;
+
+    let arb_input_event state =
+      let routes, events = Entries.fold (fun id entry (routes, events) ->
+        let context = entry.context in
+        let route = id, context.request_generation, context.root in
+        let superseded = id, Int64.lognot context.request_generation, context.root in
+        let competing = { context with entry_id = id ^ ":competing" } in
+        Rrbvec.push_back routes route,
+        (Planned (context, entry.ticket)
+         :: Planned (competing, entry.ticket)
+         :: Retain (Rrbvec.singleton superseded)
+         :: events))
+        state (Rrbvec.empty, [])
+      in
+      let events = if Entries.is_empty state then [Retain routes]
+        else Retain routes :: Retain Rrbvec.empty :: events in
+      QCheck.oneof_list ~print:show_input_event events
+    ;;
+  end
 end
 
 let failed_child_submission pending capture mode = match pending,capture,mode with

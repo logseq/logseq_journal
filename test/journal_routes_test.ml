@@ -4366,11 +4366,25 @@ let test_child_choice_traces () =
 
 module Detail_observation_fixture = struct
   module M=Journal_detail.Pure_observation
+  module T=M.Test
   module W=Journal_worker_coordination.Worker_api
   module C=Journal_worker_coordination.Worker_pure_coordinator
   module Read=Worker_pure_read
   module S=Logseq_db_worker_lui.Logseq_db_worker_lui_service
   module Id=Journal_worker_ids
+  let initial () = T.initial () |> Result.get_ok
+
+  let step state event =
+    let description = T.show_input_event event in
+    require (T.precond state event) "Invalid Detail observation input: %s" description;
+    let transition = T.step state event in
+    require (T.postcond state event transition) "Invalid Detail observation transition: %s" description;
+    transition
+
+  let advance state event =
+    let { T.next; effects } = step state event in
+    next, effects
+
   let root=W.Uuid.of_string "70000000-0000-4000-a000-000000005540" |> Result.get_ok
   let make ?(failed=false) () =
     let issuer,raw,projection,session=Coordination_test_fixture.fixture 5540L in
@@ -4421,36 +4435,36 @@ end
 let test_detail_observation_context_retains_empty_and_releases () =
   let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
   let context,ticket,handle,pending,ready,_,_,_=F.make() in
-  let model,effects=M.planned M.empty context ticket in
-  require(Rrbvec.is_empty effects) "new Detail observation cancelled an unrelated owner";
-  let waiting,effects=M.inspect model(C.view pending) in
-  require(Rrbvec.is_empty effects && M.context_count waiting=1) "pending Observe fabricated a sample";
-  let current,effects=M.inspect waiting(C.view ready) in
-  require(Rrbvec.exists(function M.Initial(_,sample)->(match sample.value with Worker_pure_data.V2_missing_block _->true|_->false)|_->false)effects)
+  let model,effects=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  require(effects = []) "new Detail observation cancelled an unrelated owner";
+  let waiting,effects=F.advance model (M.Inspect(C.view pending)) in
+  require(effects = [] && M.context_count waiting=1) "pending Observe fabricated a sample";
+  let current,effects=F.advance waiting (M.Inspect(C.view ready)) in
+  require(List.exists(function M.Initial(_,sample)->(match sample.value with Worker_pure_data.V2_missing_block _->true|_->false)|_->false)effects)
     "missing/empty Detail observation was discarded";
-  require(not(Rrbvec.exists(function M.Release _->true|_->false)effects)) "empty Detail observation was released";
-  let current,again=M.inspect current(C.view ready) in
-  require(Rrbvec.is_empty again) "one observation epoch was forwarded twice";
+  require(not(List.exists(function M.Release _->true|_->false)effects)) "empty Detail observation was released";
+  let current,again=F.advance current (M.Inspect(C.view ready)) in
+  require(again = []) "one observation epoch was forwarded twice";
   let previous=current in
-  let retired,effects=M.retain current Rrbvec.empty in
+  let retired,effects=F.advance current (M.Retain Rrbvec.empty) in
   require(M.context_count previous=1 && M.context_count retired=0) "retirement mutated an earlier pure state";
-  require(Rrbvec.exists(function M.Release actual->F.W.same_observation actual handle<>None|_->false)effects)
+  require(List.exists(function M.Release actual->F.W.same_observation actual handle<>None|_->false)effects)
     "native Back did not release the exact registered observation";
-  let retired,effects=M.inspect retired(C.view ready) in
-  require(M.context_count retired=0 && Rrbvec.is_empty effects) "late observed DTO revived a retired Detail"
+  let retired,effects=F.advance retired (M.Inspect(C.view ready)) in
+  require(M.context_count retired=0 && effects = []) "late observed DTO revived a retired Detail"
 ;;
 
 let test_detail_observation_failure_recovers_same_handle () =
   let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
   let context,ticket,handle,_,failed,issuer,session,_=F.make ~failed:true () in
-  let model,_=M.planned M.empty context ticket in
-  let model,_=M.inspect model(C.view failed) in
+  let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  let model,_=F.advance model (M.Inspect(C.view failed)) in
   let refreshed=F.refresh issuer session handle (C.step failed(C.Forget ticket)).next in
-  let model,effects=M.inspect model(C.view refreshed) in
+  let model,effects=F.advance model (M.Inspect(C.view refreshed)) in
   require(M.context_count model=1) "failed observation lost its presentation context";
-  require(Rrbvec.exists(function M.Updated(_,sample)->F.W.same_observation sample.observation handle<>None|_->false)effects)
+  require(List.exists(function M.Updated(_,sample)->F.W.same_observation sample.observation handle<>None|_->false)effects)
     "recovery replaced the original observation or initial read owner";
-  require(not(Rrbvec.exists(function M.Release _|Cancel_initial _->true|_->false)effects))
+  require(not(List.exists(function M.Release _|Cancel_initial _->true|_->false)effects))
     "read recovery retired its live registration"
 ;;
 
@@ -4473,43 +4487,43 @@ let test_detail_observation_binding_revocation_is_visible () =
   let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
   let context,ticket,_,_,ready,issuer,_,_=F.make() in
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
-  let model,_=M.planned M.empty context ticket in
-  let model,_=M.inspect model(C.view ready) in
+  let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  let model,_=F.advance model (M.Inspect(C.view ready)) in
   let forgotten=(C.step ready(C.Forget ticket)).next in
   let revoked=(C.step forgotten(C.Binding_invalidated I.binding)).next in
-  let retired,effects=M.inspect model(C.view revoked) in
+  let retired,effects=F.advance model (M.Inspect(C.view revoked)) in
   require(M.context_count retired=0) "binding revocation silently retained a dead Detail observation";
-  require(Rrbvec.exists(function M.Failed(actual,F.W.Revoked_session)->actual=context|_->false)effects)
+  require(List.exists(function M.Failed(actual,F.W.Revoked_session)->actual=context|_->false)effects)
     "binding revocation left Detail without an explicit resubscription path";
-  let _,again=M.inspect retired(C.view revoked) in
-  require(Rrbvec.is_empty again) "retired binding emitted repeated presentation failures"
+  let _,again=F.advance retired (M.Inspect(C.view revoked)) in
+  require(again = []) "retired binding emitted repeated presentation failures"
 ;;
 
 let test_detail_observation_generated_lifetimes () =
-  let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
+  let module F=Detail_observation_fixture in
+  let module M=F.M in let module T=F.T in let module C=F.C in
   let run actions =
     let context,ticket,handle,pending,ready,issuer,session,_=F.make() in
     let refreshed=F.refresh issuer session handle (C.step ready(C.Forget ticket)).next in
-    let current=ref(fst(M.planned M.empty context ticket)) and retired=ref false
+    let current=ref(fst(F.advance (F.initial ()) (M.Planned(context,ticket)))) and retired=ref false
       and cleanup_count=ref 0 and last_epoch=ref None and latest_view=ref 0 in
     List.iter(fun action->
       let before= !current in let snapshot=Marshal.to_string before [] in
       (* Core views are authoritative snapshots. Packet reordering is reduced by
          Core before this boundary; a caller never republishes an older view. *)
-      if action mod 7<=2 then latest_view:=max !latest_view (action mod 7);
-      let current_view=C.view(match !latest_view with 0->pending|1->ready|_->refreshed) in
-      let transition model=match action mod 7 with
-        | 0|1|2->M.inspect model current_view
-        | 3->M.retain model(Rrbvec.singleton(context.entry_id,context.request_generation,context.root))
-        | 4->M.retain model Rrbvec.empty
-        | 5 when not !retired->M.planned model context ticket
-        | 6 when not !retired->M.planned model {context with entry_id="foreign-context"} ticket
-        | _->M.inspect model current_view in
-      let next,effects=transition before and again,repeated=transition before in
-      require(next=again && effects=repeated && snapshot=Marshal.to_string before [])
+      let event =
+        if action mod 7 <= 2 then (
+          latest_view := max !latest_view (action mod 7);
+          M.Inspect (C.view (match !latest_view with 0 -> pending | 1 -> ready | _ -> refreshed)))
+        else
+          QCheck.Gen.generate1 ~rand:(Random.State.make [|action|]) (T.arb_input_event before).gen
+      in
+      let transition=F.step before event in
+      let next=transition.next and effects=transition.effects in
+      require(transition=T.step before event && snapshot=Marshal.to_string before [])
         "Detail observation transition mutated its input or was nondeterministic";
       require(M.context_count next<=1) "one observation acquired two native owners";
-      Rrbvec.iter(function
+      List.iter(function
         | M.Initial(actual,sample)|Updated(actual,sample)->
           require(not !retired && actual=context) "late DTO crossed native context ownership";
           require(Option.fold ~none:true ~some:(fun previous->F.W.compare_observation_epoch sample.epoch previous>0)!last_epoch)
@@ -4538,35 +4552,35 @@ let test_detail_observation_generated_lifetimes () =
 let test_detail_observation_ticket_has_one_context_owner () =
   let module F=Detail_observation_fixture in let module M=F.M in
   let context,ticket,_,_,_,_,_,_=F.make() in
-  let model,_=M.planned M.empty context ticket in
+  let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
   let other={context with entry_id="foreign-native-entry"} in
-  let attempted,effects=M.planned model other ticket in
+  let attempted,effects=F.advance model (M.Planned(other,ticket)) in
   require(M.context_count attempted=1) "one Observe ticket acquired two context owners";
-  require(not(Rrbvec.exists(function M.Cancel_initial _|Forget_initial _|Release _->true|_->false)effects))
+  require(not(List.exists(function M.Cancel_initial _|Forget_initial _|Release _->true|_->false)effects))
     "a foreign context retired the legitimate Observe ticket";
   let wrong_root=F.W.Uuid.of_string "70000000-0000-4000-a000-000000005541" |> Result.get_ok in
-  let attempted,effects=M.planned model {other with root=wrong_root} ticket in
-  require(M.context_count attempted=1 && not(Rrbvec.exists(function M.Cancel_initial _|Release _->true|_->false)effects))
+  let attempted,effects=F.advance model (M.Planned({other with root=wrong_root},ticket)) in
+  require(M.context_count attempted=1 && not(List.exists(function M.Cancel_initial _|Release _->true|_->false)effects))
     "malformed reattachment cancelled another context's observation"
 ;;
 
 let test_detail_observation_failure_and_pending_cancel () =
   let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
   let context,ticket,handle,_,failed,_,_,_=F.make ~failed:true () in
-  let model,_=M.planned M.empty context ticket in
-  let model,effects=M.inspect model(C.view failed) in
+  let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  let model,effects=F.advance model (M.Inspect(C.view failed)) in
   require(M.context_count model=1) "read failure erased a registered Detail observation";
-  require(Rrbvec.exists(function M.Failed(_,F.W.Response_budget_exceeded)->true|_->false)effects)
+  require(List.exists(function M.Failed(_,F.W.Response_budget_exceeded)->true|_->false)effects)
     "failed initial sample lost its owned error";
-  require(not(Rrbvec.exists(function M.Release _->true|_->false)effects)) "read failure pretended to release a resource";
-  let _,effects=M.retain model(Rrbvec.singleton(context.entry_id,2L,context.root)) in
-  require(Rrbvec.exists(function M.Release actual->F.W.same_observation actual handle<>None|_->false)effects)
+  require(not(List.exists(function M.Release _->true|_->false)effects)) "read failure pretended to release a resource";
+  let _,effects=F.advance model (M.Retain(Rrbvec.singleton(context.entry_id,2L,context.root))) in
+  require(List.exists(function M.Release actual->F.W.same_observation actual handle<>None|_->false)effects)
     "new route generation retained an old observation";
-  let pending,_=M.planned M.empty context ticket in
-  let _,effects=M.retain pending Rrbvec.empty in
-  require(Rrbvec.exists(function M.Cancel_initial actual->C.ticket_id actual=C.ticket_id ticket|_->false)effects)
+  let pending,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  let _,effects=F.advance pending (M.Retain Rrbvec.empty) in
+  require(List.exists(function M.Cancel_initial actual->C.ticket_id actual=C.ticket_id ticket|_->false)effects)
     "pop racing registration did not cancel the exact initial ticket";
-  require(Rrbvec.exists(function M.Forget_initial _->true|_->false)effects)
+  require(List.exists(function M.Forget_initial _->true|_->false)effects)
     "cancelled initial ticket leaked its presentation slot"
 ;;
 

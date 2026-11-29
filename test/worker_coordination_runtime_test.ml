@@ -1753,11 +1753,12 @@ let test_client_to_typed_read () =
     let context:Detail_observation.context={entry_id="actual-service-detail";
       request_generation=350L;root=Test_support.authoritative_block_uuid;owner;maximum_children=128;
       original=uuid "9c000000-0000-4000-8000-0000000000d0"} in
-    let presentation_model,_=Detail_observation.planned Detail_observation.empty context observed_block_ticket in
-    let presentation_model,initial_effects=Detail_observation.inspect presentation_model(C.view !state) in
-    require(Rrbvec.exists(function Detail_observation.Initial(_,sample)->
+    let planned=Detail_observation.step (Result.get_ok (Detail_observation.initial ()))
+      (Detail_observation.Planned(context,observed_block_ticket)) in
+    let initial=Detail_observation.step planned.next (Detail_observation.Inspect(C.view !state)) in
+    require(List.exists(function Detail_observation.Initial(_,sample)->
       (match sample.value with Worker_pure_data.V2_present_block{value;_}->value.block.title="Authoritative block"|_->false)
-      | _->false)initial_effects) "actual Service sample did not reach the pure Detail outlet";
+      | _->false)initial.effects) "actual Service sample did not reach the pure Detail outlet";
     apply(C.step !state(C.Forget observed_block_ticket));
     let mutation_ticket, mutation_reply = request (W.Mutate intent) in
     let receipt =
@@ -1771,8 +1772,8 @@ let test_client_to_typed_read () =
     let observed_after=Option.get(C.observed(C.view !state) observed_block.observation) in
     require(W.compare_observation_epoch observed_after.epoch observed_block.epoch>0)
       "actual write invalidation did not advance retained observation";
-    let presentation_model,update_effects=Detail_observation.inspect presentation_model(C.view !state) in
-    let actual=Rrbvec.find_opt(function Detail_observation.Updated _->true|_->false)update_effects |> Option.get in
+    let updated=Detail_observation.step initial.next (Detail_observation.Inspect(C.view !state)) in
+    let actual=List.find_opt(function Detail_observation.Updated _->true|_->false)updated.effects |> Option.get in
     let sample=match actual with Detail_observation.Updated(_,sample)->sample|_->assert false in
     let business_request=Journal_graph_runtime.plan_observed_block business ~root:context.root in
     let applied=Journal_graph_runtime.receive_worker_read business ~request_id:business_request
@@ -1782,9 +1783,9 @@ let test_client_to_typed_read () =
       | Block_updated{block;_}->Journal_model.id block=W.Uuid.to_string context.root
         && Journal_model.source block="Durable coordinated edit"
       | _->false)applied.responses) "actual observed DTO did not enter the existing Detail projection";
-    let presentation_model,cleanup=Detail_observation.retain presentation_model Rrbvec.empty in
-    require(Detail_observation.context_count presentation_model=0) "retired actual Detail kept presentation ownership";
-    let handle=Rrbvec.find_opt(function Detail_observation.Release _->true|_->false)cleanup |> Option.get
+    let retired=Detail_observation.step updated.next (Detail_observation.Retain Rrbvec.empty) in
+    require(Detail_observation.context_count retired.next=0) "retired actual Detail kept presentation ownership";
+    let handle=List.find_opt(function Detail_observation.Release _->true|_->false)retired.effects |> Option.get
       |> function Detail_observation.Release handle->handle|_->assert false in
     require(W.same_observation handle observed_block.observation<>None) "actual Detail cleanup changed registration";
     let release_ticket,released=request(W.Release handle) in
