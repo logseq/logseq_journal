@@ -27,8 +27,11 @@ val open_
   -> graph_name:string
   -> (t, Types.open_error) result
 
-(** Closes storage and invalidates the database's outstanding snapshots and
-    subscriptions. *)
+(** Invalidates the database's registered snapshots and subscriptions before
+    closing storage. Reads already admitted on registered snapshots and
+    callbacks already running are drained, except that a callback may close its
+    own database without waiting for itself. Repeated close calls return [Ok ()]
+    once shutdown has started. *)
 val close : t -> (unit, Types.close_error) result
 
 (** Captures the current coherent logical projection as a read lease. *)
@@ -37,8 +40,10 @@ val current_snapshot : t -> (snapshot, Types.read_error) result
 (** Returns the generation and projection revision captured by the snapshot. *)
 val snapshot_version : snapshot -> Types.snapshot_version
 
-(** Prevents new reads from starting through [snapshot] and releases its pinned
-    roots after already-started reads finish. *)
+(** The first release unregisters [snapshot] and prevents new reads from
+    starting. It waits for already-started reads before returning and their
+    captured roots remain available during that drain. Only the first release
+    waits for the drain. *)
 val release_snapshot : snapshot -> unit
 
 (** Reads graph identity, schema, admission facts, limits, and version from the
@@ -474,7 +479,10 @@ val activate_subscription
   -> notify:(Types.projection_change -> unit)
   -> (unit, Types.listen_error) result
 
-(** Stops delivery and releases subscription resources. *)
+(** Stops admission of new callbacks. An external caller waits for an admitted
+    callback to finish, including when a previous call has already stopped
+    delivery. A callback may unlisten its own subscription without waiting for
+    itself. *)
 val unlisten : subscription -> unit
 
 (** {2 Example: hydrating without a read/listen gap}
@@ -838,3 +846,95 @@ val set_asset_reference
   -> previous:Graph.Uuid.t option
   -> asset:Graph.Uuid.t
   -> (Types.local_commit_outcome, Types.local_commit_error) result
+
+(** {2 Pure lifecycle test contracts}
+
+    These contracts run the same reducers that the database uses under its
+    mutex. A test installs [transition.next] for the next event and inspects
+    [transition.effects] in order. Only the database interprets instructions
+    against Eio resources.
+
+    With the [require_ok] helper from the usage example, a test can start with
+    a fresh lease and observe read admission.
+    {[
+      let module Lease = Test.Snapshot_lease in
+      let state = Lease.initial () |> require_ok in
+      let { Lease.next; effects } =
+        Lease.step state (Lease.Begin_read { owner_closed = false })
+      in
+      assert (effects = [ Lease.Capture_roots ]);
+      ignore (Lease.step next Lease.Finish_read)
+    ]} *)
+module Test : sig
+  module Snapshot_lease : sig
+    type t = private
+      | Open of int
+      | Released of int
+    (** Each count is the number of admitted reads that have yet to finish. *)
+
+    type input_event =
+      | Begin_read of { owner_closed : bool }
+      | Finish_read
+      | Release
+      | Close_owner
+
+    type output_instruction =
+      | Capture_roots
+      | Reject_read of Types.read_error
+      | Unregister
+      | Clear_roots
+      | Register_drain
+      | Resolve_drains
+
+    type init_error = |
+
+    (** The owner closes only registered leases. Explicit release unregisters
+        before clearing roots or registering to wait for them. The last
+        finishing read on a draining lease clears roots before resolving waiters.
+        A closed owner takes precedence over a released lease for new reads. *)
+    include Stm_spec.TEST
+      with type t := t
+       and type input_event := input_event
+       and type output_instruction := output_instruction
+       and type config = unit
+       and type init_error := init_error
+  end
+
+  module Live_subscription : sig
+    type t = private
+      | Paused
+      | Listening
+      | Calling
+      | Stopped
+      | Draining_callback
+
+    type input_event =
+      | Activate of { owner_closed : bool }
+      | Admit_callback
+      | Finish_callback
+      | Unlisten of { from_callback : bool }
+      | Close_owner of { from_callback : bool }
+
+    type output_instruction =
+      | Start_delivery
+      | Reject_activation of Types.listen_error
+      | Invoke_callback
+      | Clear_notify
+      | Register_callback_drain
+      | Resolve_callback_drains
+      | Stop_delivery
+
+    type init_error = |
+
+    (** Stopping clears the installed callback before registering an external
+        waiter or signaling the stream. Closing the owner signals all its
+        subscriptions, including ones that previously unlistened. The admitted
+        callback alone reports completion and releases drain waiters. *)
+    include Stm_spec.TEST
+      with type t := t
+       and type input_event := input_event
+       and type output_instruction := output_instruction
+       and type config = unit
+       and type init_error := init_error
+  end
+end

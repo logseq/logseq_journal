@@ -49,7 +49,9 @@
   melange-transit-core
   melange-transit-native
   ppx_deriving_yojson.runtime
+  qcheck-core
   sqlite3
+  stm_spec
   unix
   uutf
   datascript_ocaml
