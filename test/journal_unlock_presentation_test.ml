@@ -31,6 +31,10 @@ let fixture () =
     | Core.Run (Core.Request (ticket, Core.Unlock_private_key _)) ->
       Some (Core.step running.next (Core.Runner_completed (Core.Completion (ticket, Ok ()))))
     | _ -> None) running.effects |> Option.get in
+  let replacement = Unlock_test_fixture.replace_prompt_after_graph_key_failure private_key in
+  if Core.equal_unlock_challenge challenge replacement
+     || Core.unlock_challenge_scope challenge <> Core.unlock_challenge_scope replacement
+  then failwith "Expected a replacement challenge in the same graph scope";
   let graph_key = List.find_map (function
     | Core.Run (Core.Request (ticket, Core.Fetch_and_unlock_graph_key request)) ->
       let handle = Core.graph_key_handle ~id:"synthetic-key" ~scope:request.scope in
@@ -46,10 +50,10 @@ let fixture () =
   let attached = Core.step graph_key.next (Core.Graph_attached { scope = attach.scope; sync }) in
   let presentable = (Core.state attached.next).snapshot.unlock in
   (match presentable with Unlock_presentable _ -> () | _ -> failwith "Expected an attachment receipt");
-  scope, challenge, submission, presentable
+  scope, challenge, replacement, submission, presentable
 ;;
 
-let owner, challenge, submission, presentable = fixture ()
+let owner, challenge, replacement, submission, presentable = fixture ()
 let changed_account = { owner with account_generation = owner.account_generation + 1 }
 let changed_generation = { owner with graph_generation = owner.graph_generation + 1 }
 let different_graph = { owner with selected_graph = Some other_graph }
@@ -60,6 +64,7 @@ module Contract = Machine.Test (struct
   let manager_updates =
     List.map (fun update -> owner, update)
       [ Core.Unlock_challenge challenge
+      ; Unlock_challenge replacement
       ; Unlock_running submission
       ; Unlock_bootstrapping submission
       ; presentable
@@ -85,12 +90,20 @@ let check_step state event =
 let () =
   let initial = Result.get_ok (Contract.initial ()) in
   let prompt = Machine.Manager_updated (owner, Unlock_challenge challenge) in
-  let submit = Machine.Password_submitted " synthetic password " in
+  let submit = Machine.Password_submitted (challenge, " synthetic password ") in
   let running = Machine.Manager_updated (owner, Unlock_running submission) in
   let attached = Machine.Manager_updated (owner, presentable) in
+  let replacement_prompt = Machine.Manager_updated (owner, Unlock_challenge replacement) in
+  let submit_replacement = Machine.Password_submitted (replacement, " synthetic password ") in
+  let before_rejection = List.fold_left check_step initial
+    [ prompt; submit; replacement_prompt; submit; submit_replacement ] in
+  let after_rejection = check_step before_rejection (Submission_rejected (owner, challenge)) in
+  if not (Machine.pending after_rejection)
+  then failwith "A rejected submission from the previous challenge released the replacement";
+  ignore (check_step after_rejection (Submission_rejected (owner, replacement)));
   ignore (List.fold_left check_step initial
-    [ prompt; submit; prompt; submit; Submission_rejected different_graph; running; prompt
-    ; Worker_terminated; prompt; submit; Submission_rejected owner; submit
+    [ prompt; submit; prompt; submit; Submission_rejected (different_graph, challenge); running; prompt
+    ; Worker_terminated; prompt; submit; Submission_rejected (owner, challenge); submit
     ; running; attached; running; Manager_updated (changed_account, Unlock_challenge challenge)
     ; submit; Manager_updated (owner, Unlock_cancelled submission)
     ]);

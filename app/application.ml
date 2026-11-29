@@ -4976,10 +4976,11 @@ let start
   let started_graph_generation = graph_ref (fun () -> None) in
   let unlock_request = graph_ref (fun () -> None) in
   let unlock_owner state = Unlock_presentation.scope state.unlock in
-  let reject_unlock owner () =
+  let reject_unlock owner challenge () =
     Option.iter (fun owner ->
       set_state (fun state ->
-        let unlock = (Unlock_presentation.step state.unlock (Submission_rejected owner)).next in
+        let unlock =
+          (Unlock_presentation.step state.unlock (Submission_rejected (owner, challenge))).next in
         if unlock == state.unlock then state else { state with unlock }) ()) owner in
   let pending_startup_commands = ref [] in
   (* Keep only the latest navigation intent; residency is recomputed after the
@@ -5014,15 +5015,15 @@ let start
       let owner = unlock_owner !state_ref in
       let result = dispatch_worker (Graph_service.Client_command command) in
       match command with
-       | Graph_service.Submit_e2ee_password _ ->
+       | Graph_service.Submit_e2ee_password (challenge, _) ->
          (match result with
           | Worker.Accepted request_id ->
-            unlock_request := Some (request_id, owner);
+            unlock_request := Some (request_id, owner, challenge);
             unlock_log "phase=queue result=accepted request_id=%Ld"
               (Journal_worker_ids.Worker.Request_id.to_int64 request_id)
-          | Full -> unlock_log "phase=queue result=full"; reject_unlock owner ()
-          | Not_ready -> unlock_log "phase=queue result=not-ready"; reject_unlock owner ()
-          | Stopping -> unlock_log "phase=queue result=stopping"; reject_unlock owner ())
+          | Full -> unlock_log "phase=queue result=full"; reject_unlock owner challenge ()
+          | Not_ready -> unlock_log "phase=queue result=not-ready"; reject_unlock owner challenge ()
+          | Stopping -> unlock_log "phase=queue result=stopping"; reject_unlock owner challenge ())
        | (Graph_service.Restore_local_account _ | Local_account_unavailable _ | Reconcile_authenticated_user _ | Request_sign_in _
          | Cancel_online _ | Acknowledge_timeline_presented _ | Refresh_catalog _ | Begin_online_recovery _
          | Configure_resident_graphs _ | Focus_resident_graph _) ->
@@ -6479,11 +6480,11 @@ let start
         ])
     | Worker.Response {outcome=Completed(Asset_imported _);_}->Effect.ignore
     | Worker.Response { request_id; outcome = Failed _ | Cancelled | Shutdown; _ }
-      when Option.fold ~none:false ~some:(fun (owned, _) -> owned = request_id) !unlock_request ->
-      let _, owner = Option.get !unlock_request in
+      when Option.fold ~none:false ~some:(fun (owned, _, _) -> owned = request_id) !unlock_request ->
+      let _, owner, challenge = Option.get !unlock_request in
       unlock_request := None;
       if owner = unlock_owner !state_ref && Unlock_presentation.pending !state_ref.unlock
-      then Effect.of_thunk (reject_unlock owner)
+      then Effect.of_thunk (reject_unlock owner challenge)
       else Effect.ignore
     | Worker.Response { outcome = Completed (Asset_file _); _ } -> Effect.ignore
     | Worker.Response { outcome = Completed (Local_copy_inspected _ | Local_copy_deleted _); _ } -> Effect.ignore
@@ -8018,30 +8019,38 @@ let start
             ~f:(fun()->Effect.bind(send_manager(Graph_service.Reconcile_authenticated_user{user_id=None}))
               ~f:(fun()->shutdown_coordination();Effect.ignore)))
     | Submit_e2ee_password ->
-      set_state_and_effect (fun state ->
-        let submission = Unlock_presentation.step state.unlock
-          (Password_submitted (Journal_capture.source state.e2ee_password)) in
-        let interpret = function
-          | Unlock_presentation.Send_password (challenge, password) ->
-            Effect.of_thunk (fun () ->
-              unlock_log "phase=submit pending=true challenge_advertised=%b failure=%s"
-                (Option.exists
-                   (fun manager -> manager.Graph_service.startup.awaiting_e2ee_password)
-                   state.manager)
-                (unlock_failure
-                   (Option.bind state.manager (fun manager -> manager.Graph_service.startup.failure)));
-              Effect.run (send_manager (Graph_service.Submit_e2ee_password (challenge, password))))
-        in
-        match submission.effects with
-        | [] -> state, Effect.ignore
-        | effects ->
-          ( { state with
-              unlock = submission.next
-            ; e2ee_password =
-                Journal_capture.create ~session_number:state.next_local_sequence ~source:""
-            ; next_local_sequence = Int64.succ state.next_local_sequence
-            }
-          , Effect.many (List.map interpret effects) ))
+      (match Unlock_presentation.advertised_challenge snapshot.unlock with
+       | None -> Effect.ignore
+       | Some challenge ->
+         let editor = Journal_capture.session_id snapshot.e2ee_password in
+         let password = Journal_capture.source snapshot.e2ee_password in
+         set_state_and_effect (fun state ->
+           if not (ID.Text_input.Session_id.equal editor (Journal_capture.session_id state.e2ee_password))
+           then state, Effect.ignore
+           else
+             let submission =
+               Unlock_presentation.step state.unlock (Password_submitted (challenge, password)) in
+             let interpret = function
+               | Unlock_presentation.Send_password (challenge, password) ->
+                 Effect.of_thunk (fun () ->
+                   unlock_log "phase=submit pending=true challenge_advertised=%b failure=%s"
+                     (Option.exists
+                        (fun manager -> manager.Graph_service.startup.awaiting_e2ee_password)
+                        state.manager)
+                     (unlock_failure
+                        (Option.bind state.manager (fun manager -> manager.Graph_service.startup.failure)));
+                   Effect.run (send_manager (Graph_service.Submit_e2ee_password (challenge, password))))
+             in
+             match submission.effects with
+             | [] -> state, Effect.ignore
+             | effects ->
+               ( { state with
+                   unlock = submission.next
+                 ; e2ee_password =
+                     Journal_capture.create ~session_number:state.next_local_sequence ~source:""
+                 ; next_local_sequence = Int64.succ state.next_local_sequence
+                 }
+               , Effect.many (List.map interpret effects) )))
     | Request_local_cache_reset ->
       update (fun state -> { state with graph_picker_open = true; modal = No_modal })
     | Timeline_retry value ->
