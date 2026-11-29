@@ -149,8 +149,8 @@ let test_detail_pipeline () =
   equal "late" (detail_source editing) "next child draft remains editable";
   let _,duplicate=append_child editing in
   equal None duplicate "unsettled child cannot submit a second identity";
-  let failed, effects =
-    Journal_detail.step editing (Append_failed (child_id, "offline"))
+  let { Journal_detail.next = failed; effects } =
+    Journal_detail.Test.step editing (Append_failed (child_id, "offline"))
   in
   equal [] effects "failure does not resubmit";
   equal "late" (detail_source failed) "failure preserves the newer editable draft";
@@ -177,8 +177,8 @@ let test_invalid_edits () =
   let _, request = append_child initial in
   equal None request "empty detail cannot append";
   let saving, _ = append_child (Journal_detail.update_child_source initial "kept") in
-  let unchanged, effects =
-    Journal_detail.step saving (Append_failed ("unrelated", "late"))
+  let { Journal_detail.next = unchanged; effects } =
+    Journal_detail.Test.step saving (Append_failed ("unrelated", "late"))
   in
   equal saving unchanged "unrelated append completion is fenced";
   equal [] effects "stale failure emits no effect";

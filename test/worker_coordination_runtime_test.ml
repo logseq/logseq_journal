@@ -1692,14 +1692,16 @@ let test_client_to_typed_read () =
       (List.length first.children.blocks = 1 && first.children.continuation <> None)
       "actual Detail first page lost Partial cursor";
     let ui = Journal_detail.create ~session_number:350L first in
-    let ui, demands = Journal_detail.step ui (Load_more block_id) in
+    let { Journal_detail.next = ui; effects = demands } =
+      Journal_detail.step ui (Load_more block_id)
+    in
     let demand =
       match demands with
       | [ demand ] -> demand
       | _ -> failwith "Detail UI did not retain its continuation"
     in
     let generation, second = drive_detail demand in
-    let ui, _ = Journal_detail.step ui (Loaded (generation, second)) in
+    let { Journal_detail.next = ui; _ } = Journal_detail.step ui (Loaded (generation, second)) in
     require
       (List.length (Journal_detail.children ui) = 2)
       "Detail UI did not merge both real Service pages";

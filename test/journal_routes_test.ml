@@ -15,14 +15,30 @@ let cleanup_paths plan =
 module ID = Journal_ids
 module Ui = Journal_view
 
-let observe_outline owner =
-  fst (Journal_detail.step owner (Observe_visible_range (0L, 10000L)))
-;;
-
 let fail format = Printf.ksprintf failwith format
 
 let require condition format =
   Printf.ksprintf (fun message -> if not condition then failwith message) format
+;;
+
+let check_detail_transition owner event =
+  let module M = Journal_detail.Test in
+  let transition = M.step owner event in
+  require (M.postcond owner event transition) "%s on %s violated Detail postcondition"
+    (M.show_input_event event) (M.show owner);
+  transition
+;;
+
+module Detail_machine = struct
+  include Journal_detail
+
+  let step owner event =
+    let { Journal_detail.next; effects } = check_detail_transition owner event in
+    next, effects
+end
+
+let observe_outline owner =
+  fst (Detail_machine.step owner (Observe_visible_range (0L, 10000L)))
 ;;
 
 let require_string expected actual label =
@@ -586,7 +602,7 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
 ;;
 
 let test_detail_page_keeps_newer_point_content () =
-  let module D=Journal_detail in
+  let module D = Detail_machine in
   let root=block ~source:"root A" ~revision:"opaque-A" ~child_count:3 () in
   let root_id=Journal_model.id root in
   let child=block ~id:(generated_block_id 550) ~parent_id:(Some root_id)
@@ -639,7 +655,7 @@ let test_detail_page_keeps_newer_point_content () =
 ;;
 
 let test_child_refresh_replaces_cursor_and_fences_pending_read () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block ~child_count:3 () in
   let root_id = Journal_model.id root in
   let child = block ~id:(generated_block_id 551) ~parent_id:(Some root_id) () in
@@ -687,7 +703,7 @@ let test_child_refresh_replaces_cursor_and_fences_pending_read () =
 ;;
 
 let test_append_restarts_partial_children_without_reusing_cursor () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   List.iter
     (fun (partial, pending_read) ->
        let root = block ~child_count:(if partial then 2 else 1) () in
@@ -839,7 +855,7 @@ let test_append_restarts_partial_children_without_reusing_cursor () =
 ;;
 
 let test_outline_branches_append_and_delete () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block ~child_count:2 () in
   let root_id = Journal_model.id root in
   let child =
@@ -1941,7 +1957,7 @@ let test_append_editor_session_after_save () =
 ;;
 
 let test_automatic_outline_reads_are_bounded_and_idempotent () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block ~child_count:130 () in
   let children = List.init 130 (fun n ->
     block ~id:(generated_block_id (1000 + n)) ~parent_id:(Some (Journal_model.id root))
@@ -2371,7 +2387,7 @@ let test_typed_covered_failure_missing_and_branch () =
          }) in
   let owner = entry_detail ready a_id in
   let owner, requests =
-    Journal_detail.step owner (Load_more (Journal_model.id child))
+    Detail_machine.step owner (Load_more (Journal_model.id child))
   in
   let generation =
     match requests with
@@ -2393,7 +2409,7 @@ let test_typed_covered_failure_missing_and_branch () =
     (entry_detail failed b_id == b_owner)
     "covered branch failure changed sibling owner";
   let owner, requests =
-    Journal_detail.step (entry_detail failed a_id) (Load_more (Journal_model.id child))
+    Detail_machine.step (entry_detail failed a_id) (Load_more (Journal_model.id child))
   in
   let fresh =
     match requests with
@@ -2875,7 +2891,7 @@ let test_projected_unknown_children_are_read_once () =
   let projection = project root [ child ] in
   require (Journal_model.child_count (List.hd projection.children.blocks) = 0)
     "public projection fixture must retain unknown child count";
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let owner = D.create ~session_number:134L projection |> observe_outline in
   let child_id = G.Uuid.to_string child.block.uuid in
   require (D.next_automatic_load owner = Some child_id)
@@ -2907,7 +2923,7 @@ let test_projected_unknown_children_are_read_once () =
 ;;
 
 let test_detail_default_outline_depth_and_cycle_boundaries () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let id n = generated_block_id (1300 + n) in
   let chain = List.init 12 (fun n ->
     block ~id:(id n) ~parent_id:(if n = 0 then None else Some (id (n - 1)))
@@ -2980,7 +2996,7 @@ let test_detail_default_outline_depth_and_cycle_boundaries () =
 ;;
 
 let test_detail_serial_reads_and_retry_feedback () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block ~child_count:2 () in
   let child n = block ~id:(generated_block_id (1400 + n))
       ~parent_id:(Some (Journal_model.id root)) () in
@@ -3005,7 +3021,7 @@ let test_detail_serial_reads_and_retry_feedback () =
 ;;
 
 let test_detail_128_item_pages_preserve_order_and_completion () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block () in
   let parent = block ~id:(generated_block_id 1099)
       ~parent_id:(Some (Journal_model.id root)) ~child_count:260 () in
@@ -3133,8 +3149,37 @@ let followup_page root children continuation : Journal_graph_projection.detail =
   { root; children = { blocks = children; continuation } }
 ;;
 
+let test_detail_machine_generated_traces () =
+  let module M = Journal_detail.Test in
+  let root = followup_block 1 None in
+  let children = List.init 4 (fun n -> followup_block (n + 2) (Some (Journal_model.id root))) in
+  let projection = followup_page root children None in
+  let initial =
+    M.initial { session_number = 159L; projection }
+    |> Result.get_ok
+    |> fun owner -> Journal_detail.update_child_source owner "Generated child draft"
+  in
+  let trace seed =
+    let random = Random.State.make [| seed |] in
+    let rec run remaining owner =
+      if remaining = 0 then true
+      else
+        let event = QCheck.Gen.generate1 ~rand:random (M.arb_input_event owner).gen in
+        let admissible = M.precond owner event in
+        if not admissible then
+          QCheck.Test.fail_reportf "%s was inadmissible on %s"
+            (M.show_input_event event) (M.show owner);
+        let transition = check_detail_transition owner event in
+        run (remaining - 1) transition.next
+    in
+    run 64 initial
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0xDE71 |])
+    (QCheck.Test.make ~count:100 ~name:"Detail stateful reducer" (QCheck.int_bound 1_000_000) trace)
+;;
+
 let followup_read owner event =
-  let owner, requests = Journal_detail.step owner event in
+  let owner, requests = Detail_machine.step owner event in
   match requests with
   | [ Journal_graph_request.Load_detail
         { block_id; limit = 128; request_generation; after }
@@ -3144,7 +3189,7 @@ let followup_read owner event =
 
 let followup_visible owner first last =
   fst
-    (Journal_detail.step
+    (Detail_machine.step
        owner
        (Observe_visible_range (Int64.of_int first, Int64.of_int last)))
 ;;
@@ -3161,7 +3206,7 @@ let followup_counts owner =
 ;;
 
 let test_followup_branch_loading_preserves_unrelated_errors () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = followup_block 1 None in
   let a, b, c =
     ( followup_block 2 (Some (Journal_model.id root))
@@ -3200,7 +3245,7 @@ let test_followup_branch_loading_preserves_unrelated_errors () =
 ;;
 
 let test_followup_materialized_rows_are_bounded () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   List.iteri
     (fun scenario (initial_count, pages) ->
        let root = followup_block (10000 + (scenario * 1000)) None in
@@ -3293,7 +3338,7 @@ let test_followup_materialized_rows_are_bounded () =
 ;;
 
 let test_followup_visible_discovery_and_presentation_reuse () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = followup_block 50000 None in
   let children =
     List.init 128 (fun n -> followup_block (50001 + n) (Some (Journal_model.id root)))
@@ -3357,7 +3402,7 @@ let test_followup_visible_discovery_and_presentation_reuse () =
 ;;
 
 let test_followup_snapshot_invalidation_and_owner_isolation () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = followup_block 60000 None in
   let child = followup_block 60001 (Some (Journal_model.id root)) in
   let owner = D.create ~session_number:157L (followup_page root [ child ] None) in
@@ -3570,7 +3615,7 @@ let test_detail_initial_loading_delay_and_ownership () =
    requests and matching completions are used to verify publication. *)
 let test_detail_initial_nested_body_staging () =
   let module R = Journal_routes in
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let id n = Printf.sprintf "70000000-0000-4000-a000-%012d" (6000+n) in
   let node ?parent ?(order="a") ?(source="Initial text") n =
     block ~id:(id n) ~parent_id:parent ~order ~source ~child_count:0 ()
@@ -3775,7 +3820,7 @@ let test_detail_initial_nested_body_staging () =
 
 let test_initial_staging_refresh_and_delete () =
   let module R = Journal_routes in
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let id n = Printf.sprintf "98000000-0000-4000-8000-%012d" n in
   let node ?parent n =
     block ~id:(id n) ~parent_id:parent ~order:(Printf.sprintf "%08d" n) ~child_count:0 ()
@@ -4202,9 +4247,17 @@ let child_identity_detail () =
     {root=block();children={blocks=[];continuation=None}}
 ;;
 let child_identity_append detail =
-  Journal_detail.admit_child detail ~mutation_id:"70000000-0000-4000-9000-000000000071"
-    ~calendar_generation:1L ~block_id:"70000000-0000-4000-a000-000000000071"
-    ~sibling_order:"a" ~creation_time:(creation_time 550)
+  let { Journal_detail.next; effects } =
+    check_detail_transition detail
+      (Admit_child
+         { mutation_id = "70000000-0000-4000-9000-000000000071"
+         ; calendar_generation = 1L
+         ; block_id = "70000000-0000-4000-a000-000000000071"
+         ; sibling_order = "a"
+         ; creation_time = creation_time 550
+         })
+  in
+  next, List.nth_opt effects 0
 ;;
 let test_child_oversize_is_editable_before_admission () =
   let source=String.make(Worker_pure_data.maximum_title_bytes+1)'x' in
@@ -5154,7 +5207,8 @@ let test_child_known_rejection_is_terminal () =
 
 
 let tests =
-  [ "Child generated lifecycle traces",(fun ()->test_child_chain_generated_traces ())
+  [ "Detail stateful reducer contract", test_detail_machine_generated_traces
+  ; "Child generated lifecycle traces",(fun ()->test_child_chain_generated_traces ())
   ; "Rejected child status rebind reaches canonical ACK",test_child_rejected_status_rebound_canonical
   ; "Child prefixes progress through actual SDK capacity",test_child_chain_sdk_capacity_progress
   ; "Known child non-insertion is terminal",test_child_known_rejection_is_terminal

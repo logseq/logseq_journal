@@ -58,7 +58,15 @@ type t =
   ; reveal_outcome : Ui.View.Native_list.outcome option
   }
 
-type event =
+type child_admission =
+  { mutation_id : string
+  ; calendar_generation : int64
+  ; block_id : string
+  ; sibling_order : string
+  ; creation_time : Journal_time.t
+  }
+
+type input_event =
   | Observe_visible_range of int64 * int64
   | Load_next
   | Load_initial_next
@@ -66,6 +74,22 @@ type event =
   | Loaded of int64 * Journal_graph_projection.detail
   | Load_failed of int64 * bool * string
   | Append_failed of string * string
+  | Admit_child of child_admission
+  | Retry_child
+
+type output_instruction = Journal_graph_request.t
+
+type config =
+  { session_number : int64
+  ; projection : Journal_graph_projection.detail
+  }
+
+type init_error = |
+
+type transition =
+  { next : t
+  ; effects : output_instruction list
+  }
 
 type retained_composer =
   { draft_parent : string
@@ -178,8 +202,9 @@ let add_blocks blocks values =
     values
 ;;
 
-let create ~session_number (detail : Journal_graph_projection.detail) =
+let initial { session_number; projection = detail } : (t, init_error) result =
   let root_id = Journal_model.id detail.root in
+  Ok
   { root_id
   ; blocks = add_blocks Blocks.empty (detail.root :: detail.children.blocks)
   ; branches =
@@ -204,6 +229,12 @@ let create ~session_number (detail : Journal_graph_projection.detail) =
   ; reveal_id = None
   ; reveal_outcome = None
   }
+;;
+
+let create ~session_number projection =
+  match initial { session_number; projection } with
+  | Ok state -> state
+  | Error _ -> .
 ;;
 
 let root (t : t) = Blocks.find t.root_id t.blocks
@@ -311,67 +342,75 @@ let maximum_materialized_blocks = 384
 (* Zero descendant count is unknown until a branch returns its own page. *)
 let needs_children current = not current.loaded
 
-(* The snapshot belongs to this outline owner. Structural transitions allocate
-   a fresh cell; draft/range/budget changes share the existing pure snapshot. *)
-let snapshot (t : t) =
+let build_snapshot (t : t) =
+  let reading =
+    Blocks.exists (fun _ (branch : branch) -> branch.pending <> None) t.branches
+  in
+  let rec visit ancestors depth id rows =
+    if depth > maximum_depth || List.mem id ancestors
+    then rows
+    else (
+      match Blocks.find_opt id t.blocks with
+      | None -> rows
+      | Some block ->
+        let current = branch t id in
+        let rows = Block { block; depth } :: rows in
+        if depth = maximum_depth
+        then rows
+        else (
+          let rows =
+            List.fold_left
+              (fun rows child -> visit (id :: ancestors) (depth + 1) child rows)
+              rows
+              current.children
+          in
+          if needs_children current || current.error <> None || current.continuation <> None
+          then
+            More
+              { parent_id = id
+              ; depth = depth + 1
+              ; loading = current.pending <> None
+              ; enabled = not reading
+              ; error = current.error
+              }
+              :: rows
+          else rows))
+  in
+  let values = List.rev (visit [] 0 t.root_id []) in
+  { snapshot_blocks = t.blocks
+  ; snapshot_branches = t.branches
+  ; snapshot_session = t.session_number
+  ; values
+  ; indexed = Array.of_list values
+  ; reading
+  }
+;;
+
+let cached_snapshot (t : t) =
   match !(t.row_snapshot) with
   | Some cached
     when cached.snapshot_blocks == t.blocks
          && cached.snapshot_branches == t.branches
-         && cached.snapshot_session = t.session_number -> cached
-  | _ ->
-    let reading =
-      Blocks.exists (fun _ (branch : branch) -> branch.pending <> None) t.branches
-    in
-    let rec visit ancestors depth id rows =
-      if depth > maximum_depth || List.mem id ancestors
-      then rows
-      else (
-        match Blocks.find_opt id t.blocks with
-        | None -> rows
-        | Some block ->
-          let current = branch t id in
-          let rows = Block { block; depth } :: rows in
-          if depth = maximum_depth
-          then rows
-          else (
-            let rows =
-              List.fold_left
-                (fun rows child -> visit (id :: ancestors) (depth + 1) child rows)
-                rows
-                current.children
-            in
-            if
-              needs_children current
-              || current.error <> None
-              || current.continuation <> None
-            then
-              More
-                { parent_id = id
-                ; depth = depth + 1
-                ; loading = current.pending <> None
-                ; enabled = not reading
-                ; error = current.error
-                }
-              :: rows
-            else rows))
-    in
-    let values = List.rev (visit [] 0 t.root_id []) in
-    let cached =
-      { snapshot_blocks = t.blocks
-      ; snapshot_branches = t.branches
-      ; snapshot_session = t.session_number
-      ; values
-      ; indexed = Array.of_list values
-      ; reading
-      }
-    in
-    t.row_snapshot := Some cached;
-    cached
+         && cached.snapshot_session = t.session_number -> Some cached
+  | _ -> None
 ;;
 
-let rows (t : t) = (snapshot t).values
-let read_pending (t : t) = (snapshot t).reading
+(* Transitions and staging may reuse existing presentation rows without mutating
+   the previous state's memo. Only rows installs a newly built snapshot. *)
+let read_snapshot t =
+  match cached_snapshot t with
+  | Some cached -> cached
+  | None -> build_snapshot t
+;;
+
+let rows (t : t) =
+  match cached_snapshot t with
+  | Some cached -> cached.values
+  | None ->
+    let snapshot = build_snapshot t in
+    t.row_snapshot := Some snapshot;
+    snapshot.values
+;;
 
 let automatic_budget_available (t : t) =
   t.automatic_reads < maximum_automatic_reads
@@ -397,7 +436,7 @@ let next_unloaded_in t current_rows first last =
 ;;
 
 let initial_staging (t : t) =
-  let current_rows = snapshot t in
+  let current_rows = read_snapshot t in
   if current_rows.reading
   then `Waiting
   else if not (automatic_budget_available t)
@@ -415,7 +454,7 @@ let next_automatic_load (t : t) =
     match t.visible_range with
     | None -> None
     | Some (first, last) ->
-      let current_rows = snapshot t in
+      let current_rows = read_snapshot t in
       if current_rows.reading
       then None
       else (
@@ -426,42 +465,47 @@ let next_automatic_load (t : t) =
         next_unloaded_in t current_rows (bounded first) (bounded last)))
 ;;
 
-let load ?(automatic = false) (t : t) id =
-  if
-    read_pending t
-    || ((not automatic)
-        && not
-             (List.exists
-                (function
-                  | More { parent_id; _ } -> parent_id = id
-                  | Block _ -> false)
-                (rows t)))
-  then t, []
-  else (
-    let current = branch t id in
-    let generation = t.next_request in
-    let request =
-      Journal_graph_request.Load_detail
-        { block_id = id
-        ; after = current.continuation
-        ; limit = page_limit
-        ; request_generation = generation
-        }
-    in
-    ( invalidate_rows
-        { t with
-          next_request = Int64.succ generation
-        ; branches =
-            Blocks.add
-              id
-              { current with
-                pending = Some (generation, current.continuation)
-              ; pending_blocks = Some t.blocks
-              ; error = None
-              }
-              t.branches
-        }
-    , [ request ] ))
+let no_effect next = { next; effects = [] }
+
+let explicit_load_available t id =
+  let current_rows = read_snapshot t in
+  not current_rows.reading
+  && List.exists
+       (function
+         | More { parent_id; _ } -> parent_id = id
+         | Block _ -> false)
+       current_rows.values
+;;
+
+let start_load ~automatic (t : t) id =
+  let current = branch t id in
+  let generation = t.next_request in
+  let request =
+    Journal_graph_request.Load_detail
+      { block_id = id
+      ; after = current.continuation
+      ; limit = page_limit
+      ; request_generation = generation
+      }
+  in
+  let next =
+    invalidate_rows
+      { t with
+        next_request = Int64.succ generation
+      ; automatic_reads = (if automatic then t.automatic_reads + 1 else 0)
+      ; materialized_blocks = (if automatic then t.materialized_blocks else 0)
+      ; branches =
+          Blocks.add
+            id
+            { current with
+              pending = Some (generation, current.continuation)
+            ; pending_blocks = Some t.blocks
+            ; error = None
+            }
+            t.branches
+      }
+  in
+  { next; effects = [request] }
 ;;
 
 let fail_child_attempt (t : t) message =
@@ -478,29 +522,63 @@ let fail_child_attempt (t : t) message =
   }
 ;;
 
+let start_child
+      (t : t)
+      { mutation_id; calendar_generation; block_id; sibling_order; creation_time }
+  =
+  match t.mode, t.child_capture with
+  | Reading, Some capture when Journal_capture.can_save capture ->
+    let task_state = Journal_capture.task_state capture in
+    let request =
+      Journal_graph_request.Create_child
+        { mutation_id
+        ; calendar_generation
+        ; block_id
+        ; sibling_order
+        ; creation_time
+        ; parent_block_id = t.root_id
+        ; status_intent_revision = 0L
+        ; expected_parent_revision = Journal_model.revision (root t)
+        ; source = Journal_capture.submission_source capture
+        ; status_confirmation = task_state <> Journal_model.No_status
+        ; task_state
+        }
+    in
+    { next =
+        { t with
+          mode = Saving_child
+        ; pending = Some request
+        ; child_error = None
+        ; child_capture = Some (Journal_capture.begin_submission capture)
+        }
+    ; effects = [request]
+    }
+  | _ -> no_effect t
+;;
+
 let step (t : t) = function
   | Observe_visible_range (first, last) ->
     let first = Int64.max 0L first in
     let range = Some (first, Int64.max first last) in
-    (if range = t.visible_range then t else { t with visible_range = range }), []
+    no_effect (if range = t.visible_range then t else { t with visible_range = range })
   | Append_failed (block_id, message) ->
-    (if pending_child t.pending block_id then fail_child_attempt t message else t), []
+    no_effect (if pending_child t.pending block_id then fail_child_attempt t message else t)
+  | Admit_child admission -> start_child t admission
+  | Retry_child ->
+    (match t.mode, t.pending with
+     | Failed _, Some request ->
+       { next = { t with mode = Saving_child; child_error = None }; effects = [request] }
+     | _ -> no_effect t)
   | Load_next ->
     (match next_automatic_load t with
-     | None -> t, []
-     | Some id ->
-       load ~automatic:true { t with automatic_reads = t.automatic_reads + 1 } id)
+     | None -> no_effect t
+     | Some id -> start_load ~automatic:true t id)
   | Load_initial_next ->
     (match initial_staging t with
-     | `Waiting | `Ready -> t, []
-     | `Load id ->
-       load ~automatic:true { t with automatic_reads = t.automatic_reads + 1 } id)
+     | `Waiting | `Ready -> no_effect t
+     | `Load id -> start_load ~automatic:true t id)
   | Load_more id ->
-    let next, requests = load t id in
-    ( (if requests = []
-       then next
-       else { next with automatic_reads = 0; materialized_blocks = 0 })
-    , requests )
+    if explicit_load_available t id then start_load ~automatic:false t id else no_effect t
   | Loaded (generation, detail) ->
     let id = Journal_model.id detail.Journal_graph_projection.root in
     let current = branch t id in
@@ -553,15 +631,15 @@ let step (t : t) = function
              (max (List.length children) (Journal_model.child_count page_root))
          |> Result.get_ok
        in
-       ( invalidate_rows
+       no_effect
+         (invalidate_rows
            { t with
              materialized_blocks =
                t.materialized_blocks + List.length detail.children.blocks
            ; blocks = Blocks.add id root blocks
            ; branches = Blocks.add id next t.branches
-           }
-       , [] )
-     | _ -> t, [])
+           })
+     | _ -> no_effect t)
   | Load_failed (generation, stale_cursor, message) ->
     let matches =
       Blocks.exists
@@ -572,7 +650,7 @@ let step (t : t) = function
         t.branches
     in
     if not matches
-    then t, []
+    then no_effect t
     else (
       let branches =
         Blocks.map
@@ -589,7 +667,7 @@ let step (t : t) = function
              | _ -> current)
           t.branches
       in
-      invalidate_rows { t with branches }, [])
+      no_effect (invalidate_rows { t with branches }))
 ;;
 
 let row_key = function
@@ -651,27 +729,10 @@ let admit_child
       ~sibling_order
       ~creation_time
   =
-  match t.mode, t.child_capture with
-  | Reading, Some capture when Journal_capture.can_save capture ->
-    let request =
-      Journal_graph_request.Create_child
-        { mutation_id
-        ; calendar_generation
-        ; block_id
-        ; sibling_order
-        ; creation_time
-        ; parent_block_id = t.root_id
-        ; status_intent_revision = 0L
-        ; expected_parent_revision = Journal_model.revision (root t)
-        ; source = Journal_capture.submission_source capture
-        ; status_confirmation =
-            Journal_capture.task_state capture <> Journal_model.No_status
-        ; task_state = Journal_capture.task_state capture
-        }
-    in
-    { t with mode = Saving_child; pending = Some request;child_error=None;
-      child_capture=Some(Journal_capture.begin_submission capture) }, Some request
-  | _ -> t, None
+  let { next; effects } =
+    step t (Admit_child { mutation_id; calendar_generation; block_id; sibling_order; creation_time })
+  in
+  next, List.nth_opt effects 0
 ;;
 
 let fail (t : t) ~message = if t.pending = None then t else fail_child_attempt t message
@@ -687,9 +748,8 @@ let await_retained_confirmation draft ~block_id =
 ;;
 
 let retry (t : t) =
-  match t.mode, t.pending with
-  | Failed _, Some request -> { t with mode = Saving_child;child_error=None }, Some request
-  | _ -> t, None
+  let { next; effects } = step t Retry_child in
+  next, List.nth_opt effects 0
 ;;
 
 let apply_block (t : t) block =
@@ -963,6 +1023,332 @@ let retain_retained_child_chain draft ~command chain =
   let next=Journal_capture.retain_child_chain draft.draft_capture ~command chain in
   if next==draft.draft_capture then draft else {draft with draft_capture=next}
 ;;
+
+let show_input_event = function
+  | Observe_visible_range _ -> "Observe_visible_range"
+  | Load_next -> "Load_next"
+  | Load_initial_next -> "Load_initial_next"
+  | Load_more _ -> "Load_more"
+  | Loaded (generation, _) -> Printf.sprintf "Loaded(%Ld)" generation
+  | Load_failed (generation, stale, _) ->
+    Printf.sprintf "Load_failed(%Ld, stale_cursor=%b)" generation stale
+  | Append_failed _ -> "Append_failed"
+  | Admit_child _ -> "Admit_child"
+  | Retry_child -> "Retry_child"
+;;
+
+let show (t : t) =
+  let mode = match t.mode with Reading -> "reading" | Saving_child -> "saving" | Failed _ -> "failed" in
+  Printf.sprintf
+    "Detail(%s, next_read=%Ld, automatic_reads=%d, materialized=%d)"
+    mode t.next_request t.automatic_reads t.materialized_blocks
+;;
+
+module Test :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition =
+struct
+  type nonrec t = t
+  type nonrec input_event = input_event
+  type nonrec output_instruction = output_instruction
+  type nonrec config = config
+  type nonrec init_error = init_error
+  type nonrec transition = transition = { next : t; effects : output_instruction list }
+
+  let initial = initial
+  let step = step
+  let show_input_event = show_input_event
+  let show = show
+
+  let can_admit t =
+    t.mode = Reading && Option.exists Journal_capture.can_save t.child_capture
+
+  let can_retry t =
+    match t.mode with Failed _ -> Option.is_some t.pending | Reading | Saving_child -> false
+
+  let precond t = function
+    | Load_next -> Option.is_some (next_automatic_load t)
+    | Load_initial_next -> (match initial_staging t with `Load _ -> true | _ -> false)
+    | Load_more id -> explicit_load_available t id
+    | Loaded (_, detail) -> List.length detail.children.blocks <= page_limit
+    | Admit_child _ -> can_admit t
+    | Retry_child -> can_retry t
+    | Observe_visible_range _ | Load_failed _ | Append_failed _ -> true
+
+  let pending_page t =
+    Blocks.fold
+      (fun id (current : branch) found ->
+         match current.pending with
+         | Some (generation, _) -> Some (id, generation)
+         | None -> found)
+      t.branches None
+
+  let same_composer before next =
+    before.mode = next.mode
+    && before.pending = next.pending
+    && before.child_capture == next.child_capture
+    && before.child_error = next.child_error
+    && before.composer_revision = next.composer_revision
+    && before.reveal_id = next.reveal_id
+    && before.reveal_outcome = next.reveal_outcome
+
+  let same_outline before next =
+    before.blocks == next.blocks
+    && before.branches == next.branches
+    && before.next_request = next.next_request
+    && before.automatic_reads = next.automatic_reads
+    && before.materialized_blocks = next.materialized_blocks
+
+  let other_branches_unchanged before next id =
+    Blocks.equal ( = ) (Blocks.remove id before.branches) (Blocks.remove id next.branches)
+
+  let check_load t next effects ~automatic id =
+    let prior = branch t id in
+    let current = branch next id in
+    (match effects with
+     | [Journal_graph_request.Load_detail request] ->
+       request.block_id = id
+       && request.after = prior.continuation
+       && request.limit = page_limit
+       && request.request_generation = t.next_request
+       && current.pending = Some (request.request_generation, request.after)
+     | _ -> false)
+    && current.children = prior.children
+    && current.appended = prior.appended
+    && current.loaded = prior.loaded
+    && current.continuation = prior.continuation
+    && current.pending_blocks = Some t.blocks
+    && current.error = None
+    && next.next_request = Int64.succ t.next_request
+    && next.automatic_reads = (if automatic then t.automatic_reads + 1 else 0)
+    && next.materialized_blocks = (if automatic then t.materialized_blocks else 0)
+    && t.blocks == next.blocks
+    && other_branches_unchanged t next id
+    && same_composer t next
+
+  let check_page t next id ~after (page : Journal_graph_projection.detail) =
+    let prior = branch t id in
+    let current = branch next id in
+    let prior_members = if after = None then prior.appended else prior.children in
+    let page_members = List.map Journal_model.id page.children.blocks in
+    let members = children_of next ~parent_id:id in
+    let order = List.map (fun block -> Journal_model.sibling_order block, Journal_model.id block) members in
+    let preserves_point_update value =
+      let block_id = Journal_model.id value in
+      let at_dispatch = Option.bind prior.pending_blocks (Blocks.find_opt block_id) in
+      match find_block t ~block_id with
+      | Some before when Some before <> at_dispatch ->
+        (match find_block next ~block_id with
+         | Some after when block_id = id ->
+           Journal_model.with_child_count before ~child_count:(Journal_model.child_count after)
+           = Ok after
+         | after -> after = Some before)
+      | _ -> true
+    in
+    current.loaded
+    && current.pending = None
+    && current.pending_blocks = None
+    && current.error = None
+    && current.continuation = page.children.continuation
+    && List.sort String.compare current.children
+       = List.sort_uniq String.compare (prior_members @ page_members)
+    && List.map Journal_model.id members = current.children
+    && order = List.sort compare order
+    && List.for_all preserves_point_update (page.root :: page.children.blocks)
+    && Option.exists (fun block -> Journal_model.child_count block >= List.length members)
+         (find_block next ~block_id:id)
+    && next.next_request = t.next_request
+    && next.automatic_reads = t.automatic_reads
+    && next.materialized_blocks = t.materialized_blocks + List.length page_members
+    && other_branches_unchanged t next id
+    && same_composer t next
+
+  let check_admit t next effects admission capture =
+    (match effects with
+     | [Journal_graph_request.Create_child command as request] ->
+       command.parent_block_id = t.root_id
+       && command.expected_parent_revision = Journal_model.revision (root t)
+       && command.mutation_id = admission.mutation_id
+       && command.block_id = admission.block_id
+       && command.calendar_generation = admission.calendar_generation
+       && command.sibling_order = admission.sibling_order
+       && Journal_time.equal command.creation_time admission.creation_time
+       && command.source = Journal_capture.submission_source capture
+       && command.task_state = Journal_capture.task_state capture
+       && command.status_confirmation = (command.task_state <> Journal_model.No_status)
+       && command.status_intent_revision = 0L
+       && next.pending = Some request
+     | _ -> false)
+    && next.mode = Saving_child
+    && next.child_error = None
+    && Option.exists
+         (fun frozen ->
+            Journal_capture.retry_identity_locked frozen
+            && Journal_capture.source frozen = Journal_capture.source capture)
+         next.child_capture
+    && same_outline t next
+
+  let postcond t event { next; effects } =
+    let unchanged = next == t && effects = [] in
+    t.root_id = next.root_id
+    && t.session_number = next.session_number
+    && (match event with Observe_visible_range _ -> true | _ -> t.visible_range = next.visible_range)
+    && (match event with
+        | Observe_visible_range (first, last) ->
+          let first = max 0L first in
+          effects = []
+          && next.visible_range = Some (first, max first last)
+          && same_outline t next
+          && same_composer t next
+        | Load_next ->
+          (match next_automatic_load t with
+           | Some id -> check_load t next effects ~automatic:true id
+           | None -> unchanged)
+        | Load_initial_next ->
+          (match initial_staging t with
+           | `Load id -> check_load t next effects ~automatic:true id
+           | `Waiting | `Ready -> unchanged)
+        | Load_more id ->
+          if explicit_load_available t id then check_load t next effects ~automatic:false id
+          else unchanged
+        | Loaded (generation, page) ->
+          let id = Journal_model.id page.root in
+          (match (branch t id).pending with
+           | Some (expected, after) when generation = expected ->
+             effects = [] && check_page t next id ~after page
+           | _ -> unchanged)
+        | Load_failed (generation, stale_cursor, message) ->
+          (match pending_page t with
+           | Some (id, expected) when generation = expected ->
+             let prior = branch t id in
+             let current = branch next id in
+             effects = []
+             && current.pending = None
+             && current.pending_blocks = None
+             && current.error = Some message
+             && current.children = prior.children
+             && current.continuation = (if stale_cursor then None else prior.continuation)
+             && current.loaded = (prior.loaded && not stale_cursor)
+             && t.blocks == next.blocks
+             && next.next_request = t.next_request
+             && next.automatic_reads = t.automatic_reads
+             && next.materialized_blocks = t.materialized_blocks
+             && other_branches_unchanged t next id
+             && same_composer t next
+           | _ -> unchanged)
+        | Append_failed (id, message) ->
+          if pending_child t.pending id
+          then
+            effects = []
+            && next.mode = Failed message
+            && next.pending = t.pending
+            && Option.map Journal_capture.source next.child_capture
+               = Option.map Journal_capture.source t.child_capture
+            && same_outline t next
+          else unchanged
+        | Admit_child admission ->
+          (match t.child_capture with
+           | Some capture when can_admit t -> check_admit t next effects admission capture
+           | _ -> unchanged)
+        | Retry_child ->
+          (match t.pending with
+           | Some request when can_retry t ->
+             effects = [request] && next.pending = t.pending
+             && next.mode = Saving_child && next.child_error = None
+             && next.child_capture == t.child_capture && same_outline t next
+           | _ -> unchanged))
+
+  let generated_id serial = Printf.sprintf "65e15000-0000-4000-a000-%012d" serial
+
+  let projected_page parent ~after serial with_continuation : Journal_graph_projection.detail =
+    let parent_id = Journal_model.id parent in
+    let page_id = Journal_model.page_id parent in
+    let parent_id = if parent_id = page_id then None else Some parent_id in
+    let id = generated_id serial in
+    let sibling_order =
+      let prefix =
+        Option.fold ~none:"" ~some:(fun cursor -> cursor.Journal_graph_projection.after_sibling_order ^ ".")
+          after
+      in
+      Printf.sprintf "%s%06d" prefix serial
+    in
+    let block =
+      Journal_model.create_on_page
+        ~id ~page_id ~journal_day:(Journal_model.journal_day_opt parent)
+        ~parent_id ~sibling_order ~source:"Generated row" ~task_state:No_status
+        ~child_count:0 ~creation_time:(Journal_model.creation_time parent)
+        ~revision:"generated" ~last_mutation_id:id
+    in
+    let blocks = Result.to_option block |> Option.to_list in
+    let continuation =
+      if with_continuation && blocks <> []
+      then Some { Journal_graph_projection.after_sibling_order = sibling_order
+                ; after_block_id = id; protocol_cursor = None }
+      else None
+    in
+    { root = parent; children = { blocks; continuation } }
+
+  let arb_input_event t =
+    let open QCheck.Gen in
+    let fixed = List.map return in
+    let window =
+      map (fun first -> Observe_visible_range (Int64.of_int first, Int64.of_int (first + 10)))
+        (int_bound 15)
+    in
+    let current_rows = read_snapshot t in
+    let reads =
+      if current_rows.reading then []
+      else
+        let explicit = List.filter_map
+            (function More { parent_id; _ } -> Some (Load_more parent_id) | Block _ -> None)
+            current_rows.values
+        in
+        List.filter (precond t) [Load_next; Load_initial_next] @ explicit
+    in
+    let completions =
+      match pending_page t with
+      | None -> []
+      | Some (id, generation) ->
+        let parent = Blocks.find id t.blocks in
+        let after = (branch t id).continuation in
+        let empty : Journal_graph_projection.detail =
+          { root = parent; children = { blocks = []; continuation = None } }
+        in
+        [ return (Loaded (generation, empty))
+        ; map2 (fun serial more -> Loaded (generation, projected_page parent ~after serial more))
+            (int_bound 999_999) bool
+        ; map (fun stale -> Load_failed (generation, stale, "Generated read failure")) bool
+        ; return (Loaded (Int64.pred generation, empty))
+        ; return (Load_failed (Int64.pred generation, false, "Generated superseded failure"))
+        ]
+    in
+    let composer =
+      match t.mode, t.pending with
+      | Saving_child, Some (Journal_graph_request.Create_child command) ->
+        [ return (Append_failed (command.block_id, "Generated append failure"))
+        ; return (Append_failed (generated_id 1_000_000, "Generated late append failure"))
+        ]
+      | Failed _, Some _ -> [return Retry_child]
+      | _ when can_admit t ->
+        [map
+           (fun serial ->
+              Admit_child
+                { mutation_id = generated_id (serial + 1_000_001)
+                ; calendar_generation = 1L
+                ; block_id = generated_id serial
+                ; sibling_order = "z"
+                ; creation_time = Journal_model.creation_time (root t)
+                })
+           (int_bound 999_999)]
+      | _ -> []
+    in
+    QCheck.make ~print:show_input_event (oneof (window :: fixed reads @ completions @ composer))
+end
 
 module Pure_observation = struct
   module Worker = Journal_worker_coordination.Worker_api
