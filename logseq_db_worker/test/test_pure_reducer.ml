@@ -1,4 +1,10 @@
-module Core = Logseq_db_worker_pure_reducer.Core
+module Core = struct
+  include Logseq_db_worker_pure_reducer.Core
+
+  let initial = Test.initial
+  let step = Test.step
+end
+
 module Sync = Logseq_sync_pure_reducer.Core
 module Config = Logseq_db_worker.Config
 
@@ -2349,11 +2355,61 @@ let test_registration_retirement_properties () =
   done
 ;;
 
+let test_worker_core_properties () =
+  let module T = Core.Test in
+  let admit state (scope : Sync.graph_scope) id =
+    let read = observation_read scope 71L Read.Graph_info 16384 in
+    (T.step state (Graph_request_for_scope { scope; id = Core.request_id_of_int64 id; read })).next
+  in
+  let single, scope = worker_open_graph () in
+  let resident, first_scope, second_id = resident_worker_fixture () in
+  let second_scope =
+    List.find (fun (scope : Sync.graph_scope) -> scope.graph_id = second_id) (Core.graph_scopes resident)
+  in
+  let resident = admit resident first_scope 102L in
+  let focused = (T.step resident (Sync_event (Sync.Visible_graph_changed second_id))).next in
+  let starts =
+    [ "closed", raw_initial ()
+    ; "open", admit single scope 101L
+    ; "two residents, one hidden", admit focused second_scope 103L
+    ]
+  in
+  let run label start seeds =
+    let checked_step state event =
+      if not (T.precond state event)
+      then QCheck.Test.fail_reportf "%s: inadmissible %s in %s"
+             label (T.show_input_event event) (T.show state);
+      let transition = T.step state event in
+      if not (T.postcond state event transition)
+      then QCheck.Test.fail_reportf "%s: %s in %s returned %s (%s)"
+             label (T.show_input_event event) (T.show state) (T.show transition.next)
+             (String.concat ", " (List.map Core.instruction_diagnostic transition.effects));
+      transition.next
+    in
+    ignore (List.fold_left
+      (fun state seed ->
+         let random = Random.State.make [| seed |] in
+         let event = QCheck.Gen.generate1 ~rand:random (T.arb_input_event state).gen in
+         let next = checked_step state event in
+         match event with
+         | Core.Runner_completed (Core.Execute_request_completed _) -> checked_step next event
+         | _ -> next)
+      start seeds)
+  in
+  let seeds = QCheck.(list_size Gen.(int_range 8 16) int) in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0x574f524b |])
+    (QCheck.Test.make ~name:"Core reads settle once and shutdown closes each database" ~count:100 seeds
+       (fun seeds ->
+          List.iter (fun (label, start) -> run label start seeds) starts;
+          true))
+;;
+
 let () =
   Alcotest.run
     "logseq db worker pure reducer"
     [ ("registration retirement",[Alcotest.test_case "original account and physical roster" `Quick test_registration_retirement_keeps_original_authority;
         Alcotest.test_case "100 shrinking owner and ACK traces" `Quick test_registration_retirement_properties]);
+      ("worker Core contract", [ Alcotest.test_case "generated read and shutdown traces" `Quick test_worker_core_properties ]);
       ( "resident graphs", [
         Alcotest.test_case "single graph broadcast identity" `Quick test_single_graph_change_broadcast_keeps_scope;
         Alcotest.test_case "generated changefeed owner/ACK traces" `Quick test_changefeed_owner_properties;

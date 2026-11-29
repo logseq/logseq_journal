@@ -231,7 +231,7 @@ type state =
 
 type create_error = Invalid_create of string
 
-let initial config =
+let initial_state config =
   Sync.initial config
   |> Result.map_error (fun (Sync.Invalid_create message) -> Invalid_create message)
   |> Result.map (fun sync_core ->
@@ -503,7 +503,7 @@ let report_sync_failure state transition signal =
   else { transition with effects = Publish (Diagnostic signal) :: transition.effects }
 ;;
 
-let step state event =
+let step_worker state event =
   if state.shutdown
   then (
     match event with
@@ -685,8 +685,8 @@ let step state event =
 
 (* Drain all already-issued database operations before executing the existing close.
    Their replies still finish; Sync rejects their superseded graph events. *)
-let step state event =
-  let transition = step state event in
+let step_with_detach state event =
+  let transition = step_worker state event in
   match transition.next.deferred_detach, List.filter graph_pending transition.next.pending with
   | Some scope, [] when not transition.next.shutdown ->
     let ticket, next = fresh_ticket transition.next in
@@ -801,8 +801,8 @@ let apply_asset state (context : Sync.asset_context) transfer event =
   }
 ;;
 
-let step state event =
-  let transition = step state event in
+let step_with_assets state event =
+  let transition = step_with_detach state event in
   let state, effects = reconcile_assets transition.next in
   let asset_transition =
     match event, asset_scope state with
@@ -869,8 +869,8 @@ let upload_notices (context : Sync.asset_context) before after =
   | _ -> []
 ;;
 
-let step state event =
-  let transition = step state event in
+let step_with_uploads state event =
+  let transition = step_with_assets state event in
   let current = asset_scope transition.next in
   let retained, retired =
     List.partition
@@ -1003,8 +1003,8 @@ let upload_recovery_current state ticket =
   | None -> false
 ;;
 
-let step state event =
-  let transition = step state event in
+let step_session state event =
+  let transition = step_with_uploads state event in
   let state = transition.next in
   let state =
     match asset_scope state, state.recovery with
@@ -1051,7 +1051,7 @@ let step state event =
          List.fold_left
            (fun (state, effects) i ->
               let restored =
-                step
+                step_with_uploads
                   state
                   (Upload_requested
                      { graph_generation = ticket.scope.graph_generation
@@ -1081,7 +1081,7 @@ let step state event =
          List.fold_left
            (fun (state, effects) (_, operation, _) ->
               let retried =
-                step
+                step_with_uploads
                   state
                   (Upload_requested
                      { graph_generation = context.scope.graph_generation
@@ -1125,7 +1125,6 @@ let import_context state ~graph_generation =
 ;;
 
 
-let step_session = step
 let graph_scopes state =
   List.filter_map (fun id -> Sync.scope_for_graph state.sync_core ~graph_id:id)
     (Sync.resident_graphs state.sync_core)
@@ -1152,7 +1151,7 @@ let scope_of_event state = function
       | Sync_worker_effect_completed (ticket,_)) ->
     Option.map (fun s->s.owner) (session_for_ticket state ticket)
   | _ -> None
-let step state event =
+let step_resident state event =
   let state=match event with Sync_event (Sync.Resident_graphs_changed _) -> {state with resident_mode=true} | _->state in
   let known=state.resident_mode in
   let admitted (scope:Sync.graph_scope)=Sync.scope_for_graph state.sync_core ~graph_id:scope.Sync.graph_id=Some scope in
@@ -1211,12 +1210,80 @@ let step state event =
   let next=if next.graph.phase=Graph_closed && next.database=None && List.filter graph_pending next.pending=[]
     then {next with active_scope=None} else next in
   {next=(if known || (Sync.state next.sync_core).snapshot.resident_graphs<>[] then restore_visible_graph next else next);effects}
-let step_without_asset_barrier=step
-let step state event=match event with
-  | Sync_event(Sync.IO_fence_completed(id,scope,result))->{next=state;effects=[Sync_io_fence_reached(id,scope,result)]}
-  | Sync_event(Sync.IO_fence_requested _ as event)->translate_sync(Sync.step state.sync_core event)state
-  | Asset_cleanup_barrier token->{next=state;effects=[Asset_cleanup_barrier_reached token]}
-  | _->step_without_asset_barrier state event
+
+let reduce_event state = function
+  | Sync_event (Sync.IO_fence_completed (id, scope, result)) ->
+    { next = state; effects = [ Sync_io_fence_reached (id, scope, result) ] }
+  | Sync_event (Sync.IO_fence_requested _ as event) ->
+    translate_sync (Sync.step state.sync_core event) state
+  | Asset_cleanup_barrier token ->
+    { next = state; effects = [ Asset_cleanup_barrier_reached token ] }
+  | event -> step_resident state event
+;;
+
+module Machine = struct
+  type t = state
+  type input_event = event
+  type output_instruction = instruction
+  type nonrec config = config
+  type init_error = create_error
+  type nonrec transition = transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  let initial = initial_state
+  let step = reduce_event
+
+  let show_input_event = function
+    | Asset_cleanup_barrier _ -> "Asset_cleanup_barrier"
+    | Upload_requested _ -> "Upload_requested"
+    | Uploads_loaded _ -> "Uploads_loaded"
+    | Upload_completed _ -> "Upload_completed"
+    | Asset_requested _ -> "Asset_requested"
+    | Asset_completed _ -> "Asset_completed"
+    | Graph_request_for_scope _ -> "Graph_request_for_scope"
+    | Projection_push_for_scope _ -> "Projection_push_for_scope"
+    | Asset_requested_for_scope _ -> "Asset_requested_for_scope"
+    | Upload_requested_for_scope _ -> "Upload_requested_for_scope"
+    | Start -> "Start"
+    | Graph_request _ -> "Graph_request"
+    | Sync_event _ -> "Sync_event"
+    | Projection_push _ -> "Projection_push"
+    | Set_foreground _ -> "Set_foreground"
+    | Runner_completed (Execute_request_completed _) -> "Execute_request_completed"
+    | Runner_completed (Close_database_completed _) -> "Close_database_completed"
+    | Runner_completed (Sync_worker_effect_completed _) -> "Sync_worker_effect_completed"
+    | Shutdown -> "Shutdown"
+  ;;
+
+  let show state =
+    let status = view state in
+    let phase =
+      match status.graph.phase with
+      | Graph_closed -> "closed"
+      | Graph_opening -> "opening"
+      | Graph_open -> "open"
+      | Graph_closing -> "closing"
+      | Graph_failed -> "failed"
+    in
+    Printf.sprintf
+      "DB Worker Core (%s, pending reads=%d, pending effects=%d, resident sessions=%d, shutdown=%b)"
+      phase
+      status.pending_requests
+      status.pending_effects
+      (List.length state.graph_sessions)
+      status.shutdown
+  ;;
+end
+
+include (Machine : Stm_spec.S
+  with type t = state
+   and type input_event = event
+   and type output_instruction = instruction
+   and type config := config
+   and type init_error = create_error
+   and type transition := transition)
 
 let asset_ticket_current_single = asset_ticket_current
 let asset_ticket_current state ticket =
@@ -1237,6 +1304,130 @@ let import_context_for_scope state (scope:Sync.graph_scope) =
   if Sync.scope_for_graph state.sync_core ~graph_id:scope.graph_id<>Some scope then None
   else import_context_single (load_graph state scope) ~graph_generation:scope.graph_generation
 ;;
+
+module Test :
+  Stm_spec.TEST
+    with type t = state
+     and type input_event = event
+     and type output_instruction = instruction
+     and type config = config
+     and type init_error = create_error
+     and type transition = transition = struct
+  include Machine
+
+  let other_sessions state =
+    if state.resident_mode
+    then List.filter (fun session -> Some session.owner <> state.active_scope) state.graph_sessions
+    else []
+  ;;
+
+  let reads state =
+    let reads_at (graph : graph_state) pending =
+      List.filter_map
+        (function
+          | Pending_execute (id, read, ticket) when ticket.generation = graph.generation ->
+            Some (ticket, (id, read))
+          | Pending_execute _ | Pending_sync_worker _ -> None)
+        pending
+    in
+    reads_at state.graph state.pending
+    @ List.concat_map
+        (fun session -> reads_at session.saved_graph session.saved_pending)
+        (other_sessions state)
+  ;;
+
+  let open_databases state =
+    List.filter_map Fun.id
+      (state.database :: List.map (fun session -> session.saved_database) (other_sessions state))
+  ;;
+
+  let precond state = function
+    | Asset_cleanup_barrier _ | Runner_completed (Execute_request_completed _) -> true
+    | Shutdown -> not state.shutdown
+    | _ -> false
+  ;;
+
+  let answer_matches read result answer =
+    match result, read, answer with
+    | Ok expected, _, _ -> expected = answer
+    | ( Error expected
+      , Read.Read_query (requested_budget, requested_query)
+      , Read.Query_answer (budget, query, Error (Read.Db_error actual)) ) ->
+      requested_budget = budget
+      && expected = actual
+      && (match Read.query_result_equality requested_query query with
+          | Some Read.Refl -> requested_query = query
+          | None -> false)
+    | Error _, _, _ -> false
+  ;;
+
+  let postcond state event { next; effects } =
+    match event with
+    | Asset_cleanup_barrier token ->
+      effects = [ Asset_cleanup_barrier_reached token ]
+      && equal_view (view state) (view next)
+      && open_databases state = open_databases next
+      && reads state = reads next
+    | Runner_completed (Execute_request_completed (ticket, result)) ->
+      let before = reads state in
+      let after = reads next in
+      let tickets reads = List.sort compare (List.map fst reads) in
+      let replies =
+        List.filter_map (function Publish (Reply (id, answer)) -> Some (id, answer) | _ -> None) effects
+      in
+      (match List.assoc_opt ticket before, replies with
+       | Some (id, read), [ actual_id, answer ] when not state.shutdown ->
+         id = actual_id
+         && answer_matches read result answer
+         && tickets after = tickets (List.remove_assoc ticket before)
+       | None, [] -> tickets after = tickets before
+       | Some _, [] when state.shutdown -> tickets after = tickets before
+       | _ -> false)
+    | Shutdown ->
+      let closed =
+        List.filter_map
+          (function Run_worker (Request (_, Close_database database)) -> Some database | _ -> None)
+          effects
+      in
+      not state.shutdown
+      && next.shutdown
+      && reads next = []
+      && open_databases next = []
+      && List.sort String.compare closed = List.sort String.compare (open_databases state)
+    | _ -> false
+  ;;
+
+  let runner_error =
+    Logseq_db_worker_contract.Error.create
+      ~code:Closed_session
+      ~message:"Synthetic read runner failure."
+      ~details:[]
+    |> Result.get_ok
+  ;;
+
+  let arb_input_event state =
+    let open QCheck.Gen in
+    let barrier = map (fun token -> Asset_cleanup_barrier (Int64.of_int token)) nat_small in
+    let controls = if state.shutdown then [ 1, barrier ] else [ 2, barrier; 1, return Shutdown ] in
+    let weighted =
+      match reads state with
+      | [] -> controls
+      | pending ->
+        let complete =
+          map
+            (fun ((ticket, (_, read)), runner_failed) ->
+               let result =
+                 if runner_failed then Error runner_error
+                 else Ok (failed_read read (Read.Service_failed "Synthetic read reply."))
+               in
+               Runner_completed (Execute_request_completed (ticket, result)))
+            (pair (oneof_list pending) bool)
+        in
+        (8, complete) :: controls
+    in
+    QCheck.make ~print:show_input_event (oneof_weighted weighted)
+  ;;
+end
 
 module Observation_registry = struct
   module G = Logseq_db_types.Graph_types
