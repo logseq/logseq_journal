@@ -69,6 +69,14 @@ final class JournalIPhoneAcceptance: XCTestCase {
     XCTAssertTrue(capture.waitForExistence(timeout: 10))
     XCTAssertTrue(timeline.isSelected)
     XCTAssertFalse(favorites.isSelected)
+
+    // The upper part of each icon must receive taps even when the lower edge works.
+    let upperIcon = CGVector(dx: 0.5, dy: 0.18)
+    favorites.coordinate(withNormalizedOffset: upperIcon).tap()
+    XCTAssertTrue(app.staticTexts["favorites-header-title"].waitForExistence(timeout: 10))
+    timeline.coordinate(withNormalizedOffset: upperIcon).tap()
+    XCTAssertTrue(capture.waitForExistence(timeout: 10))
+
     capture.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.94)).tap()
     let editor = app.textFields["field.composer"]
     XCTAssertTrue(editor.waitForExistence(timeout: 10), app.debugDescription)
