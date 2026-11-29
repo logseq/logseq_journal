@@ -1,0 +1,86 @@
+(** {1 TLDR}
+
+    Reduce the Journal encryption-password prompt, submission, and recovery
+    for the selected account and graph. State is process-local. The application
+    owns the editable password field, worker requests and their completions. *)
+
+module Unlock = Logseq_db_worker_lui.Logseq_db_worker_lui_service.Unlock
+
+type scope =
+  { account_generation : int
+  ; graph_generation : int
+  ; selected_graph : Logseq_db_types.Graph_types.Uuid.t option
+  }
+
+type t
+
+type input_event =
+  | Manager_updated of scope * Unlock.unlock_phase
+  | Password_submitted of string
+  | Submission_rejected of scope
+  | Worker_terminated
+
+type output_instruction = private
+  | Send_password of Unlock.unlock_challenge * string
+
+type config = unit
+type init_error = |
+
+include Stm_spec.S
+  with type t := t
+   and type input_event := input_event
+   and type output_instruction := output_instruction
+   and type config := config
+   and type init_error := init_error
+
+(** {1 Minimal usage example}
+
+    After stepping the initial manager update, the caller can step a password
+    submission. Install the next state and clear the editable field before
+    sending the request. The caller supplies [clear_password] and [send] and
+    reports rejection as a later serialized event.
+    {[
+      let state = ref (Result.get_ok (initial ())) in
+      let update = step !state (Manager_updated (manager_scope, manager_phase)) in
+      state := update.next;
+      let submission = step !state (Password_submitted password) in
+      state := submission.next;
+      if submission.effects <> [] then clear_password ();
+      List.iter (function Send_password (challenge, password) ->
+        send challenge password) submission.effects
+    ]} *)
+
+(** {1 Lifecycle and recovery}
+
+    A manager update replaces previous presentation state when the account or
+    graph scope changes. Challenges, submissions and receipts are accepted
+    only for the updated scope. A repeated challenge preserves a queued or
+    active submission for that challenge. A running update for a completed
+    submission preserves its receipt.
+
+    Passwords containing only whitespace and submissions without an advertised
+    challenge are ignored, as are submissions while pending. An admitted
+    submission sends the original password. No password is retained in the
+    state or included in diagnostic text.
+
+    A rejection for the current scope or worker termination releases a pending
+    submission to retry. Manager cancellation or an inactive phase clears the
+    prompt. *)
+
+(** {1 Observation and helpers} *)
+
+type phase = private
+  | Idle
+  | Waiting of Unlock.unlock_challenge
+  | Queued of Unlock.unlock_challenge
+  | Active of Unlock.unlock_submission
+  | Downloading of Unlock.unlock_submission
+  | Retry of Unlock.unlock_challenge * string
+  | Preparation_error of string
+  | Complete of Unlock.unlock_attached
+
+val scope : t -> scope option
+val phase : t -> phase
+val pending : t -> bool
+val challenge_ready : t -> bool
+val error : t -> string option
