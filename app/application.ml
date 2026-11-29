@@ -3965,7 +3965,7 @@ let start
   let coordinated_changefeed_notice=ref(fun (_:Wc.changefeed_notice)->()) in
   let mutation_acknowledgements_changed=ref(fun()->()) in
   let retained_insertions_changed=ref(fun()->())in
-  let detail_observations_cell=graph_ref(fun()->Detail_observation.empty) in
+  let detail_observations_cell=graph_ref(fun()->Result.get_ok (Detail_observation.initial ())) in
   let observation_wanted routes =
     Lui_navigation.Path.entries(Journal_routes.path routes) |> List.to_seq
     |> Seq.filter_map(fun (entry:Journal_routes.detail_route Lui_navigation.entry)->
@@ -4876,13 +4876,14 @@ let start
                     | Ok ticket->
                       let context:Detail_observation.context={entry_id;request_generation=generation;root=uuid;
                         owner;original=request;maximum_children} in
-                      let next,cleanup=Detail_observation.planned (!detail_observations_cell) context ticket in
-                      detail_observations_cell:=next;
-                      Rrbvec.iter(function
+                      let transition=Detail_observation.step !detail_observations_cell
+                        (Detail_observation.Planned(context,ticket)) in
+                      detail_observations_cell:=transition.next;
+                      List.iter(function
                         | Detail_observation.Cancel_initial ticket->Coordination_host.post host(Coordination.Cancel ticket)
                         | Forget_initial ticket->Coordination_host.post host(Coordination.Forget ticket)
                         | Release handle->Coordination_host.post host(Coordination.Observation_returned handle)
-                        | _->())cleanup;
+                        | _->())transition.effects;
                       !detail_observations_changed();
                       Some Journal_graph_transport.Accepted)
               | _->None)
@@ -5407,10 +5408,11 @@ let start
     run_owned owner(fun()->Effect.of_thunk(fun()->match !coordination_host with
       | None->()
       | Some(_,host)->
-        let current,cleanup=Detail_observation.retain (!detail_observations_cell)
-          (observation_wanted (!state_ref).routes) in
-        let next,updates=Detail_observation.inspect current(Coordination_host.view host) in
-        detail_observations_cell:=next;
+        let cleanup=Detail_observation.step !detail_observations_cell
+          (Detail_observation.Retain(observation_wanted (!state_ref).routes)) in
+        let updates=Detail_observation.step cleanup.next
+          (Detail_observation.Inspect(Coordination_host.view host)) in
+        detail_observations_cell:=updates.next;
         let live context=match Journal_routes.at_entry (!state_ref).routes ~entry_id:context.Detail_observation.entry_id with
           | Some route->Journal_routes.detail_request_generation route=context.request_generation
             && Journal_routes.detail_block_id route=Some(Wc.Uuid.to_string context.root)
@@ -5422,7 +5424,7 @@ let start
           !coordinated_read_finished context.Detail_observation.owner request None
             (Some(Wc.observation_session sample.Wc.observation,Wc.observation_budget sample.observation))
             (Ok(Journal_graph_runtime.Query_result(Wc.Outline_block{uuid=context.Detail_observation.root;revision=None},sample.value))) in
-        Rrbvec.iter(function
+        let interpret = function
           | Detail_observation.Cancel_initial ticket->Coordination_host.post host(Coordination.Cancel ticket)
           | Forget_initial ticket->Coordination_host.post host(Coordination.Forget ticket)
           | Release handle->Coordination_host.post host(Coordination.Observation_returned handle)
@@ -5469,7 +5471,9 @@ let start
               | Wc.Db_error error->record_worker_error state ~operation:"observeBlock" ~phase:"observation" error
               | _->report_ui_error state ~operation:"observeBlock" ~phase:"observation"
                 ~message:(coordinated_error_message error)))
-          | _->())(Rrbvec.append cleanup updates))));
+          | _->() in
+        List.iter interpret cleanup.effects;
+        List.iter interpret updates.effects)));
   let observe_graph_state
         set_state
         set_state_and_effect
