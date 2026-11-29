@@ -914,47 +914,35 @@ let register state consumer assets =
   replace_residency state consumer versions
 ;;
 
-let step state event =
-  let state =
-    match event with
-    | Availability { consumer; asset; availability } ->
-      (match Consumers.find_opt consumer state.residency with
-       | None -> state
-       | Some versions ->
-         let versions =
-           Versions.update
-             asset
-             (Option.map (fun _ ->
-                match availability with
-                | Transfer.Ready _ -> { ready = true; failed = false }
-                | Failed _ -> { ready = false; failed = true }
-                | Queued | Downloading | Waiting_remote | Waiting_network | Waiting_unlock
-                  -> { ready = false; failed = false }))
-             versions
-         in
-         replace_residency state consumer versions)
-    | _ -> state
-  in
-  let state, instructions = step_policy state event in
-  let state =
-    List.fold_left
-      (fun state -> function
-         | Demand { consumer; assets; _ } -> register state consumer assets
-         | Release consumer ->
-           let previous =
-             Option.value
-               (Consumers.find_opt consumer state.residency)
-               ~default:Versions.empty
-           in
-           { state with
-             residency = Consumers.remove consumer state.residency
-           ; ready_owners = update_ready_owners state.ready_owners previous (-1)
-           }
-         | Read _ -> state)
-      state
-      instructions
-  in
-  state, instructions
+let observe_availability state consumer asset availability =
+  match Consumers.find_opt consumer state.residency with
+  | None -> state
+  | Some versions ->
+    let versions =
+      Versions.update
+        asset
+        (Option.map (fun _ ->
+           match availability with
+           | Transfer.Ready _ -> { ready = true; failed = false }
+           | Failed _ -> { ready = false; failed = true }
+           | Queued | Downloading | Waiting_remote | Waiting_network | Waiting_unlock
+             -> { ready = false; failed = false }))
+        versions
+    in
+    replace_residency state consumer versions
+;;
+
+let reconcile_residency state = function
+  | Demand { consumer; assets; _ } -> register state consumer assets
+  | Release consumer ->
+    let previous =
+      Option.value (Consumers.find_opt consumer state.residency) ~default:Versions.empty
+    in
+    { state with
+      residency = Consumers.remove consumer state.residency
+    ; ready_owners = update_ready_owners state.ready_owners previous (-1)
+    }
+  | Read _ -> state
 ;;
 
 type offline =
@@ -1023,8 +1011,7 @@ let scan_dependencies (scan : 'cursor scan) =
 
 let read_dependencies state = List.concat_map scan_dependencies state.scans
 
-let completed_deferred_reads state event =
-  let next,_=step state event in
+let completed_deferred_reads state ~next =
   let pending=read_dependencies next in
   List.filter(fun dependency->dependency.after_demand<>None && not(List.mem dependency pending))
     (read_dependencies state)
@@ -1050,14 +1037,345 @@ let affected_reasons state event =
     state.scans
 ;;
 
-let step_with_dependencies state event =
-  let reasons = affected_reasons state event in
-  let next,instructions = step state event in
-  let dependencies =
-    read_dependencies next
-    |> List.filter (fun dependency ->
-      List.mem dependency.ticket.reason reasons
-      || not (List.mem dependency (read_dependencies state)))
-  in
-  next,instructions,dependencies
+let planned_reads state event ~next =
+  let affected = affected_reasons state event in
+  let previous = read_dependencies state in
+  read_dependencies next
+  |> List.filter (fun dependency ->
+    List.mem dependency.ticket.reason affected || not (List.mem dependency previous))
 ;;
+
+module Make (Cursor : sig type t end) = struct
+  type nonrec t = Cursor.t t
+  type input_event = Cursor.t event
+  type output_instruction = Cursor.t instruction
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = unit
+  type init_error = |
+
+  let initial () = Ok empty
+
+  let step state event =
+    let state =
+      match event with
+      | Availability { consumer; asset; availability } ->
+        observe_availability state consumer asset availability
+      | _ -> state
+    in
+    let next, effects = step_policy state event in
+    { next = List.fold_left reconcile_residency next effects; effects }
+  ;;
+
+  let show_input_event = function
+    | Refresh _ -> "Refresh"
+    | Resync -> "Resync"
+    | Roots_changed _ -> "Roots_changed"
+    | Index_changed _ -> "Index_changed"
+    | Dependencies_unavailable -> "Dependencies_unavailable"
+    | Roots_loaded _ -> "Roots_loaded"
+    | Assets_loaded _ -> "Assets_loaded"
+    | Read_failed _ -> "Read_failed"
+    | Demand_accepted _ -> "Demand_accepted"
+    | Backpressure _ -> "Backpressure"
+    | Capacity_available -> "Capacity_available"
+    | Availability _ -> "Availability"
+    | Visible _ -> "Visible"
+    | Hidden _ -> "Hidden"
+    | Shutdown -> "Shutdown"
+  ;;
+
+  let show state =
+    Printf.sprintf
+      "Asset policy (configured=%b, revision=%d, scans=%d, visible=%d)"
+      (Option.is_some state.configuration)
+      state.revision
+      (List.length state.scans)
+      (List.length state.visible)
+  ;;
+
+  let completed_deferred_reads state { next; _ } = completed_deferred_reads state ~next
+  let planned_reads state event { next; _ } = planned_reads state event ~next
+
+  module Test = struct
+    type nonrec t = t
+    type nonrec input_event = input_event
+    type nonrec output_instruction = output_instruction
+    type nonrec transition = transition =
+      { next : t
+      ; effects : output_instruction list
+      }
+    type nonrec config = config
+    type nonrec init_error = init_error
+
+    let initial = initial
+    let step = step
+    let show_input_event = show_input_event
+    let show = show
+
+    let scan_for_consumer state consumer =
+      List.find_opt
+        (fun scan ->
+           match scan.phase with
+           | Awaiting pending | Pressured pending -> pending.consumer = consumer
+           | Reading _ | Finished | Broken -> false)
+        state.scans
+    ;;
+
+    let visible_owner state consumer =
+      List.find_opt (fun (visible : visible) -> visible.consumer = consumer) state.visible
+    ;;
+
+    let resident_asset state consumer asset =
+      Option.bind (Consumers.find_opt consumer state.residency) (Versions.find_opt asset)
+    ;;
+
+    let precond state = function
+      | Roots_loaded (ticket, roots, _) ->
+        Option.is_some (current state ticket)
+        && List.length roots <= page_size
+        && (match ticket.query with Recent_roots _ | Favorite_roots _ -> true | Assets _ -> false)
+      | Assets_loaded (ticket, assets, _) ->
+        Option.is_some (current state ticket)
+        && List.length assets <= page_size
+        && (match ticket.query with Assets _ -> true | Recent_roots _ | Favorite_roots _ -> false)
+      | Read_failed ticket -> Option.is_some (current state ticket)
+      | Demand_accepted consumer | Backpressure consumer ->
+        Option.is_some (scan_for_consumer state consumer)
+        || Option.is_some (visible_owner state consumer)
+      | Availability { consumer; asset; _ } ->
+        Option.is_some (resident_asset state consumer asset)
+      | Roots_changed roots ->
+        List.exists
+          (fun scan -> List.exists (fun root -> Uuids.mem root scan.known_roots) roots)
+          state.scans
+      | Index_changed reason -> List.exists (fun scan -> scan.enabled && scan.reason = reason) state.scans
+      | Visible _ -> Option.is_some state.graph_generation
+      | Hidden name -> List.exists (fun (visible : visible) -> visible.name = name) state.visible
+      | Refresh _ | Resync | Dependencies_unavailable | Capacity_available | Shutdown -> true
+    ;;
+
+    let reads_and_demands_match state { next; effects } =
+      let reads = List.filter_map (function Read ticket -> Some ticket | _ -> None) effects in
+      let live = read_dependencies next in
+      next.serial = state.serial + List.length reads
+      && List.for_all
+           Fun.id
+           (List.mapi
+              (fun offset ticket ->
+                 ticket.id = state.serial + offset
+                 && Some ticket.graph_generation = next.graph_generation
+                 && List.mem { ticket; after_demand = None } live)
+              reads)
+      && List.for_all
+           (function
+             | Read _ -> true
+             | Release consumer -> not (Consumers.mem consumer next.residency)
+             | Demand { consumer; priority; assets } ->
+               List.for_all
+                 (fun (asset : Asset.t) ->
+                    (match asset.source with Managed _ -> true | External _ -> false)
+                    && Option.is_some (resident_asset next consumer asset.uuid))
+                 assets
+               && (match priority with
+                   | Background ->
+                     (match scan_for_consumer next consumer with
+                      | Some { phase = Awaiting pending; _ } -> pending.assets = assets
+                      | _ -> false)
+                   | Foreground ->
+                     (match visible_owner next consumer with
+                      | Some visible -> visible.assets = assets
+                      | None -> false)))
+           effects
+    ;;
+
+    let postcond state event ({ next; effects } as transition) =
+      let unchanged () = effects = [] && next = state in
+      let stale_read ticket = Option.is_none (current state ticket) in
+      let only_release = List.for_all (function Release _ -> true | Read _ | Demand _ -> false) in
+      let retired_owned_demands () =
+        let released consumer = List.mem (Release consumer) effects in
+        List.for_all
+          (fun scan ->
+             Names.for_all released scan.committed && Names.for_all released scan.staged)
+          state.scans
+        && List.for_all (fun (visible : visible) -> released visible.consumer) state.visible
+      in
+      let rec releases_before_reads = function
+        | Release _ :: rest -> releases_before_reads rest
+        | remaining -> List.for_all (function Read _ -> true | _ -> false) remaining
+      in
+      reads_and_demands_match state transition
+      && List.for_all
+           (fun reason ->
+              let { total; ready; failed; _ } = offline next reason in
+              ready >= 0 && failed >= 0 && ready + failed <= total)
+           [ Recent; Favorites ]
+      && (match event with
+          | Refresh { graph_generation; today; settings } ->
+            if state.configuration = Some (graph_generation, today, settings)
+            then unchanged ()
+            else
+              next.graph_generation = Some graph_generation
+              && next.configuration = Some (graph_generation, today, settings)
+              && releases_before_reads effects
+              && (state.graph_generation = Some graph_generation || retired_owned_demands ())
+              && List.exists
+                   (function
+                     | Read { reason = Favorites; query = Favorite_roots None; _ } -> true
+                     | _ -> false)
+                   effects
+          | Shutdown ->
+            next.configuration = None
+            && next.graph_generation = None
+            && next.scans = []
+            && next.visible = []
+            && Consumers.is_empty next.residency
+            && Versions.is_empty next.ready_owners
+            && retired_owned_demands ()
+            && only_release effects
+          | Dependencies_unavailable ->
+            effects = [] && read_dependencies next = []
+            && Consumers.equal (Versions.equal ( = )) state.residency next.residency
+          | Roots_loaded (ticket, _, _) | Assets_loaded (ticket, _, _) | Read_failed ticket
+            when stale_read ticket -> unchanged ()
+          | Roots_loaded (ticket, roots, None) when roots <> [] && precond state event ->
+            (match current state ticket with
+             | Some { dirty = false; mode = (Full | Partial _); _ } ->
+               (match effects with
+                | [ Read { reason; query = Assets page; _ } ] ->
+                  reason = ticket.reason && page.roots = roots && page.cursor = None
+                | _ -> false)
+             | _ -> true)
+          | Assets_loaded (ticket, assets, None) when precond state event ->
+            (match current state ticket, managed assets with
+             | Some { dirty = false; _ }, (_ :: _ as expected) ->
+               (match effects with
+                | [ Demand { priority = Background; assets; _ } ] -> assets = expected
+                | _ -> false)
+             | _ -> true)
+          | Assets_loaded (ticket, _, Some _) ->
+            List.for_all
+              (function
+                | Demand { consumer; _ } ->
+                  List.mem { ticket; after_demand = Some consumer } (read_dependencies next)
+                | Read _ | Release _ -> true)
+              effects
+          | Read_failed ticket ->
+            (match current state ticket with
+             | Some { dirty = false; _ } -> progress next ticket.reason = Failed && only_release effects
+             | _ -> true)
+          | Demand_accepted consumer ->
+            not (List.exists (fun dependency -> dependency.after_demand = Some consumer) (read_dependencies next))
+          | Backpressure consumer ->
+            (match scan_for_consumer state consumer with
+             | Some { phase = Awaiting _; dirty = false; reason; _ } ->
+               effects = [] && progress next reason = Paused
+             | _ -> true)
+          | Availability { consumer; asset; availability } ->
+            effects = []
+            && (match resident_asset state consumer asset, resident_asset next consumer asset with
+                | None, None -> true
+                | Some _, Some { ready; failed } ->
+                  (match availability with
+                   | Transfer.Ready _ -> ready && not failed
+                   | Failed _ -> failed && not ready
+                   | Queued | Downloading | Waiting_remote | Waiting_network | Waiting_unlock ->
+                     not (ready || failed))
+                | _ -> false)
+          | Roots_loaded _ | Assets_loaded _ | Resync | Roots_changed _ | Index_changed _
+          | Capacity_available | Visible _ | Hidden _ -> true)
+    ;;
+
+    let arb_input_event state =
+      let open QCheck.Gen in
+      let sample_uuid =
+        map
+          (fun n ->
+             Graph.Uuid.of_string (Printf.sprintf "00000000-0000-4000-8000-%012d" n)
+             |> Result.get_ok)
+          (int_range 1 4)
+      in
+      let sample_asset =
+        map
+          (fun uuid ->
+             Asset.create ~uuid ~source:(Managed None) ~current_checksum:None
+               ~size:None ~dimensions:None
+             |> Result.get_ok)
+          sample_uuid
+      in
+      let refresh graph_generation today settings = return (Refresh { graph_generation; today; settings }) in
+      let new_graph = if state.graph_generation = Some 1 then 2 else 1 in
+      let configure = refresh new_graph 20260301 default_settings in
+      let control =
+        [ configure; return Resync; return Shutdown; return Dependencies_unavailable
+        ; return Capacity_available
+        ]
+      in
+      let configured =
+        match state.configuration with
+        | None -> [ configure; configure ]
+        | Some (graph_generation, today, settings) ->
+          [ refresh graph_generation today settings
+          ; refresh graph_generation today (if settings = 0 then default_settings else 0)
+          ; map (fun assets -> Visible { consumer = "preview"; assets })
+              (list_size (int_range 0 2) sample_asset)
+          ]
+      in
+      let feedback consumer = [ return (Demand_accepted consumer); return (Backpressure consumer) ] in
+      let scan_events scan =
+        let index = if scan.enabled then [ return (Index_changed scan.reason) ] else [] in
+        let changes =
+          match Uuids.min_elt_opt scan.known_roots with
+          | None -> []
+          | Some root -> [ return (Roots_changed [ root ]) ]
+        in
+        let phase =
+          match scan.phase with
+          | Reading ticket ->
+            let complete =
+              (* A fresh opaque continuation comes only from its read owner. The
+                 deterministic cursor traces supply More pages explicitly. *)
+              match ticket.query with
+              | Recent_roots _ | Favorite_roots _ ->
+                map (fun roots -> Roots_loaded (ticket, roots, None))
+                  (list_size (int_range 0 2) sample_uuid)
+              | Assets _ ->
+                map (fun assets -> Assets_loaded (ticket, assets, None))
+                  (list_size (int_range 0 2) sample_asset)
+            in
+            [ complete; complete; return (Read_failed ticket) ]
+          | Awaiting pending | Pressured pending -> feedback pending.consumer
+          | Finished | Broken -> []
+        in
+        phase @ index @ changes
+      in
+      let visibility =
+        List.concat_map
+          (fun (visible : visible) -> return (Hidden visible.name) :: feedback visible.consumer)
+          state.visible
+      in
+      let availability =
+        Consumers.bindings state.residency
+        |> List.filter_map (fun (consumer, versions) ->
+          Option.map
+            (fun (asset, _) ->
+               map (fun availability -> Availability { consumer; asset; availability })
+                 (oneof_list
+                    [ Transfer.Queued
+                    ; Ready "sample"
+                    ; Failed { failure = Network; attempts = 1; retry_scheduled = true }
+                    ]))
+            (Versions.min_binding_opt versions))
+      in
+      let events =
+        control @ configured @ List.concat_map scan_events state.scans @ visibility @ availability
+      in
+      QCheck.make ~print:show_input_event (oneof events)
+    ;;
+  end
+end
