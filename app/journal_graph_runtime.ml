@@ -304,6 +304,20 @@ type pending_operation =
   ; mutable delivery : request_delivery
   }
 
+type reference_runner =
+  { mutable state : Reference.t
+  ; targets : (string, unit) Hashtbl.t
+  }
+
+let create_reference_runner () =
+  { state = Result.get_ok (Reference.initial ()); targets = Hashtbl.create 64 }
+;;
+
+let reset_reference_runner runner =
+  runner.state <- (Reference.step runner.state Reset).next;
+  Hashtbl.clear runner.targets
+;;
+
 type t =
   { on_change : Coordination.event -> unit
   ; on_projection_changes : Worker_pure_data.change_window list -> unit
@@ -338,8 +352,8 @@ type t =
   ; mutable pages : (string * Projection.page) list
   ; mutable block_pages : (string * Projection.page) list
   ; tag_titles : (string, string list) Hashtbl.t
-  ; references : Reference.t
-  ; creators : Reference.t
+  ; references : reference_runner
+  ; creators : reference_runner
   ; projected_blocks : (string, Projection.block) Hashtbl.t
   ; page_tree_interests : (string, page_tree_interest) Hashtbl.t
   ; children_interests : (string, children_interest) Hashtbl.t
@@ -407,8 +421,8 @@ let create ?(on_change=fun _->()) ?(on_projection_changes=fun _->()) ?(localtime
   ; pages = []
   ; block_pages = []
   ; tag_titles = Hashtbl.create 64
-  ; references = Reference.create ~localtime ()
-  ; creators = Reference.create ~localtime ()
+  ; references = create_reference_runner ()
+  ; creators = create_reference_runner ()
   ; projected_blocks = Hashtbl.create 64
   ; page_tree_interests = Hashtbl.create 32
   ; children_interests = Hashtbl.create 32
@@ -453,8 +467,8 @@ let reset t =
   Hashtbl.clear t.graph_pages;
   t.pages <- [];
   t.block_pages <- [];
-  Reference.reset t.references;
-  Reference.reset t.creators;
+  reset_reference_runner t.references;
+  reset_reference_runner t.creators;
   Hashtbl.clear t.projected_blocks;
   Hashtbl.clear t.tag_titles;
   Hashtbl.clear t.page_tree_interests;
@@ -1523,37 +1537,48 @@ let remember_detail_block t (block : Graph.block) revision =
     t.detail_children
 ;;
 
-let reference_ports ?(creator = false) t =
-  Reference.
-    { now = (fun () -> t.next_request)
-    ; plan_read = (fun ~source_epoch value query ->
-        let operation = if creator then Creator_read value else Reference_read value in
-        read ?source_epoch ~background:true t operation query)
-    ; known_page = (fun id -> Hashtbl.find_opt t.graph_pages id)
-    }
+let reference_step ?(creator = false) t event =
+  let runner = if creator then t.creators else t.references in
+  let { Reference.next; effects } = Reference.step runner.state event in
+  runner.state <- next;
+  let reversed =
+    List.fold_left
+      (fun output -> function
+         | Reference.Track_target id ->
+           (* Keep the hash traversal used by resync. The reducer owns depth
+              and eligibility, while this index preserves registration order. *)
+           Hashtbl.replace runner.targets id ();
+           output
+         | Reference.Read { source_epoch; uuid; read = intent } ->
+           let operation = if creator then Creator_read intent else Reference_read intent in
+           let request = match intent.lookup with
+             | Page_lookup -> read ?source_epoch ~background:true t operation (Worker.Page { uuid; revision = None })
+             | Outline_lookup ->
+               read ?source_epoch ~background:true t operation (Worker.Outline_block { uuid; revision = None })
+           in
+           { output with requests = request :: output.requests }
+         | Reference.Publish updates ->
+           let updates = Rrbvec.to_list updates in
+           let payload = if creator then Creator_names_changed updates else Reference_sources_changed updates in
+           { output with responses = response payload :: output.responses })
+      empty effects
+  in
+  { requests = List.rev reversed.requests; responses = List.rev reversed.responses }
 ;;
 
-let reference_output ?(creator = false) (value : Reference.output) =
-  { requests = Rrbvec.to_list value.requests
-  ; responses =
-      if Rrbvec.is_empty value.updates then []
-      else (
-        let updates = Rrbvec.to_list value.updates in
-        [ response (if creator then Creator_names_changed updates else Reference_sources_changed updates) ])
-  }
-;;
-
-let reference_plan t = function
-  | Creator_read _ -> t.creators, reference_ports ~creator:true t, reference_output ~creator:true
-  | _ -> t.references, reference_ports t, reference_output ~creator:false
+let reference_change ?(creator = false) t change =
+  (reference_step ~creator t (Changed { source_epoch = t.next_request; change })).requests
 ;;
 
 let hydration_for_changes t ~request_generation windows =
   let blocks, pages, structures = changed_interests windows in
   let favorites = step_favorites t (Favorites.Changes { blocks; pages; structures }) in
   (* Fence old fragments before issuing the shared or dedicated point reads. *)
-  List.iter (fun block -> Reference.fence t.references ~now:(fun () -> t.next_request) (Graph.Uuid.to_string block)) blocks;
-  List.iter (fun page -> Reference.fence t.references ~now:(fun () -> t.next_request) (Graph.Uuid.to_string page)) pages;
+  let fence uuid =
+    ignore (reference_step t (Fence { id = Graph.Uuid.to_string uuid; source_epoch = t.next_request }))
+  in
+  List.iter fence blocks;
+  List.iter fence pages;
   let owns_detail_page page =
     Hashtbl.to_seq_values t.children_interests
     |> Seq.exists (fun interest -> Graph.Uuid.equal interest.page.uuid page)
@@ -1586,30 +1611,30 @@ let hydration_for_changes t ~request_generation windows =
       blocks
   in
   let reference_reads =
-    List.filter_map
+    List.concat_map
       (fun block ->
         let id = Graph.Uuid.to_string block in
-        Reference.plan_change t.references ~ports:(reference_ports t)
+        reference_change t
           (Block_changed { id; journal_block_known = Option.is_some (page_by_block t id) }))
       blocks
-    @ List.filter_map
+    @ List.concat_map
         (fun page ->
-          Reference.plan_change t.references ~ports:(reference_ports t)
-            (Page_changed { id = Graph.Uuid.to_string page
-                          ; detail_page_owned = (fun () -> owns_detail_page page) }))
+          let id = Graph.Uuid.to_string page in
+          let detail_page_owned = Reference.tracks t.references.state id && owns_detail_page page in
+          reference_change t (Page_changed { id; detail_page_owned }))
         pages
   in
   let creator_reads =
-    let ports = reference_ports ~creator:true t in
     let seen = Hashtbl.create 16 in
     (* Creator labels have a separate cache from the retained content. *)
     Seq.append (List.to_seq blocks) (List.to_seq pages)
-    |> Seq.filter_map (fun creator ->
-      if Hashtbl.mem seen creator then None
+    |> Seq.flat_map (fun creator ->
+      if Hashtbl.mem seen creator then Seq.empty
       else (
         Hashtbl.add seen creator ();
-        Reference.plan_change t.creators ~ports
-          (Block_changed { id = Graph.Uuid.to_string creator; journal_block_known = false })))
+        reference_change ~creator:true t
+          (Block_changed { id = Graph.Uuid.to_string creator; journal_block_known = false })
+        |> List.to_seq))
     |> List.of_seq
   in
   let tree_reads =
@@ -1735,7 +1760,10 @@ let rehydrate_current_interests t ~request_generation ~generation =
              ~maximum_items:interest.limit (Worker.Child_members{parent;revision=None;after=None})))
   in
   let reference_requests =
-    Reference.resync t.references ~ports:(reference_ports t) |> Rrbvec.to_list
+    Hashtbl.to_seq_keys t.references.targets
+    |> Seq.flat_map (fun id ->
+      reference_change t (Block_changed { id; journal_block_known = false }) |> List.to_seq)
+    |> List.of_seq
   in
   let creator_ids =
     Hashtbl.to_seq_values t.projected_blocks
@@ -1745,8 +1773,8 @@ let rehydrate_current_interests t ~request_generation ~generation =
       else None)
   in
   let creators =
-    Reference.refresh_creators t.creators ~ports:(reference_ports ~creator:true t) creator_ids
-    |> reference_output ~creator:true
+    let ids = Seq.fold_left Rrbvec.push_back Rrbvec.empty creator_ids in
+    reference_step ~creator:true t (Refresh_creators { source_epoch = t.next_request; ids })
   in
   let detail_roots =
     Hashtbl.to_seq_values t.children_interests
@@ -2083,14 +2111,12 @@ let failure_output
              ; failure = Worker_failure worker_failure
              })
       ]
-  | Reference_read { block_id; depth; _ } | Creator_read { block_id; depth; _ } ->
-    let plan, ports, publish = reference_plan t operation in
-    let output = Reference.read_failed plan ~ports ~source_epoch ~block_id ~depth |> publish in
+  | Reference_read read | Creator_read read ->
+    let output = reference_step ~creator:(is_creator_read operation) t (Read_failed { source_epoch; read }) in
     {output with responses=response(Diagnostic worker_failure)::output.responses}
   | Changed_block { block_id; _ } | Changed_detail_block { block_id; _ } | Changed_point_context {block_id;_} ->
     let invalidation =
-      Reference.shared_read_failed t.references ~ports:(reference_ports t)
-        ~source_epoch ~block_id |> reference_output
+      reference_step t (Shared_read_failed { source_epoch; block_id })
     in
     { invalidation with
       responses =
@@ -2348,8 +2374,14 @@ let receive_result t ~origin ~request_id result =
         | ( (Worker_pure_data.V2_present_page _ | Worker_pure_data.V2_missing_page _)
           , (Reference_read ({ lookup = Reference.Page_lookup; _ } as value)
             | Creator_read ({ lookup = Reference.Page_lookup; _ } as value)) ) ->
-          let plan, ports, publish = reference_plan t operation in
-          Reference.receive_page plan ~ports ~source_epoch value lookup |> publish
+          let creator = is_creator_read operation in
+          let result = match lookup with
+            | Worker_pure_data.V2_missing_page _ -> Reference.Page_missing
+            | Worker_pure_data.V2_present_page { page; _ } ->
+              if page.recycled then Page_recycled
+              else Page_title (Reference.capture_label ~terminal:creator page.title)
+          in
+          reference_step ~creator t (Page_completed { source_epoch; read = value; result })
         | ( Worker_pure_data.V2_present_page { page; revision }
           , Detail_block { generation; block_id; limit; after } )
           when Graph.Uuid.to_string page.uuid = block_id && not page.recycled ->
@@ -2576,8 +2608,13 @@ let receive_result t ~origin ~request_id result =
         | ( (Worker_pure_data.V2_present_block _ | Worker_pure_data.V2_missing_block _)
           , (Reference_read ({ lookup = Reference.Outline_lookup; _ } as value)
             | Creator_read ({ lookup = Reference.Outline_lookup; _ } as value)) ) ->
-          let plan, ports, publish = reference_plan t operation in
-          Reference.receive_outline plan ~ports ~source_epoch value lookup |> publish
+          let creator = is_creator_read operation in
+          let label = match lookup with
+            | Worker_pure_data.V2_missing_block _ -> None
+            | Worker_pure_data.V2_present_block { value; _ } ->
+              Some (Reference.capture_block_label ~terminal:creator ~localtime:t.localtime value.block)
+          in
+          reference_step ~creator t (Outline_completed { source_epoch; read = value; label })
         | Worker_pure_data.V2_present_block { value; revision }, Find_block_result ->
           remember_block_revision t value.block.uuid revision;
           (match page_by_uuid t value.block.page, projection_time_context t with
@@ -2880,12 +2917,12 @@ let receive_delivery_body t ~origin ~request_id result =
             {lookup=Worker_pure_data.V2_present_block {value;_};_}) ->
           Option.to_seq (Journal_model.creator_id value.block.properties)
         | _ -> Seq.empty in
-      let references =
-        Reference.observe_fragment t.references ~ports:(reference_ports t)
-          ~source_epoch ~sources ~changes ~property_blocks |> reference_output in
-      let creators =
-        Reference.observe_creators t.creators ~ports:(reference_ports ~creator:true t)
-          ~source_epoch creator_ids |> reference_output ~creator:true in
+      let fragment =
+        Reference.capture_fragment ~localtime:t.localtime
+          ~known_page:(Hashtbl.find_opt t.graph_pages) ~sources ~changes ~property_blocks in
+      let references = reference_step t (Fragment { source_epoch; fragment }) in
+      let ids = Seq.fold_left Rrbvec.push_back Rrbvec.empty creator_ids in
+      let creators = reference_step ~creator:true t (Creators { ids }) in
       { requests = references.requests @ creators.requests
       ; responses = references.responses @ creators.responses }
   in
@@ -3360,9 +3397,8 @@ let abandon t (request : Graph.Uuid.t) =
   (match Hashtbl.find_opt t.pending key with
    | Some {operation=Feed_read operation;_} ->
      ignore (feed_transition t (Abandon operation))
-   | Some { operation = (Reference_read value | Creator_read value) as operation; source_epoch; _ } ->
-     let plan, _, _ = reference_plan t operation in
-     Reference.abandon plan ~source_epoch value
+   | Some { operation = (Reference_read read | Creator_read read) as operation; source_epoch; _ } ->
+     ignore (reference_step ~creator:(is_creator_read operation) t (Abandoned { source_epoch; read }))
    | Some { operation = Task_catalog { epoch; _ }; _ } when epoch = t.task_catalog_epoch
      ->
      t.task_catalog_loading <- false;
