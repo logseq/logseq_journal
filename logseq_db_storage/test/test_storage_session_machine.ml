@@ -37,14 +37,14 @@ let events =
 let check_transition state event =
   let label = Contract.show state ^ ": " ^ Contract.show_input_event event in
   Alcotest.(check bool) (label ^ " is admissible") true (Contract.precond state event);
-  let transition = Machine.step state event in
+  let transition = Contract.step state event in
   Alcotest.(check bool) label true (Contract.postcond state event transition);
   transition.next
 ;;
 
 let check_lifecycle () =
   let open Machine in
-  let (Ok opened) = Machine.initial () in
+  let (Ok opened) = Contract.initial () in
   let fatal =
     check_transition
       (check_transition opened (Requested (Commit_staged Fresh)))
