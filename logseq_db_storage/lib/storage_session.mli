@@ -118,16 +118,14 @@ val garbage_collection_file_growth_threshold_bytes : int64
 module Machine : sig
   (** {1 TLDR}
 
-      The session runner's pure lifecycle and staged-write decisions. The
-      machine receives the staged value's availability and storage outcomes.
-      Effects request work from the runner and grant no access to storage. *)
+      The session runner's pure lifecycle decisions. Each staged value has
+      its own {!Preparation} state. Effects request work from the runner
+      and grant no access to storage. *)
 
   type t = private Open | Fatal_state of string | Closed_state
-  type stage_availability = Fresh | Consumed
 
   type request =
     | Stage
-    | Commit_staged of stage_availability
     | Write
     | Read
     | Close
@@ -147,7 +145,6 @@ module Machine : sig
 
   type output_instruction =
     | Stage_transaction
-    | Consume_stage_and_write
     | Write_durably
     | Read_session
     | Checkpoint_and_close
@@ -179,9 +176,51 @@ module Machine : sig
   (** {1 Lifecycle and recovery}
 
       The runner reports completions only for the operation it admitted.
-      [Consume_stage_and_write] claims the process-local staged value before
-      any durable write. [Checkpoint_and_close] requires the release attempt
-      after the checkpoint attempt regardless of the checkpoint outcome. *)
+      [Checkpoint_and_close] requires the release attempt after the checkpoint
+      attempt regardless of the checkpoint outcome. *)
+
+  module Preparation : sig
+    (** {1 TLDR}
+
+        The pure claim state for one staged value. The runner creates it after
+        staging succeeds and stores it with that value for its in-memory
+        lifetime. A commit uses the originating session's current lifecycle.
+        [Closed] and [Fatal] take precedence over [Already_consumed]. *)
+
+    type session = t
+    type t = private Prepared | Consumed
+    type input_event = Commit_requested of session
+    type output_instruction = Write_staged | Reject of error
+    type config = unit
+    type init_error = |
+
+    include Stm_spec.S
+      with type t := t
+       and type input_event := input_event
+       and type output_instruction := output_instruction
+       and type config := config
+       and type init_error := init_error
+
+    (** {1 Minimal usage example}
+
+        The runner supplies its staged value's state reference [preparation],
+        the session lifecycle [session], and [interpret]:
+        {[
+          let transition = step !preparation (Commit_requested session) in
+          preparation := transition.next;
+          List.iter interpret transition.effects
+        ]}
+        The installed state remains consumed even if the durable write fails. *)
+
+    module Test :
+      Stm_spec.TEST
+      with type t = t
+       and type input_event = input_event
+       and type output_instruction = output_instruction
+       and type config = config
+       and type init_error = init_error
+       and type transition = transition
+  end
 
   module Test : sig
     (** {1 TLDR}

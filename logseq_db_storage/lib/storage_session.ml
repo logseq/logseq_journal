@@ -11,11 +11,8 @@ module Machine_core = struct
     | Fatal_state of string
     | Closed_state
 
-  type stage_availability = Fresh | Consumed
-
   type request =
     | Stage
-    | Commit_staged of stage_availability
     | Write
     | Read
     | Close
@@ -35,7 +32,6 @@ module Machine_core = struct
 
   type output_instruction =
     | Stage_transaction
-    | Consume_stage_and_write
     | Write_durably
     | Read_session
     | Checkpoint_and_close
@@ -51,6 +47,13 @@ module Machine_core = struct
   type init_error = |
 
   let initial () : (t, init_error) result = Ok Open
+
+  let admission_error state request =
+    match state with
+    | Closed_state -> Some Closed
+    | Fatal_state message when request <> Close -> Some (Fatal message)
+    | Open | Fatal_state _ -> None
+  ;;
 
   let close_result checkpoint release =
     match checkpoint, release with
@@ -71,15 +74,15 @@ module Machine_core = struct
     let perform instruction = { next = state; effects = [ instruction ] } in
     match event with
     | Requested request ->
-      (match state, request with
-       | Closed_state, _ -> respond (Error Closed)
-       | (Open | Fatal_state _), Close -> perform Checkpoint_and_close
-       | Fatal_state message, _ -> respond (Error (Fatal message))
-       | Open, Stage -> perform Stage_transaction
-       | Open, Commit_staged Fresh -> perform Consume_stage_and_write
-       | Open, Commit_staged Consumed -> respond (Error Already_consumed)
-       | Open, Write -> perform Write_durably
-       | Open, Read -> perform Read_session)
+      (match admission_error state request with
+       | Some error -> respond (Error error)
+       | None ->
+         perform
+           (match request with
+            | Stage -> Stage_transaction
+            | Write -> Write_durably
+            | Read -> Read_session
+            | Close -> Checkpoint_and_close))
     | Staging_failed (Begin_rejected message) -> respond (Error (Stage_failed message))
     | Staging_failed (Finish_rejected message | Raised_during_stage message) ->
       { next = state; effects = [ Abort_staging; Return (Error (Stage_failed message)) ] }
@@ -98,8 +101,6 @@ module Machine_core = struct
 
   let show_input_event = function
     | Requested Stage -> "request staging"
-    | Requested (Commit_staged Fresh) -> "commit fresh stage"
-    | Requested (Commit_staged Consumed) -> "commit consumed stage"
     | Requested Write -> "request durable write"
     | Requested Read -> "request read"
     | Requested Close -> "request close"
@@ -118,6 +119,75 @@ end
 
 module Machine = struct
   include Machine_core
+
+  module Preparation = struct
+    module Reducer = struct
+      type session = Machine_core.t
+      type t = Prepared | Consumed
+      type input_event = Commit_requested of session
+      type output_instruction = Write_staged | Reject of error
+
+      type transition =
+        { next : t
+        ; effects : output_instruction list
+        }
+
+      type config = unit
+      type init_error = |
+
+      let initial () : (t, init_error) result = Ok Prepared
+
+      let step state (Commit_requested session) =
+        let reject error = { next = state; effects = [ Reject error ] } in
+        match Machine_core.admission_error session Write with
+        | Some error -> reject error
+        | None ->
+          (match state with
+           | Prepared -> { next = Consumed; effects = [ Write_staged ] }
+           | Consumed -> reject Already_consumed)
+      ;;
+
+      let show = function
+        | Prepared -> "prepared"
+        | Consumed -> "consumed"
+      ;;
+
+      let show_input_event (Commit_requested session) =
+        "request staged commit while " ^ Machine_core.show session
+      ;;
+    end
+
+    include Reducer
+
+    module Test = struct
+      include Reducer
+
+      let precond _ _ = true
+
+      let postcond state (Commit_requested session) { next; effects } =
+        let rejects error = next = state && effects = [ Reject error ] in
+        match session with
+        | Closed_state -> rejects Closed
+        | Fatal_state message -> rejects (Fatal message)
+        | Open ->
+          (match state with
+           | Prepared -> next = Consumed && effects = [ Write_staged ]
+           | Consumed -> rejects Already_consumed)
+      ;;
+
+      let arb_input_event state =
+        let open QCheck.Gen in
+        let open_weight = match state with Prepared -> 1 | Consumed -> 3 in
+        QCheck.make
+          ~print:show_input_event
+          (oneof_weighted
+             [ open_weight, return (Commit_requested Open)
+             ; 1, return (Commit_requested (Fatal_state "durable write failed"))
+             ; 1, return (Commit_requested Closed_state)
+             ])
+      ;;
+    end
+  end
 
   module Test = struct
     include Machine_core
@@ -163,8 +233,6 @@ module Machine = struct
          | (Open | Fatal_state _), Close -> retains [ Checkpoint_and_close ]
          | Fatal_state message, _ -> rejects (Fatal message)
          | Open, Stage -> retains [ Stage_transaction ]
-         | Open, Commit_staged Fresh -> retains [ Consume_stage_and_write ]
-         | Open, Commit_staged Consumed -> rejects Already_consumed
          | Open, Write -> retains [ Write_durably ]
          | Open, Read -> retains [ Read_session ])
       | Staging_failed (Begin_rejected message) -> rejects (Stage_failed message)
@@ -187,7 +255,7 @@ module Machine = struct
     let request_events =
       List.map
         (fun request -> Requested request)
-        [ Stage; Commit_staged Fresh; Commit_staged Consumed; Read; Write; Close ]
+        [ Stage; Read; Write; Close ]
     ;;
 
     let close_events =
@@ -249,7 +317,7 @@ type staged =
   ; batch : Logseq_sqlite_storage.batch
   ; tail_after : Datascript.datom list list
   ; physical_after : physical_indexes option
-  ; mutable availability : Machine.stage_availability
+  ; mutable preparation : Machine.Preparation.t
   }
 
 let garbage_collection_unreachable_address_threshold = 256
@@ -622,13 +690,14 @@ let stage_transact_batch ?tx_meta t ~authoritative_before transaction_batches =
          (match t.callbacks.finish_staging metadata entries with
           | Error message -> staging_failed t (Finish_rejected message)
           | Ok batch ->
+            let (Ok preparation) = Machine.Preparation.initial () in
             Ok
               { db_after
               ; tx_data
               ; batch
               ; tail_after = (if compact then [] else tail_after)
               ; physical_after
-              ; availability = Machine.Fresh
+              ; preparation
               })
      with
      | exn -> staging_failed t (Raised_during_stage (Printexc.to_string exn))))
@@ -661,8 +730,13 @@ let commit_staged_internal
       mutation_receipts
       terminal_batch_receipts
   =
-  run_requested t (Commit_staged staged.availability) Consume_stage_and_write (fun () ->
-    staged.availability <- Consumed;
+  let transition =
+    Machine.Preparation.step staged.preparation (Commit_requested t.lifecycle)
+  in
+  staged.preparation <- transition.next;
+  match transition.effects with
+  | [ Reject error ] -> Error error
+  | [ Write_staged ] ->
     let batch =
       { staged.batch with
         Logseq_sqlite_storage.sync_metadata
@@ -672,29 +746,30 @@ let commit_staged_internal
       }
     in
     let persisted = Logseq_sqlite_storage.commit_batch ?outbox_delta t.callbacks batch in
-    match complete_write t persisted with
-    | Error _ as result -> result
-    | Ok () ->
-      t.tail <- staged.tail_after;
-      (match staged.physical_after with
-       | None -> Ok ()
-       | Some _ ->
-         let new_index_nodes =
-           List.fold_left
-             (fun count (write : Logseq_sqlite_storage.write) ->
-                if
-                  String.equal write.address Datascript.Storage.root_address
-                  || String.equal write.address Datascript.Storage.tail_address
-                then count
-                else count + 1)
-             0
-             staged.batch.writes
-         in
-         t.unreachable_address_count
-         <- Option.map
-              (fun count -> count + new_index_nodes)
-              t.unreachable_address_count;
-         Ok ()))
+    (match complete_write t persisted with
+     | Error _ as result -> result
+     | Ok () ->
+       t.tail <- staged.tail_after;
+       (match staged.physical_after with
+        | None -> Ok ()
+        | Some _ ->
+          let new_index_nodes =
+            List.fold_left
+              (fun count (write : Logseq_sqlite_storage.write) ->
+                 if
+                   String.equal write.address Datascript.Storage.root_address
+                   || String.equal write.address Datascript.Storage.tail_address
+                 then count
+                 else count + 1)
+              0
+              staged.batch.writes
+          in
+          t.unreachable_address_count
+          <- Option.map
+               (fun count -> count + new_index_nodes)
+               t.unreachable_address_count;
+          Ok ()))
+  | _ -> assert false
 ;;
 
 let commit_staged t staged = commit_staged_internal t staged None None None None
