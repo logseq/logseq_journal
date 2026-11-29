@@ -3396,14 +3396,15 @@ let test_slow_asset_download ~size () =
          let descriptor = Logseq_db_types.Asset_descriptor.create ~uuid:scope.graph_id
            ~source:(Managed (Some version)) ~current_checksum:None ~size ~dimensions:None
            |> Result.get_ok in
-         let scheduler = Transfer.create
-           (Transfer.config ~active:2 ~foreground_reserved:1 ~pending:3 ~retries:0 |> Result.get_ok)
-           ~scope ~online:true ~unlocked:true in
-         let scheduler, work = Transfer.step scheduler
+         let scheduler = Transfer.initial
+           { active = 2; foreground_reserved = 1; pending = 3; retries = 0
+           ; scope; online = true; unlocked = true } |> Result.get_ok in
+         let { Transfer.next = scheduler; effects = work } = Transfer.step scheduler
            (Replace { consumer = "slow-download"; priority = Foreground; assets = [descriptor] }) in
          let lookup = List.find_map (function Transfer.Check_cache ticket -> Some ticket | _ -> None) work
            |> Option.get in
-         let _, work = Transfer.step scheduler (Cache_checked (lookup, Ok None)) in
+         let { Transfer.effects = work; _ } =
+           Transfer.step scheduler (Cache_checked (lookup, Ok None)) in
          let fetch = List.find_map (function Transfer.Fetch ticket -> Some ticket | _ -> None) work
            |> Option.get in
          let result = asset_run runner ~clock:wall ~posted selected.next scope "slow-download"
