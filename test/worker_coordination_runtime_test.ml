@@ -2363,11 +2363,11 @@ let test_host_durable_recovery_confirmation_ack () =
       roots=[{uuid=child;title=command.source;children=[]}];
       preconditions={blocks=[Test_support.authoritative_block_uuid,parent_revision];pages=[];
         scopes=[Worker_pure_data.V2_children_scope Test_support.authoritative_block_uuid,parent_summary.scope_revision]}} in
-    let initial,action=Child.start ~command ~page ~resolved_status:(Some status) ~insert |> Result.get_ok in
+    let initial=Child.initial (Create_child {command;page;resolved_status=Some status;insert}) |> Result.get_ok in
     let writes=ref 0 and acks=ref 0 and applied=ref None and proofs=ref [] in
     let rec drive fuel state action =
       require(fuel>0) "actual Child lifecycle failed to settle";
-      let next,action=match action with
+      let {Child.next;effects}=match action with
         | Child.Write(index,round) ->
           incr writes;
           let stage=Child.stage state index in
@@ -2377,9 +2377,11 @@ let test_host_durable_recovery_confirmation_ack () =
           let receipt=match value(call(W.Mutate intent)) with
             | W.Submission_committed receipt->receipt|_->failwith "real Child lost durable commit" in
           proofs:=(intent,receipt):: !proofs;
-          Child.receive state ~index ~round(W.Confirmed(value(call(W.Confirm(presentation,receipt)))))
+          Child.step state (Mutation_progress
+            (index,round,W.Confirmed(value(call(W.Confirm(presentation,receipt))))))
         | Read_child round ->
-          Child.read_child state ~round(value(call(W.Query(budget,W.Block_summary{block=child;after=None}))))
+          Child.step state (Child_read_finished
+            (round,value(call(W.Query(budget,W.Block_summary{block=child;after=None})))))
         | Read_parent(round,summary) ->
           ignore(value(call(W.Query(budget,W.Outline_block{uuid=Test_support.authoritative_block_uuid;revision=None}))));
           let block,revision,page=match summary.lookup,summary.page with
@@ -2387,21 +2389,26 @@ let test_host_durable_recovery_confirmation_ack () =
             | _->failwith "real Child canonical DTO absent" in
           applied:=Some(Journal_graph_projection.block_on_page ~page ~revision
             ~child_count:(List.length summary.items) ~time_context:{localtime=Unix.gmtime} block |> Result.get_ok);
-          Child.projection_ready state ~round
+          Child.step state (Parent_projection_ready round)
         | Present round ->
           require(Option.exists(fun block->Journal_model.source block=command.source) !applied)
             "Child ACK preceded production projection application";
-          Child.applied state ~round presentation
+          Child.step state (Presentation_applied (round,presentation))
         | Acknowledge(index,round,intent,_) ->
           require(!applied<>None) "actual Child intent acknowledged without a consumer";
           ignore(value(call(W.Acknowledge_intent intent)));incr acks;
           require(Rrbvec.is_empty(recover()).items) "settled Child prefix retained recovery obligation";
-          Child.acknowledged state ~index ~round(Ok())
-        | Complete->state,Complete
+          Child.step state (Acknowledgement_finished (index,round,Ok()))
+        | Complete -> {next=state;effects=[Complete]}
         | Wait message->failwith("actual Child stalled: "^message)
-        | Ignore->failwith "actual Child dropped its current continuation" in
-      match action with Child.Complete->next|_->drive(fuel-1)next action in
-    ignore(drive 24 initial action);
+        | Ignore->failwith "actual Child dropped its current continuation"
+        | Schedule_recovery _ | Binding_refused _ | Retarget_refused _ ->
+          failwith "actual Child returned an unexpected recovery or refusal" in
+      match effects with
+      | [Child.Complete] -> next
+      | [action] -> drive (fuel-1) next action
+      | _ -> failwith "actual Child returned unexpected instructions" in
+    ignore(drive 24 initial (Child.Write (0,1L)));
     require(!writes=2 && !acks=2) "real Child bypassed Insert/Status or per-stage ACK";
     let final=value(call(W.Query(budget,W.Outline_block{uuid=child;revision=None}))) in
     require(match final with Worker_pure_data.V2_present_block{value;_}->value.block.title=command.source && value.task_status=Some status|_->false)

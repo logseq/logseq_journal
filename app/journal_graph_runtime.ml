@@ -943,9 +943,6 @@ let capture_append_root t (command:Projection.capture) =
       else Ok root)))))
 ;;
 let child_action t root chain projection action =
-  let chain,recovery=Child.take_recovery chain in
-  Option.iter(fun recovery->t.insertion_recoveries<-Rrbvec.push_back t.insertion_recoveries(root,recovery))recovery;
-  update_child_root t root chain projection;
   let command=Child.command chain in
   let capture=capture_root_command t root in
   match action with
@@ -999,11 +996,22 @@ let child_action t root chain projection action =
   | Wait message -> responses[response(match capture with
       | Some command->Capture_waiting{command;message}
       | None->Child_waiting{command;message})]
+  | Schedule_recovery recovery ->
+    t.insertion_recoveries <- Rrbvec.push_back t.insertion_recoveries (root,recovery);
+    empty
+  | Binding_refused _ | Retarget_refused _ -> assert false
 ;;
-let child_step t root transition = match child_root t root with
+let apply_child_transition t root projection ({next;effects}:Child.transition) =
+  update_child_root t root next projection;
+  List.fold_left (fun (prior:output) instruction ->
+    let output=child_action t root next projection instruction in
+    {requests=prior.requests @ output.requests;responses=prior.responses @ output.responses})
+    empty effects
+;;
+let child_step t root event = match child_root t root with
   | None -> empty
   | Some(_,chain,projection) ->
-    let next,action=transition chain in child_action t root next projection action
+    apply_child_transition t root projection (Child.step chain event)
 ;;
 let take_insertion_recoveries t =
   let pending=t.insertion_recoveries in t.insertion_recoveries<-Rrbvec.empty;pending
@@ -1079,7 +1087,7 @@ let submit_unowned t (request : Journal_graph_request.t) =
             Option.iter(fun pending->Hashtbl.replace t.pending(Graph.Uuid.to_string root)
               {pending with operation=Capture_chain{command;chain;projection}})
               (Hashtbl.find_opt t.pending(Graph.Uuid.to_string root));
-            let next,action=Child.retry chain in child_action t root next projection action)
+            apply_child_transition t root projection (Child.step chain Retry_requested))
      | None->
        if not(calendar_generation_is_current t calendar_generation) then
          responses[response(Capture_not_admitted{command;message="The local calendar changed before capture admission."})]
@@ -1133,9 +1141,8 @@ let submit_unowned t (request : Journal_graph_request.t) =
           (match Child.retarget chain ~command ~resolved_status with
            | Error message->responses[child_failure command message]
            | Ok chain->
-             let next,action=Child.retry chain in
              let projection=Option.bind(child_root t root)(fun(_,_,projection)->projection) in
-             child_action t root next projection action))
+             apply_child_transition t root projection (Child.step chain Retry_requested)))
      | None ->
     let reject message = responses[response(Child_not_admitted{command;message})]in
     if not (calendar_generation_is_current t command.calendar_generation)
@@ -1831,9 +1838,9 @@ let finish_child_parent t ~root ~round ~(summary:Worker.block_summary) parent =
   match child_root t root with
   | None -> empty
   | Some(_,chain,_) ->
-    let next,action=Child.projection_ready chain ~round in
-    (match action,summary.lookup with
-     | Child.Present _,Worker_pure_data.V2_present_block{value;revision} ->
+    let transition=Child.step chain (Parent_projection_ready round) in
+    (match transition.effects,summary.lookup with
+     | [Child.Present _],Worker_pure_data.V2_present_block{value;revision} ->
        remember_block_revision t value.block.uuid revision;
        Hashtbl.replace t.tag_titles (Graph.Uuid.to_string value.block.uuid) value.tag_titles;
        let child=Projection.{block=value.block;revision} in
@@ -1844,10 +1851,10 @@ let finish_child_parent t ~root ~round ~(summary:Worker.block_summary) parent =
          t (Child.command chain) (Child.page chain) child parent in
        (match List.find_map (fun response->match response.payload with
           | Child_created _ as value->Some value|_->None) output.responses with
-        | Some projection->child_action t root next (Some projection) action
+        | Some projection->apply_child_transition t root (Some projection) transition
         | None->scope_output t (Some(Child_owner{mutation_id=(Child.command chain).mutation_id;
             block_id=(Child.command chain).block_id})) output)
-     | Child.Ignore,_->empty
+     | [Child.Ignore],_->empty
      | _->responses[child_failure (Child.command chain) "The canonical child projection is unavailable."])
 ;;
 
@@ -2030,13 +2037,13 @@ let failure_output
              })
       ]
   | Child_chain _ | Capture_chain _ ->
-    let output=child_step t request_id(fun chain->Child.interrupted chain ~index:0 ~round:1L message) in
+    let output=child_step t request_id (Write_interrupted (0,1L,message)) in
     {output with responses=response(Diagnostic worker_failure)::output.responses}
   | Child_write{root;index;round}|Child_ack{root;index;round;_}->
-    let output=child_step t root(fun chain->Child.interrupted chain ~index ~round message) in
+    let output=child_step t root (Write_interrupted (index,round,message)) in
     {output with responses=response(Diagnostic worker_failure)::output.responses}
   | Child_canonical{root;round}|Child_chain_parent{root;round;_}->
-    let output=child_step t root(fun chain->Child.read_failed chain ~round message) in
+    let output=child_step t root (Read_failed (round,message)) in
     {output with responses=response(Diagnostic worker_failure)::output.responses}
   | Child_insert (command, _) ->
     responses
@@ -2409,7 +2416,7 @@ let receive_result t ~origin ~request_id result =
        and generation=target_summary.generation and projection_revision=target_summary.projection_revision in
        (match operation with
         | Child_canonical{root;round}->
-          child_step t root(fun chain->Child.read_child chain ~round target_summary)
+          child_step t root (Child_read_finished (round,target_summary))
         | Target_summary summary ->
           (match Confirmation.receive_summary t.confirmations ~ports:(confirmation_ports t) summary
                ~lookup ~page ~items ~next_cursor:target_summary.next
@@ -3076,9 +3083,9 @@ let worker_intent t request session =
   | Some {planned=Mutation{mutation_id;command};delivery=Dispatched;_}->
     Worker.mutation_intent session ~mutation_id command |> Result.map(fun intent->Worker.Mutation_intent intent)
   | Some {operation=Capture_append command;planned=Append root;delivery=Dispatched;_}->
-    (match Child.start_capture ~command ~resolved_status:root.task_status ~root with
+    (match Child.initial (Capture {command;resolved_status=root.task_status;root}) with
      |Error message->Error(Worker.Invalid_input message)
-     |Ok(chain,_)->Child.stage_intent session(Child.stage chain 0))
+     |Ok chain->Child.stage_intent session(Child.stage chain 0))
   | _->Error(Worker.Invalid_input "The mutation is no longer owned by its business request.")
 ;;
 
@@ -3089,9 +3096,9 @@ let bind_mutation t request ~presentation ~intent =
     (match pending.planned with
      | Append root->
        let resolved_status=root.task_status in
-       (match Child.start_capture ~command ~resolved_status ~root with
+       (match Child.initial (Capture {command;resolved_status;root}) with
         | Error message->Error (Worker.Invalid_input message)
-        | Ok(chain,_)->match Child.bind chain ~index:0 ~round:1L ~intent ~presentation with
+        | Ok chain->match Child.bind chain ~index:0 ~round:1L ~intent ~presentation with
           | Error error->Error error
           | Ok chain->Hashtbl.replace t.pending key
             {pending with operation=Capture_chain{chain;projection=None;command};planned=Stage};Ok ())
@@ -3101,9 +3108,9 @@ let bind_mutation t request ~presentation ~intent =
      | Error message->Error (Worker.Invalid_input message)
      | Ok resolved_status->
        (match pending.planned with Mutation{command=insert;_}->
-       (match Child.start ~command ~page ~resolved_status ~insert with
+       (match Child.initial (Create_child {command;page;resolved_status;insert}) with
         | Error message->Error (Worker.Invalid_input message)
-        | Ok(chain,_)->
+        | Ok chain->
           (match Child.bind chain ~index:0 ~round:1L ~intent ~presentation with
            | Error error->Error error
            | Ok chain->Hashtbl.replace t.pending key {pending with operation=Child_chain{chain;projection=None};planned=Stage};Ok ()))
@@ -3186,10 +3193,10 @@ let mutation_waiting_unissued t (request:Graph.Uuid.t) message =
     | _->message in
   match Hashtbl.find_opt t.pending(Graph.Uuid.to_string request) with
   | Some {operation=(Child_chain _|Capture_chain _);_} ->
-    child_step t request(fun chain->Child.interrupted chain ~index:0 ~round:1L message)
+    child_step t request (Write_interrupted (0,1L,message))
   | Some {operation=(Child_write{root;index;round}|Child_ack{root;index;round;_});_} ->
     Hashtbl.remove t.pending(Graph.Uuid.to_string request);
-    child_step t root(fun chain->Child.interrupted chain ~index ~round message)
+    child_step t root (Write_interrupted (index,round,message))
   | Some ({durable=Some durable;failure_owner=Some(Mutation_owner _);_}as pending)
     when not durable.submission_recovered ->
     Hashtbl.replace t.pending (Graph.Uuid.to_string request)
@@ -3208,10 +3215,10 @@ let receive_mutation t (request:Graph.Uuid.t) progress =
   let key=Graph.Uuid.to_string request in
   match Hashtbl.find_opt t.pending key with
   | Some {operation=(Child_chain _|Capture_chain _);_} ->
-    dispatch_output t (child_step t request (fun chain->Child.receive chain ~index:0 ~round:1L progress))
+    dispatch_output t (child_step t request (Mutation_progress (0,1L,progress)))
   | Some {operation=(Child_write{root;index;round}|Child_ack{root;index;round;_});_} ->
     Hashtbl.remove t.pending key;
-    dispatch_output t (child_step t root (fun chain->Child.receive chain ~index ~round progress))
+    dispatch_output t (child_step t root (Mutation_progress (index,round,progress)))
   | Some ({durable=Some durable;operation=(Mutation_refresh _ | Delete_mutation _);_} as pending) ->
     if newer_target_point t pending && (match progress with Worker.Confirmed _->true|_->false)
     then resample_confirmation t ~finished:request durable
@@ -3290,7 +3297,7 @@ let rebind_child_ack t (request:Graph.Uuid.t) ~presentation =
   | _ -> Error (Worker.Invalid_input "The child acknowledgement is no longer dispatched.")
 ;;
 let resume_insertion_recovery t ~root recovery =
-  dispatch_output t(child_step t root(fun chain->Child.resume_recovery chain recovery))
+  dispatch_output t (child_step t root (Recovery_elapsed recovery))
 ;;
 
 let receive_child_ack t (request:Graph.Uuid.t) result =
@@ -3298,11 +3305,11 @@ let receive_child_ack t (request:Graph.Uuid.t) result =
   match Hashtbl.find_opt t.pending key with
   | Some{operation=Child_ack{root;index;round;_};_}->
     Hashtbl.remove t.pending key;
-    dispatch_output t (child_step t root(fun chain->Child.acknowledged chain ~index ~round result))
+    dispatch_output t (child_step t root (Acknowledgement_finished (index,round,result)))
   | _->empty
 ;;
 let child_projection_applied t ~root ~round ~presentation =
-  dispatch_output t (child_step t root(fun chain->Child.applied chain ~round presentation))
+  dispatch_output t (child_step t root (Presentation_applied (round,presentation)))
 ;;
 
 let fail_request ?error t (request : Graph.Uuid.t) ~message =
