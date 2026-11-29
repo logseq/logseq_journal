@@ -2345,7 +2345,7 @@ module Account_pure_lifecycle = struct
     let arb_input_event state =
       let open QCheck.Gen in
       let ticket =
-        Journal_startup.Presentation.create () |> Journal_startup.Presentation.account_ticket
+        Journal_startup.Presentation.(initial () |> Result.get_ok |> account_ticket)
       in
       let synthetic =
         List.map (fun user_id -> { ticket; user_id }) [ None; Some "A"; Some "B" ]

@@ -8,7 +8,7 @@ license: "MIT"
 homepage: "https://github.com/logseq/logseq_journal"
 bug-reports: "https://github.com/logseq/logseq_journal/issues"
 depends: [
-  "qcheck-core" {= "0.27"}
+  "qcheck-core" {= "0.91"}
   "stm_spec" {= "dev"}
   "base-bigarray" {= "base"}
   "base-domains" {= "base"}

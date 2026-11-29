@@ -41,7 +41,7 @@ pin-depends: [
   ["rrbvec.dev" "git+https://github.com/logseq/rrbvec.git#main"]
 ]
 depends: [
-  "qcheck-core" {= "0.27"}
+  "qcheck-core" {= "0.91"}
   "stm_spec" {= "dev"}
   "alcotest" {= "1.7.0" & with-test}
   "astring" {= "0.8.5"}
