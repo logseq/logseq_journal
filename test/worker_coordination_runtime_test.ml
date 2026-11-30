@@ -514,7 +514,7 @@ let test_cleanup_transport_causes () =
   require(!failures=[]) (String.concat "; " (List.rev !failures))
 ;;
 
-let test_application_current_close ~replacement () =
+let test_application_current_close ~scenario () =
   let third=uuid "9c000000-0000-4000-8000-000000000004"
   and fourth=uuid "9c000000-0000-4000-8000-000000000005" in
   let prepare root=List.iter(fun graph_id->
@@ -541,6 +541,8 @@ let test_application_current_close ~replacement () =
           |`List ops->ops|_->failwith "invalid UI patch operations" in
         List.iter(fun op->let fields=fields op in let get name=List.assoc name fields in
           match get "op" with
+          |`String "create-node"->
+            Hashtbl.replace controls(int(get "id"))["_kind",(match get "kind" with `String value->value|_->"")]
           |`String "create-extension"->
             Hashtbl.replace controls(int(get "id"))["_extension",(match get "identifier" with `String value->value|_->"")]
           |`String("drop-node"|"drop-extension"|"detach-subtree")->drop(int(get "id"))
@@ -562,6 +564,7 @@ let test_application_current_close ~replacement () =
       let find key value=Hashtbl.fold(fun id fields found->
         if mounted id && List.assoc_opt key fields=Some value then Some(max id(Option.value found ~default:0))else found)controls None in
       let native_authenticated=ref false and token_requested=ref false and registrations=ref 0 in
+      let host_applies = ref 0 in
       let packet tag json=let packet=Bytes.make(32+String.length json)'\000' in
         Bytes.blit_string "LJP2" 0 packet 0 4;Bytes.set_uint16_le packet 4 2;
         Bytes.set_uint16_le packet 6 tag;Bytes.set_int32_le packet 24(Int32.of_int(String.length json));
@@ -605,7 +608,9 @@ let test_application_current_close ~replacement () =
       Mailbox.on_event worker(function Mailbox.Push{payload=Service.Client_state_changed state;_}->
         selected:=state.snapshot.selected_graph;residents:=state.snapshot.resident_graphs
         |Mailbox.Push{payload=Service.Need_id_token _;_}->token_requested:=true
-        |Mailbox.Response{outcome=Completed(Service.Coordination_registered _);_}->incr registrations|_->());
+        |Mailbox.Response{outcome=Completed(Service.Coordination_registered _);_}->incr registrations
+        |Mailbox.Response{outcome=Completed(Service.Coordination_host_applied _);_}->incr host_applies
+        |_->());
       let send command=match Mailbox.send worker(Service.Client_command command)with
         |Mailbox.Accepted _->()|_->failwith "real app fixture command refused" in
       wait "real app restores first graph" (fun()-> !selected=Some Test_support.graph_uuid);
@@ -616,24 +621,47 @@ let test_application_current_close ~replacement () =
       wait "native identity reaches the deliberately blocked token request" (fun()-> !token_requested);
       require (!registrations=1) "same-user authentication preserves the original app registration";
       if Option.is_none(find "accessibility-identifier" "graph-picker-list")then press "text" "Switch graph";
+      if scenario = `Delete then (
+        send(Configure_resident_graphs[Test_support.graph_uuid]);
+        wait "one resident before closing" (fun()-> !residents=[Test_support.graph_uuid]);
+        let id = W.Uuid.to_string Test_support.graph_uuid in
+        let mirror = Filename.concat config.application_support_directory
+          ("logseq-db-worker/synced-graphs/" ^ id ^ "/db.sqlite") in
+        require (Sys.file_exists mirror) "local mirror exists before close";
+        press "accessibility-identifier" ("graph-resident-remove:" ^ id);
+        wait "last resident disappears" (fun()-> !residents=[] && !selected=None);
+        press "accessibility-identifier" ("graph-picker-delete:" ^ id);
+        wait "delete confirmation is presented" (fun()-> Option.is_some (find "text" "Delete local copy?"));
+        let confirm = Hashtbl.to_seq controls |> Seq.find_map (fun (node, fields) ->
+          if mounted node && List.assoc_opt "text" fields = Some "Delete local copy"
+             && List.assoc_opt "_kind" fields = Some "button"
+             && List.assoc_opt "press-enabled" fields = Some "true"
+          then Some node else None) |> Option.get in
+        require (!host_applies = 0 && Sys.file_exists mirror) "delete confirmed before close apply";
+        consume(hooks.dispatch(Press confirm));
+        consume(hooks.dispatch(Press confirm));
+        wait "the confirmed deletion finishes after close" (fun()-> !host_applies >= 2
+          && not(Sys.file_exists mirror) && Option.is_some(find "text" "Download and open"));
+        require (!host_applies = 2) "close and confirmation each applied once")
+      else (
       List.iter(fun graph_id->
         press "accessibility-identifier" ("graph-picker:" ^ W.Uuid.to_string graph_id);
         wait "user selection becomes current" (fun()-> !selected=Some graph_id);
         wait "selection closes picker" (fun()->Option.is_none(find "accessibility-identifier" "graph-picker-list"));
         press "text" "Switch graph";
         wait "selected graph opens picker" (fun()->Option.is_some(find "accessibility-identifier" "graph-picker-list")))[second_graph;third];
-      if replacement then (
+      if scenario = `Replace then (
         press "accessibility-identifier" ("graph-picker:" ^ W.Uuid.to_string fourth);
         press "accessibility-identifier" ("graph-resident-replace:" ^ W.Uuid.to_string third))
       else press "accessibility-identifier" ("graph-resident-remove:" ^ W.Uuid.to_string third);
-      let target=if replacement then fourth else Test_support.graph_uuid in
+      let target=if scenario = `Replace then fourth else Test_support.graph_uuid in
       wait "real current close settles and selects retained/replacement graph" (fun()-> !selected=Some target && not(List.mem third !residents));
       press "text" "Switch graph";
       wait "retained graph responds to picker after retirement" (fun()->Option.is_some(find "accessibility-identifier" "graph-picker-list"));
       press "accessibility-identifier" "graph-picker-close";
       press "accessibility-label" "Journals";
       press "accessibility-identifier" "journal-capture-open";
-      wait "current graph opens a real Capture editor after retirement" (fun()->Option.is_some(find "accessibility-identifier" "field.composer"))))
+      wait "current graph opens a real Capture editor after retirement" (fun()->Option.is_some(find "accessibility-identifier" "field.composer")))))
 ;;
 
 (* Actual Service/DB/Sync ownership is not expressible by injecting Core
@@ -4743,9 +4771,8 @@ let () =
     test_retired_query_has_correlated_response();
     print_endline "Restored same-user sessions and real authority retirement passed";exit 0);
   if Array.mem "--read-revocation-only" Sys.argv then (test_retired_query_has_correlated_response();exit 0);
-  if Array.mem "--application-close-only" Sys.argv then (test_application_current_close ~replacement:false();test_application_current_close ~replacement:true();exit 0);
-  test_application_current_close ~replacement:false();
-  test_application_current_close ~replacement:true();
+  List.iter (fun scenario -> test_application_current_close ~scenario ()) [`Close; `Replace; `Delete];
+  if Array.mem "--application-close-only" Sys.argv then exit 0;
   if Array.mem "--read-owner-only" Sys.argv then (
     test_read_completion_rechecks_graph_owner ();
     print_endline "Real Service read completion owner race passed"; exit 0);

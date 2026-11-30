@@ -6088,7 +6088,7 @@ let start
     set_root_state_and_effect(fun state->transition state,Effect.ignore) in
   let sign_out_in_flight = ref false in
   let pending_graph_handoff_retry=ref(fun()->()) in
-  let rec begin_host_change ?host ?graph_ticket ?(retries=1) change ~f = Effect.of_thunk(fun()->
+  let rec begin_host_change ?host ?graph_ticket ?(retries=1) ?(admit=fun()->true) change ~f = Effect.of_thunk(fun()->
     (match change with
      |Wc.Account_will_change|Connection_will_stop->
        pending_graph_handoff_retry:=(fun()->());graph_handoff_owner:=None
@@ -6159,7 +6159,7 @@ let start
               retry_started:=true;retry_job())))
           else (finish(Error error);if current()then retry_failed_graph_handoff host) in
         if not(current()) || (closing<>None && not(owns_ticket()))then release() else
-        if owner_changed()then finish(Error Wc.Revoked_session)else
+        if owner_changed() || not(admit())then finish(Error Wc.Revoked_session)else
         match Coordination_host.prepare_host_change ~legacy_pending:true host change with
         |Error error->(match change with Wc.Graph_will_close _->failed error|_->finish(Error error))
         |Ok id->
@@ -6187,6 +6187,74 @@ let start
             |Wc.Quiescing _|Wc.Applying_host_change _->() in
           Coordination_host.watch_handoff host id ~f:watch;
           progress_legacy_host_joins()))) in
+  let pending_copy_removal = ref None in
+  let cancel_pending_copy_removal () =
+    let waiting = Option.map (fun (request, _, _, _) -> request) !pending_copy_removal in
+    pending_copy_removal := None;
+    fun state ->
+      if waiting <> None && state.local_copy_deleting = waiting
+      then { state with local_copy_deleting = None }
+      else state
+  in
+  let local_copy_removable graph_id (manager : Graph_service.snapshot) =
+    manager.startup.authenticated
+    && manager.selected_graph <> Some graph_id
+    && not (List.mem graph_id manager.resident_graphs)
+    && List.exists (fun (graph : Graph_service.graph) -> graph.graph_id = graph_id) manager.catalog
+  in
+  let start_copy_removal (request : Graph_service.local_copy_request) ~f =
+    Effect.of_thunk (fun () ->
+      let close = Wc.Graph_will_close request.graph_id in
+      let admit after_close () =
+        let state = !state_ref in
+        state.local_copy_deleting = Some request
+        && not (Account_pure_lifecycle.waiting !account_lifecycle)
+        && Option.fold ~none:true ~some:(fun host ->
+          Option.exists (fun (_, active) -> active == host) !coordination_host) after_close
+        && Option.exists (fun (manager : Graph_service.snapshot) ->
+          manager.startup.account_generation = request.account_generation
+          && local_copy_removable request.graph_id manager) state.manager
+      in
+      let submit ?after_close = function
+        | Error error -> f (Error error)
+        | Ok () ->
+          begin_host_change ~admit:(admit after_close) (Wc.Graph_will_remove (request.graph_id, Wc.Ordinary)) ~f
+      in
+      (* Sync removes the fenced resident before the close is acknowledged.
+         Keep the explicit confirmation tied to that close while it settles. *)
+      match !manager_residency_handoff with
+      | Some (account, host, id) when account = request.account_generation
+          && Option.exists (fun (_, active) -> active == host) !coordination_host ->
+        (match Coordination.handoff (Coordination_host.view host) id with
+         | Some (Wc.Quiescing change) when change = close ->
+           pending_copy_removal := Some (request, host, id, submit ~after_close:host)
+         | Some (Wc.Safe_to_proceed receipt | Wc.Applying_host_change receipt)
+           when Wc.handoff_change receipt = close ->
+           pending_copy_removal := Some (request, host, id, submit ~after_close:host)
+         | Some (Wc.Handoff_failed (change, error)) when change = close ->
+           Effect.run (submit (Error error))
+         | _ -> Effect.run (submit (Ok ())))
+      | _ -> Effect.run (submit (Ok ())))
+  in
+  let progress_copy_removal () =
+    match !pending_copy_removal with
+    | None -> ()
+    | Some (request, host, id, submit) ->
+      let finish result =
+        pending_copy_removal := None;
+        Effect.run (submit result)
+      in
+      if request.account_generation <> (startup_scope !state_ref).account_generation
+         || not (Option.exists (fun (_, active) -> active == host) !coordination_host)
+         || Account_pure_lifecycle.waiting !account_lifecycle
+      then finish (Error Wc.Revoked_session)
+      else
+        match Coordination.handoff (Coordination_host.view host) id with
+        | Some (Wc.Host_change_applied _) -> finish (Ok ())
+        | Some (Wc.Handoff_failed (_, error)) -> finish (Error error)
+        | None -> finish (Error Wc.Revoked_session)
+        | Some (Wc.Quiescing _ | Wc.Safe_to_proceed _ | Wc.Applying_host_change _) -> ()
+  in
   let pending_termination_start=ref None in
   let termination_requires_host=ref false and termination_host_completed=ref false in
   let deletion_busy ()=local_deletion_active !state_ref || !state_ref.local_copy_deleting<>None in
@@ -6205,6 +6273,7 @@ let start
     else Effect.ignore in
   coordination_lifecycle_changed:=(fun()->
     progress_legacy_host_joins();prune_retired_coordination_hosts();
+    progress_copy_removal ();
     !pending_graph_handoff_retry();
     !account_lifecycle_changed();
     if not(residency_navigation_blocked())then Effect.run(!resume_resident_selection());
@@ -7422,10 +7491,8 @@ let start
           (match response.result with
            | Action "delete" ->
              (match state.manager with
-              | Some manager when manager.startup.authenticated
-                  && manager.selected_graph <> Some graph_id
-                  && state.local_copy_deleting = None
-                  && List.exists (fun (graph : Graph_service.graph) -> graph.graph_id = graph_id) manager.catalog ->
+              | Some manager when local_copy_removable graph_id manager
+                  && state.local_copy_deleting = None ->
                 let request : Graph_service.local_copy_request =
                   { graph_id; account_generation = manager.startup.account_generation }
                 in
@@ -7435,7 +7502,7 @@ let start
                   ; local_copy_message = None
                   }
                 , Effect.bind(Effect.of_thunk cancel_local_copy_checks) ~f:(fun()->
-                    begin_host_change(Wc.Graph_will_remove(graph_id,Wc.Ordinary)) ~f:(fun result->
+                    start_copy_removal request ~f:(fun result->
                       Effect.bind(set_root_state(fun state->
                         if state.local_copy_deleting<>Some request then state else
                         let state={state with local_copy_deleting=None} in
@@ -7701,7 +7768,9 @@ let start
            ~f:(fun()->begin_host_change(Wc.Graph_will_close graph) ~f:(fun result->
              set_root_state(fun state->{state with
                graph_picker_open=(if Result.is_error result then true else state.graph_picker_open);
-               local_copy_message=match result with Ok()->None|Error error->Some (Error (coordinated_error_message error))}))))
+               local_copy_message=match result with
+                 |Ok()->state.local_copy_message
+                 |Error error->Some (Error (coordinated_error_message error))}))))
     | Move_resident (index,direction) ->
       let ids=Option.fold ~none:[] ~some:(fun (m:Graph_service.snapshot)->m.resident_graphs) snapshot.manager in
       let target=index+direction in
@@ -8017,7 +8086,8 @@ let start
     | Close_graph_picker ->
       pending_resident_selection:=None;
       cancel_local_copy_checks ();
-      update (fun state -> { state with graph_picker_open = false; modal = No_modal
+      let cancel_removal = cancel_pending_copy_removal () in
+      update (fun state -> { (cancel_removal state) with graph_picker_open = false; modal = No_modal
         ; local_copy_check = None; local_copy_message = None })
     | Request_graph_local_cache_reset value ->
       set_state_and_effect (fun state ->
@@ -8035,7 +8105,9 @@ let start
         | _ -> state, Effect.ignore)
     | Sign_out ->
       pending_resident_selection:=None;
+      let cancel_removal = cancel_pending_copy_removal () in
       ignore (step_account_lifecycle Invalidate);
+      Effect.bind (set_root_state cancel_removal) ~f:(fun () ->
       begin_host_change Wc.Account_will_change ~f:(function
         |Error error->set_root_state(fun state->{state with local_copy_message=Some (Error (coordinated_error_message error))})
         |Ok()->
@@ -8048,7 +8120,7 @@ let start
             {state with startup_presentation=step_startup_presentation state.startup_presentation Signed_out},
             after_install))
             ~f:(fun()->Effect.bind(send_manager(Graph_service.Reconcile_authenticated_user{user_id=None}))
-              ~f:(fun()->shutdown_coordination();Effect.ignore)))
+              ~f:(fun()->shutdown_coordination();Effect.ignore))))
     | Submit_e2ee_password (challenge, editor) ->
       set_state_and_effect (fun state ->
         if not (ID.Text_input.Session_id.equal editor (Journal_capture.session_id state.e2ee_password))
@@ -8315,7 +8387,9 @@ let start
     let pending= !pending_resident_selection in pending_resident_selection:=None;
     match pending with
     |Some(account,value)when (startup_scope !state_ref).account_generation=account
-      && not !termination_in_flight && not !sign_out_in_flight ->
+      && not !termination_in_flight && not !sign_out_in_flight
+      && not (Option.exists (fun (request : Graph_service.local_copy_request) ->
+        Wc.Uuid.to_string request.graph_id = value) !state_ref.local_copy_deleting) ->
       handle_dispatch(Select_graph value)
     |_->Effect.ignore)in
   let send command = Effect.run (handle_dispatch command) in
