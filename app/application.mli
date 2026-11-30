@@ -100,6 +100,9 @@ module For_testing : sig
     -> unit
     -> ('a, string) result
 
+  (** [defer_host_apply] receives the delivery callback for each successful
+      host apply response. A test can hold it and invoke it once on the UI thread
+      to control when the application observes the acknowledgement. *)
   val app_with_service
     :  ?on_client:
          (( Logseq_db_worker_lui.Logseq_db_worker_lui_service.request
@@ -107,6 +110,7 @@ module For_testing : sig
             , Logseq_db_worker_lui.Logseq_db_worker_lui_service.push )
             Logseq_db_worker_lui.Journal_worker.client
           -> unit)
+    -> ?defer_host_apply:((unit -> unit) -> unit)
     -> ?on_view_region:(string -> unit)
     -> ?on_platform_request:(bytes -> unit)
     -> ?calendar_sampler:Journal_calendar.Sampler.t

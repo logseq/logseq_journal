@@ -2070,6 +2070,57 @@ let test_revoked_account_keeps_hidden_cleanup_owner () =
     (List.exists(function Core.Run_sync(Sync.Asset_io _)->true|_->false)acquire.effects)
 ;;
 
+let test_host_asset_settlement_survives_websocket_retirement () =
+  let step core event = Core.step core (Core.Sync_event event) in
+  List.iter (fun (keep_other, captured_only) ->
+    let ready, scope = worker_open_graph_transition () in
+    let socket = List.find_map (function
+      | Core.Run_sync (Sync.Start_websocket request) -> Some request.scope
+      | _ -> None) ready.effects |> Option.get in
+    let core, expected_residents =
+      if keep_other then
+        let core, _, other = resident_worker_fixture () in
+        core, [other]
+      else ready.next, [] in
+    let opened = step core (Sync.Websocket_opened socket) in
+    let owner = (Core.coordination_state opened.next).sync.account |> Option.get in
+    let captured =
+      if captured_only then { scope with graph_generation = scope.graph_generation + 100 }
+      else scope in
+    let fence : Sync.host_fence =
+      { id = uuid "10000000-0000-4000-8000-000000079005"; owner
+      ; target = Sync.One_graph scope.graph_id
+      ; captured_scopes = Rrbvec.of_list [scope; captured]; previous = None } in
+    let closed = step opened.next (Sync.Host_fence_started fence) in
+    Alcotest.(check bool) "fence closes the actual socket" true
+      (List.exists (function Core.Run_sync (Sync.Close_websocket owner) -> owner = socket
+        | _ -> false) closed.effects);
+    let request : Sync.asset_request =
+      { scope = captured; operation = "host-asset-wait"; action = Sync.Await_asset_operations } in
+    let pending = step closed.next (Sync.Asset_requested request) in
+    let completion = List.find_map (function
+      | Core.Run_sync (Sync.Asset_cleanup_io ticket) ->
+        (match Sync.asset_cleanup_io ticket with
+         | Sync.Await_operations ->
+           Some (Sync.Asset_cleanup_completion (ticket, Ok Sync.Operations_awaited))
+         | _ -> None)
+      | _ -> None) pending.effects |> Option.get in
+    let retired = step pending.next (Sync.Websocket_retired socket) in
+    let completed = step retired.next (Sync.Runner_completed completion) in
+    let outcomes = List.filter_map (function Core.Deliver_asset_result output -> Some output
+      | _ -> None) in
+    Alcotest.(check bool) "completion preserves residency and the fence" true
+      ((Core.view completed.next).sync.snapshot.resident_graphs = expected_residents
+       && (Core.view completed.next).sync.snapshot.selected_graph = List.nth_opt expected_residents 0
+       && Core.host_fence_blocks completed.next scope.graph_id);
+    Alcotest.(check bool) "matching completion reaches the host settlement waiter once" true
+      (outcomes completed.effects = [{request; result = Ok Sync.Asset_unit}]);
+    let duplicate = step completed.next (Sync.Runner_completed completion) in
+    Alcotest.(check int) "duplicate completion produces no second result" 0
+      (List.length (outcomes duplicate.effects)))
+    [ (false, false); (true, false); (true, true) ]
+;;
+
 let test_host_deletion_private_resource_owner () =
   let opened,first,_=resident_worker_fixture() in
   let owner=Option.get(Core.coordination_state opened).sync.account in
@@ -2415,7 +2466,7 @@ let () =
             `Quick
             test_asset_manual_retry_is_unlimited
         ] )
-    ; ( "host handoff",[Alcotest.test_case "revoked hidden resource cleanup owner" `Quick test_revoked_account_keeps_hidden_cleanup_owner; Alcotest.test_case "private deletion resource owner" `Quick test_host_deletion_private_resource_owner; Alcotest.test_case "account gate blocks catalog producer" `Quick test_account_host_gate_blocks_new_catalog_producer; Alcotest.test_case "target gate preserves other execution" `Quick test_host_gate_keeps_other_graph_live; Alcotest.test_case "single-use and reopen witness" `Quick test_host_handoff_single_use_and_reopen; Alcotest.test_case "generated owner/late result traces" `Quick test_host_handoff_properties])
+    ; ( "host handoff",[Alcotest.test_case "revoked hidden resource cleanup owner" `Quick test_revoked_account_keeps_hidden_cleanup_owner; Alcotest.test_case "host asset settlement survives websocket retirement" `Quick test_host_asset_settlement_survives_websocket_retirement; Alcotest.test_case "private deletion resource owner" `Quick test_host_deletion_private_resource_owner; Alcotest.test_case "account gate blocks catalog producer" `Quick test_account_host_gate_blocks_new_catalog_producer; Alcotest.test_case "target gate preserves other execution" `Quick test_host_gate_keeps_other_graph_live; Alcotest.test_case "single-use and reopen witness" `Quick test_host_handoff_single_use_and_reopen; Alcotest.test_case "generated owner/late result traces" `Quick test_host_handoff_properties])
     ; ( "writer fence",[Alcotest.test_case "only physical completion drains" `Quick test_writer_fence_physical_completion; Alcotest.test_case "generated scoped fence traces" `Quick test_writer_fence_properties])
     ; ( "typed demand registry",[Alcotest.test_case "generated owner retirement traces" `Quick test_demand_registry_properties; Alcotest.test_case "retirement and exact settlement" `Quick test_demand_registry_retirement_requires_physical_settlement; Alcotest.test_case "resource history finalization" `Quick test_resource_registry_finalization])
     ; ( "orphan resource cleanup",[Alcotest.test_case "failed release and stale attempt ACK" `Quick test_orphan_cleanup_retains_failed_release])
