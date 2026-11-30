@@ -26,7 +26,7 @@ pin-depends: [
   ]
   [
   "lui.0.1.0"
-  "git+https://github.com/logseq/lui.git#0375926ae5d58ff83004c866ff3b0ca5e03945a0"
+  "git+https://github.com/logseq/lui.git#3c1a014633c665b93d6ea6617a0f65db5fed53e7"
 ]
   ["sdl3.0.0.1--alpha" "git+https://github.com/logseq/ocaml-sdl3.git#a9919c19bb4a0ba4857142f007ad93dd2563e799"]
   [
