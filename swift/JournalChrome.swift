@@ -1729,7 +1729,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
         func tabBarController(_ controller: UITabBarController, didSelect viewController: UIViewController) {
           guard let destination = Destination(rawValue: controller.selectedIndex),
-            destination != tabs.selection else { return }
+            destination == .journals || destination != tabs.selection else { return }
           tabs.send(destination.action)
         }
       }
