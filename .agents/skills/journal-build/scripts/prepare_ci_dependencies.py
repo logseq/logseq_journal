@@ -49,12 +49,13 @@ def cache_identity(root, lookup_path=None):
     sdk = capture("xcrun", "--sdk", "macosx", "--show-sdk-path")
     clang = capture("xcrun", "--sdk", "macosx", "--find", "clang")
     system_libraries = {}
-    for name in ("gmp", "sqlite3", "zlib", "libzstd"):
+    for name in ("gmp", "sqlite3", "zlib", "libzstd", "sdl3"):
         directory = Path(capture("pkg-config", "--variable=libdir", name))
-        library = {"zlib": "z", "libzstd": "zstd"}.get(name, name)
+        library = {"zlib": "z", "libzstd": "zstd", "sdl3": "SDL3"}.get(name, name)
         headers = Path(capture("pkg-config", "--variable=includedir", name))
         header_names = {"gmp": ("gmp.h",), "sqlite3": ("sqlite3.h", "sqlite3ext.h"),
-                        "zlib": ("zlib.h", "zconf.h"), "libzstd": ("zstd.h",)}[name]
+                        "zlib": ("zlib.h", "zconf.h"), "libzstd": ("zstd.h",),
+                        "sdl3": ("SDL3/SDL.h", "SDL3/SDL_gamepad.h", "SDL3/SDL_metal.h")}[name]
         inputs = [p for p in directory.glob("lib" + library + "*")
                   if p.suffix in {".a", ".dylib", ".tbd"} and p.is_file()]
         if not inputs or any(not (headers / h).is_file() for h in header_names):
