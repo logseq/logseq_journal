@@ -522,9 +522,17 @@ let test_application_current_close ~scenario () =
     seed_coordination_read_data ~assets:true path)[second_graph;third;fourth] in
   with_service_fixture ~favorites:true ~assets:true ~extra_graphs:[third;fourth] ~prepare (fun deps config ->
     let client=ref None and requests=Queue.create() in
+    let close_ack = Queue.create () in
+    let hold_close_ack = ref (scenario = `Delete) in
+    let host_applies = ref 0 in
+    let defer_host_apply deliver =
+      let acknowledge () = incr host_applies; deliver () in
+      if !hold_close_ack then Queue.add acknowledge close_ack else acknowledge ()
+    in
     let calendar_sampler=Journal_calendar.Sampler.create ~clock:(fun()->1788048000.) ~localtime:Unix.gmtime () in
     let hooks=Application.For_testing.app_with_service ~calendar_sampler ~on_client:(fun value->client:=Some value)
       ~on_platform_request:(fun packet->Queue.add(Bytes.copy packet)requests)
+      ~defer_host_apply
       (Service.create ~dependencies:deps) in
     Fun.protect ~finally:(fun()->ignore(hooks.dispose());Option.iter Runtime.stop !client)(fun()->
       let controls=Hashtbl.create 128 and parents=Hashtbl.create 128 and appearances=Queue.create() in
@@ -564,7 +572,6 @@ let test_application_current_close ~scenario () =
       let find key value=Hashtbl.fold(fun id fields found->
         if mounted id && List.assoc_opt key fields=Some value then Some(max id(Option.value found ~default:0))else found)controls None in
       let native_authenticated=ref false and token_requested=ref false and registrations=ref 0 in
-      let host_applies = ref 0 in
       let packet tag json=let packet=Bytes.make(32+String.length json)'\000' in
         Bytes.blit_string "LJP2" 0 packet 0 4;Bytes.set_uint16_le packet 4 2;
         Bytes.set_uint16_le packet 6 tag;Bytes.set_int32_le packet 24(Int32.of_int(String.length json));
@@ -609,7 +616,6 @@ let test_application_current_close ~scenario () =
         selected:=state.snapshot.selected_graph;residents:=state.snapshot.resident_graphs
         |Mailbox.Push{payload=Service.Need_id_token _;_}->token_requested:=true
         |Mailbox.Response{outcome=Completed(Service.Coordination_registered _);_}->incr registrations
-        |Mailbox.Response{outcome=Completed(Service.Coordination_host_applied _);_}->incr host_applies
         |_->());
       let send command=match Mailbox.send worker(Service.Client_command command)with
         |Mailbox.Accepted _->()|_->failwith "real app fixture command refused" in
@@ -632,6 +638,7 @@ let test_application_current_close ~scenario () =
         wait "last resident disappears" (fun()-> !residents=[] && !selected=None);
         press "accessibility-identifier" ("graph-picker-delete:" ^ id);
         wait "delete confirmation is presented" (fun()-> Option.is_some (find "text" "Delete local copy?"));
+        wait "close acknowledgement is held outside the application" (fun () -> not (Queue.is_empty close_ack));
         let confirm = Hashtbl.to_seq controls |> Seq.find_map (fun (node, fields) ->
           if mounted node && List.assoc_opt "text" fields = Some "Delete local copy"
              && List.assoc_opt "_kind" fields = Some "button"
@@ -640,6 +647,8 @@ let test_application_current_close ~scenario () =
         require (!host_applies = 0 && Sys.file_exists mirror) "delete confirmed before close apply";
         consume(hooks.dispatch(Press confirm));
         consume(hooks.dispatch(Press confirm));
+        hold_close_ack := false;
+        (Queue.take close_ack) ();
         wait "the confirmed deletion finishes after close" (fun()-> !host_applies >= 2
           && not(Sys.file_exists mirror) && Option.is_some(find "text" "Download and open"));
         require (!host_applies = 2) "close and confirmation each applied once")

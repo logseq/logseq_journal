@@ -4125,6 +4125,7 @@ let graph_switch_enabled state =
 let start
       ~on_view_region
       ~on_platform_request
+      ~defer_host_apply
       ~calendar_sampler
       ~filter_preferences
       ~client
@@ -9742,7 +9743,7 @@ let start
                |_->notice)
             |_->notice in
           Hashtbl.replace pending_change_notices key (notice,deliver))));
-  Worker.on_event client (fun event ->
+  let post_worker_event event =
     Journal_pump.enqueue pump (fun () ->
       let coordination_consumed=route_coordination_event event in
       match (if coordination_consumed then Journal_worker_admission.Unowned_response
@@ -9787,7 +9788,15 @@ let start
             deliver (Worker.Push {envelope with payload=Graph_service.Asset_notice(scope,notice)})))
           (Graph_service.asset_notices payload)
       | _ -> Effect.run (deliver event));
-      progress_legacy_host_joins();!account_lifecycle_changed());
+      progress_legacy_host_joins();!account_lifecycle_changed()
+  in
+  Worker.on_event client (match defer_host_apply with
+    | None -> post_worker_event
+    | Some defer ->
+      (function
+       | Worker.Response { outcome = Completed (Graph_service.Coordination_host_applied _); _ } as event ->
+         defer (fun () -> post_worker_event event)
+       | event -> post_worker_event event));
 
   (* The worker fires the wakeup on its own domain whenever output lands;
      enqueueing hops through the host wakeup onto the UI thread. An OCaml
@@ -9828,6 +9837,7 @@ let create
       ?(on_view_region = fun _ -> ())
       ?(on_platform_request = fun _ -> ())
       ?on_client
+      ?defer_host_apply
       ?(calendar_sampler = fun () -> Journal_calendar.Sampler.create ())
       ~service
       ()
@@ -9852,6 +9862,7 @@ let create
                (start
                   ~on_view_region
                   ~on_platform_request
+                  ~defer_host_apply
                   ~calendar_sampler:(calendar_sampler ())
                   ~filter_preferences
                   ~client
@@ -10097,13 +10108,14 @@ module For_testing = struct
 
   let app_with_service
         ?on_client
+        ?defer_host_apply
         ?on_view_region
         ?on_platform_request
         ?calendar_sampler
         service
     =
     let calendar_sampler = Option.map (fun sampler () -> sampler) calendar_sampler in
-    create ?on_client ?on_view_region ?on_platform_request ?calendar_sampler ~service ()
+    create ?on_client ?defer_host_apply ?on_view_region ?on_platform_request ?calendar_sampler ~service ()
   ;;
 end
 
