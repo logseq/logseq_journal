@@ -544,10 +544,16 @@ let test_injected_logseq_sync_api_boundary root =
     ; "type event ="
     ; "type runner_effect"
     ; "type worker_effect"
-    ; "type instruction ="
-    ; "val initial : config -> (t, create_error) result"
-    ; "val step : t -> event -> transition"
-    ; "| Run of runner_effect"
+   ; "type instruction ="
+    ; "type input_event = event"
+    ; "type init_error = create_error"
+    ; {|include Stm_spec.S
+  with type t := t
+   and type input_event := input_event
+   and type output_instruction := output_instruction
+   and type config := config
+   and type init_error := init_error|}
+   ; "| Run of runner_effect"
     ; "| Delegate of worker_effect"
     ; "| Publish of output"
     ; "Sync_protocol.Client.message"
