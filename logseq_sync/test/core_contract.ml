@@ -5405,13 +5405,22 @@ let stale_rejection_after_reconnect_resubmits_covered_outbox () =
       ~batch_id ~t_before:(recovery_cursor 0) ~wires:[ wire ] |> Result.get_ok in
   let retried = Test.step pulled.next
       (recovery_commit retry (recovery_sync initial ~checkpoint:1 3 pending) (Some batch)) in
-  List.iter (fun through ->
+  List.iter (fun (through, announced) ->
+    let core =
+      match announced with
+      | None -> retried.next
+      | Some cursor ->
+        let changed = pull_message retried.next connection
+            (Protocol.Server.Changed { t = server_cursor_of_int cursor }) in
+        check_pull_count "server progress starts a newer pull before rejection" 1 changed.effects;
+        changed.next
+    in
     let response = Protocol.Server.Tx_reject
         { reason = Protocol.Stale; t = Some (server_cursor_of_int through)
         ; checksum = None; success_tx_ids = []; failed_tx_id = None
         ; missing_block_uuids = []; error_detail = None; data = None
         } in
-    let rejected = Test.step retried.next (Core.Websocket_message (connection, response)) in
+    let rejected = Test.step core (Core.Websocket_message (connection, response)) in
     let status =
       if through = 1
       then queued_status
@@ -5424,7 +5433,7 @@ let stale_rejection_after_reconnect_resubmits_covered_outbox () =
     let sync = recovery_sync initial ~checkpoint:1 4 [ status; queued_capture ] in
     let event = recovery_commit (recovery_request rejected.effects) sync None in
     let completed = Test.step rejected.next event in
-    if through = 1 then (
+    if through = 1 && Option.is_none announced then (
       check_pull_count "already covered rejection requests no further pull" 0 completed.effects;
       Alcotest.(check bool) (Test.show_input_event event ^ " resumes submission") true
         ((Core.state completed.next).snapshot.sync_phase = Core.Submitting);
@@ -5432,10 +5441,15 @@ let stale_rejection_after_reconnect_resubmits_covered_outbox () =
       Alcotest.(check bool) "resubmit both queued writes using the settled view" true
         (planned.transition = Overlay.Submit_group [ status_id; capture_id ]
          && Overlay.sync_token_equal planned.expected (Overlay.sync_view_token sync)))
+    else if Option.is_some announced then (
+      check_pull_count "covered rejection leaves the existing pull in flight" 0 completed.effects;
+      Alcotest.(check bool) "covered rejection remains Pulling while newer pull is in flight"
+        true ((Core.state completed.next).snapshot.sync_phase = Core.Pulling);
+      require_no_new_submission completed.effects)
     else (
       check_pull_count "ahead-of-local rejection requests authoritative pull" 1 completed.effects;
       require_no_new_submission completed.effects))
-    [ 1; 2 ]
+    [ 1, None; 2, None; 1, Some 2 ]
 ;;
 
 let scenarios =
