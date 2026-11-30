@@ -17,6 +17,8 @@ let create ~runtime_epoch ~worker_generation ~send ~refused =
 
 type delivery = Registered_response | Unowned_response | Broadcast | Dropped_envelope
 
+let retire owner request_id = Hashtbl.remove owner.responses request_id
+
 let receive owner event =
   let runtime_epoch, worker_generation = match event with
     | Worker.Response {runtime_epoch;worker_generation;_}
@@ -28,7 +30,7 @@ let receive owner event =
   else match event with
     | Worker.Response {request_id;_} ->
       if Hashtbl.mem owner.responses request_id then (
-        Hashtbl.remove owner.responses request_id;
+        retire owner request_id;
         Registered_response)
       else Unowned_response
     | Push _ | Terminal _ -> Broadcast

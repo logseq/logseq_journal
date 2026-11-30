@@ -7666,6 +7666,7 @@ let test_account_pure_lifecycle_properties () =
 ;;
 
 let test_graph_picker_controls scenario () =
+  let restored_catalog = scenario = `Restored_catalog_refresh in
   let lose_host_reply=List.mem scenario [`Sign_out_unknown;`Terminate_unknown] in
   let scenario=match scenario with `Sign_out_unknown->`Sign_out|`Terminate_unknown->`Terminate|other->other in
   let host_readbacks=Atomic.make 0 in
@@ -7692,10 +7693,10 @@ let test_graph_picker_controls scenario () =
           resident_scopes=(if reordered then [resident_scope first 1] else if resident_scenario then [resident_scope first 1;resident_scope second 2;resident_scope (uuid 3) 3] else if scenario=`Retry_local || scenario=`Retry_graph_phase then [resident_scope first 1;resident_scope second 2] else []);
           catalog = [graph first "Current synthetic graph"; graph second long_name]
             @ (if resident_scenario then [graph (uuid 3) "Third synthetic graph";graph (uuid 4) "Fourth synthetic graph"] else [])
-        ; selected_graph = Some first; applied_server_t = Some (server_cursor_of_int 0)
+        ; selected_graph = (if restored_catalog then None else Some first); applied_server_t = Some (server_cursor_of_int 0)
         ; unlock = Logseq_sync_pure_reducer.Core.Unlock_inactive
         ; timeline_presentation_pending = false
-        ; startup = { authenticated = scenario <> `Offline; local_access=(if scenario=`Retry_local then Service.Local_unavailable Local_restore_failed else Service.Local_available); network_phase=(if scenario = `Offline then Service.Local_only else Service.Online_by_user); catalog_loading = false; awaiting_selection = false
+        ; startup = { authenticated = scenario <> `Offline && not restored_catalog; local_access=(if scenario=`Retry_local then Service.Local_unavailable Local_restore_failed else Service.Local_available); network_phase=(if scenario = `Offline || restored_catalog then Service.Local_only else Service.Online_by_user); catalog_loading = false; awaiting_selection = restored_catalog
           ; restoring_local = false; bootstrapping = false; awaiting_e2ee_password = false
           ; failure = (if scenario=`Retry_local then Some Service.During_local_restore else None); account_generation = 1; graph_generation = 1; presentation_generation = 1 }
         ; last_error_attention = None; last_error = None; local_deletion = None }
@@ -7716,8 +7717,10 @@ let test_graph_picker_controls scenario () =
   let legacy_deletions=Atomic.make 0 in
   let failed_registration=Atomic.make None in
   let termination_ready=ref 0 and native_sign_outs=ref 0 in
+  let online_requests = ref 0 in
   let auth_classified=ref [] and unregister_entered=Atomic.make false and unregister_allowed=Atomic.make true in
   let inspections = Atomic.make 0 and deletions = Atomic.make [] in
+  let restored_inspected_graphs = Atomic.make [] in
   let finish_deletion = Atomic.make false in
   let deletion_terminal = ref false in
   let release_automatic_inspection = Atomic.make false in
@@ -7738,7 +7741,7 @@ let test_graph_picker_controls scenario () =
         auth_classified:=user_id::!auth_classified;
         Some(W.Latest{topic=0;key=Option.value user_id ~default:"<none>";invalidates=None})|_->None)
       ~handle_control:(fun () _->())
-      ~concurrency:(if scenario = `Late_presence || scenario = `Late_graph_cancel
+      ~concurrency:(if scenario = `Close || scenario = `Late_presence || scenario = `Late_graph_cancel
                     || automatic_auth || held_close then Concurrent { max_in_flight = 2 } else Serial)
       ~init:(fun context _ ->
         W.Session_context.emit context ~topic:Service.manager_topic (Service.Client_state_changed manager);
@@ -7857,7 +7860,7 @@ let test_graph_picker_controls scenario () =
         | Coordination_mutation _ | Coordination_confirm _ | Coordination_acknowledge_changes _ | Coordination_recover_mutations _ | Coordination_acknowledge_mutation _ -> Error "Unused durable coordination fixture"
         | Service.Inspect_local_copy request ->
           let index = Atomic.fetch_and_add inspections 1 in
-          if scenario = `Late_presence && index = 0
+          if (scenario = `Close || scenario = `Late_presence) && index = 0
           then
             Fun.protect
               ~finally:(fun () -> Atomic.set automatic_inspection_returned true)
@@ -7866,7 +7869,14 @@ let test_graph_picker_controls scenario () =
                    Eio.Fiber.yield ()
                  done);
           Ok (Service.Local_copy_inspected (request,
-            if scenario = `Presence_failure || scenario = `Refresh_after_presence_failure then Error "Synthetic presence read failed. Try again."
+            if restored_catalog then (
+              Atomic.set restored_inspected_graphs
+                (request.graph_id :: Atomic.get restored_inspected_graphs);
+              let startup = (Atomic.get current).snapshot.startup in
+              if not startup.authenticated || startup.account_generation <> request.account_generation
+              then Error "The graph account is no longer current."
+              else Ok (if request.graph_id = second then Service.Not_downloaded else Service.Downloaded))
+            else if scenario = `Presence_failure || scenario = `Refresh_after_presence_failure then Error "Synthetic presence read failed. Try again."
             else Ok (if scenario = `Visible then Service.Not_downloaded else Service.Downloaded)))
         | Service.Delete_local_copy request ->
           Atomic.incr legacy_deletions;
@@ -7876,7 +7886,7 @@ let test_graph_picker_controls scenario () =
         | Service.Get_graph_state | Get_graph_state_at _ ->
           let value = Atomic.get current in
           Ok (Service.Graph_state { generation = value.snapshot.startup.graph_generation
-            ; graph_id = value.snapshot.selected_graph; phase = (if scenario=`Manager_startup then Graph_opening else if scenario=`Retry_local || scenario=`Retry_graph_phase then Graph_failed else Graph_open); error = None })
+            ; graph_id = value.snapshot.selected_graph; phase = (if restored_catalog then Graph_closed else if scenario=`Manager_startup then Graph_opening else if scenario=`Retry_local || scenario=`Retry_graph_phase then Graph_failed else Graph_open); error = None })
         | Client_command command ->
           if scenario=`Reordered_full && command=Service.Set_foreground true && Atomic.get refresh_full then
             while not(Atomic.get release_refresh) do Eio.Fiber.yield () done;
@@ -7898,6 +7908,18 @@ let test_graph_picker_controls scenario () =
            | Refresh_catalog _ when scenario = `Offline ->
              publish { previous with snapshot = { previous.snapshot with startup =
                { previous.snapshot.startup with authenticated = not previous.snapshot.startup.authenticated } } }
+           | Refresh_catalog _ when restored_catalog ->
+             publish { previous with snapshot = { previous.snapshot with startup =
+               { previous.snapshot.startup with network_phase = Online_by_user } } }
+           | Reconcile_authenticated_user { user_id = Some "synthetic" } when restored_catalog ->
+             publish { previous with snapshot = { previous.snapshot with startup =
+               { previous.snapshot.startup with authenticated = true; catalog_loading = true } } }
+           | Set_foreground false when restored_catalog ->
+             (* The test releases the simulated Fetch_catalog completion after
+                the renderer has applied the verified identity. *)
+             publish { previous with snapshot = { previous.snapshot with
+               startup = { previous.snapshot.startup with catalog_loading = false };
+               catalog = List.rev previous.snapshot.catalog } }
            | Refresh_catalog _ when scenario = `Refresh_failure || scenario = `Refresh_after_presence_failure ->
              publish { previous with snapshot = { previous.snapshot with
                last_error = Some "Synthetic catalog refresh failed. Try again." } }
@@ -7967,7 +7989,8 @@ let test_graph_picker_controls scenario () =
   let hooks = Application.For_testing.app_with_service
     ~on_platform_request:(fun packet->if Bytes.length packet>=32 then (
       if Bytes.get_uint16_le packet 6=13 then incr termination_ready;
-      if Bytes.get_uint16_le packet 6=10 then incr native_sign_outs))
+      if Bytes.get_uint16_le packet 6=10 then incr native_sign_outs;
+      if Bytes.get_uint16_le packet 6=30 then incr online_requests))
     ~on_view_region:(fun region -> if region = "root" then incr root_renders)
     ~on_client:(fun value ->
       client := Some value;
@@ -8049,6 +8072,21 @@ let test_graph_picker_controls scenario () =
       if List.assoc_opt "_extension" fields=Some(`String "journal-list") && belongs id then Some id else None)
     |> Option.get in
   let press id = consume (hooks.dispatch (Lui_protocol.Press id)) in
+  let native_authentication user_id =
+    let startup = (Atomic.get current).snapshot.startup in
+    let json = Yojson.Safe.to_string (`Assoc
+      [ "userId", (match user_id with None -> `Null | Some user -> `String user)
+      ; "startupScope", `Assoc
+          [ "accountGeneration", `Int startup.account_generation
+          ; "presentationGeneration", `Int startup.presentation_generation ] ]) |> Bytes.of_string in
+    let packet = Bytes.make (32 + Bytes.length json) '\000' in
+    Bytes.blit_string "LJP2" 0 packet 0 4;
+    Bytes.set_uint16_le packet 4 2;
+    Bytes.set_uint16_le packet 6 7;
+    Bytes.set_int32_le packet 24 (Int32.of_int (Bytes.length json));
+    Bytes.blit json 0 packet 32 (Bytes.length json);
+    hooks.platform_event (Bytes.to_string packet)
+  in
   let wait label predicate =
     let deadline = Unix.gettimeofday () +. 3. in
     while (not (predicate ())) && Unix.gettimeofday () < deadline do
@@ -8073,7 +8111,34 @@ let test_graph_picker_controls scenario () =
     ignore (hooks.dispose ()); Option.iter Logseq_db_worker_lui.Journal_worker_runtime.stop !client)
     (fun () ->
       consume (hooks.init 2 2 config);
-      if scenario = `Manager_startup then (
+      if restored_catalog then (
+        wait "cold launch opens the cached catalog without a selected graph" (fun () ->
+          Option.is_some (find "accessibility-identifier" "graph-picker-list"));
+        let range () = consume (hooks.extension_event (picker_list ()) "event"
+          {|{"id":1,"payload":"{\"type\":\"visible_range\",\"first\":3,\"last\":4}"}|}) in
+        range ();
+        press (node "graph-picker-refresh");
+        wait "Refresh opens native authentication permission" (fun () -> !online_requests > 0);
+        let pre_auth_inspections = Atomic.get inspections in
+        native_authentication (Some "synthetic");
+        let delete_first = "graph-picker-delete:" ^ Logseq_db_types.Graph_types.Uuid.to_string first in
+        wait "the renderer receives verified identity before catalog completion" (fun () ->
+          (Atomic.get current).snapshot.startup.authenticated
+          && List.assoc_opt "enabled" (Hashtbl.find props (node delete_first)) = Some (`Bool true));
+        (match W.send (Option.get !client) (Service.Client_command (Set_foreground false)) with
+         | W.Accepted _ -> ()
+         | _ -> Alcotest.fail "the deferred catalog completion was not admitted by the fixture");
+        wait "the new first graph becomes downloadable after Refresh without scrolling" (fun () ->
+          Option.is_some (find "text" "Download and open"));
+        Alcotest.(check int) "automatic checks wait for verified identity" 0 pre_auth_inspections;
+        Alcotest.(check bool) "the row has no stale account denial" false
+          (Option.is_some (find "text" "The graph account is no longer current."));
+        for _ = 1 to 10 do range (); consume (hooks.pump ()) done;
+        let graph_id = Logseq_db_types.Graph_types.Uuid.to_string in
+        Alcotest.(check (list string)) "each first row is checked once across catalog reconciliation"
+          (List.map graph_id [first; second])
+          (List.rev_map graph_id (Atomic.get restored_inspected_graphs))
+      ) else if scenario = `Manager_startup then (
         let startup () = Hashtbl.to_seq props |> Seq.find_map (fun (id, fields) ->
           match List.assoc_opt "payload" fields with
           | Some (`String text) -> (try
@@ -8139,7 +8204,7 @@ let test_graph_picker_controls scenario () =
         consume (hooks.extension_event list "event"
           {|{"id":1,"payload":"{\"type\":\"visible_range\",\"first\":3,\"last\":7}"}|});
         wait "visible resident local presence checks complete" (fun () -> Atomic.get inspections >= 4));
-      if scenario = `Late_presence then (
+      if scenario = `Close || scenario = `Late_presence then (
         let list = picker_list () in
         consume (hooks.extension_event list "event"
           {|{"id":1,"payload":"{\"type\":\"visible_range\",\"first\":4,\"last\":5}"}|});
@@ -8182,16 +8247,9 @@ let test_graph_picker_controls scenario () =
         for _ = 1 to 10 do range (); consume (hooks.pump ()) done;
         Alcotest.(check int) "same viewport reuses presence observations" 2 (Atomic.get inspections);
         Alcotest.(check int) "presence does not reconstruct the graph catalog" before !root_renders
-      | `Manager_startup | `Retry_local | `Retry_graph_phase -> ()
+      | `Manager_startup | `Retry_local | `Retry_graph_phase | `Restored_catalog_refresh -> ()
       | `Automatic_auth | `Automatic_direct | `Automatic_stop ->
-        let native user_id=
-          let startup=(Atomic.get current).snapshot.startup in
-          let json=Yojson.Safe.to_string(`Assoc["userId",(match user_id with None->`Null|Some user->`String user);
-            "startupScope",`Assoc["accountGeneration",`Int startup.account_generation;"presentationGeneration",`Int startup.presentation_generation]]) |> Bytes.of_string in
-          let packet=Bytes.make(32+Bytes.length json)'\000' in Bytes.blit_string "LJP2" 0 packet 0 4;
-          Bytes.set_uint16_le packet 4 2;Bytes.set_uint16_le packet 6 7;
-          Bytes.set_int32_le packet 24(Int32.of_int(Bytes.length json));Bytes.blit json 0 packet 32(Bytes.length json);
-          hooks.platform_event(Bytes.to_string packet) in
+        let native = native_authentication in
         Atomic.set unregister_allowed false;
         (if scenario=`Automatic_auth then native None else native(Some "latest-user"));
         wait "native None reaches authority immediately while cleanup is held" (fun()->
@@ -8356,6 +8414,11 @@ let test_graph_picker_controls scenario () =
         press (node "graph-picker-close");
         wait "close returns to retained graph" (fun () ->
           Option.is_none (find "accessibility-identifier" "graph-picker-list"));
+        wait "closing the picker cancels its pending inspection" (fun () ->
+          Atomic.get automatic_inspection_returned && !inspection_terminals = 1);
+        consume (hooks.pump ());
+        Alcotest.(check bool) "the cancelled inspection never becomes a Timeline sync error" true
+          (Option.is_none (find "text" "Worker unavailable"));
         Alcotest.(check bool) "picker never detaches current graph" false
            (List.exists
               (function
@@ -8882,7 +8945,9 @@ let () =
         Alcotest.test_case "reopened copy invalidates absence observation" `Quick (test_graph_picker_controls `Reopen);
         Alcotest.test_case "deletion failure keeps live row callback identity" `Quick (test_graph_picker_controls `Failure_select);
         Alcotest.test_case "noncurrent deletion keeps current Timeline interactive" `Quick (test_graph_picker_controls `During_delete);
-        Alcotest.test_case "late inspection cannot overwrite deletion" `Quick (test_graph_picker_controls `Late_presence)])
+        Alcotest.test_case "late inspection cannot overwrite deletion" `Quick (test_graph_picker_controls `Late_presence);
+        Alcotest.test_case "restored catalog checks visible copies after same-account Refresh" `Quick
+          (test_graph_picker_controls `Restored_catalog_refresh)])
     ; ( "relative date chrome", [
         Alcotest.test_case "calendar boundaries and date updates" `Quick test_timeline_relative_date_headers;
         Alcotest.test_case "empty Detail navigation title" `Quick test_detail_empty_navigation_title;

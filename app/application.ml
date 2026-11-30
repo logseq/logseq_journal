@@ -5072,11 +5072,33 @@ let start
   in
   let local_copy_requests = Hashtbl.create 2 in
   let visible_copy_queue = Queue.create () in
-  let drain_visible_copies = ref (fun () -> Effect.ignore) in
+  let visible_copy_range = ref None in
+  let visible_copy_owner state =
+    match state.manager with
+    | Some manager when state.graph_picker_open || manager.startup.awaiting_selection -> Some manager
+    | _ -> None
+  in
+  let cancel_copy_request id =
+    Hashtbl.remove local_copy_requests id;
+    Journal_worker_admission.retire worker_admission id;
+    Worker.cancel client ~request_id:id
+  in
+  let copy_check_pending graph_id =
+    Hashtbl.fold (fun _ (request, _) found ->
+      found || request.Graph_service.graph_id = graph_id) local_copy_requests false
+  in
+  let cancel_automatic_copy_checks () =
+    Hashtbl.fold (fun id (_, confirm) ids -> if confirm then ids else id :: ids)
+      local_copy_requests []
+    |> List.iter cancel_copy_request
+  in
+  let clear_visible_copy_range () =
+    visible_copy_range := None;
+    Queue.clear visible_copy_queue
+  in
   let cancel_local_copy_checks () =
-    Queue.clear visible_copy_queue;
-    Hashtbl.to_seq_keys local_copy_requests |> List.of_seq |> List.iter(fun id->
-      Worker.cancel client ~request_id:id;Hashtbl.remove local_copy_requests id)
+    clear_visible_copy_range ();
+    Hashtbl.to_seq_keys local_copy_requests |> List.of_seq |> List.iter cancel_copy_request
   in
   let local_copy_request ?(confirm=true) (request:Graph_service.local_copy_request) =
     Effect.of_thunk(fun()->
@@ -5084,7 +5106,7 @@ let start
         let superseded=Hashtbl.fold(fun id(previous,_) ids->
           if previous.Graph_service.graph_id=request.graph_id
             && previous.account_generation=request.account_generation then id::ids else ids)local_copy_requests [] in
-        List.iter(fun id->Hashtbl.remove local_copy_requests id;Worker.cancel client ~request_id:id)superseded);
+        List.iter cancel_copy_request superseded);
       match dispatch_worker(Graph_service.Inspect_local_copy request)with
       |Worker.Accepted id->Hashtbl.replace local_copy_requests id(request,confirm)
       |Full|Not_ready|Stopping->set_state(fun state->if confirm then
@@ -5092,27 +5114,46 @@ let start
         else {state with local_copies=Local_copies.add(Logseq_db_types.Graph_types.Uuid.to_string request.graph_id)
           (Error "Unable to check the local copy. Try again.")state.local_copies})())
   in
-  (drain_visible_copies
-   := fun () ->
+  let drain_visible_copies () =
     Effect.of_thunk (fun () ->
       let automatic_in_flight = Hashtbl.fold
               (fun _ (_,confirm) active ->active || not confirm)
           local_copy_requests false in
-          if (not automatic_in_flight) && Hashtbl.length local_copy_requests < 2
-          then (
-        let rec next () = match Queue.take_opt visible_copy_queue with
+      let state = !state_ref in
+      match visible_copy_owner state with
+      | Some manager when manager.startup.authenticated
+          && not automatic_in_flight && Hashtbl.length local_copy_requests < 2 ->
+        let rec next () =
+          match Queue.take_opt visible_copy_queue with
           | None -> ()
           | Some (request : Graph_service.local_copy_request) ->
-            let state = !state_ref in
             let key = Logseq_db_types.Graph_types.Uuid.to_string request.graph_id in
-            let valid = match state.manager with
-              | Some manager -> manager.startup.account_generation = request.account_generation
-                && (state.graph_picker_open || manager.startup.awaiting_selection)
-                && not (Local_copies.mem key state.local_copies)
-              | None -> false in
-            if valid then Effect.run (local_copy_request ~confirm:false request)
+            if manager.startup.account_generation = request.account_generation
+              && not (Local_copies.mem key state.local_copies)
+              && not (copy_check_pending request.graph_id)
+            then Effect.run (local_copy_request ~confirm:false request)
             else next ()
-        in next ())));
+        in
+        next ()
+      | _ -> ())
+  in
+  let queue_visible_copies state =
+    Queue.clear visible_copy_queue;
+    match !visible_copy_range, visible_copy_owner state with
+    | Some (account_generation, first, last), Some manager
+        when manager.startup.account_generation = account_generation
+          && manager.startup.authenticated ->
+      let length = Int64.of_int (Rrbvec.length state.graph_catalog) in
+      let first = Int64.max 0L (Int64.min first length) |> Int64.to_int in
+      let last = Int64.max 0L (Int64.min last length) |> Int64.to_int in
+      for index = first to min last (first + 20) - 1 do
+        let graph = Rrbvec.nth state.graph_catalog index in
+        let key = Logseq_db_types.Graph_types.Uuid.to_string graph.graph_id in
+        if not (Local_copies.mem key state.local_copies) && not (copy_check_pending graph.graph_id) then
+          Queue.add Graph_service.{ graph_id = graph.graph_id; account_generation } visible_copy_queue
+      done
+    | _ -> ()
+  in
   let discard_graph_copy_draft state graph_id =
     finish_cleanup (with_cleanup (fun ~discard ->
     let key = Logseq_db_types.Graph_types.Uuid.to_string graph_id in
@@ -6489,7 +6530,7 @@ let start
                 ; local_copy_message = None }
             | Ok Not_downloaded -> { state with local_copy_message = Some (Ok "No local copy on this device.") }
                | Error message -> { state with local_copy_message = Some (Error message) }))))
-        ~f:(fun () -> !drain_visible_copies ())
+        ~f:drain_visible_copies
     | Worker.Push { payload = (Asset_notice _ | Asset_notices _) as payload; _ } ->
       let notices = Graph_service.asset_notices payload in
       let applied=Effect.ignore in
@@ -7995,25 +8036,10 @@ let start
       Effect.bind
         (Effect.of_thunk (fun () ->
           let state = !state_ref in
-          match state.manager with
-          | Some manager when state.graph_picker_open || manager.startup.awaiting_selection ->
-            let length = Rrbvec.length state.graph_catalog in
-            let first = Int64.max 0L (Int64.min first (Int64.of_int length)) |> Int64.to_int in
-            let last = Int64.max (Int64.of_int first) (Int64.min last (Int64.of_int length)) |> Int64.to_int in
-            (* Retain at most one viewport, and admit one background metadata read. *)
-            Queue.clear visible_copy_queue;
-            for index = first to min last (first + 20) - 1 do
-              let graph = Rrbvec.nth state.graph_catalog index in
-              let key = Logseq_db_types.Graph_types.Uuid.to_string graph.graph_id in
-              let in_flight = Hashtbl.fold (fun _ (request, _) found ->
-                found || request.Graph_service.graph_id = graph.graph_id) local_copy_requests false in
-               if (not (Local_copies.mem key state.local_copies)) && not in_flight
-               then
-                Queue.add Graph_service.{ graph_id = graph.graph_id
-                  ; account_generation = manager.startup.account_generation } visible_copy_queue
-            done
-          | _ -> ()))
-        ~f:(fun () -> !drain_visible_copies ())
+          Option.iter (fun (manager : Graph_service.snapshot) ->
+            visible_copy_range := Some (manager.startup.account_generation, first, last);
+            queue_visible_copies state) (visible_copy_owner state)))
+        ~f:drain_visible_copies
     | Close_graph_picker ->
       pending_resident_selection:=None;
       cancel_local_copy_checks ();
@@ -8658,7 +8684,25 @@ let start
   let update_without_checkpoint = update in
   let update state action =
     let next=checkpoint_drafts(update_without_checkpoint state action) in
-    state_ref:=next;next in
+    state_ref:=next;
+    (* A stationary native list may have reported its range while offline.
+       Keep the bounds, then resolve them against the latest permitted catalog. *)
+    (match !visible_copy_range, visible_copy_owner next with
+     | None, _ -> ()
+     | Some (generation, _, _), Some manager when generation = manager.startup.account_generation ->
+       (match visible_copy_owner state with
+        | Some previous when previous.startup.authenticated && not manager.startup.authenticated ->
+          cancel_automatic_copy_checks ();
+          Queue.clear visible_copy_queue
+        | Some previous when manager.startup.authenticated
+            && (not previous.startup.authenticated || previous.catalog != manager.catalog) ->
+          queue_visible_copies next;
+          Effect.run (drain_visible_copies ())
+        | _ -> ())
+     | Some _, _ ->
+       clear_visible_copy_range ();
+       cancel_automatic_copy_checks ());
+    next in
   (* These subscriptions use complete presentation dependencies. They compare
      persistent owners rather than walking retained rows on every input event. *)
   let same_actions left right =
