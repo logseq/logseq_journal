@@ -280,7 +280,7 @@ let view_impl
         ~children
         ()
     | Some source ->
-      V.of_lui (fun context parent ->
+      V.of_lui (Lui_elements.scoped (fun context ->
         let props_signal = Signal.map props_for source in
         Signal.on_dispose context.Lui_ui.ui_scope (fun () ->
           Signal.dispose_signal props_signal);
@@ -292,9 +292,7 @@ let view_impl
              ~props_signal
              ~on_event
              ~children
-             ())
-          context
-          parent)
+             ())))
   in
   let cluster_for presentation =
     let _ = presentation.local_deletion_available in
@@ -465,11 +463,11 @@ let view_impl
       (match presentation_signal with
        | None -> wrap ()
        | Some source ->
-         V.of_lui (fun context parent ->
+         V.of_lui (Lui_elements.scoped (fun context ->
            let visible_signal = Signal.map visible source in
            Signal.on_dispose context.Lui_ui.ui_scope (fun () ->
              Signal.dispose_signal visible_signal);
-           Ui.mount (V.Body.Private.to_widget (wrap ~visible_signal ())) context parent)
+           Ui.mount (V.Body.Private.to_widget (wrap ~visible_signal ()))))
          |> V.Body.static)
   in
   let body = body |> V.Body.with_test_id (Ui.Test_id.string "journal-root-navigation") in

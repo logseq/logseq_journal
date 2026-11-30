@@ -59,6 +59,10 @@ private func luiOCamlVirtualWindow(
   _ node: Int64, _ generation: Int64, _ first: Int64, _ last: Int64,
   _ pins: UnsafePointer<Int64>?, _ count: Int32
 ) -> Int32
+@_silgen_name("lui_ocaml_virtual_retention_utf8")
+private func luiOCamlVirtualRetention(
+  _ owner: Int64, _ ticket: Int64, _ receipt: UnsafePointer<CChar>?, _ length: Int32
+) -> Int32
 @_silgen_name("lui_ocaml_picked")
 private func luiOCamlPicked(_ node: Int64, _ payload: UnsafePointer<CChar>?) -> Int32
 @_silgen_name("journal_ocaml_extension_event")
@@ -109,6 +113,11 @@ private func journalOCamlExtensionEvent(
       return pins.map(Int64.init).withUnsafeBufferPointer {
         luiOCamlVirtualWindow(Int64(node), Int64(generation), Int64(first), Int64(last),
           $0.baseAddress, Int32($0.count))
+      }
+    case .virtualRetention(let owner, let ticket, let receipt):
+      guard let length = Int32(exactly: receipt.utf8.count) else { return 0 }
+      return receipt.withCString {
+        luiOCamlVirtualRetention(Int64(owner), Int64(ticket), $0, length)
       }
     case .picked(let node, let payload):
       return payload.withCString { luiOCamlPicked(Int64(node), $0) }

@@ -78,6 +78,10 @@ let virtual_window node generation first last pins =
   dispatch_lui (Lui_protocol.VirtualWindow (node, generation, first, last, pins))
 ;;
 
+let virtual_retention owner ticket receipt =
+  dispatch_lui (Lui_protocol.VirtualRetention (owner, ticket, receipt))
+;;
+
 let picked node payload = dispatch_lui (Lui_protocol.Picked (node, payload))
 let extension_event node name payload = (hooks ()).extension_event node name payload
 let pump () = (hooks ()).pump ()
@@ -187,6 +191,7 @@ let register hooks =
   Callback.register "lui_ocaml_scroll_completed" scroll_completed;
   Callback.register "lui_ocaml_visible_range" visible_range;
   Callback.register "lui_ocaml_virtual_window" virtual_window;
+  Callback.register "lui_ocaml_virtual_retention_utf8" virtual_retention;
   Callback.register "lui_ocaml_picked" picked;
   Callback.register "lui_ocaml_dispose" dispose;
   Callback.register "lui_ocaml_root_node" root_node;

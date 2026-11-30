@@ -725,7 +725,7 @@ let test_native_retired_row_actions_do_not_execute () =
   let received = ref [] in
   let mounted = ref None in
   let view =
-    V.of_lui (fun context parent ->
+    V.of_lui (Lui_elements.scoped (fun context ->
       let state = Signal.state context.ui_scheduler true in
       mounted := Some state;
       Lui_elements.dyn
@@ -734,9 +734,7 @@ let test_native_retired_row_actions_do_not_execute () =
            if show
            then Ui.mount (timeline_action_view ~enabled:true received)
            else Lui_elements.column [])
-        (Signal.value state)
-        context
-        parent)
+        (Signal.value state)))
   in
   with_mounted view (fun app ops ->
     let node = native_list_node (ops ()) in
@@ -1732,7 +1730,7 @@ let test_image_children_load_without_title_flash () =
   let current = ref None in
   let slot = Signal.state_slot "child-gallery-late-fixture" in
   let view =
-    V.of_lui (fun context parent ->
+    V.of_lui (Lui_elements.scoped (fun context ->
       let state =
         Signal.state_at
           context.ui_scheduler
@@ -1749,9 +1747,7 @@ let test_image_children_load_without_title_flash () =
                 ~views
                 ~on_event:(fun event -> events := event :: !events)
                 entry))
-        (Signal.value state)
-        context
-        parent)
+        (Signal.value state)))
   in
   let columns operations =
     List.filter_map
@@ -1852,15 +1848,13 @@ let check_stable_image_slots ~entry ~images ~width ~height =
       , media_state (if index < count then [ { item with presentation } ] else []) ))
   in
   let view =
-    V.of_lui (fun context parent ->
+    V.of_lui (Lui_elements.scoped (fun context ->
       let state = Signal.state_at context.ui_scheduler context.ui_state_scope slot [] in
       current := Some state;
       Lui_elements.dyn
         ~equal:( = )
         (fun views -> Ui.mount (projected_row ~views ~on_event:ignore entry))
-        (Signal.value state)
-        context
-        parent)
+        (Signal.value state)))
   in
   with_mounted view (fun app ops ->
     let slot_nodes operations =
@@ -2307,7 +2301,7 @@ let test_reactive_media_subscription_disposal_and_epoch () =
   Store.update store ~root:block_id (Some (media_state [ item ]));
   let mounted = ref None in
   let view =
-    V.of_lui (fun context parent ->
+    V.of_lui (Lui_elements.scoped (fun context ->
       let state = Signal.state context.ui_scheduler true in
       mounted := Some state;
       Lui_elements.dyn
@@ -2324,9 +2318,7 @@ let test_reactive_media_subscription_disposal_and_epoch () =
                   ~on_event:ignore
                   (V.text "Lifetime body"))
            else Lui_elements.column [])
-        (Signal.value state)
-        context
-        parent)
+        (Signal.value state)))
   in
   with_mounted view (fun app ops ->
     let update item =
@@ -3017,7 +3009,7 @@ let test_feedback_reuses_lui_inset_and_keeps_control_events () =
       ~child:(V.text name) ()
   in
   let slot = Signal.state_slot "feedback-visibility" in
-  let view = V.of_lui (fun context parent ->
+  let view = V.of_lui (Lui_elements.scoped (fun context ->
     let visible = Signal.state_at context.ui_scheduler context.ui_state_scope slot false in
     current := Some visible;
     Lui_elements.dyn (fun visible ->
@@ -3025,7 +3017,7 @@ let test_feedback_reuses_lui_inset_and_keeps_control_events () =
         ~compact:(action "Compact action") ~expanded:(action "Expanded action")
         (V.Body.static (V.text "Retained body"))
       |> V.Body.Private.to_widget |> Ui.mount)
-      (Signal.value visible) context parent)
+      (Signal.value visible)))
   in
   with_mounted view (fun app ops ->
     let inset = List.find_map (function

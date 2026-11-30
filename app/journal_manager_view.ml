@@ -179,25 +179,25 @@ let view ?picker_signal props ~on_action =
   in
   let graph_picker snapshot =
     let icon_button ?(enabled = true) ?disabled_signal ?tooltip ~id ~command ~label icon =
-      V.of_lui (Lui_elements.button ~key:id ~accessibility_identifier:id
-        ~text:"" ~label ~icon ~size:`icon ~variant:`ghost ~disabled:(not enabled) ?disabled_signal ?tooltip
+      V.of_lui (Lui_elements.icon_button ~key:id ~accessibility_identifier:id
+        ~label ~icon ~size:`icon ~variant:`ghost ~disabled:(not enabled) ?disabled_signal ?tooltip
         ~on_press:(fun _ -> on_action command) [])
     in
     let projected context project = Option.map (fun source ->
       let signal = Signal.map project source in
       Signal.on_dispose context.Lui_ui.ui_scope (fun () -> Signal.dispose_signal signal);
       signal) picker_signal in
-    let refresh = V.of_lui (fun context parent ->
+    let refresh = V.of_lui (Lui_elements.scoped (fun context ->
       Ui.mount (icon_button ~enabled:(snapshot.live.deleting = None)
         ?disabled_signal:(projected context (fun owner -> owner.deleting <> None))
         ~id:"graph-picker-refresh" ~command:Refresh_catalog ~label:"Refresh graphs"
-        ~tooltip:"Refresh the authorized graph catalog" `refresh_cw) context parent)
+        ~tooltip:"Refresh the authorized graph catalog" `refresh_cw)))
     in
     let show_status when_ view =
-      V.of_lui (fun context parent ->
+      V.of_lui (Lui_elements.scoped (fun context ->
         match projected context (fun current -> when_ current.status) with
-        | Some test -> Lui_elements.if_ ~test (Ui.mount view) context parent
-        | None -> if when_ snapshot.live.status then Ui.mount view context parent else 0)
+        | Some test -> Lui_elements.if_ ~test (Ui.mount view)
+        | None -> Ui.mount (if when_ snapshot.live.status then view else V.empty ())))
     in
     let status_text current =
       match current.status with
@@ -207,12 +207,12 @@ let view ?picker_signal props ~on_action =
     let status_color current =
       match current.status with Problem _ -> "error-foreground" | _ -> "foreground"
     in
-    let message = V.of_lui (fun context parent ->
+    let message = V.of_lui (Lui_elements.scoped (fun context ->
       Lui_elements.text ~value:(status_text snapshot.live)
         ?value_signal:(projected context status_text)
         ~foreground:(status_color snapshot.live)
         ?foreground_signal:(projected context status_color)
-        ~accessibility_identifier:"graph-picker-local-copy-status" [] context parent)
+        ~accessibility_identifier:"graph-picker-local-copy-status" []))
     in
     let progress =
       show_status (function Working _ -> true | _ -> false)
@@ -279,7 +279,7 @@ let view ?picker_signal props ~on_action =
             && owner.deleting = None && presence owner <> Some (Ok Graph_service.Not_downloaded) in
           (* Native List cells retain their interactive children. Property signals
              update status and enabled state without replacing callback owners. *)
-          let row = V.of_lui (fun context parent ->
+          let row = V.of_lui (Lui_elements.scoped (fun context ->
             let select = V.Navigation_link.create ~key:(Ui.Key.string ("graph-picker:" ^ id))
                 ~activation_id:id ~disclosure:false ~enabled:(selection_enabled snapshot.live)
                 ?enabled_signal:(projected context selection_enabled)
@@ -287,10 +287,10 @@ let view ?picker_signal props ~on_action =
                 ~label:(V.row ~spacing:12.
                   [ V.symbol ~name:(if graph.encrypted then "lock.doc" else "folder") ()
                   ; V.column ~spacing:3. ~alignment:Leading
-                      [V.text graph.name; V.of_lui (fun context parent ->
+                      [V.text graph.name; V.of_lui (Lui_elements.scoped (fun context ->
                         Lui_elements.text ~value:(subtitle snapshot.live)
                           ?value_signal:(projected context subtitle)
-                          ~foreground:"secondary" [] context parent)]
+                          ~foreground:"secondary" []))]
                     |> V.frame ~max_width:Fill
                   ; (if current then V.symbol ~name:"checkmark.circle" ()
                      else V.empty ()) ]
@@ -311,7 +311,7 @@ let view ?picker_signal props ~on_action =
                        ~title:"Connect your account to manage local copies." ~enabled:false ()]
                      else [])]
                 () |> V.with_test_id (Ui.Test_id.string ("graph-picker-options:" ^ id)) in
-            Ui.mount (V.row ~spacing:8. [select; options] |> V.frame ~max_width:Fill) context parent)
+            Ui.mount (V.row ~spacing:8. [select; options] |> V.frame ~max_width:Fill)))
           in
           V.Native_list.row ~key:(Ui.Key.string id) ~separator:Hidden row
         ) (Rrbvec.to_seq snapshot.graphs) |> List.of_seq in

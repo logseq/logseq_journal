@@ -98,9 +98,10 @@ let view
   let page_control id label command =
     Lui_elements.button
       ~key:id
+      ~text:label
       ~accessibility_identifier:id
       ~on_press:(fun _ -> on_action command)
-      [ Lui_elements.text ~value:label [] ]
+      []
   in
   let pagination =
     (if page > 0

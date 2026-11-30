@@ -288,7 +288,7 @@ let view_content
       items
   in
   let thumbnail_slots = ordered_thumbnail_slots ~known:known_thumbnails thumbnails in
-  Ui.View.of_lui (fun context parent ->
+  Ui.View.of_lui (L.custom (fun context parent ->
     let context = Lui_ui.child_context context ("media:" ^ scope ^ ":" ^ root) in
     let preview =
       Signal.state_at context.ui_scheduler context.ui_state_scope preview_slot None
@@ -420,7 +420,7 @@ let view_content
       then close_preview ()) in
     Signal.on_dispose context.ui_scope (fun ()->stop_interaction ();close_preview ());
     let reactive_item (item : Journal_media_runtime.item) render =
-      fun context parent ->
+      L.scoped (fun context ->
       let owner = asset_root item.token in
       let current =
         Signal.state context.Lui_ui.ui_scheduler (Store.item store owner item.token)
@@ -442,9 +442,7 @@ let view_content
                ~default:{ item with presentation = Journal_media.Hidden }
            in
            render { selected with file_type = item.file_type })
-        (Signal.value current)
-        context
-        parent
+        (Signal.value current))
     in
     let render_item ~gallery (item : Journal_media_runtime.item) =
       let visible _ = emit ~target_root:(asset_root item.token) ~asset:item.token Asset in
@@ -697,11 +695,11 @@ let view_content
            zero-height overlay does not add gallery gaps or intercept presses. *)
         L.stack [ content; L.column ~key:"media-observers" ~gap:0 ~height:0 observers ]
     in
-    content context parent)
+    L.mount context ?parent content))
 ;;
 
 let reactive_structure store ~roots ~on_region build =
-  Ui.View.of_lui (fun context parent ->
+  Ui.View.of_lui (L.scoped (fun context ->
     let version = Signal.state context.Lui_ui.ui_scheduler 0 in
     let seen = Hashtbl.create (List.length roots) in
     List.iter
@@ -722,9 +720,7 @@ let reactive_structure store ~roots ~on_region build =
       (fun _ ->
          on_region "media-structure-build";
          Ui.mount (build ()))
-      (Signal.value version)
-      context
-      parent)
+      (Signal.value version)))
 ;;
 
 let view

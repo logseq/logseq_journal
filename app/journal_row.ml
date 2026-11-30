@@ -138,7 +138,7 @@ let view
     | _ -> None
   in
   let content = Ui.mount (V.column ~spacing:12. ~alignment:Leading preview_labels) in
-  let details (context : Lui_ui.ui_context) parent =
+  let details = L.scoped (fun (context : Lui_ui.ui_context) ->
     let creator =
       Option.bind creator_id (fun id ->
         Option.map (fun name -> id, name) (creator_name context id))
@@ -156,8 +156,7 @@ let view
         encode (Signal.sample name), Some payload_signal
     in
     Journal_lui_native.mount
-      ~payload ?payload_signal ~children:[ content ] ?on_event Journal_lui_native.chrome_identifier
-      context parent
+      ~payload ?payload_signal ~children:[ content ] ?on_event Journal_lui_native.chrome_identifier)
   in
   let label =
     V.column ~spacing:12. ~alignment:Leading [ V.of_lui details ]

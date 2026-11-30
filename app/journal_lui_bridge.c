@@ -372,6 +372,28 @@ LUI_EXPORT int32_t lui_ocaml_virtual_window(int64_t node, int64_t generation,
   return release_and_deliver(response);
 }
 
+LUI_EXPORT int32_t lui_ocaml_virtual_retention_utf8(
+    int64_t owner, int64_t ticket, const char *receipt, int32_t length) {
+  const char *name = "lui_ocaml_virtual_retention_utf8";
+  if (!runtime_started || owner <= 0 || owner > Max_long ||
+      ticket <= 0 || ticket > Max_long || receipt == NULL || length < 0) {
+    completed(operation_for(name), 4);
+    return 0;
+  }
+  patch_response response = pending_response(name, 0);
+  caml_leave_blocking_section();
+  const value *dispatch = caml_named_value(name);
+  if (dispatch != NULL) {
+    CAMLparam0();
+    CAMLlocal2(receipt_value, result);
+    receipt_value = caml_alloc_initialized_string((mlsize_t)length, receipt);
+    result = caml_callback3_exn(*dispatch, Val_long(owner), Val_long(ticket), receipt_value);
+    response = copy_patch(name, result);
+    CAMLdrop;
+  }
+  return release_and_deliver(response);
+}
+
 LUI_EXPORT int32_t lui_ocaml_stop(void) {
   patch_response response = pending_response("lui_ocaml_dispose",0);
   caml_leave_blocking_section();

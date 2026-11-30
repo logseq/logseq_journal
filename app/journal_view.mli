@@ -437,7 +437,7 @@ module View : sig
         { buttons_action_label : string
         ; buttons_action_icon : string
         ; buttons_action_text : string option
-        ; buttons_action_menu : Lui_elements.t list
+        ; buttons_action_menu : Lui_elements.dropdown_menu_item_el list
         ; buttons_action_on_dismiss : Event.handler option
         }
 

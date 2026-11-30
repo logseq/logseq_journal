@@ -93,6 +93,8 @@ let dispatch = function
   | VirtualWindow (node, generation, first, last, pins) ->
     patch node (Printf.sprintf "virtualWindow:%d:%d:%d:%s" generation first last
       (String.concat "," (List.map string_of_int pins)))
+  | VirtualRetention (owner, ticket, receipt) ->
+    patch owner (Printf.sprintf "virtualRetention:%d:%s" ticket receipt)
   | Picked (node, payload) -> patch node ("picked:" ^ payload)
   | PressModifiers (node, modifiers) -> patch node ("pressModifiers:" ^ string_of_int modifiers)
   | PressDetail (node, detail) -> pointer_patch "pressDetail" node detail
@@ -103,7 +105,8 @@ let dispatch = function
   | ContextMenuPress (node, detail) -> pointer_patch "contextMenuPress" node detail
   | Load node -> patch node "load"
   | NavigatePrevious _ | NavigateNext _ | NavigationKey _ | ScrollEdges _
-  | PointerMove _ | PointerCancel _ | ToggleChangedDetail _ ->
+  | PointerMove _ | PointerCancel _ | ToggleChangedDetail _ | FocusWithinChanged _
+  | SelectionChanged _ | TextEdit _ ->
     failwith "event is not emitted by the Apple host"
   | ExtensionEvent _ -> failwith "extension bypassed its host hook"
 ;;

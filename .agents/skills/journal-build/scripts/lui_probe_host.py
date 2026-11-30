@@ -38,6 +38,9 @@ def stage(host, app_swift, bundle_id, display_name, swift_names=None):
     for name in names:
         shutil.copy2(ROOT / "swift" / name, swift_dir / name)
     shutil.copy2(ROOT / "swift" / "Package.swift", swift_dir / "Package.swift")
+    resolution = ROOT / "swift" / "Package.resolved"
+    if resolution.is_file():
+        shutil.copy2(resolution, swift_dir / resolution.name)
     shutil.copytree(ROOT / "swift" / "HighlightJS", swift_dir / "HighlightJS", dirs_exist_ok=True)
     (swift_dir / "App.swift").write_text(app_swift)
     (Path(host) / "apple").mkdir(exist_ok=True)

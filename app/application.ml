@@ -3038,12 +3038,12 @@ module Favorites_list = struct
         (fun key label ->
            let menu = if Keys.mem key block_keys then
              [Lui_elements.context_menu
-               [Lui_elements.menu_item ~text:"Copy" ~icon:(`app "doc-on-doc")
+               [Lui_elements.context_menu_item ~text:"Copy" ~icon:(`app "doc-on-doc")
                   ~disabled:(not actions_enabled)
                   ~on_press:(fun _ -> Ui.Event.Handler.Private.invoke on_copy
-                    (Ui.Event.Payload.Text key)) []]]
+                    (Ui.Event.Payload.Text key)) ()]]
              else [] in
-           Lui_elements.list_item ~key ~separator:`hidden
+           Lui_elements.list_section_item ~key ~separator:`hidden
              ~accessibility_identifier:("favorite-open:" ^ key)
              ~disabled:(not actions_enabled)
              ~on_press:(fun _ -> Ui.Event.Handler.Private.invoke on_open
@@ -3054,11 +3054,11 @@ module Favorites_list = struct
     V.of_lui (Lui_elements.list ~key:"favorites-native-list" ~style:`plain ~grow:1.
       ~accessibility_identifier:"favorites-native-list" ~track_visible_range:true
       ~on_visible_range:(function
-        | Lui_protocol.VisibleRange (_,first,last) ->
+        | Lui_elements.Range {first; last} ->
           Ui.Event.Handler.Private.invoke on_visible_range
             (Ui.Event.Payload.Visible_range {first_index=Int64.of_int first;
               last_exclusive=Int64.of_int last})
-        | _ -> ())
+        | Edges _ -> ())
       [Lui_elements.list_section ~key:"favorites" ~separator:`hidden
         ~footer:(Ui.mount footer) rows])
     |> V.Body.static
@@ -3888,10 +3888,10 @@ let manager_page ?picker_signal state dispatch =
     | Diagnostics -> dispatch.send Open_diagnostics in
   match props, picker_signal with
   | Journal_manager_view.Picker _, Some source ->
-    V.of_lui (fun context parent ->
+    V.of_lui (Lui_elements.scoped (fun context ->
       let picker_signal = Signal.map manager_picker_live source in
       Signal.on_dispose context.Lui_ui.ui_scope (fun () -> Signal.dispose_signal picker_signal);
-      Ui.mount (Journal_manager_view.view ~picker_signal props ~on_action) context parent)
+      Ui.mount (Journal_manager_view.view ~picker_signal props ~on_action)))
     |> V.Body.static
   | _ -> Journal_manager_view.view props ~on_action
 ;;
@@ -9245,7 +9245,7 @@ let start
            operation_feedback ~scope:"root" ~state:current dispatch (V.Body.static root))
     in
     let navigator =
-      V.of_lui (fun context parent ->
+      V.of_lui (Lui_elements.scoped (fun context ->
         let mapped =
           Signal.map (fun current -> Journal_routes.path current.routes) model_signal
         in
@@ -9289,7 +9289,7 @@ let start
                 model_signal
             in
             let local : Lui_elements.t =
-              fun context parent ->
+              Lui_elements.scoped (fun context ->
               Signal.on_dispose context.Lui_ui.ui_scope (fun () ->
                 Signal.dispose_signal projected);
               Lui_elements.stack
@@ -9342,14 +9342,10 @@ let start
                                ~state:focused
                                dispatch))
                     projected
-                ]
-                context
-                parent
+                ])
             in
             Lui_elements.column ~grow:1.0 [ local ])
-          ()
-          context
-          parent)
+          ()))
     in
     let modal state =
       let tokens =
@@ -9486,7 +9482,7 @@ let start
         ; settings
         ]
     in
-    let body = V.of_lui (fun context parent ->
+    let body = V.of_lui (Lui_elements.scoped (fun context ->
       let presentation = Signal.map (fun current ->
         match current.modal, Timeline_filter.sheet current.filters with
         | Filters_sheet, Some draft -> filters_page current dispatch draft
@@ -9499,8 +9495,8 @@ let start
         ~payload:(Signal.sample payload) ~payload_signal:payload
         ~children:[ Journal_view.mount body ]
         ~on_event:(fun event -> snd (Signal.sample presentation) event)
-        Journal_lui_native.chrome_identifier context parent) in
-    let body = V.of_lui (fun context parent ->
+        Journal_lui_native.chrome_identifier)) in
+    let body = V.of_lui (Lui_elements.scoped (fun context ->
       let payload = Signal.map (fun current ->
         if current.modal = Feature_demos
         then {|{"mode":"feature-demos","visible":true}|}
@@ -9511,7 +9507,7 @@ let start
         ~children:[ Journal_view.mount body ]
         ~on_event:(fun event ->
           if event.Journal_lui_native.payload = "dismissed" then dispatch.send Close_feature_demos)
-        Journal_lui_native.chrome_identifier context parent) in
+        Journal_lui_native.chrome_identifier)) in
     V.Body.theme ~data:(application_theme ()) (V.Body.static body)
   in
   let show_graphs state =
@@ -9607,7 +9603,7 @@ let start
             then Some(`String(owner_key owner)) else None)next)]) in
       if Signal.sample (Signal.value payload)<>json then Signal.set payload json
     in
-    let host owner_source host_context parent =
+    let host owner_source = Lui_elements.scoped (fun host_context ->
       let owner=Signal.sample owner_source in
       let key=owner_key owner in
       let initial=host_model (root ()) owner in
@@ -9672,7 +9668,7 @@ let start
       let body=Lui_elements.dyn ~equal:equal_host_shell
         (fun current->Journal_view.mount(body_view ~graph_host:true ~timeline_store ~media_store ~set_state:owned_update
           source presentation_header current owned_dispatch scroll)) source in
-      Journal_view.mount (Journal_header.timeline_host ~owner:key (V.of_lui body)) host_context parent
+      Journal_view.mount (Journal_header.timeline_host ~owner:key (V.of_lui body)))
     in
     refresh (root ());
     let unsubscribe=Signal.subscribe model_signal refresh in

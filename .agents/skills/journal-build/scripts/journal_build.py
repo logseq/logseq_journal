@@ -1267,6 +1267,9 @@ int32_t lui_ocaml_visible_range(int64_t n, int64_t first, int64_t last)
 int32_t lui_ocaml_virtual_window(int64_t n, int64_t generation, int64_t first,
     int64_t last, const int64_t *pins, int32_t count)
   { (void)n; (void)generation; (void)first; (void)last; (void)pins; (void)count; return 1; }
+int32_t lui_ocaml_virtual_retention_utf8(
+    int64_t owner, int64_t ticket, const char *receipt, int32_t length)
+  { (void)owner; (void)ticket; (void)receipt; (void)length; return 1; }
 int32_t lui_ocaml_picked(int64_t n, const char *payload) { (void)n; (void)payload; return 1; }
 int32_t journal_ocaml_extension_event(int64_t n, const char *name, const char *p)
   { (void)n; (void)name; (void)p; return 1; }
