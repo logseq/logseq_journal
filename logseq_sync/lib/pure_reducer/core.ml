@@ -2275,8 +2275,17 @@ let outbox_transition_applied core (result : outbox_transition_result) =
                   settled_sync_phase ~baseline:(Option.is_none through) demanded
               }
           in
-          let pulled = request_pull ?through ~force:(Option.is_none through) next in
-          { pulled with effects = publish pulled.next :: pulled.effects }
+          (match result.commit.transition with
+           | Reject_group { resolution = Stale _; _ } when not (pull_in_progress next) ->
+             (* The checkpoint already covers the rejection. No pull completion
+                will arrive to replan the requeued writes. *)
+             let planned = plan_submission next in
+             if planned.effects = []
+             then { planned with effects = [ publish planned.next ] }
+             else planned
+           | _ ->
+             let pulled = request_pull ?through ~force:(Option.is_none through) next in
+             { pulled with effects = publish pulled.next :: pulled.effects })
         | Submit_group _ | Retry_group _ ->
           let planned = plan_submission next in
           { next = planned.next; effects = publish next :: planned.effects }))
