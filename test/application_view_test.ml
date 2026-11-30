@@ -7907,11 +7907,16 @@ let test_graph_picker_controls scenario () =
                { previous.snapshot.startup with authenticated = not previous.snapshot.startup.authenticated } } }
            | Refresh_catalog _ when restored_catalog ->
              publish { previous with snapshot = { previous.snapshot with startup =
-               { previous.snapshot.startup with network_phase = Online_by_user };
-               catalog = List.rev previous.snapshot.catalog } }
+               { previous.snapshot.startup with network_phase = Online_by_user } } }
            | Reconcile_authenticated_user { user_id = Some "synthetic" } when restored_catalog ->
              publish { previous with snapshot = { previous.snapshot with startup =
-               { previous.snapshot.startup with authenticated = true } } }
+               { previous.snapshot.startup with authenticated = true; catalog_loading = true } } }
+           | Set_foreground false when restored_catalog ->
+             (* The test releases the simulated Fetch_catalog completion after
+                the renderer has applied the verified identity. *)
+             publish { previous with snapshot = { previous.snapshot with
+               startup = { previous.snapshot.startup with catalog_loading = false };
+               catalog = List.rev previous.snapshot.catalog } }
            | Refresh_catalog _ when scenario = `Refresh_failure || scenario = `Refresh_after_presence_failure ->
              publish { previous with snapshot = { previous.snapshot with
                last_error = Some "Synthetic catalog refresh failed. Try again." } }
@@ -8113,15 +8118,21 @@ let test_graph_picker_controls scenario () =
         wait "Refresh opens native authentication permission" (fun () -> !online_requests > 0);
         let pre_auth_inspections = Atomic.get inspections in
         native_authentication (Some "synthetic");
-        wait "the restored account becomes authenticated" (fun () ->
-          (Atomic.get current).snapshot.startup.authenticated);
+        let delete_first = "graph-picker-delete:" ^ Logseq_db_types.Graph_types.Uuid.to_string first in
+        wait "the renderer receives verified identity before catalog completion" (fun () ->
+          (Atomic.get current).snapshot.startup.authenticated
+          && List.assoc_opt "enabled" (Hashtbl.find props (node delete_first)) = Some (`Bool true));
+        (match W.send (Option.get !client) (Service.Client_command (Set_foreground false)) with
+         | W.Accepted _ -> ()
+         | _ -> Alcotest.fail "the deferred catalog completion was not admitted by the fixture");
         wait "the new first graph becomes downloadable after Refresh without scrolling" (fun () ->
           Option.is_some (find "text" "Download and open"));
         Alcotest.(check int) "automatic checks wait for verified identity" 0 pre_auth_inspections;
         Alcotest.(check bool) "the row has no stale account denial" false
           (Option.is_some (find "text" "The graph account is no longer current."));
         for _ = 1 to 10 do range (); consume (hooks.pump ()) done;
-        Alcotest.(check int) "the visible row reuses its presence observation" 1 (Atomic.get inspections)
+        Alcotest.(check int) "each first row is checked once across catalog reconciliation" 2
+          (Atomic.get inspections)
       ) else if scenario = `Manager_startup then (
         let startup () = Hashtbl.to_seq props |> Seq.find_map (fun (id, fields) ->
           match List.assoc_opt "payload" fields with
