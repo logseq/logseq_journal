@@ -1,7 +1,5 @@
 (** Track durable upload checkpoints for explicit asset imports.
 
-    {1 TLDR}
-
     {!initial} validates the upload configuration and creates a [Prepared]
     checkpoint at revision zero. Use {!step} with an advance or restore request
     to compute the next checkpoint. A successful step emits no instructions.
@@ -43,17 +41,7 @@ type input_event =
 type rejection = Invalid_phase_transition | Invalid_checkpoint
 type output_instruction = Rejected of rejection
 
-(** {1 Minimal usage example}
-
-    The upload owner supplies the current [checkpoint] and [persist_and_install],
-    which persists the candidate and installs it after a successful write:
-    {[
-      match step checkpoint (Advance Local_committed) with
-      | { next; effects = [] } -> persist_and_install next
-      | { effects = Rejected _ :: _; _ } -> Error "Checkpoint transition rejected"
-    ]} *)
-
-(** {1 Construction and validation} *)
+(** Persist the candidate checkpoint before installing it. *)
 
 (** An upload identity and staged-file description. Initialization requires a
     nonempty origin and account, a valid nonblank UTF-8 title of at most 1024 bytes
@@ -103,8 +91,6 @@ val prepare
   -> metadata_mutation:Graph_types.Uuid.t
   -> (t, string) result
 
-(** {1 Lifecycle and recovery} *)
-
 (** Advance one phase and increment the revision. An incomplete checkpoint may
     also advance to [Cancelled]. [Complete] and [Cancelled] are terminal. *)
 val advance : t -> phase -> (t, string) result
@@ -122,8 +108,6 @@ module Pure_codec : sig
   val encode : t -> string
   val decode : string -> (t, string) result
 end
-
-(** {1 Observation and helpers} *)
 
 (** Share the production machine with pure tests. Generated requests include
     legal advances, recovery inputs, and requests that should be rejected. *)

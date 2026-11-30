@@ -19,8 +19,7 @@ val format_bytes : int -> string
 val admission_rows : Admission_refresh.observation -> (string * string) list
 
 module Account_pure_lifecycle : sig
-  (** {1 TLDR}
-
+  (**
       Admit verified native accounts while previous runtime and worker owners
       retire. This process-local machine is pure. Application verifies native
       frames and interprets the returned instructions. *)
@@ -51,31 +50,11 @@ module Account_pure_lifecycle : sig
      and type config := config
      and type init_error := init_error
 
-  (** {1 Minimal usage example}
+  (** Install [next] before interpreting effects in order. Recheck each claim
+      with {!current} when executing it. Queue [Previous_retired] only after
+      the old owners have retired. *)
 
-      The caller supplies a checked [verification], the [needs_retirement]
-      fact and an instruction interpreter [interpret]. Install the new state
-      before interpreting effects in order. Recheck each claim with {!current}
-      when interpreting it, including on later queued turns.
-      {[
-        let admit ~interpret ~verification ~needs_retirement =
-          match initial () with
-          | Ok initial_state ->
-            let state = ref initial_state in
-            let dispatch event =
-              let transition = step !state event in
-              state := transition.next;
-              List.iter (interpret ~state) transition.effects
-            in
-            dispatch (Verified { verification; needs_retirement });
-            dispatch
-          | Error _ -> .
-      ]}
-      Queue [Previous_retired] in a later serialized turn after the old owners
-      have actually retired. *)
-
-  (** {1 Lifecycle and recovery}
-
+  (**
       During retirement, verification revokes current authority without
       installing the new account. Further frames replace the pending claim
       without requesting retirement again. Only the latest signed-in claim
@@ -86,8 +65,6 @@ module Account_pure_lifecycle : sig
       retirement. [Stop] also suppresses signed-in verifications until
       [Resume]. Duplicate retirement confirmations after cleanup are ignored.
       An exhausted claim serial forces revocation in place of installation. *)
-
-  (** {1 Observation and helpers} *)
 
   val waiting : t -> bool
   val verification : claim -> verification
@@ -170,8 +147,6 @@ type cleanup = Discard_staged_file of Journal_asset_import.staged
 (** Reduce Journal root navigation, capture lifecycle, graph changes, and typed worker
     completions.
 
-    {1 TLDR}
-
     [initial] prepares the root model. [step] computes its next state and ordered
     instructions without doing I/O. After the transition passes the persistence
     check and the application installs its next state, it interprets instructions
@@ -217,27 +192,10 @@ module Root_navigation : sig
      and type config := config
      and type init_error := init_error
 
-  (** {1 Minimal usage example}
+  (** Start with [initial Startup]. Check persistence before installing [next],
+      then execute cleanup and telemetry effects in order. *)
 
-      The serialized caller supplies [state], [event], [before_install] for the
-      persistence check, [discard] for guarded cleanup, and [record_feed] for
-      startup telemetry.
-      {[
-        let transition = Root_navigation.step !state event in
-        match before_install !state transition.next with
-        | Error _ as error -> error
-        | Ok () ->
-          state := transition.next;
-          List.iter (function
-            | Root_navigation.Cleanup cleanup -> discard cleanup
-            | Record_feed_loaded { days; entries } -> record_feed ~days ~entries)
-            transition.effects;
-          Ok ()
-      ]}
-      Use [initial Startup] when starting the application. *)
-
-  (** {1 Lifecycle and recovery}
-
+  (**
       A matching picker request may transfer staging ownership to the draft.
       An unowned stale reply returns cleanup only for paths the composer does
       not own. Closing Capture keeps its draft. A graph replacement retains
@@ -246,8 +204,6 @@ module Root_navigation : sig
       presentation and records the first request when a local day is available.
       Startup telemetry is requested on the first accepted complete feed result.
       Partial results and stale or duplicate completions do not request telemetry. *)
-
-  (** {1 Observation and helpers} *)
 
   val next_graph
     :  current:Logseq_db_types.Graph_types.Uuid.t

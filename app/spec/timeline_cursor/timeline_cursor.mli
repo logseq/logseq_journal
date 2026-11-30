@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Timeline uses the worker's sealed snapshot-scoped paging values for dates,
     direct page roots and direct preview children. This module is the App name
     for that protocol; it owns no I/O, snapshots, cache or persistent state.
@@ -10,30 +9,14 @@
 
 module Worker = Journal_worker_coordination.Worker_api
 
-(** {1 Minimal usage example}
-
-    The caller supplies [page], a session executor [run] using the validated
-    worker budget, and its current request generation:
-    {[
-      let query = roots ~page in
-      match run (Worker.Timeline_read { query; after = None }) with
-      | Ok (Ok packet) ->
-        if request_is_current () then
-          install packet.items packet.receipt packet.next
-      | Ok (Error error) -> report_paging_error error
-      | Error error -> report_worker_error error
-    ]}
-    [run], [request_is_current], [install] and the reporters are caller callbacks.
-    A [More cursor] resumes with [after = Some cursor]; [End] has no next read.
-    Retain its receipt until the query leaves the loaded window, even at [End]. *)
-(** {1 Capability details} *)
+(** Install a page only for the current request generation. Retain the receipt
+    until the query leaves the loaded window, including at [End]. *)
 
 include module type of struct
   include Worker.Timeline
 end
 
-(** {1 Lifecycle and recovery}
-
+(**
     Database and worker guarantees:
 
     - Dates require an authoritative journal-index version covering membership,

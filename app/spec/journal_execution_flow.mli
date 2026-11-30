@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Explain the important Journal execution paths using existing specification
     types: App coordination, DB Worker execution, Sync, durable writes, observation
     and resource retirement. This file contains documentation only. It exports no
@@ -49,8 +48,6 @@
     Trace blocks describe values produced/consumed by owners, not instructions to
     manufacture private constructors or sealed capabilities. Host-only operations
     are stated explicitly rather than replaced by fictional APIs.
-
-    {1 Minimal usage example}
 
     Read one Journal page after real bootstrap has supplied an Open [A.session].
     The caller supplies the serialized coordinator state and its existing runner.
@@ -103,8 +100,6 @@
     If consumption is deferred to another App turn, revalidate the reply with
     [AC.revalidate_reply] against that turn's view before applying it. Forgetting
     a ticket does not release an observation, demand or file lease.
-
-    {1 Construction and validation}
 
     {2 Host startup and the first usable session}
 
@@ -170,8 +165,6 @@
     {!Logseq_db_worker_contract.Worker_pure_mutation}.
     Those are existing boundary inputs, not types defined here. The examples keep
     them opaque and never invent their representation or a packing function.
-
-    {1 Capability details}
 
     {2 App request, Service transport and Worker read}
 
@@ -529,8 +522,6 @@
     completion and finalization separately tracked; no retry may leak an orphan
     retain or silently replay a previously completed physical release.
 
-    {1 Lifecycle and recovery}
-
     {2 Retry without changing identity}
 
     Preserve complete immutable intent bytes before first send. On restart,
@@ -587,8 +578,6 @@
     [SR.shutdown] alone is not a checked join receipt. [Websocket_closed] reports
     connection closure; [Websocket_retired] reports actual resource/callback
     retirement. A shutdown flag or empty mailbox cannot substitute for these facts.
-
-    {1 Observation and helpers}
 
     {2 Reading progress without creating another owner}
 

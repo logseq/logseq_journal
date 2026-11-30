@@ -1,24 +1,6 @@
-(** {1 TLDR}
-
-    Own the app's graph requests, retained projections and mutation chains in
-    memory. The host executes outputs and returns worker completions. Binding a
-    mutation returns [Ok ()] only after its business owner records the intent;
-    errors retain their specific cause and leave that binding uninstalled.
-
-    {1 Minimal usage example}
-
-    The caller supplies the runtime, dispatched request, session and presentation:
-    {[
-      match worker_intent runtime request session with
-      | Error error -> report_worker_error error
-      | Ok intent ->
-        match bind_mutation runtime request ~presentation ~intent with
-        | Error error -> report_binding_error error
-        | Ok () -> dispatch intent
-    ]}
-    [report_worker_error], [report_binding_error] and [dispatch] belong to the host.
-
-    {1 Capability details} *)
+(** The host executes outputs and returns Worker completions. Dispatch a Worker
+    intent only after [bind_mutation] succeeds. A failed binding preserves its
+    cause and leaves the intent uninstalled. *)
 
 type worker_failure =
   { operation : string

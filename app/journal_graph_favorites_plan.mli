@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Plan Favorites list, membership and target reads for one Graph Runtime.
     The runtime owns worker authority and correlation. The reducer owns the
     current epoch and dependency state and returns ordered instructions. *)
@@ -73,42 +72,20 @@ include Stm_spec.S
    and type config := config
    and type init_error := init_error
 
-(** {1 Minimal usage example}
-
-    [request] is the caller's list request. [interpret] registers each
-    requested query with the runtime and publishes its notifications.
-    Queue worker completions for a later serialized turn.
-
-    {[
-      let state = ref (Result.get_ok (Journal_graph_favorites_plan.initial ())) in
-      let apply event =
-        let transition = Journal_graph_favorites_plan.step !state event in
-        state := transition.next;
-        List.iter interpret transition.effects
-      in
-      apply (Journal_graph_favorites_plan.Load request)
-    ]}
-
-    {1 Lifecycle and recovery}
-
-    A [read] is a process-local correlation value. Retain it with the
-    corresponding typed worker query and return it only for that read's
-    completion. Reset or a successful first list page retires prior
-    dependency and membership reads. A change during a pending target read
-    causes a replacement before the held snapshot can be used. Pass
-    [Abandoned read] when the runtime retires a request without a completion.
-    Only the read currently holding that dependency or membership slot can
-    release it. Later dependency changes can then schedule a new read.
-    Forward [Observe_reference] with the completed request's original source
-    epoch. Dirty or obsolete completions do not emit this instruction. *)
+(** Install [next] before interpreting effects. Retain each [read] with its
+    Worker query and return it only with that query's completion on a later
+    serialized turn. Reset or a successful first list page retires prior
+    dependency and membership reads. A change during a pending read requires a
+    replacement before its snapshot can be used. Use [Abandoned read] when
+    retiring a request without a completion. Only the current read can release
+    its slot. Forward [Observe_reference] with the original request's source
+    epoch. Dirty or obsolete completions do not emit it. *)
 
 val current : t -> read -> bool
 val accepts_list : read -> bool
 val accepts_page : t -> read -> bool
 val accepts_block : t -> read -> bool
 val accepts_memberships : read -> bool
-
-(** {1 Observation and helpers} *)
 
 val is_page_target : t -> string -> bool
 val operation_name : read -> string

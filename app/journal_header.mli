@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Compose Journals and Favorites page chrome around caller-owned content.
     The caller owns navigation and composer state and handles control actions.
     Use {!view} for a static presentation or {!reactive_view} to update
@@ -30,19 +29,8 @@ type presentation =
   ; composer_open : bool
   }
 
-(** {1 Minimal usage example}
-
-    Wrap a timeline body with the current graph's [presentation_signal] and
-    caller-provided action handlers. Set [composer_open] while the iOS inline
-    composer occupies the bottom of the page.
-    {[
-      reactive_view ~presentation_signal ~key ~platform ~context:Context.journals
-        ~sync_phase:None ~sync_error:None ~on_error_info:None ~on_account_action:None
-        ~local_deletion_available:false ~filter_control:None ~on_journals ~on_favorites
-        ~on_capture ~capture_enabled:true ~capture_expanded:None ~body
-    ]}
-
-    {1 Construction and validation} *)
+(** Set [composer_open] while the inline composer occupies the bottom of the
+    iOS page. *)
 
 val view
   :  key:Journal_view.Key.t

@@ -1,22 +1,6 @@
-(** {1 TLDR}
-
-    Define immutable, owner-bound mutation intents and their durable outcomes.
-    Constructors validate payloads; this module performs no I/O. Commitment is
-    distinct from presentation, and an unknown outcome proves neither rejection
-    nor rollback. [Unknown_with_cause] carries only a bounded allowlisted
-    diagnostic from the same operation, never arbitrary exception text.
-
-    {1 Minimal usage example}
-
-    The caller supplies its logical owner, stable [mutation_id] and [command].
-    It retains the constructed bytes across uncertain execution:
-    {[
-      match create_mutation ~origin ~user ~graph ~mutation_id command with
-      | Error message -> Error message
-      | Ok mutation -> Ok (encode (Mutation_intent mutation))
-    ]}
-
-    {1 Construction and validation} *)
+(** Retain the exact mutation bytes across uncertain execution. An unknown
+    outcome proves neither rejection nor rollback. [Unknown_with_cause] carries
+    only a bounded, allowlisted diagnostic from the same operation. *)
 
 module Uuid = Graph_types.Uuid
 module Data = Worker_pure_data

@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Interpret the coordinator's private instructions through the existing Worker
     client and its single host pump. {!create} borrows that client/account and
     queues binding/bootstrap events; success does not imply Ready. {!submit}
@@ -17,23 +16,10 @@ type delivery = private { disposition : disposition; error : Worker.error option
 
 type shutdown_state = Draining | Stopped | Shutdown_failed of Worker.error
 
-(** {1 Minimal usage example}
-
-    The caller supplies the existing [client], verified [managed_origin]/[user_id],
-    [post] that queues serialized coordinator events, and the host's [publish]:
-    {[
-      match create ~client ~managed_origin ~user_id ~post ~publish with
-      | Error error -> Error error
-      | Ok runner -> Ok runner
-    ]}
-    Keep the returned runner in the host. For each coordinator transition install
-    [next] first, then [List.iter (submit runner) transition.instructions]. Route
-    the existing pump through [on_event] before legacy dispatch and honor its
-    [disposition]. During retirement keep delivering real cleanup events and call
-    [shutdown runner] after progress until [Stopped]; retain failures for retry.
-    Closing the shared client also waits for every other owner. *)
-
-(** {1 Construction and validation} *)
+(** Install coordinator state before [submit]. Route the pump through
+    [on_event] before legacy dispatch and honor its disposition. During
+    retirement deliver cleanup events and retry [shutdown] after progress until
+    [Stopped]. Closing the client also waits for other owners. *)
 
 val create
   : client:client -> managed_origin:string -> user_id:string
@@ -53,8 +39,6 @@ val create
     permanent handler (Mailbox has no unsubscribe). post queues serialized later
     turns; publish does not own UI/business state. Ready comes only from the
     correlated registered Service baseline, never from independent legacy pushes. *)
-
-(** {1 Capability details} *)
 
 val on_event : t -> (Logseq_db_worker_lui.Logseq_db_worker_lui_service.response, Logseq_db_worker_lui.Logseq_db_worker_lui_service.push) Logseq_db_worker_lui.Journal_worker.event -> delivery
 
@@ -112,8 +96,6 @@ val submit : t -> Worker_pure_coordinator.instruction -> unit
     Admission is not an action ACK: only matching Host_change_applied permits host
     UI/auth/client continuation. Unknown outcomes retain their original permission
     and cleanup owner; they are never replayed with a fresh receipt. *)
-
-(** {1 Lifecycle and recovery} *)
 
 val shutdown : t -> shutdown_state
 

@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     The Task Catalog reducer owns one graph's status definitions, default,
     paginated scan and point-read fences. It consumes graph events and Worker
     read results and emits ordered read and publication instructions without
@@ -62,35 +61,16 @@ include Stm_spec.S
    and type input_event := input_event
    and type output_instruction := output_instruction
 
-(** {1 Minimal usage example}
-
-    The host supplies [next_epoch] as the current position of its request
-    sequence and [interpret] as the instruction runner.
-    {[
-      match initial (limits ~page_size ~max_deletions) with
-      | Error Invalid_limits -> Error Invalid_limits
-      | Ok initial_state ->
-        let state = ref initial_state in
-        let dispatch event =
-          let { next; effects } = step !state event in
-          state := next;
-          List.iter interpret effects
-        in
-        dispatch (Graph_ready (next_epoch ()));
-        Ok dispatch
-    ]}
-    The runner sends completions back through [dispatch] on a later serialized
-    turn. *)
-
-(** {1 Construction and validation} *)
+(** [Graph_ready] takes the host's current request sequence. Install [next]
+    before interpreting effects and queue completions for later serialized
+    turns. *)
 
 (** Both limits must be positive. [page_size] bounds definition batches and
     the runner uses the same size for its catalog queries. [max_deletions]
     bounds the deletion fences retained during a scan. *)
 val limits : page_size:int -> max_deletions:int -> config
 
-(** {1 Capability details}
-
+(**
     The host supplies the next fresh position in a single, increasing request
     sequence when an event can start a scan or allocate definition reads.
     A definition instruction lists batches in UUID order. The runner reserves
@@ -101,8 +81,7 @@ val limits : page_size:int -> max_deletions:int -> config
     validating the Worker response's length and identifier correspondence.
     Publications sort definitions by order and then UUID. *)
 
-(** {1 Lifecycle and recovery}
-
+(**
     [Graph_ready] starts a scan once per graph initialization or [Resync].
     A scan stays incomplete through pagination, failure and abandonment.
     A resync keeps the last definitions and default until refreshed; a reset
@@ -115,8 +94,6 @@ val limits : page_size:int -> max_deletions:int -> config
     a default change even when the definition list stays the same.
     If too many deletions arrive during a scan, the reducer restarts it before
     publishing the delta. *)
-
-(** {1 Observation and helpers} *)
 
 (** Before the scan is complete, absence is inconclusive. *)
 val status_available : t -> string -> bool

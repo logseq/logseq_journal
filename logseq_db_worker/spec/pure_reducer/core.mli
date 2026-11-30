@@ -1,41 +1,10 @@
-(** {1 TLDR}
+(** Install [next] before interpreting effects. Queue exact completions for
+    later serialized turns. Cleanup admission does not acknowledge physical
+    cleanup. Check scope and attempt identity at runtime, and retain durable
+    intent across process-local tickets. *)
 
-    Own pure DB Worker lifecycle and request routing, including graph state,
-    pending requests, Sync delegation and resource cleanup ledgers. The host owns
-    {!state}; {!initial} validates construction, and {!step} returns a {!transition}
-    with [next] and ordered [effects]. Install [next] before interpreting effects;
-    callbacks queue exact completion events for a later serialized turn. No DB,
-    network, clock or callback I/O occurs in this reducer.
-
-    The [Stm_spec.S] contract uses [t], [input_event], [output_instruction] and
-    [init_error] as aliases for [state], [event], [instruction] and [create_error].
-    {[
-      val initial : config -> (t, init_error) result
-      val step : t -> input_event -> transition
-      val view : state -> view
-    ]}
-    Cleanup admission is not a physical ACK. Scope/attempt identity must still be
-    checked at runtime; process-local tickets do not replace durable intent. *)
-
-(** {1 Minimal usage example}
-
-    The caller supplies validated [config] and the worker runner's [interpret]:
-    {[
-      match initial config with
-      | Error error -> Error error
-      | Ok first ->
-        let state = ref first in
-        let transition = step !state Start in
-        state := transition.next;
-        List.iter interpret transition.effects;
-        Ok state
-    ]}
-    [interpret] queues real completions, preserving the original effect ticket.
-    The host applies later events with the same install-before-interpret order.
-    On retirement feed [Shutdown], then continue processing admitted cleanup and
-    callback barriers; the view's shutdown flag alone is not a physical join. *)
-
-(** {1 Construction and validation} *)
+(** After [Shutdown], keep processing admitted cleanup and callback barriers.
+    The shutdown flag does not acknowledge a physical join. *)
 
 type config
 
@@ -43,8 +12,6 @@ val config
   :  worker:Logseq_db_worker_contract.Config.t
   -> sync:Logseq_sync_pure_reducer.Core.config
   -> config
-
-(** {1 Capability details} *)
 
 type graph_phase =
   | Graph_closed
@@ -59,8 +26,6 @@ type graph_state =
   ; phase : graph_phase
   ; error : Logseq_db_worker_contract.Error.t option
   }
-
-(** {2 Request and execution identities} *)
 
 type request_id
 
@@ -143,8 +108,6 @@ type output =
   | Scoped_graph_state_changed of Logseq_sync_pure_reducer.Core.graph_scope * graph_state
   | Scoped_graph_push of Logseq_sync_pure_reducer.Core.graph_scope * Worker_pure_data.changefeed_signal
   | Diagnostic of string
-
-(** {2 Upload recovery and instructions} *)
 
 type upload_recovery_ticket = private
   { scope : Logseq_sync_pure_reducer.Core.graph_scope
@@ -256,15 +219,12 @@ type coordination_state =
 val coordination_state : state -> coordination_state
 val import_context_for_scope : state -> Logseq_sync_pure_reducer.Core.graph_scope -> Logseq_sync_pure_reducer.Core.asset_context option
 
-(** {1 Lifecycle and recovery} *)
-
 (** Pure admission/epoch/tombstone ownership for real query subscriptions.
     Physical listeners and snapshot leases remain with the effect owner. A
     released logical ID cannot allocate later if Cancel overtook registration.
     This registry never infers a physical release ACK. *)
 module Observation_registry : sig
-  (** {3 TLDR}
-
+  (**
       Track query admission, publication epochs and retirement by registration
       and logical ID. The runner owns this process-local state and the physical
       listeners and read leases. Install [step]'s [next] before acting on its
@@ -314,32 +274,15 @@ module Observation_registry : sig
      and type output_instruction := output_instruction
      and type config = unit
 
-  (** {3 Minimal usage example}
-
-      The runner supplies [state], the subscription [key] and original [scope].
-      It closes the listener and joins outstanding reads in [close_listener]:
-      {[
-        let decision = step !state (Release_requested (key, scope)) in
-        state := decision.next;
-        match decision.effects with
-        | [ Release_decided (Release | Already_released | Unknown) ] ->
-          close_listener key;
-          state := (step !state (Physical_release_completed (key, scope))).next;
-          Ok ()
-        | [ Release_decided (Release_full | Wrong_owner) ] ->
-          Error "Observation cleanup was refused"
-        | _ -> assert false
-      ]}
-      Use [Creator_completed] after the accepted creator exits. Once the caller
-      consumes the successful release and returns its capability,
-      [Finalize_requested] joins the recorded creator and release facts. *)
-
-  (** {3 Construction and validation} *)
+  (** When release is admitted, close the listener and join reads before
+      sending [Physical_release_completed] with its original scope. Send
+      [Creator_completed] only after the accepted creator exits. After the
+      caller consumes the release and returns its capability,
+      [Finalize_requested] joins the creator and release facts. *)
 
   val empty : t
 
-  (** {3 Lifecycle and recovery}
-
+  (**
       The operation-specific entry points apply the same transitions as [step].
       Installation and interpretation remain the caller's responsibility. *)
 
@@ -407,8 +350,6 @@ module Observation_registry : sig
       resources of another registration retain their own cleanup ledger. *)
   val retire_registration : t -> registration:int64 -> t
 
-  (** {3 Observation and helpers} *)
-
   val current
     :  t
     -> registration:int64
@@ -441,12 +382,9 @@ module Observation_registry : sig
      and type init_error = init_error
 end
 
-(** {2 Changefeed ownership} *)
-
 (** Own the changefeed delivery and retention accounting for one physical DB session. *)
 module Changefeed_owner : sig
-  (** {1 TLDR}
-
+  (**
       The effect runner owns physical history and I/O. This pure reducer admits
       one registration at a time, retains an unapplied batch for exact query
       retries and accepts ACKs backed by that owner's delivery. A [Pull] or
@@ -496,30 +434,13 @@ module Changefeed_owner : sig
      and type config = unit
      and type init_error := init_error
 
-  (** {1 Minimal usage example}
-
-      The runner supplies a session [state] reference, live [registration],
-      validated packed [read] and its instruction interpreter [interpret].
-      On an admitted claim, first ask whether the query requires a physical read
-      or can return a cached batch.
-      {[
-        let claim = step !state (Claim registration) in
-        state := claim.next;
-        if claim.effects = [ Claim_result true ] then (
-          let pull = step !state (Pull { registration; read }) in
-          state := pull.next;
-          List.iter interpret pull.effects)
-      ]}
-      Feed [Remember] with a completed physical read, keeping the original
-      packed query and the typed response. Completion callbacks must re-enter
-      through the serialized runner. *)
-
-  (** {1 Construction and validation} *)
+  (** Issue [Pull] only after [Claim_result true]. Feed completed physical
+      reads through [Remember] with the original packed query and typed
+      response. Queue completions through the serialized runner. *)
 
   val empty : t
 
-  (** {1 Capability details}
-
+  (**
       These runner operations apply the same transitions as [step]. *)
 
   val claim : t -> registration:int64 -> t * bool
@@ -549,8 +470,7 @@ module Changefeed_owner : sig
     -> through:string
     -> t
 
-  (** {1 Lifecycle and recovery}
-
+  (**
       A higher registration can replace a retired owner only after actual
       retirement. Retirement clears the former owner's delivery evidence and
       preserves physical retention accounting. Invalidation drops all evidence
@@ -569,8 +489,6 @@ module Changefeed_owner : sig
   val invalidate : t -> t
   val retire : t -> registration:int64 -> t
 
-  (** {1 Observation and helpers} *)
-
   val unclaimed : t -> bool
   val needs_resync : t -> bool
 
@@ -587,11 +505,8 @@ module Changefeed_owner : sig
        and type init_error = init_error
 end
 
-(** {2 Orphan resource cleanup} *)
-
 module Orphan_cleanup : sig
-  (** {1 TLDR}
-
+  (**
       Track retained resources transferred by the Mailbox's discarded success
       callback until their physical release succeeds. Install the state returned
       by [step] before handling a [Release] instruction. The runner owns
@@ -627,40 +542,12 @@ module Orphan_cleanup : sig
   val acquisition_open : t -> bool
   (** Acquisition is open when every retained resource has been released. *)
 
-  (** {1 Minimal usage example}
-
-      The runner supplies [resource] and [schedule_release]. The callback
-      passed to [schedule_release] posts the physical result on a later
-      serialized turn. This runner calls [dispatch Request_release] when ready
-      for further work.
-
-      {[
-        let state = ref (Result.get_ok (initial ())) in
-        let rec dispatch event =
-          let transition = step !state event in
-          state := transition.next;
-          List.iter
-            (fun (Release work) ->
-              schedule_release work (fun result ->
-                dispatch (Release_completed (work.resource, work.attempt, result))))
-            transition.effects
-        in
-        dispatch (Track resource);
-        dispatch Request_release
-      ]}
-
-      {1 Lifecycle and recovery}
-
-      [Track] adds one live obligation per scope and handle. [Request_release]
-      is the only event that emits an instruction and starts the oldest queued
-      obligation, if any. A completion matches both
-      the resource and its current in-flight attempt. Other completions leave
-      the state unchanged. A failed attempt goes to the end of the queue with
-      a new token, available for the next request. [retry_delay] is in seconds
-      and capped at one second. [report_failure] is set only on the first
-      attempt. Tokens and state are process-local.
-
-      {1 Observation and helpers} *)
+  (** [Track] adds one obligation per scope and handle. [Request_release]
+      starts the oldest obligation and is the only event that emits work. Queue
+      [Release_completed] with the same resource and current attempt on a later
+      turn. Stale completions do nothing. Failure requeues the obligation with
+      a fresh token. [retry_delay] is capped at one second and [report_failure]
+      is set only on the first attempt. Tokens are process-local. *)
 
   val count : t -> int
 
@@ -673,8 +560,7 @@ module Orphan_cleanup : sig
      and type init_error = init_error
 end
 
-(** {2 TLDR}
-
+(**
     Track process-local reservation, retirement, and finalization for typed
     asset demand rounds. Install [next] before interpreting the returned
     instructions. The Worker owns physical asset operations and sends
@@ -715,29 +601,13 @@ module Demand_registry : sig
      and type config := config
      and type init_error := init_error
 
-  (** {2 Minimal usage example}
+  (** Start the asset command only on [Reservation Start]. Feed creator and
+      physical completion events in arrival order. [Retirement (Release
+      original)] asks the runner to settle the original owner's resources.
+      After creator completion and settlement, [Finalize owner] can prune the
+      tombstone. *)
 
-      The caller supplies [owner], [priority], [assets], and [interpret].
-      The interpreter starts the asset command on [Reservation Start] and
-      handles the other decisions as replies. It feeds later creator and
-      physical completion events through [apply], in their actual arrival order.
-      {[
-        let state = ref (Result.get_ok (initial ())) in
-        let apply event =
-          let { next; effects } = step !state event in
-          state := next;
-          List.iter interpret effects
-        in
-        apply (Reserve (owner, (priority, assets)));
-        (* In a later turn when the caller releases the demand. *)
-        apply (Retire owner)
-      ]}
-      [Retirement (Release original)] asks the runner to settle the
-      original owner's resources. After creator completion and settlement,
-      [Finalize owner] can prune the tombstone. *)
-
-  (** {2 Lifecycle and recovery}
-
+  (**
       [Reserve] returns one [Reservation]. The pair of registration and
       consumer identifies a round. The original graph incarnation, priority,
       and descriptors must match for an existing reservation. Reservations
@@ -757,8 +627,6 @@ module Demand_registry : sig
       and older registrations before pruning settled rounds and their creator
       markers. It retains unsettled owners for subsequent cleanup. *)
 
-  (** {2 Observation and helpers} *)
-
   val admitted : t -> owner -> bool
   val pending : t -> registration:int64 -> owner Rrbvec.t
 
@@ -772,8 +640,7 @@ module Demand_registry : sig
 end
 
 module Writer_fence : sig
-  (** {3 TLDR}
-
+  (**
       Track process-local admission, fences and physical writer completion
       without performing I/O. The runner installs [next] before acting on
       [effects]. Freezing an incarnation blocks data admission across focus and
@@ -803,22 +670,11 @@ module Writer_fence : sig
      and type config := config
      and type init_error := init_error
 
-  (** {3 Minimal usage example}
+  (** Start I/O only after [Admission_result (Ok operation)]. Send [Finish
+      operation] after I/O and callback posting. Check {!drained} with the
+      returned fence after joining physical work. *)
 
-      Given the runner's [state] reference, requested [event] and [interpret]
-      function:
-      {[
-        let transition = step !state event in
-        state := transition.next;
-        List.iter interpret transition.effects
-      ]}
-      For [Admit], the runner starts work only after receiving
-      [Admission_result (Ok operation)]. It sends [Finish operation] after the
-      actual I/O and callback posting. For [Freeze], the runner uses the
-      returned fence to check {!drained} after joining physical work. *)
-
-  (** {3 Lifecycle and recovery}
-
+  (**
       Each [Admit] or [Freeze] returns exactly one corresponding result.
       [Finish] has no effects. Duplicate and unrelated completions are inert.
       A repeated freeze of the same incarnation returns its original fence.
@@ -829,8 +685,6 @@ module Writer_fence : sig
       admission requires fewer than 512 live operations, across all scopes.
       At most 8192 incarnations can be frozen per ledger. New tokens share
       a monotonic serial and return [Full] if that serial is exhausted. *)
-
-  (** {3 Observation and helpers} *)
 
   (** True only for the exact fence when every operation in its incarnation has
       physically finished. This fact carries no resource, deletion or host permit. *)
@@ -857,8 +711,7 @@ module Writer_fence : sig
 end
 
 module Registration_retirement : sig
-  (** {1 TLDR}
-
+  (**
       Track the process-local account authority for each coordination
       registration. The worker owns the state and executes cleanup. The reducer
       retains the first authoritative account across revocation and retries. *)
@@ -899,19 +752,10 @@ module Registration_retirement : sig
      and type input_event := input_event
      and type output_instruction := output_instruction
 
-  (** {1 Minimal usage example}
+  (** Install [next] before interpreting the release plan. Queue completion
+      after successful settlement. *)
 
-      The worker supplies [state], a [request] with current runner facts, and
-      [interpret] to handle the plan and queue completion after successful
-      settlement:
-      {[
-        let transition = step !state (Begin_release request) in
-        state := transition.next;
-        List.iter interpret transition.effects
-      ]} *)
-
-  (** {1 Lifecycle and recovery}
-
+  (**
       [Bind] returns one [Binding_result]. An existing registration keeps its
       owner even if a later registration has advanced the released watermark.
       [Observe] claims only an unowned registration that has not begun release.
@@ -928,8 +772,6 @@ module Registration_retirement : sig
 
   val bind_error_message : bind_error -> string
 
-  (** {1 Observation and helpers} *)
-
   module Test : Stm_spec.TEST
     with type t = t
      and type config = config
@@ -939,12 +781,9 @@ module Registration_retirement : sig
      and type transition = transition
 end
 
-(** {2 Host handoff} *)
-
 (** Coordinate one-use permissions for graph and account host changes. *)
 module Host_handoff : sig
-  (** {1 TLDR}
-
+  (**
       [step] tracks preparation, physical settlement, and single-use
       consumption in memory. The worker captures facts, applies instructions
       in order, and reports physical acknowledgements on serialized turns. *)
@@ -1018,20 +857,8 @@ module Host_handoff : sig
     and type config := config
     and type init_error := init_error
 
-  (** {1 Minimal usage example}
-
-      The caller supplies a fresh [lifetime], captured [facts], the [request],
-      and [admit], which handles the admission and queues a later settlement
-      turn after any physical preparation.
-
-      {[
-        let state = ref (Result.get_ok (initial lifetime)) in
-        let transition = step !state (Prepare_requested (facts, request)) in
-        state := transition.next;
-        List.iter (function Admission decision -> admit decision | _ -> ()) transition.effects
-      ]} *)
-
-  (** {1 Construction and validation} *)
+  (** Install the prepared state before reporting admission. Queue settlement
+      for a later turn after physical preparation. *)
 
   val capture :
     owner:Logseq_sync_pure_reducer.Core.account_scope -> change:change
@@ -1039,8 +866,7 @@ module Host_handoff : sig
     -> Logseq_sync_pure_reducer.Core.graph_scope Rrbvec.t
   (** Select the physical scopes the requested operation can affect. *)
 
-  (** {1 Lifecycle and recovery}
-
+  (**
       A changed owner or a reopened scope invalidates a pending or safe
       attempt. Invalidating pending preparation retains exclusivity until its
       physical result is reported. [Preparation_finished] acknowledges only
@@ -1050,8 +876,6 @@ module Host_handoff : sig
       physical action completion or eligible registration cleanup. A matching
       cleanup releases its fence by ID. Account replacement can request a
       queued completion after the original account ceases to be current. *)
-
-  (** {1 Observation and helpers} *)
 
   val phase : t -> Logseq_db_types.Graph_types.Uuid.t -> phase option
   val current : t -> (request * phase) option
@@ -1070,8 +894,6 @@ module Host_handoff : sig
     and type config = config
     and type init_error = init_error
 end
-
-(** {1 Observation and helpers} *)
 
 val host_fence_blocks : state -> Logseq_db_types.Graph_types.Uuid.t -> bool
 val host_fence_active : state -> Logseq_sync_pure_reducer.Core.host_fence option

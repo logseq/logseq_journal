@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Encode and verify bounded asset file bytes, using caller-supplied crypto.
     [encode] returns wire bytes or an error; [decode] alone creates {!verified}
     plaintext bound to the expected asset version. No file I/O or persistence
@@ -43,19 +42,8 @@ val decode
   -> string
   -> (verified, decode_error) result
 
-(** {1 Minimal usage example}
-
-    The caller supplies [crypto], [key], [expected], [wire] and a positive
-    [maximum_plaintext_bytes] matching its resource budget:
-    {[
-      match decode ~maximum_plaintext_bytes ~crypto ~key ~expected wire with
-      | Ok verified -> Ok (verified_version verified, verified_bytes verified)
-      | Error error -> Error (decode_error_message error)
-    ]}
-    Verification failure leaves the caller responsible for rejecting the input;
-    no cache handle or file is acquired by this operation. *)
-
-(** {1 Observation and helpers} *)
+(** Reject failed verification. Decoding does not acquire a cache handle or
+    file. *)
 
 val checksum : string -> string
 val decode_error_message : decode_error -> string

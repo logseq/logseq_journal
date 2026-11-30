@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Own the selection and file leases for one media controller. Start with
     [initial ()] and pass visibility, preview and worker events to [step].
     The machine returns the next state and requests for the caller to execute
@@ -65,25 +64,10 @@ include Stm_spec.S
    and type config := config
    and type init_error := init_error
 
-(** {1 Minimal usage example}
+(** Install [next] before interpreting effects. Queue Worker replies for later
+    serialized turns. *)
 
-    Initialize a controller, apply its first [Show] event and install the
-    returned state before interpreting the instructions. The caller supplies
-    [graph_generation], [consumer], [asset] and [interpret].
-    {[
-      let state =
-        match initial () with
-        | Ok initial_state -> ref initial_state
-        | Error _ -> .
-      in
-      let transition = step !state (Show { graph_generation; consumer; asset }) in
-      state := transition.next;
-      List.iter interpret transition.effects
-    ]}
-    Queue worker replies as events for a later serialized turn. *)
-
-(** {1 Lifecycle and recovery}
-
+(**
     A managed selection requests a demand. A matching Ready notice requests
     a file acquisition with a ticket for this controller and content version.
     Selection changes and [Hide] invalidate the ticket. A late successful
@@ -95,8 +79,6 @@ include Stm_spec.S
     changes. Unpinning the final owner releases a file the renderer no longer
     holds. [Hide] releases all held files and then releases any managed demand.
     An explicit retry applies only to a network failure. *)
-
-(** {1 Observation and helpers} *)
 
 val presentation : t -> presentation
 val descriptor : t -> Asset.t option

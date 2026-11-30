@@ -1,36 +1,8 @@
-(** {1 TLDR}
+(** The database owns physical leases and filesystem operations. Namespace
+    commit can succeed before durable confirmation. Install [next] before
+    interpreting effects and drain queued completions in order before reusing
+    the handle. *)
 
-    Coordinate retirement of a prepared mirror. The reducer owns logical lease
-    state, permission to rename the canonical directory, and confirmation of
-    durability. The database interpreter owns the physical lease and filesystem.
-    Namespace commit can succeed while durable confirmation is still pending.
-    Instantiate {!Make} for the application's mirror types, call [initial] for a
-    prepared transaction, and feed commands and I/O completions to [step].
-
-    {1 Minimal usage example}
-
-    Given a caller-supplied [Overlay_mirror] module, captured [generation], and
-    [read_committed_receipt] and [interpret] functions:
-
-    {[
-      module Retirement = Make (Overlay_mirror)
-
-      let start_commit generation =
-        let open Retirement in
-        let state = ref (Result.get_ok (initial (Canonical generation))) in
-        let dispatch event =
-          let { next; effects } = step !state event in
-          state := next;
-          List.iter interpret effects
-        in
-        dispatch (Commit_requested (read_committed_receipt ()));
-        dispatch
-    ]}
-
-    The caller drains the interpreter's queued completions through [dispatch]
-    in instruction order before starting another operation on the handle. *)
-
-(** {1 Construction and validation} *)
 module type Mirror = sig
   type generation
   type receipt
@@ -88,8 +60,7 @@ module Make (Mirror : Mirror) : sig
      and type input_event := input_event
      and type output_instruction := output_instruction
 
-  (** {1 Lifecycle and recovery}
-
+  (**
     Each state belongs to one prepared retirement. [Canonical] requires the
     live lease and a written pending receipt. [Legacy_cancelled] grants no rename
     authority, even if it owns a lease that still needs release. [Recovered]
@@ -106,13 +77,10 @@ module Make (Mirror : Mirror) : sig
     dispatching another, with completions in instruction order. Completions
     outside their expected phase leave the state and instructions unchanged. *)
 
-  (** {1 Observation and helpers} *)
-
   val is_durable : t -> bool
   val phase : t -> phase
 
-  (** {2 Property-testing contract}
-
+  (**
       The generator uses the supplied fixtures and current phase. The
       postcondition checks instruction authority, the returned receipt, and
       the next state's lease and durability without running [step]. Supply

@@ -1,24 +1,8 @@
-(** {1 TLDR}
-
-    Render a Timeline entry using the supplied title and media renderers.
-    Creation time and tags appear in the Timeline details rail.
-    [creator_name] returns [None] to hide the creator, or a signal whose name
-    is empty until the profile becomes available. The row borrows this signal
-    for its mount scope.
-
-    {1 Minimal usage example}
-
-    Given a Timeline [entry] and the caller's [render_media] callback:
-    {[
-      let row = view ~render_media entry
-    ]}
-    Pass the returned view to the Timeline row container.
-
-    {1 Capability details}
-
-    Provide [on_open] to open the row's block with a [Text] payload containing
-    its ID. Code rows keep the card controls separately interactive.
-    [actions_enabled] controls interaction with the row when [on_open] is provided. *)
+(** [creator_name] returns [None] to hide the creator, or a mount-scoped signal
+    whose name stays empty until the profile arrives. [on_open] receives [Text]
+    with the block ID. Code rows keep their card controls independently
+    interactive. [actions_enabled] gates row interaction even when [on_open] is
+    supplied. *)
 
 val view
   :  ?status_name:(Journal_model.task_state -> string)
@@ -35,8 +19,6 @@ val view
         -> Journal_view.View.t)
   -> Journal_graph_projection.timeline_entry
   -> Journal_view.View.t
-
-(** {1 Observation and helpers} *)
 
 (** Status and tag presentation for Block Detail. *)
 val metadata

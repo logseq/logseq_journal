@@ -1,43 +1,11 @@
-(** {1 TLDR}
-
-    Coordinate bounded cache lookup and download demand for explicit asset
-    versions. The caller owns {!t}; {!step} performs no I/O or persistence and
-    returns the next state plus ordered {!instruction}s for a runner. It never
-    discovers graph assets. {!availability} reports per-consumer progress;
-    successful file handles still require release through emitted instructions.
-
-    The event and instruction variants appear below, together with the
-    [Stm_spec.S] entry points summarized here:
-    {[
-      val initial : config -> (t, init_error) result
-      val step : t -> event -> transition
-      val availability : t -> consumer:string
-        -> (Logseq_db_types.Graph_types.Uuid.t * availability) list
-    ]} *)
+(** Demand covers explicit asset versions. Release successful file handles
+    through their emitted instructions. *)
 
 type t
 
-(** {1 Minimal usage example}
-
-    The caller supplies [config], an explicit [consumer] and [assets], plus
-    [interpret]:
-    {[
-      match initial config with
-      | Error error -> Error error
-      | Ok initial_state ->
-        let state = ref initial_state in
-        let transition =
-          step !state (Replace { consumer; priority = Foreground; assets })
-        in
-        state := transition.next;
-        List.iter interpret transition.effects;
-        Ok (availability !state ~consumer)
-    ]}
-    [interpret] queues cache/download/timer completions for later serialized turns.
-    On retirement, feed [Release consumer] (or [Shutdown] for the whole owner),
-    install its next state and interpret every cleanup instruction the same way. *)
-
-(** {1 Construction and validation} *)
+(** Install [next] before interpreting effects. Queue cache, download and timer
+    completions for later turns. Retire demand with [Release consumer] or
+    [Shutdown] for the whole owner and interpret the cleanup effects. *)
 
 type config =
   { active : int
@@ -54,8 +22,6 @@ type init_error = string
 (** [initial] requires [active >= 1], [0 <= foreground_reserved < active],
     [pending >= active] and [0 <= retries <= 10]. The initial state has no
     demand for the supplied graph scope. *)
-
-(** {1 Capability details} *)
 
 module Asset = Logseq_db_types.Asset_descriptor
 
@@ -95,8 +61,7 @@ type lookup_source =
       ; remote_version : Asset.version
       }
 
-(** {1 Lifecycle and recovery}
-
+(**
     Tickets are created by this reducer for one graph scope, asset and lookup
     source/version. The runner returns the exact ticket; {!ticket_current} checks
     current ownership before I/O. Replacing demand, version changes and shutdown
@@ -162,8 +127,6 @@ include
      and type output_instruction = instruction
      and type config := config
      and type init_error := init_error
-
-(** {1 Observation and helpers} *)
 
 val availability
   :  t

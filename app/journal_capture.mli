@@ -1,7 +1,5 @@
 (** Coordinate the editor, attachments and mutation ownership for one draft.
 
-    {1 TLDR}
-
     [initial] mounts the editor from a caller-supplied session and source.
     [step] consumes editor, picker and submission events without doing I/O.
     The caller installs [next] before interpreting [effects] in order and
@@ -62,30 +60,13 @@ include Stm_spec.S
    and type input_event := input_event
    and type output_instruction := output_instruction
 
-(** {1 Minimal usage example}
-
-    The caller supplies [config], [save] and [interpret]. [interpret] queues
-    graph callbacks for a later serialized turn.
-    {[
-      let mount config save interpret =
-        match initial config with
-        | Error _ -> .
-        | Ok draft ->
-          let state = ref draft in
-          let transition = step !state (Save_requested save) in
-          state := transition.next;
-          List.iter interpret transition.effects;
-          state
-    ]} *)
-
-(** {1 Construction and validation} *)
+(** Install [next] before interpreting effects. Queue graph callbacks for later
+    serialized turns. *)
 
 val create : session_number:int64 -> source:string -> t
 
 (** Remount the same owned draft with a fresh editor session and unchanged value. *)
 val rebind : t -> session_number:int64 -> t
-
-(** {1 Capability details} *)
 
 module Editor : sig
   type t
@@ -130,8 +111,7 @@ val clear_attachments : t -> t
     into it; [None] without a pending capture or attachments. *)
 val attachment_imports : t -> (string * Journal_asset_import.staged list) option
 
-(** {1 Lifecycle and recovery}
-
+(**
     A direct save freezes the original insertion and calendar generation.
     [Begin_submission] freezes the editor source for an append whose typed
     request is owned by its parent. Attempt-bound failures match both mutation
@@ -168,8 +148,6 @@ val await_confirmation : t -> t
 (** Consume only a settled submission. Retain newer text as an editable draft;
     the caller transfers the original attachments before consuming this value. *)
 val finish_submission : t -> t option
-
-(** {1 Observation and helpers} *)
 
 type phase =
   | Editing

@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Hosts at most one worker session on a reusable, process-wide OCaml Domain.
     The runtime owns the Domain and session resources. A successful [start]
     returns an initialized client. [stop] waits for that session to settle and
@@ -23,18 +22,10 @@ val start
     process-wide Worker Domain. *)
 val stop : ('request, 'response, 'push) Journal_worker.client -> unit
 
-(** {1 Minimal usage example}
+(** Stop each successfully started client when its owner exits, including on
+    exceptions. *)
 
-    The caller supplies [runtime_epoch], [service], [config] and [use_client].
-    {[
-      match start ~runtime_epoch service config with
-      | Error _ as error -> error
-      | Ok client ->
-        Fun.protect ~finally:(fun () -> stop client) (fun () -> Ok (use_client client))
-    ]} *)
-
-(** {1 Lifecycle and recovery}
-
+(**
     The runtime uses this pure machine to make decisions under its control
     mutex. The runtime executes the instructions and reports completion.
     Startup reserves a single spawn before publishing [Idle]. Session
@@ -94,8 +85,6 @@ module Test : Stm_spec.TEST
    and type config = Lifecycle.config
    and type init_error = Lifecycle.init_error
    and type transition = Lifecycle.transition
-
-(** {1 Observation and helpers} *)
 
 type diagnostics =
   { state : state

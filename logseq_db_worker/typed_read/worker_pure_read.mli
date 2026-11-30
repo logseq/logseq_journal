@@ -1,25 +1,7 @@
-(** {1 TLDR}
-    Define pure typed read queries and sealed session-owned paging values for the
-    existing Worker coordination channel. The effect runner executes packed
-    queries and validates complete final DTOs against advertised budgets. This
-    module performs no I/O and owns no snapshot, subscription or persistence.
-    Timeline reads carry local-scope receipts; other read families retain their
-    existing projection-bound continuation semantics.
-
-    {1 Minimal usage example}
-    Trusted Worker code receives [session] from its live authority and sends the
-    packed query to its existing executor:
-    {[
-      match read_budget session ~maximum_items:20 ~maximum_bytes:65536 with
-      | Error error -> report error
-      | Ok budget ->
-        execute (For_worker.pack_query budget
-          (Timeline_read { query = Timeline.roots ~page; after = None }))
-    ]}
-    [page], [report] and [execute] are caller-provided values. Application code
-    obtains these types through Worker_api and submits its typed Query request.
-
-    {1 Construction and validation} *)
+(** The runner validates complete DTOs against their advertised budgets.
+    Timeline uses local-scope receipts. Other continuations belong to the
+    captured projection. App callers submit typed queries through [Worker_api]
+    using the live authority's session. *)
 module Graph = Logseq_db_types.Graph_types
 
 module Uuid = Graph.Uuid
@@ -200,7 +182,7 @@ type change_ack = private
     Typed results preserve present/missing and full metadata without UI layout
     types. List/lookup result ordering matches input IDs, including missing slots. *)
 module Timeline : sig
-  (** {1 TLDR}
+  (**
       Typed queries enumerate dates, direct page roots or direct preview children.
       Every packet, including an empty final packet, carries a freshness receipt.
       Execute through [Timeline_read] and validate retained receipts together with
@@ -236,20 +218,8 @@ module Timeline : sig
   val coverage_scope : 'a query -> coverage_scope option
   val maximum_receipts : int
 
-  (** {1 Minimal usage example}
-      The caller supplies [page], [budget] and the existing session executor [run]:
-      {[
-        let query = roots ~page in
-        match run (Timeline_read { query; after = None }) with
-        | Ok (Ok packet) -> retain packet.items packet.receipt packet.next
-        | Ok (Error error) -> report_paging_error error
-        | Error error -> report_worker_error error
-      ]}
-      [retain], [report_paging_error] and [report_worker_error] are caller
-      callbacks. Worker transport errors remain separate from the inner paging
-      result. *)
+  (** Handle Worker transport failures separately from the inner paging result. *)
 
-  (** {1 Construction and validation} *)
   val dates : coverage_scope:coverage_scope -> from_day:Day.t -> through_day:Day.t -> Data.journal_item query
   val roots : page:Graph.page_uuid -> Data.tree_member query
   val roots_through_grandchildren
@@ -262,7 +232,7 @@ module Timeline : sig
   val filtered_preview_children : parent:Graph.block_uuid -> Data.child_member query
   (** Ordinary preview, falling back to the bounded prefix on structural overflow. *)
 
-  (** {1 Lifecycle and recovery}
+  (**
       Cursors and receipts bind the exact session owner, query and write-maintained
       DB scope version. They contain bounded values only and do not survive owner
       revocation. A changed scope invalidates both an active continuation and an

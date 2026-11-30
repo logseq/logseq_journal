@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Manage staged authoritative writes and the lifetime of an attached SQLite
     storage adapter. The caller serializes use and supplies the authoritative
     Datascript database. Stage a transaction, commit it once, then install the
@@ -32,25 +31,8 @@ val staged_db_after : staged -> Datascript.db
 val commit_staged : t -> staged -> (unit, error) result
 val close : t -> (unit, error) result
 
-(** {1 Minimal usage example}
-
-    The caller supplies the SQLite adapter's [callbacks], its restored [tail],
-    the current [authoritative] database and a list of [tx_ops].
-    {[
-      let session = create ~tail ~callbacks in
-      let update =
-        Result.bind
-          (stage_transact session ~authoritative_before:authoritative tx_ops)
-          (fun staged ->
-            Result.map (fun () -> staged_db_after staged) (commit_staged session staged))
-      in
-      let released = close session in
-      update, released
-    ]}
-    The two results let the caller handle closure and the durable write
-    independently. *)
-
-(** {1 Capability details} *)
+(** Publish the projected database only after [commit_staged] succeeds. Handle
+    the durable write and [close] results independently. *)
 
 (** Stage multiple transactions in sequence from [authoritative_before] as one
     pending durable write. A staged value belongs to the staging caller, which
@@ -93,8 +75,7 @@ val commit_sync_outbox_insert : t -> string list -> (unit, error) result
 val garbage_collection_needed : t -> (bool, error) result
 val collect_garbage : t -> (unit, error) result
 
-(** {1 Lifecycle and recovery}
-
+(**
     A durable write failure makes the session fatal. Further operations return
     [Fatal] with that failure before checking whether a staged value is consumed.
     A staging failure or outbox read failure leaves the session usable. A
@@ -107,8 +88,6 @@ val collect_garbage : t -> (unit, error) result
     closed when those attempts return. A subsequent operation, including a
     repeated close, returns [Closed]. *)
 
-(** {1 Observation and helpers} *)
-
 val is_fatal : t -> bool
 val current_tail : t -> Datascript.datom list list
 val staged_tx_data : staged -> Datascript.datom list
@@ -116,8 +95,7 @@ val garbage_collection_unreachable_address_threshold : int
 val garbage_collection_file_growth_threshold_bytes : int64
 
 module Machine : sig
-  (** {1 TLDR}
-
+  (**
       The session runner's pure lifecycle decisions. Each staged value has
       its own {!Preparation} state. Effects request work from the runner
       and grant no access to storage. *)
@@ -161,27 +139,16 @@ module Machine : sig
      and type config := config
      and type init_error := init_error
 
-  (** {1 Minimal usage example}
+  (** Install [next] before interpreting effects. Deliver [Write_completed]
+      synchronously after the durable write returns. *)
 
-      The serialized runner supplies its [lifecycle] reference and instruction
-      interpreter [interpret].
-      {[
-        let transition = step !lifecycle (Requested Write) in
-        lifecycle := transition.next;
-        List.iter interpret transition.effects
-      ]}
-      The interpreter sends [Write_completed] synchronously after the admitted
-      durable write returns. *)
-
-  (** {1 Lifecycle and recovery}
-
+  (**
       The runner reports completions only for the operation it admitted.
       [Checkpoint_and_close] requires the release attempt after the checkpoint
       attempt regardless of the checkpoint outcome. *)
 
   module Preparation : sig
-    (** {1 TLDR}
-
+    (**
         The pure claim state for one staged value. The runner creates it after
         staging succeeds and stores it with that value for its in-memory
         lifetime. A commit uses the originating session's current lifecycle.
@@ -201,16 +168,8 @@ module Machine : sig
        and type config := config
        and type init_error := init_error
 
-    (** {1 Minimal usage example}
-
-        The runner supplies its staged value's state reference [preparation],
-        the session lifecycle [session], and [interpret]:
-        {[
-          let transition = step !preparation (Commit_requested session) in
-          preparation := transition.next;
-          List.iter interpret transition.effects
-        ]}
-        The installed state remains consumed even if the durable write fails. *)
+    (** Install [next] before interpreting effects. A stage remains consumed
+        even if the durable write fails. *)
 
     module Test :
       Stm_spec.TEST
@@ -223,8 +182,7 @@ module Machine : sig
   end
 
   module Test : sig
-    (** {1 TLDR}
-
+    (**
         Pure checks for lifecycle transitions. The contract admits requests in
         every phase so tests can check rejection precedence. It admits
         completions in the phases where their operations can run. *)
@@ -237,13 +195,5 @@ module Machine : sig
        and type init_error = init_error
        and type transition = transition
 
-    (** {1 Minimal usage example}
-
-        Given a machine [state], generate an event and check its transition:
-        {[
-          let event = QCheck.Gen.generate1 (arb_input_event state).gen in
-          assert (precond state event);
-          assert (postcond state event (step state event))
-        ]} *)
   end
 end

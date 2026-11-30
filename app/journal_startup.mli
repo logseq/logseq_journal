@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Derive the Journal startup phase from the manager and worker snapshots.
     {!Presentation} owns process-local root-screen and loading-grace state.
     The module also encodes and decodes the worker startup configuration. *)
@@ -47,17 +46,8 @@ val derive
   -> graph:Logseq_db_worker.graph_state
   -> startup_state
 
-(** {1 Minimal usage example}
-
-    Given the latest manager [snapshot] and worker [graph], inspect the phase:
-    {[
-      let startup = derive ~snapshot ~graph in
-      startup.phase
-    ]}
-    Use {!Presentation} to incorporate account results, feed readiness, and
-    foreground changes across successive observations. *)
-
-(** {1 Capability details} *)
+(** Use {!Presentation} to incorporate account results, feed readiness and
+    foreground changes across observations. *)
 
 module Error : sig
   type t
@@ -75,8 +65,7 @@ val encode : t -> (bytes, Error.t) result
 val decode : bytes -> (t, Error.t) result
 
 module Presentation : sig
-  (** {1 TLDR}
-
+  (**
       Reduce observations and asynchronous completions to a root screen and
       its loading grace. [initial] starts a cold attempt. [step] is pure and
       returns an empty [effects] list. The caller owns account lookup and timer
@@ -118,27 +107,15 @@ module Presentation : sig
      and type config := config
      and type init_error := init_error
 
-  (** {1 Minimal usage example}
+  (** Read the screen and reconcile its timer after installing [next]. Queue
+      asynchronous completions for later serialized turns. *)
 
-      The caller supplies [observation] and keeps the resulting state before
-      reading its screen or reconciling its timer:
-      {[
-        let state = ref (Result.get_ok (initial ())) in
-        let transition = step !state (Observe observation) in
-        state := transition.next;
-        screen !state, loading_request !state
-      ]}
-      Queue asynchronous completions as input events on a later serialized turn. *)
-
-  (** {1 Lifecycle and recovery}
-
+  (**
       Retry invalidates both ticket generations. Sign-out and an observed
       account generation change invalidate outstanding account replies.
       Leaving foreground suppresses loading. Returning to a waiting screen
       in the foreground starts a fresh grace. Callbacks with superseded
       tickets leave the state unchanged. *)
-
-  (** {1 Observation and helpers} *)
 
   val foreground : t -> bool
   val screen : t -> screen

@@ -14,8 +14,7 @@ val reply_error : 'a Worker.reply -> Worker.error option
 val reply_error_message : fallback:string -> 'a Worker.reply -> string
 
 module Pure_source_recovery : sig
-  (** {1 TLDR}
-
+  (**
       Select source-evidence reads for pending asset imports and settle their
       completions against the current Worker coordinator state. The caller owns
       the returned process-local state and executes the ordered instructions.
@@ -53,30 +52,16 @@ module Pure_source_recovery : sig
      and type config := config
      and type init_error := init_error
 
-  (** {1 Minimal usage example}
+  (** Retain the issued read and queue [Read_completed] with the latest
+      coordinator snapshot. A synchronous admission error may settle on the
+      current turn. *)
 
-      The caller supplies [pending], [coordinator], and [interpret].
-      {[
-        let state = ref (Result.get_ok (initial { coordinator; sample_inputs = [] })) in
-        let dispatch event =
-          let transition = step !state event in
-          state := transition.next;
-          List.iter interpret transition.effects
-        in
-        dispatch (Reconcile { coordinator; pending })
-      ]}
-      For an asynchronous read, retain the issued [read] and dispatch
-      [Read_completed] on a later serialized turn with the latest coordinator
-      snapshot. A synchronous admission error may settle on the current turn. *)
-
-  (** {1 Construction and validation}
-
+  (**
       [initial] starts with no reads. The initial coordinator and optional
       [sample_inputs] supply snapshots and pending imports for {!Test}'s input
       generator. Each production event supplies its own coordinator snapshot. *)
 
-  (** {1 Lifecycle and recovery}
-
+  (**
       Reconciliation keeps only pending imports that can be restored for an open,
       currently authorized session. Reads are ordered by session and encoded
       intent. A candidate already reading or finished issues no duplicate read.
@@ -87,8 +72,6 @@ module Pure_source_recovery : sig
       The first service failure may retry once while its session is current.
       Success, scope errors, and completions for revoked sessions settle without
       reporting a failure. Other final failures report once while current. *)
-
-  (** {1 Observation and helpers} *)
 
   module Test : Stm_spec.TEST
     with type t = t

@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Own the Journals and Favorites destination, native detail stack, staged
     detail loads, and process-local per-parent composers. [step] computes the
     next state and ordered graph requests or attachment cleanup without I/O.
@@ -79,19 +78,9 @@ include Stm_spec.S
    and type config := config
    and type init_error := init_error
 
-(** {1 Minimal usage example}
-
-    The UI scheduler owns [routes] and supplies the new [request_generation],
-    target [block_id], and [interpret] for instructions:
-    {[
-      let target = prepare_open !routes ~block_id in
-      let transition = step !routes (Open_detail (target, request_generation)) in
-      routes := transition.next;
-      List.iter interpret transition.effects
-    ]}
-    [interpret] enqueues completion events for later serialized turns.
-
-    {1 Navigation and lifecycle} *)
+(** The UI scheduler prepares each open and supplies the request generation.
+    Install [next] before interpreting effects and queue completions for later
+    serialized turns. *)
 
 (** Allocate a fresh process-local native entry ID on the UI scheduler, before
     calling [step]. An open prepared against a changed stack or consumed entry
@@ -195,7 +184,7 @@ val runtime_replaced : t -> t
 val graph_unavailable : t -> t
 
 module Favorites : sig
-  (** {1 TLDR}
+  (**
       Own the graph-scoped Favorites query and its visible cache. The reducer
       issues typed read requests as effects. The application executes them
       and delivers their results as later events. *)
@@ -228,23 +217,11 @@ module Favorites : sig
      and type input_event := input_event
      and type output_instruction := output_instruction
 
-  (** {1 Minimal usage example}
+  (** Install [next] before running reads. Queue [loaded ticket result] for
+      success or [Completed (ticket, Error failure)] for failure with the
+      original ticket. *)
 
-      Given the caller's [graph_generation] and [run_read] function:
-      {[
-        let state = ref (Result.get_ok (initial { graph_generation })) in
-        let dispatch event =
-          let { next; effects } = step !state event in
-          state := next;
-          List.iter run_read effects
-        in
-        dispatch (Select true)
-      ]}
-      The runner queues a later serialized turn with [loaded ticket result]
-      for success or [Completed (ticket, Error failure)] for failure. *)
-
-  (** {1 Lifecycle and recovery}
-
+  (**
       Each request ticket belongs to this graph generation and one in-flight
       query. A stale or duplicate completion leaves the state unchanged.
       Refresh keeps cached rows visible while it collects replacement pages.
@@ -258,8 +235,6 @@ module Favorites : sig
 
   (** Adapt an accepted Worker result to a reducer event, retaining the sealed
       continuation for the next query. *)
-
-  (** {1 Observation and helpers} *)
 
   val revision : t -> int
   val items : t -> Worker_pure_data.favorite_item Rrbvec.t
@@ -298,8 +273,6 @@ val child_chain : t -> command:Journal_graph_projection.create_child ->
 (** Failed retained submissions only, deduplicated by original mutation and latest
     explicit status choice. The current editor text is not a submitted payload. *)
 val pending_child_submissions : t -> (Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t) Rrbvec.t
-
-(** {1 Property testing} *)
 
 module Test :
   Stm_spec.TEST

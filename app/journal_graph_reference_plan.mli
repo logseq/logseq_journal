@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Plan bounded graph-reference reads from observed fragments, creator IDs and
     read outcomes. [step] keeps discovery, source fences and lookup state in
     memory. The graph runtime owns request registration and worker replies.
@@ -43,31 +42,10 @@ include Stm_spec.S
    and type input_event := input_event
    and type output_instruction := output_instruction
 
-(** {1 Minimal usage example}
-
-    The runtime supplies the creator ID, target index, read registrar and
-    publisher. It retains each registered read and its epoch for a completion
-    or abandonment in a later serialized turn.
-    {[
-      let start ~creator_id ~track_target ~register ~publish =
-        let state = ref (Result.get_ok (initial ())) in
-        let apply event =
-          let transition = step !state event in
-          state := transition.next;
-          List.iter
-            (function
-              | Track_target id -> track_target id
-              | Read { source_epoch; uuid; read } -> register ~source_epoch uuid read
-              | Publish updates -> publish updates)
-            transition.effects
-        in
-        apply (Creators { ids = Rrbvec.singleton creator_id });
-        apply
-    ]}
-    A [Read] with no epoch takes the runtime epoch at registration. A page
-    miss may request an outline read with the original epoch. *)
-
-(** {1 Capability details} *)
+(** Retain each read and its epoch for completion or abandonment on a later
+    serialized turn. A [Read] with no epoch takes the runtime epoch at
+    registration. A page miss may request an outline read at the original
+    epoch. *)
 
 type source =
   | Block of Graph.block
@@ -92,8 +70,7 @@ val capture_fragment
 val capture_label : ?terminal:bool -> string -> label
 val capture_block_label : ?terminal:bool -> localtime:(float -> Unix.tm) -> Graph.block -> label
 
-(** {1 Lifecycle and recovery}
-
+(**
     Pass dedicated read outcomes only after matching the live registered
     request and lookup kind. A newer source fence suppresses an older
     completion. A dirty pending lookup restarts page-first when it settles.
@@ -104,8 +81,6 @@ val capture_block_label : ?terminal:bool -> localtime:(float -> Unix.tm) -> Grap
     The index receives one [Track_target] per newly discovered ID and supplies
     resync order. For resync, send one [Changed] per tracked ID, capturing
     the current epoch after registering the preceding turn's instructions. *)
-
-(** {1 Observation and helpers} *)
 
 val tracks : t -> string -> bool
 

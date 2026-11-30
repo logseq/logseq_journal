@@ -1,23 +1,8 @@
-(** {1 TLDR}
-
-    Interpret Worker instructions and typed overlay transitions with Eio.
-    The serial reducer owns policy and state; {!create} supplies an I/O runner,
-    and {!submit} executes its instructions and posts later typed completion
-    events. Database attachments, observations, file retains and cleanup ledgers
-    remain owned until their real release/join acknowledgements. Admission or
-    cancellation alone is not cleanup, rollback or host action permission.
-
-    Dependencies and typed callback inputs appear below. Primary excerpts:
-    {[
-      val create : sw:Eio.Switch.t -> dependencies
-        -> post:(Logseq_db_worker_pure_reducer.Core.event -> unit)
-        -> recovery_current:(Logseq_db_worker_pure_reducer.Core.upload_recovery_ticket -> bool)
-        -> upload_current:(Logseq_db_worker_pure_reducer.Asset_upload.ticket -> bool)
-        -> asset_current:(Logseq_sync_pure_reducer.Asset_transfer.ticket -> bool)
-        -> (t, create_error) result
-      val submit : t -> Logseq_db_worker_pure_reducer.Core.instruction -> unit
-      val shutdown : t -> unit
-    ]} *)
+(** The serial reducer owns policy and state. Runner callbacks post typed
+    completion events. Attachments, observations, file retains and cleanup
+    ledgers stay owned until physical release or join. Admission and
+    cancellation prove neither cleanup nor rollback and grant no host action
+    permission. *)
 
 type t
 type runtime
@@ -26,33 +11,12 @@ type dependencies
 type dependency_error = Invalid_dependency of string
 type create_error = Invalid_create of string
 
-(** {1 Minimal usage example}
-
-    The caller supplies [sw], validated [dependencies], a reducer-produced
-    [instruction], a serialized event-queue [post], and predicates reading the
-    installed reducer state:
-    {[
-      match create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_current with
-      | Error error -> Error error
-      | Ok runner ->
-        Fun.protect
-          ~finally:(fun () -> shutdown runner)
-          (fun () ->
-            submit runner instruction;
-            run_until_retired runner;
-            Ok ())
-    ]}
-    [run_until_retired] is the caller's loop, not a runner method. It preserves
-    pump/callback delivery and the enclosing switch until actual scoped writer,
-    listener, resource and Sync barriers finish. [submit] does not return their
-    results; checked cleanup failures retain their original owner for retry. *)
-
-(** {1 Construction and validation} *)
+(** Keep the Eio switch and pump alive until scoped writer, listener, resource
+    and Sync barriers finish. [submit] does not acknowledge completion. Failed
+    cleanup keeps its original owner for retry. *)
 
 type id_token_request
 type id_token_cache
-
-(** {2 Identity-token exchange} *)
 
 val id_token_request_id : id_token_request -> string
 
@@ -78,8 +42,6 @@ val invalidate_id_token
 
 val reconcile_authenticated_user : id_token_cache -> user_id:string option -> unit
 val shutdown_id_token_cache : id_token_cache -> unit
-
-(** {2 Runner dependencies} *)
 
 val runtime
   :  fork:(sw:Eio.Switch.t -> (unit -> unit) -> unit)
@@ -110,8 +72,6 @@ val create
   -> asset_current:(Logseq_sync_pure_reducer.Asset_transfer.ticket -> bool)
   -> (t, create_error) result
 
-(** {1 Capability details} *)
-
 val submit : t -> Logseq_db_worker_pure_reducer.Core.instruction -> unit
 
 (** Accept a bounded diagnostic only for its live scoped asset request. The
@@ -130,8 +90,6 @@ val await_reply
   -> read:Worker_pure_read.packed_query
   -> post:(unit -> unit)
   -> Worker_pure_read.answer
-
-(** {2 Assets and durable mutations} *)
 
 val retain_asset_file
   :  t
@@ -208,8 +166,6 @@ val acknowledge_mutation : t -> scope:Logseq_sync_pure_reducer.Core.graph_scope
   -> intent:Logseq_db_worker_contract.Worker_pure_mutation.durable_intent -> original:(string * string * string) option
   -> current:(unit -> bool) -> (unit,string) result
 
-(** {2 Observations and changefeed} *)
-
 (** Actual paused-listener/predecessor-snapshot registration on the existing DB.
     A sampled typed error remains registered and can recover on the next
     invalidation/Refresh; only allocation or activation failure aborts registration.
@@ -271,8 +227,6 @@ val acknowledge_change_batch : t -> registration:int64 -> scope:Logseq_sync_pure
 
 val retire_changefeed : t -> registration:int64 -> unit
 
-(** {1 Lifecycle and recovery} *)
-
 (** Permanently stop new physical graph-operation admission for this incarnation,
     join already reserved protected tasks even if Service waiters canceled, then
     join their actual serial reducer callback barrier. This is only writer evidence;
@@ -310,8 +264,6 @@ val prepare_host_copy:t -> registration:int64 -> handoff_id:Logseq_db_types.Grap
 val bind_host_copy:t -> handoff_id:Logseq_db_types.Graph_types.Uuid.t
   -> Logseq_sync_pure_reducer.Core.mirror_deletion -> (unit,Logseq_db_worker_pure_reducer.Core.effect_error)result
 val release_host_copy:t -> registration:int64 -> (unit,string)result
-
-(** {2 Import source recovery} *)
 
 (** Read-only complete source recovery: missing store is known empty; no schema,
     staging, acquisition or execution is performed. Cursor pages obey both item

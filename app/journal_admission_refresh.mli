@@ -1,7 +1,5 @@
 (** Refresh admission diagnostics for the current graph.
 
-    {1 TLDR}
-
     This pure machine tracks the diagnostics panel and correlates asynchronous
     inspection results. The caller owns the graph lifecycle and runs the
     instructions. A refresh during an inspection queues one follow-up. *)
@@ -40,30 +38,15 @@ include
    and type config := config
    and type init_error := init_error
 
-(** {1 Minimal usage example}
+(** Install [next] before issuing an inspection. Queue [Inspection_completed]
+    for a later serialized turn with the original ticket. *)
 
-    The caller provides [graph_generation] and [send_inspection]:
-    {[
-      let state = ref (match initial () with Ok state -> state | Error _ -> .) in
-      let dispatch event =
-        let { next; effects } = step !state event in
-        state := next;
-        List.iter (fun (Inspect_admission ticket) -> send_inspection ticket) effects
-      in
-      dispatch (Opened { graph_generation; graph_open = true })
-    ]}
-    Deliver the worker result as [Inspection_completed] with the original
-    ticket on a later serialized turn. *)
-
-(** {1 Lifecycle and recovery}
-
+(**
     A ticket binds a request to both its graph and request generations. It is
     process-local. Closing the panel or switching to another graph invalidates
     the active ticket. A late completion leaves the current state unchanged.
     When the graph is unavailable, an open panel waits for a refresh with an
     open graph. *)
-
-(** {1 Observation and helpers} *)
 
 val observation : t -> observation
 

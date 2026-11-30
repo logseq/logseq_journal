@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Reduce the Journal encryption-password prompt, submission, and recovery
     for the selected account and graph. State is process-local. The application
     owns the editable password field, worker requests and their completions. *)
@@ -33,26 +32,10 @@ include Stm_spec.S
    and type config := config
    and type init_error := init_error
 
-(** {1 Minimal usage example}
+(** Install [next] and clear the editable field for an admitted password
+    submission before sending it. Queue rejection for a later serialized turn. *)
 
-    After stepping the initial manager update, the caller can step a password
-    submission. Install the next state and clear the editable field before
-    sending the request. The caller supplies [clear_password] and [send] and
-    reports rejection as a later serialized event.
-    {[
-      let state = ref (Result.get_ok (initial ())) in
-      let update = step !state (Manager_updated (manager_scope, manager_phase)) in
-      state := update.next;
-      Option.iter (fun challenge ->
-        let submission = step !state (Password_submitted (challenge, password)) in
-        state := submission.next;
-        if submission.effects <> [] then clear_password ();
-        List.iter (function Send_password (challenge, password) ->
-          send challenge password) submission.effects) (advertised_challenge !state)
-    ]} *)
-
-(** {1 Lifecycle and recovery}
-
+(**
     A manager update replaces previous presentation state when the account or
     graph scope changes. Challenges, submissions and receipts are accepted
     only for the updated scope. A repeated challenge preserves a queued or
@@ -69,8 +52,6 @@ include Stm_spec.S
     The manager advertises a fresh challenge after a password failure. A
     repeated failure for the pending challenge leaves that attempt pending.
     Manager cancellation or an inactive phase clears the prompt. *)
-
-(** {1 Observation and helpers} *)
 
 type phase = private
   | Idle

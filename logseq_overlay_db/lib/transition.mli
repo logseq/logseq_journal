@@ -1,29 +1,11 @@
-(** {1 TLDR}
-
+(**
     Govern one outbox request from preparation through durable completion.
     The database serializes events, captures evidence and executes instructions
     under its lock. Each successful preparation carries its reducer state into
     a later commit call. *)
 
-(** {1 Minimal usage example}
-
-    The caller supplies [config], [request], the database status and an
-    [interpret] callback. The callback captures evidence or performs the
-    requested work and feeds its result back through [dispatch].
-    {[
-      let state = ref (Result.get_ok (Machine.initial config)) in
-      let rec dispatch event =
-        let { Machine.next; effects } = Machine.step !state event in
-        state := next;
-        List.iter (interpret dispatch) effects
-      in
-      dispatch (Begin { request; database_closed; token_matches });
-      (* On the later commit call for a successful preparation. *)
-      dispatch (Commit_requested { owner_matches; database_closed })
-    ]}
-    The runner installs each next state before interpreting its instructions. *)
-
-(** {1 Construction and validation} *)
+(** Install [next] before interpreting each instruction. A successful
+    preparation admits [Commit_requested] in a later call. *)
 
 module Graph = Logseq_db_types.Graph_types
 
@@ -70,8 +52,6 @@ type config =
   ; maximum_wire_bytes : int
   ; revision : int
   }
-
-(** {1 Capability details} *)
 
 type acceptance_position =
   | Awaiting_authoritative
@@ -147,8 +127,7 @@ module Test : sig
   val arb_request : config -> target -> Types.outbox_transition QCheck.arbitrary
 end
 
-(** {1 Lifecycle and recovery}
-
+(**
     [Capture_evidence] follows request admission. [Check_dependencies] follows
     member validation and asks for the first requested member with an
     unselected earlier queued owner, if any. [Apply] creates a preparation.
@@ -164,8 +143,6 @@ end
 
     A covered acceptance requires durable origin evidence for every member.
     A matching terminal or pending Stale reply may be a duplicate. *)
-
-(** {1 Observation and helpers} *)
 
 val advance_cursor : Types.server_cursor -> int -> (Types.server_cursor, string) result
 

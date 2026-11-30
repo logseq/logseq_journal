@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Collect the complete outline rooted at a selected block or page for copying.
     This pure reducer owns one copy at a time. The caller runs typed Worker reads
     and writes to the clipboard only on [Copied]. *)
@@ -30,25 +29,12 @@ include Stm_spec.S
    and type config := config
    and type init_error := init_error
 
-(** {1 Minimal usage example}
+(** Keep the state until no issued read can reply. Install [next] before
+    interpreting effects. For [Read (ticket, query, convert)], run [query] and
+    queue [Completed (ticket, convert value)] or [Read_failed (ticket,
+    message)] for a later serialized turn. *)
 
-    The caller supplies [root] and [interpret]. Keep the same state reference
-    until the interpreter can no longer send replies for any issued read.
-    {[
-      let state = ref (Result.get_ok (initial ())) in
-      let dispatch event =
-        let { next; effects } = step !state event in
-        state := next;
-        List.iter interpret effects
-      in
-      dispatch (Start root)
-    ]}
-    For a [Read (ticket, query, convert)], the interpreter runs [query] and
-    dispatches [Completed (ticket, convert value)] or [Read_failed (ticket, message)]
-    in a serialized turn after installing [next]. *)
-
-(** {1 Capability details}
-
+(**
     Copy first samples the graph version, then reads the selected outline block.
     If that block is absent, it looks up a live page with the same UUID. It
     fetches all pages of each direct child list before visiting the children in
@@ -59,15 +45,13 @@ include Stm_spec.S
     its JSON escaping. The encoded payload must fit within 256 KiB. *)
 val clipboard_payload : text:string -> (bytes, string) result
 
-(** {1 Lifecycle and recovery}
-
+(**
     Read tickets belong to this process-local state sequence. [Cancel] drops the
     active request and [Start] supersedes it. Late or duplicate completions and
     failures leave state unchanged. The caller can independently cancel the
     outstanding Worker read. *)
 
-(** {1 Observation and helpers}
-
+(**
     The diagnostic printers show event or phase names and read tickets. *)
 
 module Test : Stm_spec.TEST

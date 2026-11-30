@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Plan canonical mutation readback and own pure insertion/capture chains.
     The readback reducer takes a request purpose or a Worker result and decides
     whether to read again, confirm the target, or report failure. The insertion
@@ -47,22 +46,12 @@ include Stm_spec.S
    and type output_instruction := output_instruction
    and type config = unit
 
-(** {1 Minimal usage example}
+(** For each [Read_summary], schedule [worker_query read] at its source epoch.
+    Queue [Summary] or [Stale_cursor] with the original [read] and a fresh
+    candidate stamp. Other Worker read failures send [Read_failed] with their
+    message. *)
 
-    The caller supplies the [state] reference, [block_id], a fresh request
-    [stamp] and the [interpret] function.
-    {[
-      let transition = step !state (Start { purpose = Updated { block_id }; stamp }) in
-      state := transition.next;
-      List.iter interpret transition.effects
-    ]}
-    For each [Read_summary], the interpreter schedules [worker_query read]
-    with the indicated source epoch. A later serialized turn sends [Summary]
-    or [Stale_cursor] with that exact [read] and a fresh candidate stamp.
-    Other Worker read failures send [Read_failed] with the read and its message. *)
-
-(** {1 Lifecycle and recovery}
-
+(**
     A scheduled read supersedes the previous read for the same target. A stamp
     belongs to that exact read and must stay unique across resets. A stale
     cursor or change in snapshot revisions can restart an awaiting chain at
@@ -77,8 +66,6 @@ val awaiting : t -> read -> bool
 (** Whether the stamp is the latest for its target, including a finished read
     during synchronous publication. *)
 val current : t -> read -> bool
-
-(** {1 Observation and helpers} *)
 
 val reference_fragment
   :  read
@@ -96,20 +83,9 @@ module Test : Stm_spec.TEST
    and type init_error = init_error
    and type transition = transition
 
-(** {1 Insertion and capture chains} *)
-
-(** Pure business ordering for one child insertion and its status sub-operations.
-    The Worker coordinator remains the authority for admission and receipts.
-    On progress, the host supplies the current [state], [index], [round] and
-    [progress] and interprets the returned instructions in order.
-    {[
-      let transition =
-        Pure_insertion.step !state (Mutation_progress (index, round, progress))
-      in
-      state := transition.next;
-      List.iter interpret transition.effects
-    ]}
-    Queue interpreter callbacks for later serialized turns. *)
+(** The Worker coordinator owns admission and receipts. Install [next] before
+    interpreting effects in order and queue callbacks for later serialized
+    turns. *)
 module Pure_insertion : sig
   type stage
   type t
@@ -174,8 +150,7 @@ module Pure_insertion : sig
      and type input_event := input_event
      and type output_instruction := output_instruction
 
-  (** {2 Capability details}
-
+  (**
       The synchronous helpers call [step] and return its typed acceptance or
       refusal. A refusal leaves the input chain unchanged. *)
 
@@ -190,16 +165,13 @@ module Pure_insertion : sig
   val retarget_capture : t -> command:Journal_graph_projection.capture
     -> resolved_status:Graph.Uuid.t option -> (t,string) result
 
-  (** {2 Lifecycle and recovery}
-
+  (**
       Old rounds and callbacks outside their owning phase are ignored. Unknown
       writes retain their durable intent and cannot be acknowledged. A known
       rejection must reach the presentation and acknowledgement barrier before
       settlement. Each delayed retry emits one [Schedule_recovery] instruction
       before [Wait]. The host returns that token via [Recovery_elapsed] after
       its timer. Tokens are process-local and replaced by a fresh retry round. *)
-
-  (** {2 Observation and helpers} *)
 
   val command : t -> Journal_graph_projection.create_child
   val page : t -> Graph.page

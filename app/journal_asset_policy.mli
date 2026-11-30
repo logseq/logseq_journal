@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Coordinate bounded attachment scans, download demand and offline progress.
     Instantiate {!Make} with the read owner's opaque cursor type. The pure
     machine starts with [initial ()] and returns the next state and ordered
@@ -7,28 +6,8 @@
     demand notices back as events. Install the next state before executing
     the instructions. *)
 
-(** {1 Minimal usage example}
-
-    The caller supplies [Read_cursor] with its cursor type, [interpret] to
-    execute instructions, and [settings] for the active graph:
-    {[
-      module Machine = Make (Read_cursor)
-
-      let state =
-        match Machine.initial () with
-        | Ok initial -> ref initial
-        | Error _ -> .
-
-      let dispatch event =
-        let transition = Machine.step !state event in
-        state := transition.next;
-        List.iter interpret transition.effects
-
-      let () = dispatch (Refresh { graph_generation = 1; today = 20260301; settings })
-    ]}
-    Queue completions from [interpret] for subsequent serialized turns. *)
-
-(** {1 Construction and validation} *)
+(** Install [next] before interpreting effects in order. Queue completions for
+    later serialized turns. *)
 
 module Asset = Logseq_db_types.Asset_descriptor
 module Graph = Logseq_db_types.Graph_types
@@ -44,8 +23,6 @@ type settings
 val settings : recent_days:int -> (settings, string) result
 val default_settings : settings
 val recent_interval : settings -> today:int -> (int * int) option
-
-(** {1 Capability details} *)
 
 (** Opaque equality-comparable cursor payloads stay with their data owner.
     Scanning never decodes a cursor or turns pagination into completeness. *)
@@ -144,8 +121,7 @@ module Make (Cursor : sig type t end) : sig
      and type config = config
      and type init_error = init_error
 
-  (** {2 Lifecycle and recovery}
-
+  (**
       A read completion for a retired ticket leaves the state unchanged.
       Shut down to retire pending reads and release demands. A later refresh
       starts a new scan while preserving ticket fencing. *)
@@ -157,8 +133,6 @@ module Make (Cursor : sig type t end) : sig
       the result of [step] for that same event. *)
   val planned_reads : t -> input_event -> transition -> Cursor.t read_dependency list
 end
-
-(** {1 Observation and helpers} *)
 
 type progress =
   | Inactive

@@ -1,4 +1,4 @@
-(** {1 TLDR}
+(**
     Own one outline projection and its append composer. The pure reducer admits
     page and append requests. The caller owns state installation and graph I/O.
     Duplicate completions and completions for retired page owners leave the
@@ -58,27 +58,11 @@ include Stm_spec.S
    and type config := config
    and type init_error := init_error
 
-(** {1 Minimal usage example}
-
-    Given a fresh [projection] and a caller-owned [session_number], install each
-    returned state before sending its graph requests:
-    {[
-      let state = ref (initial { session_number; projection } |> Result.get_ok) in
-      let dispatch event =
-        let { next; effects } = step !state event in
-        state := next;
-        List.iter send effects
-      in
-      dispatch Load_initial_next
-    ]}
-    The caller-supplied [send] queues completions for a later dispatch. *)
-
-(** {1 Construction and validation} *)
+(** Install [next] before sending graph requests. Queue completions for later
+    serialized turns. *)
 
 (** Initialize after obtaining the root projection. *)
 val create : session_number:int64 -> Journal_graph_projection.detail -> t
-
-(** {1 Detail capabilities} *)
 
 type row =
   | Block of
@@ -168,15 +152,9 @@ val apply_child_created : t -> child:Journal_model.t -> parent:Journal_model.t -
     reads retain their ownership; removed branches cannot accept completions. *)
 val remove_block : t -> block_id:string -> t option
 
-(** {1 Composer lifecycle and recovery}
-
-    Only composer ownership is retained. Reopening loads a fresh outline
-    projection. For restart recovery, given a [capture] that has passed bounded
-    restart decoding and a freshly read [projection] for the same [parent]:
-    {[
-      let retained = recover_composer ~parent capture in
-      restore_composer (create ~session_number projection) retained
-    ]} *)
+(** Only composer ownership is retained. Load a fresh outline when reopening,
+    and decode restart data with the configured bounds before recovering the
+    composer for that parent. *)
 type retained_composer
 
 (** Recover content only; the parent is reloaded before use. No pending mutation,
@@ -251,8 +229,6 @@ val retain_child_chain : t -> command:Journal_graph_projection.create_child ->
 val retain_retained_child_chain : retained_composer -> command:Journal_graph_projection.create_child ->
   Journal_graph_mutation_confirmation.Pure_insertion.t -> retained_composer
 
-(** {1 Observation and testing} *)
-
 (** The generator samples current read and append owners as well as late events.
     The postcondition checks the returned state and ordered graph requests. *)
 module Test :
@@ -265,8 +241,7 @@ module Test :
      and type transition = transition
 
 module Pure_observation : sig
-  (** {1 TLDR}
-
+  (**
       Route Worker observation samples to the matching Detail presentation.
       This reducer owns process-local presentation state and performs no I/O.
       The Worker coordinator retains admission and resource authority. *)
@@ -310,23 +285,10 @@ module Pure_observation : sig
      and type input_event := input_event
      and type output_instruction := output_instruction
 
-  (** {1 Minimal usage example}
+  (** Install [next] before interpreting effects. Queue Worker callbacks for
+      later serialized turns. *)
 
-      The host supplies the Detail [state] reference, a current [context], the
-      [ticket] returned by Core, and its instruction interpreter:
-      {[
-        let apply event =
-          let transition = step !state event in
-          state := transition.next;
-          List.iter interpret transition.effects
-        in
-        apply (Planned (context, ticket))
-      ]}
-      Initialize the reference with [Result.get_ok (initial ())]. The interpreter
-      queues Worker callbacks for later serialized turns. *)
-
-  (** {1 Lifecycle and recovery}
-
+  (**
       [Planned] associates the ticket with the current presentation generation.
       Replacing a context retires its previous ticket or registered observation.
       A competing claim on the same ticket cannot retire its current owner.
@@ -338,8 +300,6 @@ module Pure_observation : sig
       Forget acknowledges the initial reply slot. Retiring a pending entry
       requests Cancel before Forget if due. Retiring a registered entry requests
       Release. Core retains cleanup ownership until the physical acknowledgment. *)
-
-  (** {1 Observation and helpers} *)
 
   val context_count : t -> int
   val handle : t -> entry_id:string -> request_generation:int64 -> root:Worker.Uuid.t ->

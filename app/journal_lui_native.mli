@@ -1,27 +1,5 @@
-(** {1 TLDR}
-
-   Journal-specific LUI extension components. The Apple host provides the
-   native views, while the caller supplies their properties and handles events.
-
-   Components ship their content as one [payload] string field holding
-   the JSON object decoded by the Swift view. Native lists carry their
-   independent scroll command in a separate [scroll_request] string property.
-
-   {1 Minimal usage example}
-
-   Compose a video cover for the caller's leased [path] and play handler:
-   {[
-     let payload = Yojson.Safe.to_string (`Assoc
-       [ "path", `String path
-       ; "width", `Int 102
-       ; "height", `Int 102
-       ; "accessibility_id", `String accessibility_id
-       ]) in
-     let tile = video_thumbnail ~payload ~on_event in
-     Lui_elements.column [tile]
-   ]}
-
-   {1 Capability details} *)
+(** Native components put their Swift-decoded JSON content in [payload]. Native
+    lists take their scroll command separately in [scroll_request]. *)
 
 (** Lui extension identifiers (slugs). *)
 val chrome_identifier : string

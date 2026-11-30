@@ -1,7 +1,5 @@
 (** Named Timeline filters and the transactional configuration sheet.
 
-    {1 TLDR}
-
     The App owns one [t] per active graph and initializes it with validated
     preferences before the first feed request. [step] is pure. For a successful
     submission, the host installs [next] only after any required graph-local
@@ -53,31 +51,10 @@ include Stm_spec.S
    and type config := config
    and type init_error := init_error
 
-(** {1 Minimal usage example}
-
-    The graph owner supplies validated [preferences]. [publish] installs
-    state and updates the feed if effective criteria changed. The host's
-    [commit] replaces the graph record and returns a result. [report] surfaces
-    failures. Run each event in the graph owner's serialized turn.
-    {[
-      let restored =
-        match initial preferences with Ok state -> state | Error _ -> .
-      in
-      publish restored;
-      let opened = (step restored Open_sheet).next in
-      publish opened;
-      let submission = step opened (Submit Apply) in
-      match submission.effects with
-      | [Submitted (Error error)] -> report (`Filter error)
-      | [Submitted (Ok None)] -> publish submission.next
-      | [Submitted (Ok (Some preferences))] ->
-        (match commit preferences with
-         | Ok () -> publish submission.next
-         | Error error -> report (`Storage error))
-      | _ -> assert false
-    ]}
-
-    {1 Criteria and relative time} *)
+(** Handle each event in the graph owner's serialized turn. If [Submitted]
+    contains replacement preferences, persist them before installing [next].
+    Report validation or storage failure without installing the candidate.
+    Refresh the feed when the effective criteria change. *)
 
 type relative_time
 
@@ -111,8 +88,7 @@ val time : criteria -> relative_time
 (** Count groups that differ from the default (0..3), not selections or named definitions. *)
 val active_count : criteria -> int
 
-(** {1 Graph preferences and restoration}
-
+(**
     The host stores the definitions and optional selected name in one record
     per graph in UserDefaults. Missing or legacy anonymous records start
     empty. Only definitions and the selected name are persisted. Surface
@@ -144,8 +120,6 @@ val selected_name : preferences -> string option
 
 val applied : t -> criteria
 
-(** {1 Toolbar and draft} *)
-
 type entry =
   | Configure_directly
   | Native_menu of
@@ -176,8 +150,7 @@ val draft_time : sheet -> time_control
     The returned value is a relative setting, not an absolute date range. *)
 val validate_draft_time : sheet -> (relative_time, time_error) result
 
-(** {2 Draft events}
-
+(**
     [Open_sheet] copies applied criteria into a draft. Opening an already-open
     sheet keeps the current draft. [Edit] changes the open draft and ignores
     edits while closed. Toggles are independent and maintain unique IDs.
@@ -194,8 +167,7 @@ val validate_draft_time : sheet -> (relative_time, time_error) result
     draft unchanged. The host owns the naming prompt and its input. Do not use
     an existing name as an implicit overwrite. *)
 
-(** {1 Apply, save, select, clear, and delete}
-
+(**
     [Apply] and [Save_as] validate the open draft and close it on success.
     Apply activates anonymous criteria in memory and clears any persisted
     selected name, so reopening the graph starts at [all]. Save_as appends
@@ -216,8 +188,6 @@ val validate_draft_time : sheet -> (relative_time, time_error) result
     draft, active criteria and preferences. Keep naming open with feedback
     for a rejected name; surface draft errors in the sheet.
 
-    {2 Persistence and graph ownership}
-
     The App host serializes read/modify/replace through one owner per graph
     and derives each command from the latest committed graph record. Replace
     the whole record in one UserDefaults operation. Install [next] and expose
@@ -227,8 +197,7 @@ val validate_draft_time : sheet -> (relative_time, time_error) result
     Only publish to the original graph session. A selection-only change with
     identical effective criteria need not reload the feed. *)
 
-(** {1 Test contract}
-
+(**
     The generator chooses sheet commands only while the sheet is open.
     Generated inputs include user errors such as invalid raw time or names.
     The postcondition also checks defensive handling of stale sheet events. *)

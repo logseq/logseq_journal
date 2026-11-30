@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     The timeline reducer owns retained rows, pagination demand and native scroll
     correlation. Supply immutable feed values and host events to {!step}, then
     install [transition.next]. The host observes request demand and scroll targets
@@ -47,26 +46,10 @@ include
    and type input_event := input_event
    and type output_instruction := output_instruction
 
-(** {1 Minimal usage example}
+(** Install [next] before starting the feed request. Queue [Apply_feed] on a
+    later serialized turn with the original generation. *)
 
-    A host allocates [generation] and starts the initial feed after installing the
-    resulting state. It queues the callback as a later serialized turn with the
-    same generation.
-
-    {[
-      let state =
-        match initial { today } with
-        | Ok state -> state
-        | Error _ -> .
-      in
-      let request = Feed { cursor = None } in
-      let transition = step state (Begin_request { generation; request }) in
-      install transition.next;
-      fetch request ~on_feed:(fun feed -> enqueue (Apply_feed { generation; feed }))
-    ]} *)
-
-(** {1 Paging and recovery}
-
+(**
     Once a native range has been observed, {!next_request} selects any paging
     demand at that range. Record the allocated generation with [Begin_request]
     before fetching. A newer first-feed request can supersede the pending request.
@@ -81,8 +64,7 @@ val next_request : t -> request option
 val pending_request : t -> (int64 * request) option
 val day_error : t -> day:int -> string option
 
-(** {1 Scroll lifecycle}
-
+(**
     [Request_top] requests the first date and coalesces with an outstanding scroll.
     A capture replaces the target and advances the correlation token. A native
     completion applies only to the active token. [Cancel_scroll] clears the
@@ -91,8 +73,6 @@ val day_error : t -> day:int -> string option
 val scroll_generation : t -> int64
 val scroll_target : t -> (int64 * int * string) option
 val scroll_outcome : t -> Journal_view.View.Native_list.outcome option
-
-(** {1 Observation and helpers} *)
 
 type slot =
   | Day_heading of Journal_graph_projection.page

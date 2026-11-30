@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Own the lifecycle and transaction boundary of one logical Logseq graph:
     a coherent projection of the durable authoritative mirror and local outbox.
     Inspect an available mirror, {!open_} it, acquire a {!snapshot}, read it,
@@ -50,33 +49,17 @@ val release_snapshot : snapshot -> unit
     snapshot. *)
 val graph_info : snapshot -> (Types.graph_info, Types.read_error) result
 
-(** {1 Minimal usage example}
+(** Activate a snapshot before opening an absent mirror. The examples use
+    [require_ok] to unwrap results. Production callers should handle the typed
+    errors.
 
-    The caller supplies an Eio [sw], validated [dependencies], the support
-    directory, [graph_id] and [graph_name]. [require_ok] raises on a typed error
-    for this example; production callers should retain and handle those errors.
     {[
       let require_ok = function
         | Ok value -> value
         | Error _ -> failwith "database operation failed"
-      in
-      let inspection =
-        inspect_mirror ~application_support_directory ~graph_id |> require_ok
-      in
-      let database = open_ ~sw dependencies inspection ~graph_name |> require_ok in
-      Fun.protect
-        ~finally:(fun () -> close database |> require_ok)
-        (fun () ->
-          let snapshot = current_snapshot database |> require_ok in
-          Fun.protect
-            ~finally:(fun () -> release_snapshot snapshot)
-            (fun () -> graph_info snapshot |> require_ok))
-    ]}
-    An absent mirror requires snapshot activation before opening. Detailed examples
-    below use the same caller-defined [require_ok] convention. *)
+    ]} *)
 
-(** {1 Construction and validation}
-
+(**
     Limits and dependencies are validated before any path is inspected or any
     resource is acquired. Keeping them immutable makes every later admission,
     batching, cursor, and clock decision part of the database's construction. *)
@@ -93,9 +76,8 @@ val dependencies
 (** Immutable limits fixed by [dependencies], before any graph is opened. *)
 val dependency_limits : dependencies -> Types.capability_limits
 
-(** {1 Capability details}
-
-    {2 Discovering a durable mirror}
+(**
+    {1 Discovering a durable mirror}
 
     Opening begins with observation rather than mutation. An inspection records
     what was found at the graph's canonical database path. The recorded mirror
@@ -328,7 +310,7 @@ val collect_garbage
   :  mirror_inspection
   -> (Types.garbage_collection, Types.garbage_collection_error) result
 
-(** {2 Opening the logical database}
+(** {1 Opening the logical database}
 
     An open database owns the mirror, the authoritative Datascript lineage, the
     queryable outbox, and the ordered change dispatcher. A snapshot is a leased,
@@ -527,9 +509,8 @@ val get_timeline_filtered_preview_children
             (fun () -> get_outline_blocks snapshot uuids)
     ]} *)
 
-(** {1 Lifecycle and recovery}
-
-    {2 Crossing from a snapshot to live changes}
+(**
+    {1 Crossing from a snapshot to live changes}
 
     Subscription registration and predecessor capture are one atomic operation.
     The returned subscription starts paused, so a consumer can hydrate from the
@@ -581,7 +562,7 @@ val unlisten : subscription -> unit
              raise exn)
     ]} *)
 
-(** {2 Committing optimistic local intent}
+(** {1 Committing optimistic local intent}
 
     A local mutation is checked against equality tokens obtained from earlier
     logical reads. One serialized operation validates identity and preconditions,
@@ -723,7 +704,7 @@ val discard_blocked
         |> require_ok
     ]} *)
 
-(** {2 Handing cryptography to the caller}
+(** {1 Handing cryptography to the caller}
 
     The database owns durable records and crypto item identities, while the sync
     layer owns encryption and decryption. Requests expose only bounded strings.
@@ -740,7 +721,7 @@ val unprotection_ciphertexts
   :  unprotection_request
   -> (Types.crypto_item_id * string) list
 
-(** {2 Advancing synchronization}
+(** {1 Advancing synchronization}
 
     Sync reads one opaque token and uses it as the compare-and-set boundary for
     either direction. Outbox transitions prepare client submissions and terminal
@@ -859,8 +840,6 @@ val apply_authoritative
         in
         apply_authoritative database preparation ~decrypted |> require_ok
     ]} *)
-
-(** {1 Observation and helpers} *)
 
 (** Reads validated metadata for explicit asset identities. Missing/non-asset
     identities are omitted; no binary IO occurs. At most 200 identities per call. *)

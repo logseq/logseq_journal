@@ -1,26 +1,8 @@
-(** {1 TLDR}
-
-    Typed domain-0 client and Worker Domain service contract. Services own their
-    session state; clients enqueue requests and receive correlated outcomes.
-    [send] reports admission, not completion. Latest controls can supersede
-    queued state independently of ordinary request admission.
-    {!Lifecycle} owns the client phase and orders shutdown instructions. The
-    runner commits each transition before executing its instructions, and
-    confirms stop only after it clears the retained controls.
-
-    {1 Minimal usage example}
-
-    Given a ready [client] and service [request], retain the admitted ID and
-    match it against later {!event} responses:
-    {[
-      match send client request with
-      | Accepted request_id -> track request_id
-      | Full | Not_ready | Stopping -> defer_request request
-    ]}
-    [track] and [defer_request] are caller-supplied callbacks. Cancellation does
-    not imply rollback of an already accepted durable operation.
-
-    {1 Construction and validation} *)
+(** [send] reports queue admission. Match the admitted ID to later events.
+    Latest controls can supersede queued controls independently of ordinary
+    request admission. Install lifecycle state before interpreting instructions
+    and confirm stop after clearing retained controls. Cancellation does not
+    imply rollback of an admitted durable operation. *)
 
 type mono_clock = Eio.Time.Mono.ty Eio.Resource.t
 type net = [ `Generic ] Eio.Net.ty Eio.Resource.t
@@ -270,8 +252,6 @@ module Private : sig
   val set_output_wakeup : ('request, 'response, 'push) client -> (unit -> unit) -> unit
 end
 
-(** {1 Client lifecycle and recovery} *)
-
 module Lifecycle : sig
   type phase = Starting | Ready | Stopping | Stopped | Terminal
 
@@ -319,8 +299,6 @@ module Lifecycle : sig
      and type config = unit
      and type init_error := init_error
 end
-
-(** {1 Observation and testing} *)
 
 (** Generates inputs for the current client lifecycle and checks phase, startup
     replies, stop intent and instruction ordering without running the worker. *)

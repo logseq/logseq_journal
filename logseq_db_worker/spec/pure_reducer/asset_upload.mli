@@ -1,18 +1,7 @@
-(** {1 TLDR}
-
-    Coordinate one explicit durable import independently of download demand.
-    The caller owns {!t}. The pure [Stm_spec.S] transition returns next state and
-    ordered worker instructions. The interpreter owns persistence, upload and
-    staging release. {!checkpoint} exposes the last durable intent for recovery;
-    cancellation requests cleanup and does not prove upload rollback.
-
-    The dependent variants are defined below. Actual entry-point excerpts:
-    {[
-      val initial : config -> (t, init_error) result
-      val step : t -> event -> transition
-      val checkpoint : t -> Intent.t option
-      val status : t -> status option
-    ]} *)
+(** Explicit durable import runs independently of download demand. The
+    interpreter owns persistence, upload and staging release. Use {!checkpoint}
+    for durable recovery. Cancellation requests cleanup and does not prove
+    rollback. *)
 
 module Intent = Logseq_db_types.Asset_upload_intent
 
@@ -27,29 +16,15 @@ type config =
 
 type init_error = |
 
-(** {1 Minimal usage example}
+(** Install [next] before interpreting effects. Queue completions with their
+    exact ticket. After restart, use [Restore intent] with the stored durable
+    evidence to retain the original operation identity. *)
 
-    The caller supplies the current [scope], network/key [available] flag, an
-    already validated upload [intent] and the worker's [interpret]:
-    {[
-      let (Ok initial_state) = initial { scope; available } in
-      let state = ref initial_state in
-      let { next; effects } = step !state (Start intent) in
-      state := next;
-      List.iter interpret effects
-    ]}
-    [interpret] queues exact [Completed (ticket, completion)] events for later
-    serialized turns. After restart, use [Restore intent] with stored durable
-    evidence instead of creating a new operation identity. *)
-
-(** {1 Construction and validation}
-
+(**
     Initialization is infallible. Set [available] only when foreground networking
     and the graph key are available. Local durability and cancellation remain
     active while paused. [Start] and [Restore] admit only a matching graph,
     account and sync origin. *)
-
-(** {1 Capability details} *)
 
 type failure =
   | Network
@@ -70,8 +45,7 @@ type status =
   | Cancelled
   | Failed_upload of failure
 
-(** {1 Lifecycle and recovery}
-
+(**
     The reducer issues each ticket for an exact graph scope and import operation.
     The runner holds it until completion; {!ticket_current} rejects retired or
     superseded work. Tickets are process-local; the durable intent is the recovery
@@ -130,8 +104,6 @@ include Stm_spec.S
    and type output_instruction = instruction
    and type config := config
    and type init_error := init_error
-
-(** {1 Observation and helpers} *)
 
 val checkpoint : t -> Intent.t option
 val failure : t -> failure option
