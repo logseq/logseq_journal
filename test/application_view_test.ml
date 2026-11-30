@@ -7720,6 +7720,7 @@ let test_graph_picker_controls scenario () =
   let online_requests = ref 0 in
   let auth_classified=ref [] and unregister_entered=Atomic.make false and unregister_allowed=Atomic.make true in
   let inspections = Atomic.make 0 and deletions = Atomic.make [] in
+  let restored_inspected_graphs = Atomic.make [] in
   let finish_deletion = Atomic.make false in
   let deletion_terminal = ref false in
   let release_automatic_inspection = Atomic.make false in
@@ -7869,6 +7870,8 @@ let test_graph_picker_controls scenario () =
                  done);
           Ok (Service.Local_copy_inspected (request,
             if restored_catalog then (
+              Atomic.set restored_inspected_graphs
+                (request.graph_id :: Atomic.get restored_inspected_graphs);
               let startup = (Atomic.get current).snapshot.startup in
               if not startup.authenticated || startup.account_generation <> request.account_generation
               then Error "The graph account is no longer current."
@@ -8131,8 +8134,10 @@ let test_graph_picker_controls scenario () =
         Alcotest.(check bool) "the row has no stale account denial" false
           (Option.is_some (find "text" "The graph account is no longer current."));
         for _ = 1 to 10 do range (); consume (hooks.pump ()) done;
-        Alcotest.(check int) "each first row is checked once across catalog reconciliation" 2
-          (Atomic.get inspections)
+        let graph_id = Logseq_db_types.Graph_types.Uuid.to_string in
+        Alcotest.(check (list string)) "each first row is checked once across catalog reconciliation"
+          (List.map graph_id [first; second])
+          (List.rev_map graph_id (Atomic.get restored_inspected_graphs))
       ) else if scenario = `Manager_startup then (
         let startup () = Hashtbl.to_seq props |> Seq.find_map (fun (id, fields) ->
           match List.assoc_opt "payload" fields with
