@@ -7740,7 +7740,7 @@ let test_graph_picker_controls scenario () =
         auth_classified:=user_id::!auth_classified;
         Some(W.Latest{topic=0;key=Option.value user_id ~default:"<none>";invalidates=None})|_->None)
       ~handle_control:(fun () _->())
-      ~concurrency:(if scenario = `Late_presence || scenario = `Late_graph_cancel
+      ~concurrency:(if scenario = `Close || scenario = `Late_presence || scenario = `Late_graph_cancel
                     || automatic_auth || held_close then Concurrent { max_in_flight = 2 } else Serial)
       ~init:(fun context _ ->
         W.Session_context.emit context ~topic:Service.manager_topic (Service.Client_state_changed manager);
@@ -7859,7 +7859,7 @@ let test_graph_picker_controls scenario () =
         | Coordination_mutation _ | Coordination_confirm _ | Coordination_acknowledge_changes _ | Coordination_recover_mutations _ | Coordination_acknowledge_mutation _ -> Error "Unused durable coordination fixture"
         | Service.Inspect_local_copy request ->
           let index = Atomic.fetch_and_add inspections 1 in
-          if scenario = `Late_presence && index = 0
+          if (scenario = `Close || scenario = `Late_presence) && index = 0
           then
             Fun.protect
               ~finally:(fun () -> Atomic.set automatic_inspection_returned true)
@@ -8199,7 +8199,7 @@ let test_graph_picker_controls scenario () =
         consume (hooks.extension_event list "event"
           {|{"id":1,"payload":"{\"type\":\"visible_range\",\"first\":3,\"last\":7}"}|});
         wait "visible resident local presence checks complete" (fun () -> Atomic.get inspections >= 4));
-      if scenario = `Late_presence then (
+      if scenario = `Close || scenario = `Late_presence then (
         let list = picker_list () in
         consume (hooks.extension_event list "event"
           {|{"id":1,"payload":"{\"type\":\"visible_range\",\"first\":4,\"last\":5}"}|});
@@ -8409,6 +8409,11 @@ let test_graph_picker_controls scenario () =
         press (node "graph-picker-close");
         wait "close returns to retained graph" (fun () ->
           Option.is_none (find "accessibility-identifier" "graph-picker-list"));
+        wait "closing the picker cancels its pending inspection" (fun () ->
+          Atomic.get automatic_inspection_returned && !inspection_terminals = 1);
+        consume (hooks.pump ());
+        Alcotest.(check bool) "the cancelled inspection never becomes a Timeline sync error" true
+          (Option.is_none (find "text" "Worker unavailable"));
         Alcotest.(check bool) "picker never detaches current graph" false
            (List.exists
               (function

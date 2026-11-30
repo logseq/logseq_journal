@@ -5080,6 +5080,7 @@ let start
   in
   let cancel_copy_request id =
     Hashtbl.remove local_copy_requests id;
+    Journal_worker_admission.retire worker_admission id;
     Worker.cancel client ~request_id:id
   in
   let copy_check_pending graph_id =
