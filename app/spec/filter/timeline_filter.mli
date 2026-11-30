@@ -9,6 +9,7 @@ type config = preferences
 type init_error = |
 
 type unit_ = Days | Weeks
+
 (** Date ranges include both endpoints. [Past_3_months] goes back three
     Gregorian calendar months from the current local day, clamping to the
     last day of the target month if needed. *)
