@@ -5366,12 +5366,110 @@ let reconnect_resets_backoff_after_durable_nonempty_pull () =
     (websocket_retry_timer retired.effects).delay_seconds
 ;;
 
+let stale_rejection_after_reconnect_resubmits_covered_outbox () =
+  let module Test = Core.Test in
+  let status_id, capture_id = List.hd mutation_ids, List.nth mutation_ids 1 in
+  let batch_id =
+    token Overlay.Submission_batch_id.of_string "submission-batch:v1:stale-reconnect"
+  in
+  let queued mutation_id operation : Overlay.submission_descriptor =
+    { mutation_id
+    ; fingerprint =
+        token Overlay.Mutation_fingerprint.of_string "mutation-fingerprint:v1:stale-reconnect"
+    ; operation
+    ; state = Overlay.Queued
+    ; dependency_eligible = true
+    ; attempt_count = 0
+    ; plaintext_bytes = 16
+    ; protected_bytes = None
+    }
+  in
+  let queued_status = queued status_id Overlay.Set_task_status_operation in
+  let queued_capture = queued capture_id Overlay.Append_journal_operation in
+  let submitted_status =
+    { queued_status with state = Overlay.Submitted batch_id; attempt_count = 1; protected_bytes = Some 16 }
+  in
+  let pending = [ submitted_status; queued_capture ] in
+  let initial = recovery_sync () 1 pending in
+  let core, connection = restore_recovery_core initial in
+  let received = pull_response core connection ~after:0 1 in
+  let pulled = recovery_apply received.next (authoritative_request received.effects)
+      (recovery_sync initial ~checkpoint:1 2 pending) in
+  let retry = recovery_request pulled.effects in
+  Alcotest.(check bool) "nonempty reconnect pull retries the unacknowledged batch" true
+    (retry.transition = Overlay.Retry_group batch_id);
+  let wire = Overlay.submission_wire ~maximum_bytes:1024 ~mutation_id:status_id
+      ~operation:Overlay.Set_task_status_operation ~protected_transaction:"protected"
+      |> Result.get_ok in
+  let batch = Overlay.submission_batch ~maximum_wires:1 ~maximum_bytes:1024
+      ~batch_id ~t_before:(recovery_cursor 0) ~wires:[ wire ] |> Result.get_ok in
+  let retried = Test.step pulled.next
+      (recovery_commit retry (recovery_sync initial ~checkpoint:1 3 pending) (Some batch)) in
+  let expect_submission sync (transition : Core.transition) =
+    let planned = recovery_request transition.effects in
+    Alcotest.(check bool) "resubmit both queued writes using the settled view" true
+      (planned.transition = Overlay.Submit_group [ status_id; capture_id ]
+       && Overlay.sync_token_equal planned.expected (Overlay.sync_view_token sync))
+  in
+  List.iter (fun (through, announced) ->
+    let core =
+      match announced with
+      | None -> retried.next
+      | Some cursor ->
+        let changed = pull_message retried.next connection
+            (Protocol.Server.Changed { t = server_cursor_of_int cursor }) in
+        check_pull_count "server progress starts a newer pull before rejection" 1 changed.effects;
+        changed.next
+    in
+    let response = Protocol.Server.Tx_reject
+        { reason = Protocol.Stale; t = Some (server_cursor_of_int through)
+        ; checksum = None; success_tx_ids = []; failed_tx_id = None
+        ; missing_block_uuids = []; error_detail = None; data = None
+        } in
+    let rejected = Test.step core (Core.Websocket_message (connection, response)) in
+    let status =
+      if through = 1
+      then queued_status
+      else
+        { submitted_status with
+          state = Overlay.Stale_rejected_pending_authoritative
+              { batch_id; through = recovery_cursor through }
+        }
+    in
+    let sync = recovery_sync initial ~checkpoint:1 4 [ status; queued_capture ] in
+    let event = recovery_commit (recovery_request rejected.effects) sync None in
+    let completed = Test.step rejected.next event in
+    match announced with
+    | None when through = 1 ->
+      check_pull_count "already covered rejection requests no further pull" 0 completed.effects;
+      Alcotest.(check bool) (Test.show_input_event event ^ " resumes submission") true
+        ((Core.state completed.next).snapshot.sync_phase = Core.Submitting);
+      expect_submission sync completed
+    | Some cursor ->
+      check_pull_count "covered rejection leaves the existing pull in flight" 0 completed.effects;
+      Alcotest.(check bool) "covered rejection remains Pulling while newer pull is in flight"
+        true ((Core.state completed.next).snapshot.sync_phase = Core.Pulling);
+      require_no_new_submission completed.effects;
+      let received = pull_response completed.next connection ~after:1 cursor in
+      let sync = recovery_sync initial ~checkpoint:cursor 5 [ queued_status; queued_capture ] in
+      let applied = recovery_apply received.next (authoritative_request received.effects) sync in
+      expect_submission sync applied
+    | None ->
+      check_pull_count "ahead-of-local rejection requests authoritative pull" 1 completed.effects;
+      require_no_new_submission completed.effects)
+    [ 1, None; 2, None; 1, Some 2 ]
+;;
+
 let scenarios =
   scenarios
   @ [ Alcotest.test_case
         "reconnect resets after durable nonempty pull"
         `Quick
         reconnect_resets_backoff_after_durable_nonempty_pull
+    ; Alcotest.test_case
+        "stale reconnect rejection resumes covered outbox"
+        `Quick
+        stale_rejection_after_reconnect_resubmits_covered_outbox
     ]
 ;;
 
