@@ -5405,6 +5405,12 @@ let stale_rejection_after_reconnect_resubmits_covered_outbox () =
       ~batch_id ~t_before:(recovery_cursor 0) ~wires:[ wire ] |> Result.get_ok in
   let retried = Test.step pulled.next
       (recovery_commit retry (recovery_sync initial ~checkpoint:1 3 pending) (Some batch)) in
+  let expect_submission sync (transition : Core.transition) =
+    let planned = recovery_request transition.effects in
+    Alcotest.(check bool) "resubmit both queued writes using the settled view" true
+      (planned.transition = Overlay.Submit_group [ status_id; capture_id ]
+       && Overlay.sync_token_equal planned.expected (Overlay.sync_view_token sync))
+  in
   List.iter (fun (through, announced) ->
     let core =
       match announced with
@@ -5433,22 +5439,24 @@ let stale_rejection_after_reconnect_resubmits_covered_outbox () =
     let sync = recovery_sync initial ~checkpoint:1 4 [ status; queued_capture ] in
     let event = recovery_commit (recovery_request rejected.effects) sync None in
     let completed = Test.step rejected.next event in
-    if through = 1 && Option.is_none announced then (
+    match announced with
+    | None when through = 1 ->
       check_pull_count "already covered rejection requests no further pull" 0 completed.effects;
       Alcotest.(check bool) (Test.show_input_event event ^ " resumes submission") true
         ((Core.state completed.next).snapshot.sync_phase = Core.Submitting);
-      let planned = recovery_request completed.effects in
-      Alcotest.(check bool) "resubmit both queued writes using the settled view" true
-        (planned.transition = Overlay.Submit_group [ status_id; capture_id ]
-         && Overlay.sync_token_equal planned.expected (Overlay.sync_view_token sync)))
-    else if Option.is_some announced then (
+      expect_submission sync completed
+    | Some cursor ->
       check_pull_count "covered rejection leaves the existing pull in flight" 0 completed.effects;
       Alcotest.(check bool) "covered rejection remains Pulling while newer pull is in flight"
         true ((Core.state completed.next).snapshot.sync_phase = Core.Pulling);
-      require_no_new_submission completed.effects)
-    else (
+      require_no_new_submission completed.effects;
+      let received = pull_response completed.next connection ~after:1 cursor in
+      let sync = recovery_sync initial ~checkpoint:cursor 5 [ queued_status; queued_capture ] in
+      let applied = recovery_apply received.next (authoritative_request received.effects) sync in
+      expect_submission sync applied
+    | None ->
       check_pull_count "ahead-of-local rejection requests authoritative pull" 1 completed.effects;
-      require_no_new_submission completed.effects))
+      require_no_new_submission completed.effects)
     [ 1, None; 2, None; 1, Some 2 ]
 ;;
 
