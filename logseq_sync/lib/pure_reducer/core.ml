@@ -1018,6 +1018,7 @@ type graph_session =
 type t =
   { host_fence : host_fence option
   ; host_cleanup_scopes : Host_cleanup_scopes.t
+  ; host_assets_pending : pending_asset list
   ; resident_order : graph_id list
   ; resident_sessions : graph_session list
   ; resident_next_generation : int
@@ -1106,6 +1107,7 @@ let initialize config =
   Ok
     { host_fence = None
     ; host_cleanup_scopes = Host_cleanup_scopes.empty
+    ; host_assets_pending = []
     ; resident_order = []
     ; resident_sessions = []
     ; resident_next_generation = 0
@@ -4493,11 +4495,6 @@ let private_deletion_asset_scope core (scope:graph_scope)=
 let rec event_graph_scope core = function
   | Runner_completed (Asset_cleanup_completion (ticket, _)) ->
     event_graph_scope core (Runner_completed (Asset_completion (ticket.cleanup_ticket, Error Asset_cancelled)))
-  |Asset_requested{scope;action=(Close_asset_scope|Await_asset_operations);_}
-    when Host_cleanup_scopes.mem scope core.host_cleanup_scopes->None
-  |Runner_completed(Asset_completion(ticket,_))
-    when (match ticket.asset_request.action with Close_asset_scope|Await_asset_operations->true|_->false)
-      && Host_cleanup_scopes.mem ticket.asset_request.context.scope core.host_cleanup_scopes->None
   |Asset_requested {scope;action=(Prepare_graph_asset_deletion _|Commit_graph_asset_deletion _|Cancel_graph_asset_deletion _);_}
     when private_deletion_asset_scope core scope->None
   |Runner_completed(Asset_completion(ticket,_))
@@ -4619,7 +4616,8 @@ let configure_residents core ids =
     let base = match core.current_graph_scope with
       | Some _ -> empty_session core
       | None -> let blank=initialize core.config |> Result.get_ok in
-        let base={blank with host_fence=core.host_fence;host_cleanup_scopes=core.host_cleanup_scopes;user_id=core.user_id;next_effect_id=core.next_effect_id;
+        let base={blank with host_fence=core.host_fence;host_cleanup_scopes=core.host_cleanup_scopes;
+          host_assets_pending=core.host_assets_pending;user_id=core.user_id;next_effect_id=core.next_effect_id;
           pending_effects=List.filter is_catalog_fetch core.pending_effects;
           resident_order=core.resident_order;resident_enabled=true;resident_sessions=core.resident_sessions;
           resident_next_generation=core.resident_next_generation;foreground=core.foreground;
@@ -4783,7 +4781,25 @@ let step_resident_policy core event =
   { next; effects }
 ;;
 
+(* Physical host settlement outlives the selected graph lens. Keep its tickets
+   outside resident snapshots, including captured scopes without a saved session. *)
+let step_host_assets core event =
+  let transition = step_assets { core with assets_pending = core.host_assets_pending } event in
+  { transition with next =
+      { transition.next with
+        host_assets_pending = transition.next.assets_pending
+      ; assets_pending = core.assets_pending
+      } }
+;;
+
 let step_host core = function
+  | (Asset_requested {scope; action = (Close_asset_scope | Await_asset_operations); _}) as event
+    when Host_cleanup_scopes.mem scope core.host_cleanup_scopes ->
+    step_host_assets core event
+  | (Runner_completed (Asset_cleanup_completion ({cleanup_ticket = ticket; _}, _))
+    | Runner_completed (Asset_completion (ticket, _))) as event
+    when List.exists (fun pending -> pending.asset_ticket = ticket) core.host_assets_pending ->
+    step_host_assets core event
   | IO_fence_requested (id, scope) -> { next = core; effects = [ Run (Await_io (id, scope)) ] }
   | IO_fence_completed _ -> unchanged core
   |Host_fence_started fence->
