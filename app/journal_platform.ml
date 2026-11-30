@@ -96,8 +96,6 @@ let decode_network_lifecycle bytes =
 
 let authenticated_user_request = encode_envelope 6 Bytes.empty |> Result.get_ok
 let local_account_binding_request = encode_envelope 20 Bytes.empty |> Result.get_ok
-let online_requested_request = encode_envelope 30 Bytes.empty |> Result.get_ok
-let online_cancelled_request = encode_envelope 32 Bytes.empty |> Result.get_ok
 let scope_json (scope : Graph_service.startup_scope) =
   `Assoc ["accountGeneration",`Int scope.account_generation;"presentationGeneration",`Int scope.presentation_generation]
 ;;

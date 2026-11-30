@@ -120,7 +120,6 @@ val active_entry_id : t -> string option
     using [update_detail_at] / [retry_detail_at], rather than storing this view. *)
 val at_entry : t -> entry_id:string -> t option
 val update_detail_at : t -> entry_id:string -> Journal_detail.t -> t
-val accept_path : t -> detail_route Lui_navigation.Path.t -> t
 val pop_to_root : t -> t
 val retry_detail : t -> request_generation:int64 -> t * Journal_graph_request.t option
 

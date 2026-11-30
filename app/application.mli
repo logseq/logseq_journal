@@ -1,22 +1,4 @@
-val sync_phase_name
-  :  Logseq_db_worker_lui.Logseq_db_worker_lui_service.sync_phase
-  -> string
-
-val graph_phase_name : Logseq_db_worker.graph_phase -> string
-
-val diagnostic_phase_rows
-  :  snapshot:Logseq_db_worker_lui.Logseq_db_worker_lui_service.snapshot option
-  -> graph:Logseq_db_worker.graph_state
-  -> (string * string) list
-
-val diagnostic_rows
-  :  Logseq_db_worker_lui.Logseq_db_worker_lui_service.diagnostics
-  -> (string * string) list
-
 module Admission_refresh = Journal_admission_refresh
-
-val format_bytes : int -> string
-val admission_rows : Admission_refresh.observation -> (string * string) list
 
 module Account_pure_lifecycle : sig
   (**
@@ -101,8 +83,6 @@ module For_testing : sig
     -> Journal_view.Event.Handler.t
     -> Journal_view.View.t
 
-  val diagnostics_page : Journal_view.Event.Handler.t -> Journal_view.View.Body.t
-
   val detail_page
     :  routes:Journal_routes.t
     -> write_enabled:bool
@@ -147,11 +127,9 @@ type cleanup = Discard_staged_file of Journal_asset_import.staged
 (** Reduce Journal root navigation, capture lifecycle, graph changes, and typed worker
     completions.
 
-    [initial] prepares the root model. [step] computes its next state and ordered
-    instructions without doing I/O. After the transition passes the persistence
-    check and the application installs its next state, it interprets instructions
-    in order. Staging cleanup checks current import ownership at execution.
-    A stale picker reply may require cleanup even when state identity is unchanged. *)
+    Check persistence before installing [next], then execute effects in order.
+    Recheck import ownership when executing staging cleanup. A stale picker
+    reply can require cleanup even when it leaves state unchanged. *)
 module Root_navigation : sig
   type t
 
@@ -191,9 +169,6 @@ module Root_navigation : sig
      and type output_instruction := output_instruction
      and type config := config
      and type init_error := init_error
-
-  (** Start with [initial Startup]. Check persistence before installing [next],
-      then execute cleanup and telemetry effects in order. *)
 
   (**
       A matching picker request may transfer staging ownership to the draft.

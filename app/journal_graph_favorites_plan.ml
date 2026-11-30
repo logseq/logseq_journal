@@ -73,7 +73,6 @@ type input_event =
   | Read_failed of
       { read : read
       ; request_id : Graph.Uuid.t
-      ; code : Error.code
       ; message : string
       ; error : Error.t
       }
@@ -514,13 +513,13 @@ let receive_memberships t operation items next =
   | _ -> unchanged t
 ;;
 
-let fail t operation ~request_id ~code ~message ~error =
+let fail t operation ~request_id ~message ~error =
   let operation_name = operation_name operation in
   let rejected = Respond (Rejected (Worker_rejection { operation = operation_name; request_id; error })) in
   match operation with
   | List_favorites request ->
     transition t
-      [ Respond (Favorites_failed (request, code = Error.Stale_read_cursor, message))
+      [ Respond (Favorites_failed (request, Error.code error = Error.Stale_read_cursor, message))
       ; Respond (Diagnostic { operation = operation_name; request_id; error })
       ]
   | Favorite_dependency { uuid; _ } -> complete t (key uuid) [ rejected ]
@@ -540,8 +539,8 @@ let step t = function
   | Page_completed (read, lookup) when current t read -> receive_page t read lookup
   | Block_completed (read, lookup) when current t read -> receive_block t read lookup
   | Memberships_completed (read, items, next) when current t read -> receive_memberships t read items next
-  | Read_failed { read; request_id; code; message; error } when current t read ->
-    fail t read ~request_id ~code ~message ~error
+  | Read_failed { read; request_id; message; error } when current t read ->
+    fail t read ~request_id ~message ~error
   | List_completed _ | Page_completed _ | Block_completed _ | Memberships_completed _ | Read_failed _ ->
     unchanged t
 ;;
@@ -717,11 +716,11 @@ module Test = struct
        | _ ->
          let rejected = List.exists (function Respond (Rejected _) -> true | _ -> false) effects in
          finished (membership_key page) && (if rejected then not has_snapshot else rows_published))
-    | Read_failed { read; request_id; code; message; error } ->
+    | Read_failed { read; request_id; message; error } ->
       (match read, List.rev effects with
        | List_favorites request,
          [ Respond (Diagnostic diagnostic); Respond (Favorites_failed (actual, stale, actual_message)) ] ->
-         next == t && request == actual && stale = (code = Error.Stale_read_cursor)
+         next == t && request == actual && stale = (Error.code error = Error.Stale_read_cursor)
          && message = actual_message && diagnostic.request_id = request_id && diagnostic.error == error
        | _, Respond (Rejected (Worker_rejection rejected)) :: _ ->
          rejected.request_id = request_id && rejected.error == error

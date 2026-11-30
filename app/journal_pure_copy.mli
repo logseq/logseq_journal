@@ -51,9 +51,6 @@ val clipboard_payload : text:string -> (bytes, string) result
     failures leave state unchanged. The caller can independently cancel the
     outstanding Worker read. *)
 
-(**
-    The diagnostic printers show event or phase names and read tickets. *)
-
 module Test : Stm_spec.TEST
   with type t = t
    and type input_event = input_event

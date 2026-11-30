@@ -1,11 +1,8 @@
 (**
     Govern one outbox request from preparation through durable completion.
-    The database serializes events, captures evidence and executes instructions
-    under its lock. Each successful preparation carries its reducer state into
-    a later commit call. *)
-
-(** Install [next] before interpreting each instruction. A successful
-    preparation admits [Commit_requested] in a later call. *)
+    Under the database lock, capture evidence and install [next] before
+    interpreting instructions. A successful preparation carries its state into
+    a later [Commit_requested]. *)
 
 module Graph = Logseq_db_types.Graph_types
 
@@ -40,9 +37,8 @@ type target =
       ; terminal : (terminal option, string) result
       }
 
-(** [Submission] captures the requested members that exist in request order.
-    [Existing_batch] captures members owned by the specified batch in outbox
-    order. Its terminal observation is used for accept and reject events.
+(** [Submission] captures existing members in request order. [Existing_batch]
+    captures its members in outbox order, with terminal evidence for accept or reject.
     [requires] and [introduces] are needed when partitioning a definitive
     rejection. *)
 

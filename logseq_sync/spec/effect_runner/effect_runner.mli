@@ -1,6 +1,3 @@
-(** Asset and protected-value tickets execute at most once in a runner
-    lifetime. This does not establish durable replay protection. *)
-
 type t
 type dependency_error = Invalid_dependency of string
 type create_error = Invalid_create of string
@@ -127,8 +124,9 @@ val create
   -> post:(Logseq_sync_pure_reducer.Core.event -> unit)
   -> (t, create_error) result
 
-(** Asset and protected-value tickets execute at most once for the runner's lifetime.
-    Replaying an already submitted ticket does not execute I/O or post a second completion. *)
+(** The runner deduplicates I/O and completions for asset and protected-value
+    tickets in memory. After shutdown, repeated [Await_operations] or
+    [Prepare_graph_asset_deletion] submissions may still post cancellation. *)
 val submit : t -> Logseq_sync_pure_reducer.Core.runner_effect -> unit
 
 (** Checked physical cleanup for the original retired logical account. The

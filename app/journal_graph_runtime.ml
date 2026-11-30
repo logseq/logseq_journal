@@ -747,18 +747,6 @@ let task_status_uuid t = function
   | Invalid_status _ -> Error "Choose a valid task status before saving."
 ;;
 
-let page_of_graph_page (page : Graph.page) =
-  let summary : Graph.page_summary =
-    { uuid = page.uuid
-    ; name = page.name
-    ; title = page.title
-    ; kind = page.kind
-    ; recycled = page.recycled
-    }
-  in
-  Projection.page_of_summary summary
-;;
-
 let set_timeline_filter t ~tags ~statuses ~days =
   ignore (feed_transition t (Set_filter {tags;statuses;days}))
 
@@ -956,7 +944,7 @@ let project_capture_summary t (summary:Worker.block_summary) =
   | Worker_pure_data.V2_present_block{value;revision},Some(Worker_pure_data.V2_present_page{page;revision=page_revision}),Ok time_context ->
     (match Projection.block_on_page ~page ~revision
       ~child_count:(List.length summary.items + if summary.next=None then 0 else 1)
-      ~time_context value.block,page_of_graph_page page with
+      ~time_context value.block,Projection.page_of_graph_page page with
      | Ok block,Some journal ->
        let block=Journal_model.with_tag_titles block ~tag_titles:value.tag_titles in
        (match Projection.timeline_target_entry ~page:journal ~time_context
@@ -1041,7 +1029,7 @@ let child_action t root chain projection action =
         if key=Graph.Uuid.to_string root || child_request_root pending.operation=Some root then None
         else Some pending) t.pending;
     let refresh=if Child.canonical chain=None then [] else
-      match page_of_graph_page(Child.page chain) with None->[]|Some page->
+      match Projection.page_of_graph_page(Child.page chain) with None->[]|Some page->
         Option.to_list(reconcile_feed_page t ~page ~limit:Worker_pure_data.maximum_page_size) in
     {requests=refresh;responses=[response(match capture with
       | Some command->Capture_projection_settled
@@ -1932,7 +1920,7 @@ let publish_changed_point
          Journal_model.with_tag_titles projected ~tag_titles:value.tag_titles
        in
        Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
-       (match page_of_graph_page page with
+       (match Projection.page_of_graph_page page with
         | Some journal ->
           remember_page t journal;
           remember_block_page t journal block_id
@@ -2033,7 +2021,7 @@ let failure_output
   match operation with
   | Task_catalog read -> dispatch_task_catalog t (Failed { read; request_id; error; message })
   | Favorite_read read ->
-    step_favorites t (Favorites.Read_failed { read; request_id; code; message; error })
+    step_favorites t (Favorites.Read_failed { read; request_id; message; error })
   | Feed_read operation ->
     responses [response (match Feed.failure_scope operation with
       | Feed request_generation -> Feed_failed {request_generation;failure=Worker_failure worker_failure}
@@ -2393,7 +2381,7 @@ let receive_result t ~observe_favorite ~origin ~request_id result =
                          Journal_model.with_tag_titles block ~tag_titles:value.tag_titles
                        in
                        let timeline =
-                         match page_of_graph_page page with
+                         match Projection.page_of_graph_page page with
                          | Some journal when Graph.Uuid.equal value.block.parent page.uuid
                            ->
                            Projection.timeline_target_entry
@@ -2435,7 +2423,7 @@ let receive_result t ~observe_favorite ~origin ~request_id result =
                                       journal
                                       (Graph.Uuid.to_string item.value.block.uuid))
                                  children)
-                            (page_of_graph_page page);
+                            (Projection.page_of_graph_page page);
                           Rrbvec.iter
                             (fun (item : Worker_pure_data.child_member) ->
                                Hashtbl.replace
@@ -2558,7 +2546,7 @@ let receive_result t ~observe_favorite ~origin ~request_id result =
             (fun journal_page ->
                remember_block_page t journal_page (Graph.Uuid.to_string root.block.uuid);
                remember_blocks t journal_page children.items)
-            (page_of_graph_page page);
+            (Projection.page_of_graph_page page);
           (match projection_time_context t with
            | Error message ->
              responses
@@ -2608,7 +2596,7 @@ let receive_result t ~observe_favorite ~origin ~request_id result =
             (fun journal_page ->
                remember_block_page t journal_page (Graph.Uuid.to_string root.block.uuid);
                remember_blocks t journal_page children.items)
-            (page_of_graph_page page);
+            (Projection.page_of_graph_page page);
           (match projection_time_context t with
            | Error message -> reject message
            | Ok time_context ->

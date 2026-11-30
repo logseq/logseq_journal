@@ -101,10 +101,9 @@ val retired : before:t -> after:t -> Journal_graph_projection.page Rrbvec.t * (J
 (** Includes a hidden placeholder while its day remains known. *)
 val find_block : t -> block_id:string -> Journal_model.t option
 
+(** Number of rendered slots, including headings and continuations. *)
 val retained_slot_count : t -> int
 
-(** Number of rendered slots, including headings and continuations. *)
-val total_count : t -> int
 val today : t -> int
 val slot_key : slot -> string
 val first_visible_index : t -> int

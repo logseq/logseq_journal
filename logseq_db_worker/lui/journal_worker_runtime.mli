@@ -18,12 +18,10 @@ val start
   -> 'config
   -> (('request, 'response, 'push) Journal_worker.client, string) result
 
-(** Cooperatively removes one attached session. This never joins the
-    process-wide Worker Domain. *)
-val stop : ('request, 'response, 'push) Journal_worker.client -> unit
-
 (** Stop each successfully started client when its owner exits, including on
-    exceptions. *)
+    exceptions. The call waits for the session to settle. Final shutdown joins
+    the process-wide Domain. *)
+val stop : ('request, 'response, 'push) Journal_worker.client -> unit
 
 (**
     The runtime uses this pure machine to make decisions under its control
@@ -63,14 +61,13 @@ module Lifecycle : sig
     | Stop_session_and_join_domain
     | Await_shutdown
 
-  type config = unit
   type init_error = |
 
   include Stm_spec.S
     with type t := t
      and type input_event := input_event
      and type output_instruction := output_instruction
-     and type config := config
+     and type config = unit
      and type init_error := init_error
 
   (** A reserved spawn still appears as [Not_started]. A loop failure during

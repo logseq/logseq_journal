@@ -71,10 +71,10 @@ let decode text =
 let encode record =
   let ids values = `List (List.map (fun id -> `String (Uuid.to_string id)) values) in
   let definition (name, value) =
-    let time = match time_choice (time value) with
-      | `Preset Past_14_days -> `String "14-days"
-      | `Preset Past_3_months -> `String "3-months"
-      | `Custom (count, unit_) -> `List [`Int count; `String (match unit_ with Days -> "days" | Weeks -> "weeks")] in
+    let time = match time value with
+      | Preset_time Past_14_days -> `String "14-days"
+      | Preset_time Past_3_months -> `String "3-months"
+      | Custom_time (count, unit_) -> `List [`Int count; `String (match unit_ with Days -> "days" | Weeks -> "weeks")] in
     `Assoc ["name", `String name; "tags", ids (tags value); "statuses", ids (statuses value); "time", time]
   in
   let selected = Option.fold ~none:`Null ~some:(fun name -> `String name) (selected_name record) in

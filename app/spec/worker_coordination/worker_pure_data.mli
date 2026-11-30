@@ -1,21 +1,11 @@
-(**
-    Define pure query DTOs shared by the App coordinator and Worker.
-    Constructor tags preserve canonical JSON identity for persisted mutation
-    payloads; this module performs no I/O and grants no execution authority.
-    The mutually recursive data family below includes revision preconditions,
-    explicit present/missing lookups, bounded page members and change windows.
-    {!valid_append_node} validates append trees; requests execute through
-    [Worker_api.Query] and [Worker_pure_coordinator.request], not through DTOs. *)
+(** Worker query DTOs and canonical JSON for persisted mutation payloads.
+    A valid DTO alone does not establish current execution authority. *)
 
 open Logseq_db_types.Graph_types
 
 type changefeed_signal =
   | Changes_available of { generation : string; through : string }
   | Resync_required of { generation : string; reason : string }
-
-(** Use [Worker_api.read_budget] to validate the budget. Install the
-    coordinator state before interpreting instructions and queue callbacks for
-    later serialized turns. *)
 
 (**
     These bounds are part of request, response and tree validation. A valid

@@ -3,7 +3,7 @@
 
 type t
 
-(** Install [next] before interpreting effects. Queue cache, download and timer
+(** Install [next] before interpreting effects in order. Queue cache, download and timer
     completions for later turns. Retire demand with [Release consumer] or
     [Shutdown] for the whole owner and interpret the cleanup effects. *)
 
@@ -16,8 +16,6 @@ type config =
   ; online : bool
   ; unlocked : bool
   }
-
-type init_error = string
 
 (** [initial] requires [active >= 1], [0 <= foreground_reserved < active],
     [pending >= active] and [0 <= retries <= 10]. The initial state has no
@@ -126,7 +124,7 @@ include
      and type input_event = event
      and type output_instruction = instruction
      and type config := config
-     and type init_error := init_error
+     and type init_error = string
 
 val availability
   :  t
@@ -136,9 +134,7 @@ val availability
 val pending_count : t -> int
 val ticket_current : t -> ticket -> bool
 
-(** The pure test contract shares the reducer's real state and transition.
-    Its generator can exercise cache/download completions and retry timers
-    from the current state. *)
+(** Generates cache and download completions and retry timers from current state. *)
 module Test :
   Stm_spec.TEST
     with type t = t

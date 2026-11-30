@@ -6,19 +6,14 @@ module Runner = Journal_worker_coordination.Worker_effect_runner
     Database causes and context are retained without reconstructing them. *)
 val error_message : Worker.error -> string
 val diagnostic_error : Worker.error -> Logseq_db_worker.Error.t
-val admission_error : Worker.admission_error -> Worker.error
 val admission_diagnostic : Worker.admission_error -> Logseq_db_worker.Error.t
-val interruption_error : Worker.interruption -> Worker.error
 val interruption_diagnostic : Worker.interruption -> Logseq_db_worker.Error.t
 val reply_error : 'a Worker.reply -> Worker.error option
 val reply_error_message : fallback:string -> 'a Worker.reply -> string
 
 module Pure_source_recovery : sig
   (**
-      Select source-evidence reads for pending asset imports and settle their
-      completions against the current Worker coordinator state. The caller owns
-      the returned process-local state and executes the ordered instructions.
-      The reducer performs no I/O. *)
+      Reconcile asset source reads against the current Worker coordinator. *)
 
   type t
   type attempt_id

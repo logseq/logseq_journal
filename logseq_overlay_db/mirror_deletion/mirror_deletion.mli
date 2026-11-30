@@ -42,13 +42,6 @@ module Make (Mirror : Mirror) : sig
     | Commit_result of (receipt, error) result
     | Cancel_result of (unit, string) result
 
-  type phase =
-    | Idle
-    | Checking_canonical
-    | Renaming
-    | Confirming
-    | Releasing
-
   type t
   type init_error = |
 
@@ -73,12 +66,11 @@ module Make (Mirror : Mirror) : sig
     spends the authority and requests best-effort release before confirmation.
     A checked release failure preserves the existing lease and authority.
     Durable confirmation is sticky and only successful confirmation requests
-    collection. The interpreter completes one operation synchronously before
-    dispatching another, with completions in instruction order. Completions
-    outside their expected phase leave the state and instructions unchanged. *)
+    collection. Complete each operation synchronously before dispatching the
+    next. Completions outside their expected phase leave the state unchanged
+    and emit no instructions. *)
 
   val is_durable : t -> bool
-  val phase : t -> phase
 
   (**
       The generator uses the supplied fixtures and current phase. The

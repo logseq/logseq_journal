@@ -6,6 +6,9 @@
     when the caller is done, including after a durable write failure. *)
 
 type t
+
+(** Return a staged value to its originating session. An admitted commit
+    consumes it even if persistence fails. *)
 type staged
 
 type error =
@@ -31,13 +34,8 @@ val staged_db_after : staged -> Datascript.db
 val commit_staged : t -> staged -> (unit, error) result
 val close : t -> (unit, error) result
 
-(** Publish the projected database only after [commit_staged] succeeds. Handle
-    the durable write and [close] results independently. *)
-
-(** Stage multiple transactions in sequence from [authoritative_before] as one
-    pending durable write. A staged value belongs to the staging caller, which
-    passes it back to the originating session. Keep it in memory and discard it
-    after any admitted commit attempt, even if the persistence operation fails. *)
+(** Stage transactions in input order from [authoritative_before] as one durable
+    write. *)
 val stage_transact_batch
   :  ?tx_meta:Datascript.tx_meta
   -> t
@@ -76,8 +74,8 @@ val garbage_collection_needed : t -> (bool, error) result
 val collect_garbage : t -> (unit, error) result
 
 (**
-    A durable write failure makes the session fatal. Further operations return
-    [Fatal] with that failure before checking whether a staged value is consumed.
+    A durable write failure makes the session fatal. Later reads and writes that
+    check the session return [Fatal] before checking staged consumption.
     A staging failure or outbox read failure leaves the session usable. A
     rejected staging begin leaves any existing capture alone. A rejected
     staging finish or staging exception aborts the capture.
@@ -139,13 +137,9 @@ module Machine : sig
      and type config := config
      and type init_error := init_error
 
-  (** Install [next] before interpreting effects. Deliver [Write_completed]
-      synchronously after the durable write returns. *)
-
-  (**
-      The runner reports completions only for the operation it admitted.
-      [Checkpoint_and_close] requires the release attempt after the checkpoint
-      attempt regardless of the checkpoint outcome. *)
+  (** Install [next] before interpreting effects. Respond only for the admitted
+      operation. Deliver [Write_completed] synchronously after the write.
+      [Checkpoint_and_close] attempts release even if checkpointing fails. *)
 
   module Preparation : sig
     (**
@@ -181,13 +175,9 @@ module Machine : sig
        and type transition = transition
   end
 
-  module Test : sig
-    (**
-        Pure checks for lifecycle transitions. The contract admits requests in
-        every phase so tests can check rejection precedence. It admits
-        completions in the phases where their operations can run. *)
-
-    include Stm_spec.TEST
+  (** Requests are admissible in any phase. Completions are admissible only
+      where their operations can run. *)
+  module Test : Stm_spec.TEST
       with type t = t
        and type input_event = input_event
        and type output_instruction = output_instruction
@@ -195,5 +185,4 @@ module Machine : sig
        and type init_error = init_error
        and type transition = transition
 
-  end
 end

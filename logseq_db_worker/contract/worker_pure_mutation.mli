@@ -9,37 +9,37 @@ type mutation_command =
   | Save_block of
       { block : Uuid.t
       ; title : string
-      ; preconditions : Worker_pure_data.preconditions
+      ; preconditions : Data.preconditions
       }
   | Insert_blocks of
       { parent : Uuid.t
-      ; roots : Worker_pure_data.block_tree list
-      ; preconditions : Worker_pure_data.preconditions
+      ; roots : Data.block_tree list
+      ; preconditions : Data.preconditions
       }
   | Delete_blocks of
       { root : Uuid.t
-      ; preconditions : Worker_pure_data.preconditions
+      ; preconditions : Data.preconditions
       }
   | Create_journal of
       { page : Uuid.t
       ; day : Worker_pure_day.t
       ; title : string
-      ; preconditions : Worker_pure_data.preconditions
+      ; preconditions : Data.preconditions
       }
   | Set_task_status of
       { block : Uuid.t
       ; status : Uuid.t
-      ; preconditions : Worker_pure_data.preconditions
+      ; preconditions : Data.preconditions
       }
   | Clear_task_status of
       { block : Uuid.t
-      ; preconditions : Worker_pure_data.preconditions
+      ; preconditions : Data.preconditions
       }
   | Set_asset_reference of
       { block : Uuid.t
       ; previous : Uuid.t option
       ; asset : Uuid.t
-      ; preconditions : Worker_pure_data.preconditions
+      ; preconditions : Data.preconditions
       }
 
 type append_parameters = private

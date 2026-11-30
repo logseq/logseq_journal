@@ -8,8 +8,6 @@ module Store : sig
 
   (* Callers own the returned idempotent unsubscribe function. Notifications are
      indexed by the dependency, not by the global Application model. *)
-  val subscribe_structure : t -> string -> (unit -> unit) -> unit -> unit
-  val subscribe_item : t -> string -> string -> (unit -> unit) -> unit -> unit
   val find : t -> string -> Journal_media_runtime.view option
   val update : t -> root:string -> Journal_media_runtime.view option -> unit
 

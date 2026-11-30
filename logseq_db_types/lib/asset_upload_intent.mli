@@ -4,7 +4,8 @@
     checkpoint at revision zero. Use {!step} with an advance or restore request
     to compute the next checkpoint. A successful step emits no instructions.
     A rejected step preserves the previous checkpoint and emits one rejection.
-    The upload owner persists checkpoints and controls staging and upload I/O.
+    The upload owner controls staging and upload I/O and persists the candidate
+    checkpoint before installing it.
     The staged-file identifier refers to a staging basename. *)
 
 type phase =
@@ -40,8 +41,6 @@ type input_event =
 
 type rejection = Invalid_phase_transition | Invalid_checkpoint
 type output_instruction = Rejected of rejection
-
-(** Persist the candidate checkpoint before installing it. *)
 
 (** An upload identity and staged-file description. Initialization requires a
     nonempty origin and account, a valid nonblank UTF-8 title of at most 1024 bytes

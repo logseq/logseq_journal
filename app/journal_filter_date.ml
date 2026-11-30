@@ -1,6 +1,6 @@
 open Journal_timeline_filter.Timeline_filter
 
-let resolve_days criteria ~today =
+let resolve_days (relative_time : relative_time) ~today =
   let calendar_months () =
     let month_index = (today / 10000) * 12 + today / 100 mod 100 - 1 - 3 in
     if month_index < 12 then invalid_arg "Filter range starts before year 1";
@@ -28,9 +28,9 @@ let resolve_days criteria ~today =
     let start = Unix.gmtime (float_of_int earliest *. 86400.) in
     Some ((start.tm_year + 1900) * 10000 + (start.tm_mon + 1) * 100 + start.tm_mday, today)
   in
-  match time_choice (time criteria) with
-  | `Preset Past_3_months -> calendar_months ()
-  | `Preset Past_14_days -> days 14
-  | `Custom (count, Days) -> days count
-  | `Custom (count, Weeks) -> days (7 * count)
+  match relative_time with
+  | Preset_time Past_3_months -> calendar_months ()
+  | Preset_time Past_14_days -> days 14
+  | Custom_time (count, Days) -> days count
+  | Custom_time (count, Weeks) -> days (7 * count)
 ;;

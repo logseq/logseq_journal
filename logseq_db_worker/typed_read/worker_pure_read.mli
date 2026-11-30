@@ -111,6 +111,8 @@ type graph_info = private
   ; projection_revision : string
   }
 
+(** The target, owning page and direct children share one snapshot. The child
+    count is exact only when [next] is [None]. *)
 type block_summary = private
   { lookup : Worker_pure_data.block_lookup
   ; page : Worker_pure_data.page_lookup option
@@ -121,9 +123,6 @@ type block_summary = private
   ; projection_revision : string
   }
 
-(** Canonical target, owning page and direct children share one DB snapshot,
-    as in today's V2_get_outline_block_summary. Count is exact only at next=None.
-    No sequential page/children calls may masquerade as this atomic summary. *)
 type favorites = private
   { favorites_page : Uuid.t option
   ; generation : string
@@ -240,8 +239,9 @@ module Timeline : sig
       may remain loaded. [Timeline_check] checks its bounded vector against one
       borrowed snapshot, preserves input order and returns every concrete cause.
       Freshness uses authoritative lookups, never collection scans or global
-      projection revisions. Dates cover the journal index; roots and previews
-      cover only their returned direct-member DTOs. A packet bound includes the
+      projection revisions. Dates cover the journal index. Roots and previews
+      cover direct members, with descendant coverage for filtered roots and
+      descendant membership for overflow previews. A packet bound includes the
       final enriched DTOs, receipt and continuation. Oversized singletons fail.
       Error control frames are outside the successful packet data-byte budget.
       Inverted date ranges are empty. Outline ordering preserves DB tie behavior.

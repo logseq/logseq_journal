@@ -393,7 +393,7 @@ type encrypted_values = (string * string) list
 type decryption_batch =
   { scope : graph_scope
   ; key : graph_key_handle
-  ; protected_values : (string * string) list
+  ; protected_values : encrypted_values
   }
 
 type decrypted_values = string list
@@ -566,7 +566,7 @@ type protected_request =
   }
 
 type protected_value =
-  | Encrypted_values of (string * string) list
+  | Encrypted_values of encrypted_values
   | Decrypted_value of string
 
 type protected_result = (protected_value, effect_error) result

@@ -1,8 +1,4 @@
-(** Refresh admission diagnostics for the current graph.
-
-    This pure machine tracks the diagnostics panel and correlates asynchronous
-    inspection results. The caller owns the graph lifecycle and runs the
-    instructions. A refresh during an inspection queues one follow-up. *)
+(** A refresh during an admission inspection queues one follow-up. *)
 
 type t
 
@@ -39,14 +35,10 @@ include
    and type init_error := init_error
 
 (** Install [next] before issuing an inspection. Queue [Inspection_completed]
-    for a later serialized turn with the original ticket. *)
-
-(**
-    A ticket binds a request to both its graph and request generations. It is
-    process-local. Closing the panel or switching to another graph invalidates
-    the active ticket. A late completion leaves the current state unchanged.
-    When the graph is unavailable, an open panel waits for a refresh with an
-    open graph. *)
+    for a later serialized turn with the original process-local ticket.
+    Closing the panel or switching graphs invalidates the ticket and late
+    completions are ignored. An unavailable graph waits for an explicit refresh
+    once open. *)
 
 val observation : t -> observation
 

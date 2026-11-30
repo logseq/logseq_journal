@@ -3202,10 +3202,9 @@ let filters_page state dispatch filter_draft =
     | Preset Past_14_days -> Custom { count_text = "14"; unit_ = Days }
     | Preset Past_3_months -> Custom { count_text = "7"; unit_ = Days }
   in
-  let range = match validate_draft_time filter_draft, state.calendar with
+  let range = match validate_draft_time time, state.calendar with
     | Ok time, Some calendar ->
-      let draft = criteria ~tags:[] ~statuses:[] ~time in
-      (try Some (Journal_filter_date.resolve_days draft ~today:(Journal_calendar.local_day calendar))
+      (try Some (Journal_filter_date.resolve_days time ~today:(Journal_calendar.local_day calendar))
        with Invalid_argument _ -> None)
     | _ -> None
   in
@@ -3255,9 +3254,7 @@ let filters_page state dispatch filter_draft =
   let payload = Yojson.Safe.to_string (`Assoc
     [ "mode", `String "filter-overlay"; "enabled", `Bool enabled
     ; "sheetEpoch", `Int picker.sheet_epoch
-    ; "filterNames", `List (match Timeline_filter.entry state.filters with
-        | Configure_directly -> []
-        | Native_menu { names; _ } -> List.map (fun name -> `String name) names)
+    ; "filterNames", `List (List.map (fun name -> `String name) (entry state.filters).names)
     ; "choices", `Assoc [ "tags", `List selected; "statuses", `List options
                         ; "times", `List times; "results", `List results ]
     ; "filterError", Option.fold ~none:`Null ~some:(fun text -> `String text) state.filter_error
@@ -3303,10 +3300,10 @@ let timeline_empty_state ~filters ~active_name ~interactive ~capture_enabled
         | 1 -> Some ("1 " ^ label)
         | n -> Some (Printf.sprintf "%d %s" n plural)
       in
-      let time = match time_choice (time applied) with
-        | `Preset Past_14_days -> "Past 14 days"
-        | `Preset Past_3_months -> "Past 3 months"
-        | `Custom (n, unit_) ->
+      let time = match time applied with
+        | Preset_time Past_14_days -> "Past 14 days"
+        | Preset_time Past_3_months -> "Past 3 months"
+        | Custom_time (n, unit_) ->
           Printf.sprintf "Past %d %s" n
             (match unit_, n with Days, 1 -> "day" | Days, _ -> "days"
              | Weeks, 1 -> "week" | Weeks, _ -> "weeks")
@@ -3377,9 +3374,7 @@ let timeline_page
       ~on_account_action
   =
   let filter_count = Timeline_filter.active_count (Timeline_filter.applied filters) in
-  let filter_names, active_name = match Timeline_filter.entry filters with
-    | Timeline_filter.Configure_directly -> [], None
-    | Native_menu { names; active_name } -> names, active_name in
+  let { Timeline_filter.names = filter_names; active_name } = Timeline_filter.entry filters in
   let clear_filters = Submit_filters (graph_generation, Clear) in
   let timeline () =
     on_region "timeline";
@@ -3508,13 +3503,6 @@ let timeline_page
     ~capture_expanded
     ~body:content
 ;;
-
-let diagnostic_rows = Journal_diagnostics_view.diagnostic_rows
-let sync_phase_name = Journal_diagnostics_view.sync_phase_name
-let graph_phase_name = Journal_diagnostics_view.graph_phase_name
-let diagnostic_phase_rows = Journal_diagnostics_view.diagnostic_phase_rows
-let format_bytes = Journal_diagnostics_view.format_bytes
-let admission_rows = Journal_diagnostics_view.admission_rows
 
 let worker_error_detail_value = function
   | Logseq_db_worker.Error.Detail_string value -> value
@@ -4149,7 +4137,7 @@ let start
        | Error message -> invalid message
        | Ok preferences ->
          let filters = initialize_filters preferences in
-         (try ignore (Journal_filter_date.resolve_days (applied filters) ~today:(Journal_calendar.local_day calendar)); filters
+         (try ignore (Journal_filter_date.resolve_days (time (applied filters)) ~today:(Journal_calendar.local_day calendar)); filters
           with Invalid_argument reason -> invalid reason))
     | Some _ -> invalid "Expected a text record" in
   let restore_filters ~switched state =
@@ -5913,7 +5901,7 @@ let start
             | Some calendar ->
               let criteria = Option.fold ~none:Timeline_filter.all
                   ~some:(fun id -> Timeline_filter.applied (saved_filters id calendar)) graph_state.graph_id in
-              let days = Journal_filter_date.resolve_days criteria ~today:(Journal_calendar.local_day calendar) in
+              let days = Journal_filter_date.resolve_days (Timeline_filter.time criteria) ~today:(Journal_calendar.local_day calendar) in
               Journal_graph_runtime.set_timeline_filter (!graph_runtime_cell)
                 ~tags:(Timeline_filter.tags criteria) ~statuses:(Timeline_filter.statuses criteria) ~days;
               submit
@@ -6793,7 +6781,7 @@ let start
     | Some context ->
       let generation = snapshot.next_request_generation in
       let criteria = Timeline_filter.applied snapshot.filters in
-      let days = Journal_filter_date.resolve_days criteria ~today:context.local_day in
+      let days = Journal_filter_date.resolve_days (Timeline_filter.time criteria) ~today:context.local_day in
       Journal_graph_runtime.set_timeline_filter (!graph_runtime_cell)
         ~tags:(Timeline_filter.tags criteria) ~statuses:(Timeline_filter.statuses criteria) ~days;
       let output =
@@ -7491,7 +7479,7 @@ let start
       when Journal_routes.destination snapshot.routes = Journal_routes.Favorites ->
       Effect.ignore
     | Native_payload (Ui.Event.Payload.Visible_range range) ->
-      let total = Int64.of_int (Journal_timeline_state.total_count snapshot.timeline) in
+      let total = Int64.of_int (Journal_timeline_state.retained_slot_count snapshot.timeline) in
       let bounded value = Int64.to_int (Int64.min total (Int64.max 0L value)) in
       let first = bounded range.first_index in
       let last = bounded range.last_exclusive in
@@ -7518,7 +7506,7 @@ let start
         (!media_runtime_cell)
         (collect first []);
       let observe timeline =
-        let total_count = Journal_timeline_state.total_count timeline in
+        let total_count = Journal_timeline_state.retained_slot_count timeline in
         let bounded value =
           value |> Int64.max 0L |> Int64.min (Int64.of_int total_count) |> Int64.to_int
         in
@@ -7923,7 +7911,7 @@ let start
         match state.graph_state.graph_id, state.calendar, step state.filters (Submit command) with
         | Some graph_id, Some calendar, { next = filters; effects = [Submitted (Ok replacement)] } ->
           let today = Journal_calendar.local_day calendar in
-          (match Journal_filter_date.resolve_days (applied filters) ~today with
+          (match Journal_filter_date.resolve_days (time (applied filters)) ~today with
            | exception Invalid_argument reason -> report reason
            | _ ->
              if not (Option.fold ~none:true ~some:(save_filters graph_id) replacement)
@@ -9934,15 +9922,6 @@ module For_testing = struct
       ~state:{ initial_state with routes; write_enabled }
       ~on_scroll_completed:(Ui.Event.Handler.create (fun _ -> ()))
       { send; native = Ui.Event.Handler.create (fun _ -> ()) }
-  ;;
-
-  let diagnostics_page dispatch =
-    diagnostics_page
-      ~snapshot:None
-      ~graph:{ generation = 0; graph_id = None; phase = Graph_closed; error = None }
-      ~admission:Admission_refresh.Unavailable
-      (Some { groups = [] })
-      (ignore_dispatch dispatch)
   ;;
 
   let read_block_entropy = read_block_entropy

@@ -149,11 +149,11 @@ type tree_member =
   ; depth : int
   }
 
-let page_of_summary (summary : Graph.page_summary) =
-  match summary.kind, summary.recycled with
+let page_of_graph_page (page : Graph.page) =
+  match page.kind, page.recycled with
   | Graph.Journal_page { journal_day }, false ->
     Some
-      { id = Graph.Uuid.to_string summary.uuid; day = journal_day; title = summary.title }
+      { id = Graph.Uuid.to_string page.uuid; day = journal_day; title = page.title }
   | ( ( Ordinary_page
       | Class_page
       | Property_page

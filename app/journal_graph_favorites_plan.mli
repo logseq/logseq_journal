@@ -39,7 +39,6 @@ type input_event =
   | Read_failed of
       { read : read
       ; request_id : Graph.Uuid.t
-      ; code : Error.code
       ; message : string
       ; error : Error.t
       }
@@ -76,10 +75,9 @@ include Stm_spec.S
     Worker query and return it only with that query's completion on a later
     serialized turn. Reset or a successful first list page retires prior
     dependency and membership reads. A change during a pending read requires a
-    replacement before its snapshot can be used. Use [Abandoned read] when
-    retiring a request without a completion. Only the current read can release
-    its slot. Forward [Observe_reference] with the original request's source
-    epoch. Dirty or obsolete completions do not emit it. *)
+    replacement. Retire reads without completions with [Abandoned read]. Only
+    the current read can release its slot. Forward [Observe_reference] with
+    the original request's source epoch. *)
 
 val current : t -> read -> bool
 val accepts_list : read -> bool

@@ -4,20 +4,18 @@ type tag_id = Uuid.t
 type status_id = Uuid.t
 type unit_ = Days | Weeks
 type preset = Past_14_days | Past_3_months
-type relative_time = [ `Preset of preset | `Custom of int * unit_ ]
+type relative_time = Preset_time of preset | Custom_time of int * unit_
 type time_error = Invalid_count
 
-let preset value = `Preset value
+let preset value = Preset_time value
 let default_time = preset Past_3_months
 
 let custom ~count ~unit_ =
   let multiplier = match unit_ with Days -> 1 | Weeks -> 7 in
   if count <= 0 || count > max_int / multiplier
   then Error Invalid_count
-  else Ok (`Custom (count, unit_))
+  else Ok (Custom_time (count, unit_))
 ;;
-
-let time_choice time = time
 
 type criteria = { tags : tag_id list; statuses : status_id list; time : relative_time }
 
@@ -75,12 +73,12 @@ let initial preferences =
   Ok { applied = Option.value applied ~default:all; sheet = None; preferences }
 ;;
 
-type entry = Configure_directly | Native_menu of { names : string list; active_name : string option }
+type entry = { names : string list; active_name : string option }
 
 let entry state =
-  match state.preferences.definitions with
-  | [] -> Configure_directly
-  | definitions -> Native_menu { names = List.map fst definitions; active_name = state.preferences.selected_name }
+  { names = List.map fst state.preferences.definitions
+  ; active_name = state.preferences.selected_name
+  }
 ;;
 
 let applied state = state.applied
@@ -89,8 +87,7 @@ let draft_tags sheet = sheet.draft_tags
 let draft_statuses sheet = sheet.draft_statuses
 let draft_time sheet = sheet.draft_time
 
-let validate_draft_time sheet =
-  match sheet.draft_time with
+let validate_draft_time = function
   | Preset value -> Ok (preset value)
   | Custom { count_text; unit_ } ->
     if not (String.for_all (function '0' .. '9' -> true | _ -> false) count_text)
@@ -103,9 +100,9 @@ let validate_draft_time sheet =
 
 let draft criteria =
   let draft_time =
-    match time_choice criteria.time with
-    | `Preset value -> Preset value
-    | `Custom (count, unit_) -> Custom { count_text = string_of_int count; unit_ }
+    match criteria.time with
+    | Preset_time value -> Preset value
+    | Custom_time (count, unit_) -> Custom { count_text = string_of_int count; unit_ }
   in
   { draft_tags = criteria.tags; draft_statuses = criteria.statuses; draft_time }
 ;;
@@ -132,7 +129,7 @@ type output_instruction = Submitted of (preferences option, error) result
 type transition = { next : t; effects : output_instruction list }
 
 let validate_draft sheet =
-  match validate_draft_time sheet with
+  match validate_draft_time sheet.draft_time with
   | Error error -> Error (Invalid_time error)
   | Ok time ->
     let applied = criteria ~tags:sheet.draft_tags ~statuses:sheet.draft_statuses ~time in
@@ -247,8 +244,8 @@ module Test : Stm_spec.TEST
     same_ids criteria.tags sheet.draft_tags
     && same_ids criteria.statuses sheet.draft_statuses
     && (match criteria.time, sheet.draft_time with
-        | `Preset value, Preset draft_value -> value = draft_value
-        | `Custom (count, unit_), Custom raw ->
+        | Preset_time value, Preset draft_value -> value = draft_value
+        | Custom_time (count, unit_), Custom raw ->
           raw.count_text = string_of_int count && raw.unit_ = unit_
         | _ -> false)
   ;;
@@ -278,7 +275,7 @@ module Test : Stm_spec.TEST
   let draft_error = function
     | None -> Some No_open_sheet
     | Some sheet ->
-      (match validate_draft_time sheet with
+      (match validate_draft_time sheet.draft_time with
        | Error error -> Some (Invalid_time error)
        | Ok _ when List.length sheet.draft_tags > 100 || List.length sheet.draft_statuses > 100 ->
          Some (Invalid_preferences Too_many_selections)
@@ -332,7 +329,7 @@ module Test : Stm_spec.TEST
       && Option.exists (fun sheet ->
         next.applied.tags = List.sort Uuid.compare sheet.draft_tags
         && next.applied.statuses = List.sort Uuid.compare sheet.draft_statuses
-        && validate_draft_time sheet = Ok next.applied.time) state.sheet
+        && validate_draft_time sheet.draft_time = Ok next.applied.time) state.sheet
       && (match command with
           | Apply -> after.selected_name = None && before.definitions = after.definitions
           | Save_as name ->

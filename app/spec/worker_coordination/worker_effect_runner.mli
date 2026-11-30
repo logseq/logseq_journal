@@ -16,29 +16,20 @@ type delivery = private { disposition : disposition; error : Worker.error option
 
 type shutdown_state = Draining | Stopped | Shutdown_failed of Worker.error
 
-(** Install coordinator state before [submit]. Route the pump through
-    [on_event] before legacy dispatch and honor its disposition. During
-    retirement deliver cleanup events and retry [shutdown] after progress until
-    [Stopped]. Closing the client also waits for other owners. *)
-
 val create
   : client:client -> managed_origin:string -> user_id:string
   -> post:(Worker_pure_coordinator.event -> unit)
   -> publish:(Worker_pure_coordinator.view -> unit)
   -> (t, Worker.error) result
 
-(** Borrow the host's verified client/account. Derive real mailbox epoch/generation,
-    revoke any predecessor, queue Worker_bound before any baseline. The pure
-    coordinator emits Bootstrap, executed by submit. Creation succeeds without
-    claiming Ready. Registration not-ready/failure/revocation posts typed bootstrap
-    states; the pure coordinator waits for old registration release and in-flight
-    completion before requesting a fresh binding.
+(** Borrow the host's verified client/account. Derive the mailbox epoch and generation
+    and queue [Worker_bound] before any baseline. Ready requires the correlated
+    registered baseline.
 
     Host keeps its existing pump, single Mailbox.on_event registration, auth/token/
     catalog/startup and client lifetime. This function does not install a second
     permanent handler (Mailbox has no unsubscribe). post queues serialized later
-    turns; publish does not own UI/business state. Ready comes only from the
-    correlated registered Service baseline, never from independent legacy pushes. *)
+    turns. The host owns UI and business state. *)
 
 val on_event : t -> (Logseq_db_worker_lui.Logseq_db_worker_lui_service.response, Logseq_db_worker_lui.Logseq_db_worker_lui_service.push) Logseq_db_worker_lui.Journal_worker.event -> delivery
 
@@ -64,8 +55,7 @@ val on_event : t -> (Logseq_db_worker_lui.Logseq_db_worker_lui_service.response,
     pump drain. All callbacks queue typed events; no recursive step. Host continues
     forwarding terminal cleanup responses after revocation and while draining. *)
 
-(** Interpret an instruction emitted by Core. Private constructors preserve
-    pattern matching but prevent callers from manufacturing a different Send. *)
+(** Install the coordinator state before submitting its instruction. *)
 val submit : t -> Worker_pure_coordinator.instruction -> unit
 
 (** Directly submit scoped typed Service requests; never implicit-current

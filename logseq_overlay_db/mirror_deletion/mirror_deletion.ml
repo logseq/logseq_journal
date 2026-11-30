@@ -82,7 +82,6 @@ module Make (Mirror : Mirror) = struct
     | Ready _ | Cancelled | Retired (_, Unconfirmed) -> false
   ;;
 
-  let phase state = state.phase
 
   let step state event =
     let idle effects = { next = { state with phase = Idle }; effects } in

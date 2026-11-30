@@ -38,7 +38,7 @@ let () =
   let submit state command = fst (get (submit_result state command)) in
   let assert_default state =
     let criteria = Filter.applied state in
-    assert (Filter.time_choice (Filter.time criteria) = `Preset Past_3_months);
+    assert (Filter.time criteria = Filter.preset Past_3_months);
     assert (Filter.active_count criteria = 0)
   in
   assert_default (restore Filter.empty_preferences);
@@ -59,12 +59,14 @@ let () =
   let applied = submit (open_sheet custom) Apply in
   assert (Filter.sheet applied = None);
   assert (Filter.active_count (Filter.applied applied) = 3);
-  assert (Filter.time_choice (Filter.time (Filter.applied applied)) = `Custom (2, Weeks));
+  assert (Filter.time (Filter.applied applied) = get (Filter.custom ~count:2 ~unit_:Weeks));
   let toggled = edit (open_sheet applied) (Toggle_status status) in
   assert (Filter.draft_statuses (draft toggled) = []);
   assert (Filter.applied (cancel toggled) = Filter.applied applied);
-  assert (Filter.entry (restore Filter.empty_preferences) = Configure_directly);
-  assert (Filter.entry restored = Native_menu { names = ["Work"]; active_name = Some "Work" });
+  let empty_entry = Filter.entry (restore Filter.empty_preferences) in
+  assert (empty_entry.names = [] && empty_entry.active_name = None);
+  let entry = Filter.entry restored in
+  assert (entry.names = ["Work"] && entry.active_name = Some "Work");
   assert (submit_result draft_state (Save_as " ") = Error (Invalid_preferences Empty_name));
   assert (submit_result draft_state (Save_as " Work ") = Error (Invalid_preferences Duplicate_name));
   let saved, replacement = get (submit_result custom (Save_as " Custom ")) in

@@ -1853,7 +1853,6 @@ let find_block (state : t) ~block_id =
 ;;
 
 let retained_slot_count (state : t) = Rrbvec.length state.slots
-let total_count (state : t) = Rrbvec.length state.slots
 let today (state : t) = state.today
 let set_today (state : t) ~today = { state with today }
 let first_visible_index (state : t) = state.visible_first
@@ -1932,7 +1931,7 @@ let show_input_event = function
 let show state =
   Printf.sprintf
     "Timeline(slots=%d, visible=[%d,%d), pending=%b, recovery=%b, failed_days=%d, scroll=%Ld, target=%b)"
-    (total_count state)
+    (retained_slot_count state)
     state.visible_first
     state.visible_last_exclusive
     (Option.is_some state.pending)
@@ -2003,7 +2002,7 @@ module Test = struct
     && retains_scroll
     && match event with
        | Reset _ ->
-         idle && next_request next = None && not (has_retained next) && total_count next = 0
+         idle && next_request next = None && not (has_retained next) && retained_slot_count next = 0
        | Set_today _ -> same_rows && pending_request next = pending
        | Begin_request { generation; request } ->
          (match pending, request with
@@ -2052,8 +2051,8 @@ module Test = struct
               && next_request next = Some (Day { day; after = None })
          else next == state
        | Observe_visible_range { first_index; last_exclusive } ->
-         let first = max 0 (min (total_count state) first_index) in
-         let last = max first (min (total_count state) last_exclusive) in
+         let first = max 0 (min (retained_slot_count state) first_index) in
+         let last = max first (min (retained_slot_count state) last_exclusive) in
          same_rows && pending_request next = pending
          && first_visible_index next = first && next.visible_last_exclusive = last
        | Request_top ->
@@ -2141,7 +2140,7 @@ module Test = struct
   let arb_input_event state =
     let open QCheck in
     let first = fixture_entry 1 in
-    let count = total_count state in
+    let count = retained_slot_count state in
     let initial generation = Begin_request { generation; request = Feed { cursor = None } } in
     let supersede generation events =
       if generation = Int64.max_int then events else initial (Int64.succ generation) :: events

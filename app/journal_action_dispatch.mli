@@ -1,9 +1,5 @@
-(** Serialize action deliveries to a non-reentrant application reducer.
-
-    The dispatcher owns the currently outstanding delivery and the FIFO of
-    reentrant submissions. The runner executes each [Deliver] synchronously
-    and reports [Delivery_returned] after that call returns. A step emits at
-    most one instruction. *)
+(** Serialize deliveries to a non-reentrant reducer. A step emits at most one
+    instruction. *)
 
 module Make (Action : sig
     type t
@@ -25,11 +21,8 @@ module Make (Action : sig
   (** Install [next] before calling the synchronous delivery handler, which may
       submit more actions. Step [Delivery_returned] when the handler returns. *)
 
-  (**
-      An idle submission requests delivery immediately. Submissions during
-      delivery wait in arrival order. Each return requests the oldest pending
-      delivery, or leaves the dispatcher idle if there are none. A return
-      while idle leaves the dispatcher unchanged. *)
+  (** An idle submission requests delivery immediately. Submissions during
+      delivery wait in arrival order. A return while idle is ignored. *)
 
   module Test :
     Stm_spec.TEST

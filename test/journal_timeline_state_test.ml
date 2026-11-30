@@ -480,16 +480,12 @@ let test_ten_thousand_record_projection_preserves_loaded_history () =
     state
     := Timeline.observe_visible_range
          !state
-         ~first_index:(Timeline.total_count !state - 1)
-         ~last_exclusive:(Timeline.total_count !state);
-    require
-      (Timeline.retained_slot_count !state = Timeline.total_count !state)
-      "10,000-record catch-up discarded loaded history; retained %d slots"
-      (Timeline.retained_slot_count !state);
+         ~first_index:(Timeline.retained_slot_count !state - 1)
+         ~last_exclusive:(Timeline.retained_slot_count !state);
     next_index := !next_index + count;
     generation := Int64.succ !generation
   done;
-  require (Timeline.total_count !state = 10_000) "logical count lost records";
+  require (Timeline.retained_slot_count !state = 10_000) "logical count lost records";
   let retained = !state in
   require
     (Timeline.find_block retained ~block_id:(id "block" 0) <> None)
@@ -735,7 +731,7 @@ let test_repeated_staleness_stops_until_retry_and_does_not_block_feed () =
     Timeline.observe_visible_range
       failed
       ~first_index:0
-      ~last_exclusive:(Timeline.total_count failed)
+      ~last_exclusive:(Timeline.retained_slot_count failed)
   in
   require
     (Timeline.next_request failed = Some (Feed { cursor = Some {before_day=Some 20260809;skipped_day=None} }))
@@ -990,7 +986,7 @@ let test_empty_days_remain_absent_after_history_paging () =
     (slot_keys state)
     [ "feed-continuation:" ^ string_of_int (day_at 539) ]
     "rolling empty batches reserved retained headings";
-  require (Timeline.total_count state = 1) "empty batches accumulated virtual extents"
+  require (Timeline.retained_slot_count state = 1) "empty batches accumulated virtual extents"
 ;;
 
 let test_page_replacement_invalidates_pending_continuation () =
@@ -1051,7 +1047,7 @@ let test_capture_identity_converges_with_reconciliation () =
     initial_keys
     "Capture completion duplicated a reconciled identity or lost child/paging slots";
   require
-    (Timeline.total_count repeated = Timeline.total_count initial)
+    (Timeline.retained_slot_count repeated = Timeline.retained_slot_count initial)
     "duplicate completion increased the virtualized count";
   require
     (List.exists
@@ -1075,7 +1071,7 @@ let test_capture_identity_converges_with_reconciliation () =
     [ "block:" ^ Journal_model.id captured ]
     "completion-before-reconciliation did not converge";
   require
-    (Timeline.total_count repeated = 1)
+    (Timeline.retained_slot_count repeated = 1)
     "completion-before-reconciliation count changed"
 ;;
 
@@ -1136,9 +1132,6 @@ let test_capture_converges_with_later_pagination () =
           = List.map Journal_model.source [ first; middle; authoritative ])
          "final pagination duplicated Capture or retained its stale projection";
        let expected_count = if day = 20260809 then 5 else 6 in
-       check
-         (Timeline.total_count completed = expected_count)
-         "pagination counted a captured identity twice";
        check
          (Timeline.retained_slot_count completed = expected_count)
          "pagination retained duplicate row slots";
@@ -1224,7 +1217,7 @@ let test_empty_day_visibility_boundaries () =
     (fun blocks ->
        let state = load blocks in
        require_equal_string_list (slot_keys state) [] "complete empty day must disappear";
-       require (Timeline.total_count state = 0) "hidden day reserved slots")
+       require (Timeline.retained_slot_count state = 0) "hidden day reserved slots")
     [ []
     ; [ block ~day:20260808 ~source:"" 1 ]
     ; [ block ~day:20260808 ~source:" \t\r\n " 1 ]
@@ -1259,7 +1252,7 @@ let test_empty_day_visibility_boundaries () =
   List.iter
     (fun blocks ->
        require
-         (Timeline.total_count (load blocks) = 1 + List.length blocks)
+         (Timeline.retained_slot_count (load blocks) = 1 + List.length blocks)
          "qualifying day was hidden")
     visible
 ;;
@@ -1290,7 +1283,7 @@ let test_empty_day_mutations_and_delete () =
   let content = block ~day:20260808 ~source:"Written later" 1 in
   let visible = Timeline.replace_block initial content in
   require
-    (Timeline.total_count visible = 4)
+    (Timeline.retained_slot_count visible = 4)
     "editing hidden block did not restore its heading";
   let hidden = Timeline.replace_timeline_entry visible (entry placeholder) in
   require_equal_string_list (slot_keys hidden) older_keys "clearing content left a gap";
@@ -1303,21 +1296,21 @@ let test_empty_day_mutations_and_delete () =
          ~task_state:(Journal_model.Status "00000002-1615-5853-7700-000000000000")
          1)
   in
-  require (Timeline.total_count task = 2) "status-only parent restored its card";
+  require (Timeline.retained_slot_count task = 2) "status-only parent restored its card";
   let child =
     Timeline.replace_block hidden (block ~day:20260808 ~source:"" ~child_count:1 1)
   in
-  require (Timeline.total_count child = 2) "child count restored an empty parent";
+  require (Timeline.retained_slot_count child = 2) "child count restored an empty parent";
   let hidden = Timeline.replace_block child placeholder in
   let two = Timeline.prepend_timeline_entry hidden (entry sibling) in
-  require (Timeline.total_count two = 4) "creation restored an empty sibling";
+  require (Timeline.retained_slot_count two = 4) "creation restored an empty sibling";
   let deleted = Timeline.remove_block two ~block_id:(Journal_model.id sibling) in
   require_equal_string_list
     (slot_keys deleted)
     older_keys
     "delete failed to hide remaining placeholder";
   let changed = Timeline.replace_block deleted content in
-  require (Timeline.total_count changed = 4) "later edit lost its section";
+  require (Timeline.retained_slot_count changed = 4) "later edit lost its section";
   require
     (Journal_model.source
        (Option.get (Timeline.find_block changed ~block_id:(Journal_model.id placeholder)))
@@ -1329,7 +1322,7 @@ let test_empty_day_mutations_and_delete () =
     "removing hidden block retained its identity";
   let recreated = Timeline.prepend_timeline_entry removed (entry sibling) in
   require
-    (Timeline.total_count recreated = 4)
+    (Timeline.retained_slot_count recreated = 4)
     "creation in an empty historical day lost heading";
   let refreshed =
     begin_and_apply_feed
@@ -1349,7 +1342,7 @@ let test_empty_day_mutations_and_delete () =
       (timeline_page [ content ])
   in
   require
-    (Timeline.total_count replaced = 2)
+    (Timeline.retained_slot_count replaced = 2)
     "page completion could not restore a hidden day";
   let today =
     Timeline.empty ~today:20260809
@@ -1444,7 +1437,7 @@ let test_empty_day_pagination_and_failure () =
       (feed [ day_feed 20260807 "Friday" [ block ~day:20260807 3 ] ])
       empty_batch
   in
-  require (Timeline.total_count populated = 2) "older populated date became unreachable";
+  require (Timeline.retained_slot_count populated = 2) "older populated date became unreachable";
   let unknown = { (day_feed 20260808 "Saturday" []) with has_more_entries = true } in
   let state =
     Timeline.empty ~today:20260809
@@ -1505,7 +1498,7 @@ let test_empty_day_retained_fragment_and_anchor () =
   let anchor = visible_anchor state in
   let hidden = Timeline.replace_block state placeholder in
   require
-    (Timeline.total_count hidden = Timeline.total_count state - 2)
+    (Timeline.retained_slot_count hidden = Timeline.retained_slot_count state - 2)
     "hidden section count was stale";
   require
     (visible_anchor hidden = anchor)
@@ -2475,7 +2468,7 @@ let test_cross_page_ownership () =
       Timeline.empty ~today
       |> begin_and_apply_feed ~generation:1L ~before_day:None initial_feed
     in
-    let size = Timeline.total_count state in
+    let size = Timeline.retained_slot_count state in
     let state =
       Timeline.observe_visible_range state ~first_index:(size - 2) ~last_exclusive:size
     in
@@ -2729,7 +2722,7 @@ let test_child_preview_point_updates () =
       (root_values before = root_values after)
       "child changed root content or counts";
     require
-      (Timeline.total_count before = Timeline.total_count after)
+      (Timeline.retained_slot_count before = Timeline.retained_slot_count after)
       "child consumed a root slot";
     let anchor state =
       Timeline.retained_slot state (Timeline.first_visible_index state)

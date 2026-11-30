@@ -529,14 +529,13 @@ module Orphan_cleanup : sig
     | Release_completed of resource * attempt * (unit, string) result
 
   type output_instruction = Release of release
-  type config = unit
   type init_error = |
 
   include Stm_spec.S
     with type t := t
      and type input_event := input_event
      and type output_instruction := output_instruction
-     and type config := config
+     and type config = unit
      and type init_error := init_error
 
   val acquisition_open : t -> bool
@@ -591,14 +590,13 @@ module Demand_registry : sig
     | Retirement of retirement
     | Finalized of (unit, string) result
 
-  type config = unit
   type init_error = |
 
   include Stm_spec.S
     with type t := t
      and type input_event := input_event
      and type output_instruction := output_instruction
-     and type config := config
+     and type config = unit
      and type init_error := init_error
 
   (** Start the asset command only on [Reservation Start]. Feed creator and
@@ -651,7 +649,6 @@ module Writer_fence : sig
   type fence
   type admission = Data | Cleanup
   type error = Fenced | Full
-  type config = unit
   type init_error = |
 
   type input_event =
@@ -667,7 +664,7 @@ module Writer_fence : sig
     with type t := t
      and type input_event := input_event
      and type output_instruction := output_instruction
-     and type config := config
+     and type config = unit
      and type init_error := init_error
 
   (** Start I/O only after [Admission_result (Ok operation)]. Send [Finish
@@ -717,7 +714,6 @@ module Registration_retirement : sig
       retains the first authoritative account across revocation and retries. *)
 
   type t
-  type config = unit
   type init_error = |
   type bind_error = Invalid_registration | Already_released | Full
 
@@ -747,7 +743,7 @@ module Registration_retirement : sig
 
   include Stm_spec.S
     with type t := t
-     and type config := config
+     and type config = unit
      and type init_error := init_error
      and type input_event := input_event
      and type output_instruction := output_instruction

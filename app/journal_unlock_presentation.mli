@@ -53,28 +53,13 @@ include Stm_spec.S
     repeated failure for the pending challenge leaves that attempt pending.
     Manager cancellation or an inactive phase clears the prompt. *)
 
-type phase = private
-  | Idle
-  | Waiting of Unlock.unlock_challenge
-  | Queued of Unlock.unlock_challenge
-  | Active of Unlock.unlock_submission
-  | Downloading of Unlock.unlock_submission
-  | Retry of Unlock.unlock_challenge * string
-  | Preparation_error of string
-  | Complete of Unlock.unlock_attached
-
 val scope : t -> scope option
-val phase : t -> phase
 val pending : t -> bool
 val advertised_challenge : t -> Unlock.unlock_challenge option
 val challenge_ready : t -> bool
 val error : t -> string option
 
-(** Supply representative manager updates using opaque evidence from the sync
-    reducer. The generator also uses the current phase to exercise repeated
-    challenges, duplicate submissions, rejection and late running updates.
-    The contract checks observable state and requested effects without
-    interpreting the effects. *)
+(** Supply manager updates using opaque evidence from the Sync reducer. *)
 module Test (_ : sig
   val manager_updates : (scope * Unlock.unlock_phase) list
 end) :

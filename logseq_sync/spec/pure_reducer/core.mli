@@ -1,11 +1,9 @@
 (** Install [next] before interpreting effects in order. Send [Run] to the Sync
     runner, [Delegate] to Worker and [Publish] to observers. Execution,
     presentation and lifecycle generations are separate. Cancellation or
-    [Shutdown] proves neither rollback nor physical join. Cleanup completions
-    and [Websocket_retired] acknowledge their actual owners. *)
-
-(** Queue typed completions for later serialized turns. After [Shutdown], keep
-    I/O and callbacks alive until cleanup finishes. *)
+    [Shutdown] proves neither rollback nor physical join. Queue completions for
+    later serialized turns and keep I/O and callbacks alive through cleanup.
+    Cleanup completions and [Websocket_retired] acknowledge their actual owners. *)
 
 type limits
 type config
@@ -265,7 +263,7 @@ type encrypted_values = (string * string) list
 type decryption_batch =
   { scope : graph_scope
   ; key : graph_key_handle
-  ; protected_values : (string * string) list
+  ; protected_values : encrypted_values
   }
 
 type decrypted_values = string list
@@ -440,7 +438,7 @@ type protected_request =
   }
 
 type protected_value =
-  | Encrypted_values of (string * string) list
+  | Encrypted_values of encrypted_values
   | Decrypted_value of string
 
 type protected_result = (protected_value, effect_error) result
@@ -767,9 +765,7 @@ val coordination_state : t -> coordination_state
 val host_fence_blocks : t -> graph_id -> bool
 val host_fence_active : t -> host_fence option
 
-(** {2 Pure transition checks}
-
-    The generator exercises scoped I/O fences and, on single-graph turns,
+(** The generator exercises scoped I/O fences and, on single-graph turns,
     network permission, cancellation and WebSocket retirement. Stale and
     duplicate events are admissible where they exercise a delivery fence.
     [show] and [show_input_event] report reducer status and event names without

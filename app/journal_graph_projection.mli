@@ -158,7 +158,7 @@ type tree_member =
   ; depth : int
   }
 
-val page_of_summary : Logseq_db_types.Graph_types.page_summary -> page option
+val page_of_graph_page : Logseq_db_types.Graph_types.page -> page option
 
 val block
   :  page:page

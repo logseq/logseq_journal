@@ -154,7 +154,6 @@ module Pure_insertion : sig
       The synchronous helpers call [step] and return its typed acceptance or
       refusal. A refusal leaves the input chain unchanged. *)
 
-  val capture_command : Journal_graph_projection.capture -> Journal_graph_projection.create_child
   val stage_intent : Worker.session -> stage -> (Worker.durable_intent,Worker.error) result
   val bind : t -> index:int -> round:int64 -> intent:Worker.durable_intent
     -> presentation:Worker.presentation -> (t, Worker.error) result
@@ -182,8 +181,6 @@ module Pure_insertion : sig
   val stage : t -> int -> stage
   val stage_id : stage -> Graph.Uuid.t
   val insert_rejected : t -> bool
-  val status_mutation_id : domain:string -> mutation_id:string -> revision:int64
-    -> block:Graph.Uuid.t -> Graph.Uuid.t option -> Graph.Uuid.t
   val matches_child : t -> Journal_graph_projection.create_child -> bool
   val matches_capture : t -> Journal_graph_projection.capture -> bool
 

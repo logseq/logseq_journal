@@ -16,12 +16,11 @@ type config =
 
 type init_error = |
 
-(** Install [next] before interpreting effects. Queue completions with their
-    exact ticket. After restart, use [Restore intent] with the stored durable
-    evidence to retain the original operation identity. *)
+(** Install [next] before interpreting effects in order. Queue completions with
+    their exact ticket. Restore the stored intent to retain its operation ID. *)
 
 (**
-    Initialization is infallible. Set [available] only when foreground networking
+    Set [available] only when foreground networking
     and the graph key are available. Local durability and cancellation remain
     active while paused. [Start] and [Restore] admit only a matching graph,
     account and sync origin. *)
@@ -48,8 +47,8 @@ type status =
 (**
     The reducer issues each ticket for an exact graph scope and import operation.
     The runner holds it until completion; {!ticket_current} rejects retired or
-    superseded work. Tickets are process-local; the durable intent is the recovery
-    identity. [Retry] resumes retained work, and [Shutdown] cancels pending work
+    superseded work. Tickets are process-local. [Retry] resumes retained work,
+    and [Shutdown] cancels pending work
     and stops the reducer without certifying physical cleanup or deleting intent.
     A retired ticket or a completion of the wrong kind cannot advance a live
     upload. Cancellation during a write waits for its completion before issuing
@@ -96,7 +95,7 @@ type event =
   | Availability_changed of bool
   | Shutdown
 
-(** Install [next] before interpreting [effects] in order. Diagnostics describe the
+(** Diagnostics describe the
     protocol stage and omit account, asset and failure payloads. *)
 include Stm_spec.S
   with type t := t

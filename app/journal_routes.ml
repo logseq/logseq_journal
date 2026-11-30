@@ -1715,7 +1715,6 @@ let pop_to_root t = dispatch t Pop_to_root
 let background t = dispatch t Background
 let graph_unavailable t = dispatch t Graph_unavailable
 let runtime_replaced t = dispatch t Runtime_replaced
-let accept_path t path = dispatch t (Native_path_changed path)
 let apply_detail_response t ~request_generation projection =
   dispatch t (Detail_loaded (request_generation, projection))
 ;;

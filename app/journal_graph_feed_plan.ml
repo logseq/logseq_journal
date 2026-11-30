@@ -199,7 +199,6 @@ type turn =
   ; plan_read : 'a. maximum_items:int -> pending_read -> 'a Worker.query -> operation
   ; context : unit -> context
   ; tag_titles : Graph.Uuid.t -> string list
-  ; project_journal_page : Graph.page -> Projection.page option
   ; retain_root_interest : Projection.page -> minimum_limit:int -> unit
   ; retained_anchor : page_id:string -> (string * string) option
   ; observe_packet : packet -> unit
@@ -1469,7 +1468,7 @@ let receive : type a. ?session:Worker.session -> t -> ports:turn
         else (
           let pages =
             Rrbvec.filter_map
-              (fun (i : Worker_pure_data.journal_item) -> ports.project_journal_page i.page)
+              (fun (i : Worker_pure_data.journal_item) -> Projection.page_of_graph_page i.page)
               items
             |> Rrbvec.sort (fun a b -> Int.compare b.Projection.day a.Projection.day)
           in
@@ -1532,7 +1531,7 @@ let receive : type a. ?session:Worker.session -> t -> ports:turn
         ports.observe_packet (Dates (Rrbvec.to_seq items));
         let today =
           Rrbvec.filter_map
-            (fun (i : Worker_pure_data.journal_item) -> ports.project_journal_page i.page)
+            (fun (i : Worker_pure_data.journal_item) -> Projection.page_of_graph_page i.page)
             items
         in
         scan.root_queued <- Rrbvec.append today scan.root_queued;
@@ -1614,11 +1613,6 @@ let reconcile_page t ~ports ~page ~limit =
   then None else match Graph.Uuid.of_string page.Projection.id with
   | Error _ -> None
   | Ok _ -> read_changed_roots t ~ports page limit |> Result.to_option
-
-let project_journal_page (page : Graph.page) =
-  Projection.page_of_summary Graph.
-    { uuid = page.uuid; name = page.name; title = page.title
-    ; kind = page.kind; recycled = page.recycled }
 
 let no_facts =
   { session_check = None; today = None; local_times = Times.empty
@@ -1750,7 +1744,6 @@ let step state {command; facts} =
     ; plan_read
     ; context = (fun () -> { today = facts.today; time_context })
     ; tag_titles = (fun uuid -> Option.value ~default:[] (Block_titles.find_opt uuid facts.titles))
-    ; project_journal_page
     ; retain_root_interest = (fun page ~minimum_limit -> emit (Retain_root_interest (page, minimum_limit)))
     ; retained_anchor = (fun ~page_id -> Option.join (List.assoc_opt page_id facts.anchors))
     ; observe_packet = (fun packet -> emit (Observe_packet packet))

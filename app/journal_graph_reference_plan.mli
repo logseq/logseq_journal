@@ -1,8 +1,4 @@
-(**
-    Plan bounded graph-reference reads from observed fragments, creator IDs and
-    read outcomes. [step] keeps discovery, source fences and lookup state in
-    memory. The graph runtime owns request registration and worker replies.
-    Use separate plans for content references and terminal creator labels. *)
+(** Use separate plans for content references and terminal creator labels. *)
 
 module Graph = Logseq_db_types.Graph_types
 
@@ -54,9 +50,7 @@ type source =
   | Missing_page of Graph.Uuid.t
 type known = { id : string; text : string option; page_kind : bool }
 
-(** Capture display text, property page kinds and available page-cache facts
-    for one fragment before passing it to [step]. [known_page] reads the
-    runtime cache during capture. *)
+(** [known_page] reads the runtime cache during capture. *)
 val capture_fragment
   :  localtime:(float -> Unix.tm)
   -> known_page:(string -> Graph.page option)
