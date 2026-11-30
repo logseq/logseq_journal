@@ -6088,7 +6088,7 @@ let start
     set_root_state_and_effect(fun state->transition state,Effect.ignore) in
   let sign_out_in_flight = ref false in
   let pending_graph_handoff_retry=ref(fun()->()) in
-  let rec begin_host_change ?host ?graph_ticket ?(retries=1) ?(admit=fun()->true) change ~f = Effect.of_thunk(fun()->
+  let rec begin_host_change ?host ?graph_ticket ?(retries=1) ?admit change ~f = Effect.of_thunk(fun()->
     (match change with
      |Wc.Account_will_change|Connection_will_stop->
        pending_graph_handoff_retry:=(fun()->());graph_handoff_owner:=None
@@ -6158,8 +6158,11 @@ let start
             Journal_pump.enqueue pump(fun()->if !pending_graph_handoff_retry==retry_job then (
               retry_started:=true;retry_job())))
           else (finish(Error error);if current()then retry_failed_graph_handoff host) in
-        if not(current()) || (closing<>None && not(owns_ticket()))then release() else
-        if owner_changed() || not(admit())then finish(Error Wc.Revoked_session)else
+        if not(current()) || (closing<>None && not(owns_ticket()))then (
+          release();
+          Option.iter (fun _ -> Effect.run (f (Error Wc.Revoked_session))) admit)
+        else if owner_changed() || Option.exists (fun check -> not (check ())) admit
+        then finish(Error Wc.Revoked_session)else
         match Coordination_host.prepare_host_change ~legacy_pending:true host change with
         |Error error->(match change with Wc.Graph_will_close _->failed error|_->finish(Error error))
         |Ok id->
@@ -6202,44 +6205,10 @@ let start
     && not (List.mem graph_id manager.resident_graphs)
     && List.exists (fun (graph : Graph_service.graph) -> graph.graph_id = graph_id) manager.catalog
   in
-  let start_copy_removal (request : Graph_service.local_copy_request) ~f =
-    Effect.of_thunk (fun () ->
-      let close = Wc.Graph_will_close request.graph_id in
-      let admit after_close () =
-        let state = !state_ref in
-        state.local_copy_deleting = Some request
-        && not (Account_pure_lifecycle.waiting !account_lifecycle)
-        && Option.fold ~none:true ~some:(fun host ->
-          Option.exists (fun (_, active) -> active == host) !coordination_host) after_close
-        && Option.exists (fun (manager : Graph_service.snapshot) ->
-          manager.startup.account_generation = request.account_generation
-          && local_copy_removable request.graph_id manager) state.manager
-      in
-      let submit ?after_close = function
-        | Error error -> f (Error error)
-        | Ok () ->
-          begin_host_change ~admit:(admit after_close) (Wc.Graph_will_remove (request.graph_id, Wc.Ordinary)) ~f
-      in
-      (* Sync removes the fenced resident before the close is acknowledged.
-         Keep the explicit confirmation tied to that close while it settles. *)
-      match !manager_residency_handoff with
-      | Some (account, host, id) when account = request.account_generation
-          && Option.exists (fun (_, active) -> active == host) !coordination_host ->
-        (match Coordination.handoff (Coordination_host.view host) id with
-         | Some (Wc.Quiescing change) when change = close ->
-           pending_copy_removal := Some (request, host, id, submit ~after_close:host)
-         | Some (Wc.Safe_to_proceed receipt | Wc.Applying_host_change receipt)
-           when Wc.handoff_change receipt = close ->
-           pending_copy_removal := Some (request, host, id, submit ~after_close:host)
-         | Some (Wc.Handoff_failed (change, error)) when change = close ->
-           Effect.run (submit (Error error))
-         | _ -> Effect.run (submit (Ok ())))
-      | _ -> Effect.run (submit (Ok ())))
-  in
   let progress_copy_removal () =
     match !pending_copy_removal with
     | None -> ()
-    | Some (request, host, id, submit) ->
+    | Some ((request : Graph_service.local_copy_request), host, id, submit) ->
       let finish result =
         pending_copy_removal := None;
         Effect.run (submit result)
@@ -6249,11 +6218,59 @@ let start
          || Account_pure_lifecycle.waiting !account_lifecycle
       then finish (Error Wc.Revoked_session)
       else
-        match Coordination.handoff (Coordination_host.view host) id with
+        let view = Coordination_host.view host in
+        match Coordination.handoff view id with
         | Some (Wc.Host_change_applied _) -> finish (Ok ())
         | Some (Wc.Handoff_failed (_, error)) -> finish (Error error)
         | None -> finish (Error Wc.Revoked_session)
-        | Some (Wc.Quiescing _ | Wc.Safe_to_proceed _ | Wc.Applying_host_change _) -> ()
+        | Some (Wc.Quiescing _ | Wc.Safe_to_proceed _ | Wc.Applying_host_change _) ->
+          (* A transport failure can revoke the binding while an admitted
+             close still has an unknown outcome. It cannot authorize removal. *)
+          (match Coordination.bootstrap view with
+           | Wc.Binding_revoked error | Wc.Bootstrap_failed error -> finish (Error error)
+           | _ -> ())
+  in
+  let start_copy_removal (request : Graph_service.local_copy_request) ~f =
+    Effect.of_thunk (fun () ->
+      let close = Wc.Graph_will_close request.graph_id in
+      let admit after_close () =
+        let state = !state_ref in
+        state.local_copy_deleting = Some request
+        && not (Account_pure_lifecycle.waiting !account_lifecycle)
+        && Option.fold ~none:true ~some:(fun host ->
+          let view = Coordination_host.view host in
+          Coordination.shutdown_state view = Coordination.Active
+          && match Coordination.bootstrap view with Wc.Ready _ -> true | _ -> false) after_close
+        && Option.exists (fun (manager : Graph_service.snapshot) ->
+          manager.startup.account_generation = request.account_generation
+          && local_copy_removable request.graph_id manager) state.manager
+      in
+      let submit ?after_close = function
+        | Error error -> f (Error error)
+        | Ok () ->
+          (* Termination waits for this confirmation to settle. Finish it on
+             its existing host, which remains owned until deletion completes. *)
+          begin_host_change ?host:after_close ~admit:(admit after_close)
+            (Wc.Graph_will_remove (request.graph_id, Wc.Ordinary)) ~f
+      in
+      let wait_for host id =
+        pending_copy_removal := Some (request, host, id, submit ~after_close:host);
+        progress_copy_removal ()
+      in
+      (* Sync removes the fenced resident before the close is acknowledged.
+         Keep the explicit confirmation tied to that close while it settles. *)
+      match !manager_residency_handoff with
+      | Some (account, host, id) when account = request.account_generation
+          && Option.exists (fun (_, active) -> active == host) !coordination_host ->
+        (match Coordination.handoff (Coordination_host.view host) id with
+         | Some (Wc.Quiescing change) when change = close -> wait_for host id
+         | Some (Wc.Safe_to_proceed receipt | Wc.Applying_host_change receipt)
+           when Wc.handoff_change receipt = close ->
+           wait_for host id
+         | Some (Wc.Handoff_failed (change, error)) when change = close ->
+           Effect.run (submit (Error error))
+         | _ -> Effect.run (submit (Ok ())))
+      | _ -> Effect.run (submit (Ok ())))
   in
   let pending_termination_start=ref None in
   let termination_requires_host=ref false and termination_host_completed=ref false in
