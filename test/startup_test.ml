@@ -239,14 +239,49 @@ let test_noncurrent_deletion_keeps_active_graph_ready () =
     [ Graph_service.Deletion_in_progress Deleting_mirror; Deletion_failed Deleting_mirror ]
 ;;
 
+module Presentation_test = Journal_startup.Presentation.Test
+
+let initial_presentation () = Presentation_test.initial () |> Result.get_ok
+
+let step_presentation state event =
+  let module Test = Presentation_test in
+  require (Test.precond state event)
+    "inadmissible startup input %s at %s" (Test.show_input_event event) (Test.show state);
+  let transition = Test.step state event in
+  require (Test.postcond state event transition)
+    "startup transition failed for %s at %s, next %s"
+    (Test.show_input_event event) (Test.show state) (Test.show transition.next);
+  transition.next
+;;
+
+let test_generated_presentation_traces () =
+  let module Test = Presentation_test in
+  let rec trace remaining state random =
+    if remaining = 0 then []
+    else
+      let event = (Test.arb_input_event state).gen random in
+      let transition = Test.step state event in
+      event :: trace (remaining - 1) transition.next random
+  in
+  let print events = String.concat " -> " (List.map Test.show_input_event events) in
+  QCheck.Test.make
+    ~name:"Startup presentation preserves screen and ticket invariants"
+    ~count:128
+    (QCheck.make ~print (trace 32 (initial_presentation ())))
+    (fun events ->
+      ignore (List.fold_left step_presentation (initial_presentation ()) events);
+      true)
+  |> QCheck.Test.check_exn ~rand:(Random.State.make [| 0x1D2; 0x5EC |])
+;;
+
 let test_stable_startup_presentation () =
   let open Journal_startup in
   let module P = Journal_startup.Presentation in
   let observe ?manager ?(graph=graph_state ()) ?(graph_ready=false)
       ?(feed_loaded=false) ?(password_pending=false) ?(graph_error=false) t =
-    P.step t (Observe {manager;graph;graph_ready;feed_loaded;password_pending;graph_error}) in
+    step_presentation t (Observe {manager;graph;graph_ready;feed_loaded;password_pending;graph_error}) in
   let timer t = Option.get (P.loading_request t) in
-  let account t result = P.step t (Account (P.account_ticket t,result)) in
+  let account t result = step_presentation t (Account (P.account_ticket t,result)) in
   let cases=[
     "anonymous local restore is not signed out",(fun () ->
       let phase=Journal_startup.derive ~snapshot:(startup_snapshot ~authenticated:false ~restoring_local:true ())
@@ -256,7 +291,7 @@ let test_stable_startup_presentation () =
           ~graph:(graph_state ~phase:Graph_closed ()) in
       require (phase.phase=Failed) "anonymous restore failure hides recovery");
     "initial and unresolved account stay blank",(fun () ->
-      let t=P.create () in
+      let t=initial_presentation () in
       require (P.screen t=Waiting && not(P.loading_indicator t) && P.loading_request t<>None)
         "initial startup mounts transient Timeline or immediate spinner";
       let t=observe ~manager:(startup_snapshot ~authenticated:false ()) ~graph:(graph_state ~phase:Graph_closed ()) t in
@@ -265,41 +300,41 @@ let test_stable_startup_presentation () =
       let t=observe ~manager:(startup_snapshot ~authenticated:false ~restoring_local:true ()) ~graph:(graph_state ~phase:Graph_closed ()) t in
       require (P.screen t=Waiting) "local binding restore flashes intermediate page");
     "one five-second grace spans catalog restore and first feed",(fun () ->
-      let t=observe ~manager:(startup_snapshot ~catalog_loading:true ()) ~graph:(graph_state ~phase:Graph_closed ()) (P.create ()) in
+      let t=observe ~manager:(startup_snapshot ~catalog_loading:true ()) ~graph:(graph_state ~phase:Graph_closed ()) (initial_presentation ()) in
       let key=timer t in
-      let early=P.step t (Elapsed(key,0.099)) in
+      let early=step_presentation t (Elapsed(key,0.099)) in
       require (not(P.loading_indicator early)) "99ms shows loading";
-      require (P.step early (Elapsed(key,4.999999999))==early)
+      require (step_presentation early (Elapsed(key,4.999999999))==early)
         "one nanosecond before five seconds shows loading";
       let t=observe ~manager:(startup_snapshot ~restoring_local:true ()) early in
       require (timer t=key) "busy phase restarts grace";
-      let slow=P.step t (Elapsed(key,5.)) in
+      let slow=step_presentation t (Elapsed(key,5.)) in
       require (P.screen slow=Waiting && P.loading_indicator slow) "five-second waiting has no loading";
-      require (P.step slow (Elapsed(key,0.2))==slow) "duplicate elapsed changes owner";
+      require (step_presentation slow (Elapsed(key,0.2))==slow) "duplicate elapsed changes owner";
       let ready=observe ~manager:(startup_snapshot ()) ~graph_ready:true ~feed_loaded:true slow in
       require (P.screen ready=Timeline && not(P.loading_indicator ready)) "ready body retains loading";
-      require (P.step ready (Elapsed(key,2.))==ready) "late timer changes ready Timeline");
+      require (step_presentation ready (Elapsed(key,2.))==ready) "late timer changes ready Timeline");
     "automatic bootstrap takes over the cold deadline",(fun () ->
-      let cold=P.create () in
+      let cold=initial_presentation () in
       let snapshot=startup_snapshot ~bootstrapping:true () in
       let download=observe ~manager:snapshot cold in
       let key=timer download in
       require (key<>timer cold && not(P.initial_attempt download)) "download inherited cold grace";
       require (timer (observe ~manager:snapshot download)=key) "progress restarted download grace";
-      require (P.step download (Elapsed(timer cold,5.))==download) "cold callback leaked";
-      require (P.step download (Elapsed(key,0.499999999))==download) "early download indicator";
-      require (P.loading_indicator (P.step download (Elapsed(key,0.5)))) "download missed deadline");
+      require (step_presentation download (Elapsed(timer cold,5.))==download) "cold callback leaked";
+      require (step_presentation download (Elapsed(key,0.499999999))==download) "early download indicator";
+      require (P.loading_indicator (step_presentation download (Elapsed(key,0.5)))) "download missed deadline");
     "picker override starts a fresh wait even without a screen transition",(fun () ->
-      let cold=P.create () in
-      let slow=P.step cold (Elapsed(timer cold,5.)) in
-      let selected=P.step slow Begin_operation in
+      let cold=initial_presentation () in
+      let slow=step_presentation cold (Elapsed(timer cold,5.)) in
+      let selected=step_presentation slow Begin_operation in
       let key=timer selected in
       require (not(P.initial_attempt selected) && not(P.loading_indicator selected)) "picker kept slow cold loading";
       let pending=observe ~manager:(startup_snapshot ~bootstrapping:true ()) selected in
-      require (timer pending=key && P.step pending (Elapsed(timer cold,5.))==pending) "bootstrap displaced selection";
-      require (P.loading_indicator (P.step pending (Elapsed(key,0.5)))) "selection missed grace");
+      require (timer pending=key && step_presentation pending (Elapsed(timer cold,5.))==pending) "bootstrap displaced selection";
+      require (P.loading_indicator (step_presentation pending (Elapsed(key,0.5)))) "selection missed grace");
     "Graph_open waits for first feed and an empty feed completes",(fun () ->
-      let t=observe ~manager:(startup_snapshot ()) ~graph_ready:true (P.create ()) in
+      let t=observe ~manager:(startup_snapshot ()) ~graph_ready:true (initial_presentation ()) in
       require (P.screen t=Waiting) "Graph_open mounts feed's transient loading page";
       let ready=observe ~manager:(startup_snapshot ~timeline_presentation_pending:true ())
         ~graph_ready:true ~feed_loaded:true t in
@@ -308,41 +343,41 @@ let test_stable_startup_presentation () =
         ~graph_ready:true ~feed_loaded:true ready in
       require (P.screen refreshing=Timeline) "cached background refresh hides existing content");
     "required input and errors remain immediately available",(fun () ->
-      let t=account (P.create ()) No_user in
+      let t=account (initial_presentation ()) No_user in
       require (match P.screen t with Interaction {phase=Signed_out;_}->true|_->false) "signed-out result is hidden";
       List.iter(fun phase ->
         let snapshot=match phase with
           | Awaiting_selection -> startup_snapshot ~awaiting_selection:true ()
           | Awaiting_e2ee_password -> startup_snapshot ~awaiting_e2ee_password:true ()
           | _ -> startup_snapshot ~failure:During_bootstrap () in
-        let t=observe ~manager:snapshot ~graph:(graph_state ~phase:Graph_closed ()) (P.create ()) in
+        let t=observe ~manager:snapshot ~graph:(graph_state ~phase:Graph_closed ()) (initial_presentation ()) in
         require (match P.screen t with Interaction s->s.phase=phase|_->false) "required input/failure is masked";
         require (not(P.loading_indicator t)) "required input is covered by startup loading")
         [Awaiting_selection;Awaiting_e2ee_password;Failed]);
     "unlock submission retains its form and does not remount busy page",(fun () ->
       let t=observe ~manager:(startup_snapshot ~awaiting_e2ee_password:true ())
-        ~graph:(graph_state ~phase:Graph_closed ()) (P.create ()) in
+        ~graph:(graph_state ~phase:Graph_closed ()) (initial_presentation ()) in
       let pending=observe ~manager:(startup_snapshot ~bootstrapping:true ())
         ~graph:(graph_state ~phase:Graph_closed ()) ~password_pending:true t in
       require (match P.screen pending with Interaction {phase=Awaiting_e2ee_password;_}->true|_->false)
         "password submission flashes a different waiting page");
     "account lookup failure Retry and stale replies",(fun () ->
-      let initial=P.create () in let old=P.account_ticket initial in
-      let failed=P.step initial (Account_error old) in
+      let initial=initial_presentation () in let old=P.account_ticket initial in
+      let failed=step_presentation initial (Account_error old) in
       require (P.screen failed=Account_failure) "lookup failure has no explicit recovery";
-      let retry=P.step failed Retry in
+      let retry=step_presentation failed Retry in
       require (P.screen retry=Waiting && not(P.loading_indicator retry) && P.account_ticket retry<>old)
         "Retry does not start fresh discovery/grace";
-      require (P.step retry (Account(old,No_user))==retry) "old account result replaces retry";
-      require (P.step retry (Account_error old)==retry) "old lookup failure replaces retry");
+      require (step_presentation retry (Account(old,No_user))==retry) "old account result replaces retry";
+      require (step_presentation retry (Account_error old)==retry) "old lookup failure replaces retry");
     "local offline recovery is independent of online auth and assets",(fun () ->
-      let t=account (P.create ()) Local in
-      let t=P.step t (Account_error(P.account_ticket t)) in
+      let t=account (initial_presentation ()) Local in
+      let t=step_presentation t (Account_error(P.account_ticket t)) in
       let ready=observe ~manager:(startup_snapshot ~sync_phase:Offline ())
         ~graph_ready:true ~feed_loaded:true t in
       require (P.screen ready=Timeline) "valid cached Timeline waits for online auth/assets");
     "graph replacement rejects old ready data and old timer",(fun () ->
-      let ready=observe ~manager:(startup_snapshot ()) ~graph_ready:true ~feed_loaded:true (P.create ()) in
+      let ready=observe ~manager:(startup_snapshot ()) ~graph_ready:true ~feed_loaded:true (initial_presentation ()) in
       let other={ (startup_snapshot ~graph_generation:8 ()) with selected_graph=Some graph_id } in
       let waiting=observe ~manager:other ~graph:(graph_state ~generation:7 ())
         ~graph_ready:true ~feed_loaded:true ready in
@@ -352,29 +387,29 @@ let test_stable_startup_presentation () =
         ~graph:(graph_state ~phase:Graph_closed ~generation:8 ()) waiting in
       let fresh=observe ~manager:(startup_snapshot ~graph_generation:9 ~restoring_local:true ())
         ~graph:(graph_state ~phase:Graph_opening ~generation:9 ()) picker in
-      require (timer fresh<>key && P.step fresh (Elapsed(key,1.))==fresh)
+      require (timer fresh<>key && step_presentation fresh (Elapsed(key,1.))==fresh)
         "old graph journey timer enables new loading");
     "background interruption fences elapsed and resumes a fresh grace",(fun () ->
-      let t=observe ~manager:(startup_snapshot ~restoring_local:true ()) (P.create ()) in
-      let old=timer t in let inactive=P.step t (Foreground false) in
-      require (P.loading_request inactive=None && P.step inactive (Elapsed(old,1.))==inactive)
+      let t=observe ~manager:(startup_snapshot ~restoring_local:true ()) (initial_presentation ()) in
+      let old=timer t in let inactive=step_presentation t (Foreground false) in
+      require (P.loading_request inactive=None && step_presentation inactive (Elapsed(old,1.))==inactive)
         "background keeps an active loading timer";
-      let resumed=P.step inactive (Foreground true) in
-      require (P.initial_attempt resumed && not (P.initial_attempt (P.step resumed Retry))) "resume is not a business retry";
+      let resumed=step_presentation inactive (Foreground true) in
+      require (P.initial_attempt resumed && not (P.initial_attempt (step_presentation resumed Retry))) "resume is not a business retry";
       require (timer resumed<>old && not(P.loading_indicator resumed)) "resume reuses old grace";
-      require (P.step resumed (Elapsed(old,3600.))==resumed) "late background timer changes resume";
+      require (step_presentation resumed (Elapsed(old,3600.))==resumed) "late background timer changes resume";
       let key=timer resumed in
-      require (P.step resumed (Elapsed(key,4.999999999))==resumed)
+      require (step_presentation resumed (Elapsed(key,4.999999999))==resumed)
         "resume counts suspended time towards its fresh grace";
-      require (P.loading_indicator (P.step resumed (Elapsed(key,5.))))
+      require (P.loading_indicator (step_presentation resumed (Elapsed(key,5.))))
         "resume does not show loading after its fresh five-second grace");
     "negative/NaN elapsed and explicit signout are safe",(fun () ->
-      let t=observe ~manager:(startup_snapshot ~restoring_local:true ()) (P.create ()) in
+      let t=observe ~manager:(startup_snapshot ~restoring_local:true ()) (initial_presentation ()) in
       let key=timer t in
-      require (P.step t (Elapsed(key,-1.))==t && P.step t (Elapsed(key,nan))==t) "invalid elapsed changes owner";
-      let signed=P.step t P.Signed_out in
+      require (step_presentation t (Elapsed(key,-1.))==t && step_presentation t (Elapsed(key,nan))==t) "invalid elapsed changes owner";
+      let signed=step_presentation t P.Signed_out in
       require (match P.screen signed with Interaction {phase=Signed_out;_}->true|_->false) "signout entry is hidden";
-      require (P.step signed (Elapsed(key,2.))==signed) "signout leaves stale timer active")
+      require (step_presentation signed (Elapsed(key,2.))==signed) "signout leaves stale timer active")
   ] in
   let failures=ref [] in
   List.iter(fun(name,test)->try test () with error->
@@ -414,15 +449,15 @@ let test_local_timeline_does_not_require_online_authentication () =
   let snapshot = startup_snapshot ~authenticated:false ~timeline_presentation_pending:true () in
   let snapshot = {snapshot with startup={snapshot.startup with local_access=Graph_service.Local_available}} in
   let module P = Journal_startup.Presentation in
-  let t = P.create () in
-  let t = P.step t (Account(P.account_ticket t,Local)) in
-  let t = P.step t (Observe {manager=Some snapshot;graph=graph_state ();graph_ready=true;
+  let t = initial_presentation () in
+  let t = step_presentation t (Account(P.account_ticket t,Local)) in
+  let t = step_presentation t (Observe {manager=Some snapshot;graph=graph_state ();graph_ready=true;
     feed_loaded=true;password_pending=false;graph_error=false}) in
   require (P.screen t=P.Timeline) "usable local graph must render before authentication/appearance";
   let unavailable = {snapshot with startup={snapshot.startup with
     local_access=Graph_service.Local_unavailable Graph_service.Local_mirror_unavailable;
     restoring_local=false}} in
-  let t = P.step t (Observe {manager=Some unavailable;graph=graph_state ~phase:Graph_closed ();
+  let t = step_presentation t (Observe {manager=Some unavailable;graph=graph_state ~phase:Graph_closed ();
     graph_ready=false;feed_loaded=false;password_pending=false;graph_error=false}) in
   require (match P.screen t with Interaction {phase=Failed;_}->true|_->false)
     "missing mirror must stop loading"
@@ -433,6 +468,7 @@ let () =
   test_local_timeline_does_not_require_online_authentication ();
   test_e2ee_recovery_requires_a_prepared_challenge ();
   test_stable_startup_presentation ();
+  test_generated_presentation_traces ();
   test_noncurrent_deletion_keeps_active_graph_ready ();
   test_exact_codec_and_round_trip ();
   test_bounded_rejection ();

@@ -8,6 +8,8 @@ license: "MIT"
 homepage: "https://github.com/logseq/logseq_journal"
 bug-reports: "https://github.com/logseq/logseq_journal/issues"
 depends: [
+  "qcheck-core" {= "0.91"}
+  "stm_spec" {= "dev"}
   "astring" {= "0.8.5"}
   "base-bigarray" {= "base"}
   "base-domains" {= "base"}
@@ -69,6 +71,7 @@ depends: [
 ]
 build: ["dune" "build" "-p" name "-j" jobs]
 pin-depends: [
+  ["stm_spec.dev" "git+https://github.com/logseq/stm_spec.git#4b22db3dee2ffd2a473db2d1904f6f3042887d0f"]
   [
     "datascript-ocaml-native.dev"
     "git+https://github.com/logseq/datascript-ocaml.git#0561660e4894faee250d551ab2a32a6b5c25a5fb"

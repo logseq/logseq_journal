@@ -6,20 +6,75 @@ module Runner = Journal_worker_coordination.Worker_effect_runner
     Database causes and context are retained without reconstructing them. *)
 val error_message : Worker.error -> string
 val diagnostic_error : Worker.error -> Logseq_db_worker.Error.t
-val admission_error : Worker.admission_error -> Worker.error
 val admission_diagnostic : Worker.admission_error -> Logseq_db_worker.Error.t
-val interruption_error : Worker.interruption -> Worker.error
 val interruption_diagnostic : Worker.interruption -> Logseq_db_worker.Error.t
 val reply_error : 'a Worker.reply -> Worker.error option
 val reply_error_message : fallback:string -> 'a Worker.reply -> string
 
 module Pure_source_recovery : sig
+  (**
+      Reconcile asset source reads against the current Worker coordinator. *)
+
   type t
-  type read = private {session:Worker.session;intent:Worker.asset_import_intent;attempt:int}
-  type completion = Ignored | Settled | Retry of read
-  val empty : t
-  val plan : t -> Core.t -> Worker.asset_import_intent Rrbvec.t -> t * read Rrbvec.t
-  val completed : t -> read -> retryable:bool -> t * completion
+  type attempt_id
+
+  type read = private
+    { session : Worker.session
+    ; intent : Worker.asset_import_intent
+    ; attempt : int
+    ; id : attempt_id
+    }
+
+  type input_event =
+    | Reconcile of { coordinator : Core.t; pending : Worker.asset_import_intent Rrbvec.t }
+    | Read_completed of { coordinator : Core.t; read : read; error : Worker.error option }
+
+  type output_instruction = private
+    | Request_read of read
+    | Report_failure of Worker.session * Worker.error
+
+  type config =
+    { coordinator : Core.t
+    ; sample_inputs : (Core.t * Worker.asset_import_intent Rrbvec.t) list
+    }
+
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
+  (** Retain the issued read and queue [Read_completed] with the latest
+      coordinator snapshot. A synchronous admission error may settle on the
+      current turn. *)
+
+  (**
+      [initial] starts with no reads. The initial coordinator and optional
+      [sample_inputs] supply snapshots and pending imports for {!Test}'s input
+      generator. Each production event supplies its own coordinator snapshot. *)
+
+  (**
+      Reconciliation keeps only pending imports that can be restored for an open,
+      currently authorized session. Reads are ordered by session and encoded
+      intent. A candidate already reading or finished issues no duplicate read.
+
+      Each issued read has a distinct identity within the state lineage. After
+      pruning, a reintroduced candidate starts at attempt zero with a new
+      identity. Completions for pruned, superseded, or settled reads are ignored.
+      The first service failure may retry once while its session is current.
+      Success, scope errors, and completions for revoked sessions settle without
+      reporting a failure. Other final failures report once while current. *)
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition
 end
 
 type t

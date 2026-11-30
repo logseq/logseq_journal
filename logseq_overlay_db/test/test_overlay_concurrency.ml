@@ -153,6 +153,61 @@ let close_waits_for_running_callback database =
        Eio.Promise.resolve resolve_release_callback ())
 ;;
 
+let cancelled_close_releases_graph_lease () =
+  let behavior = "cancelling the close owner still releases the graph lease" in
+  T.with_temp_directory "overlay-close-cancel-" (fun support ->
+    ignore (T.seed_mirror support);
+    let dependencies = T.dependencies ~behavior in
+    let inspection =
+      Database.inspect_mirror ~application_support_directory:support ~graph_id:T.graph_uuid
+      |> T.require_ok ~behavior
+    in
+    Eio_main.run (fun _ ->
+      Eio.Switch.run (fun sw ->
+        let open_graph () =
+          Database.open_ ~sw dependencies inspection ~graph_name:"oracle-graph"
+        in
+        let database = open_graph () |> T.require_ok ~behavior in
+        let subscription, snapshot = Database.listen database |> T.require_ok ~behavior in
+        Database.release_snapshot snapshot;
+        let callback_started, mark_callback_started = Eio.Promise.create () in
+        let release_callback, unblock_callback = Eio.Promise.create () in
+        let close_context, publish_close_context = Eio.Promise.create () in
+        Database.activate_subscription subscription ~notify:(fun _ ->
+          Eio.Promise.resolve mark_callback_started ();
+          Eio.Promise.await release_callback)
+        |> T.require_ok ~behavior;
+        let expected = T.insert_precondition database ~parent:T.page_uuid ~behavior in
+        ignore (T.commit_mutation database ~expected (T.insert_blocks ~ordinal:304 ()) ~behavior);
+        Eio.Promise.await callback_started;
+        Eio.Fiber.both
+          (fun () ->
+             try
+               Eio.Cancel.sub (fun context ->
+                 Eio.Promise.resolve publish_close_context context;
+                 Database.close database |> T.require_ok ~behavior)
+             with Eio.Cancel.Cancelled Exit -> ())
+          (fun () ->
+             Fun.protect ~finally:(fun () -> Eio.Promise.resolve unblock_callback ()) (fun () ->
+               let context = Eio.Promise.await close_context in
+               (match Database.current_snapshot database with
+                | Error Database_closed -> ()
+                | _ -> Alcotest.fail "the first close had not claimed shutdown");
+               Eio.Cancel.cancel context Exit;
+               Eio.Fiber.yield ();
+               Database.close database |> T.require_ok ~behavior));
+        let reopened = open_graph () in
+        Database.close database |> T.require_ok ~behavior;
+        let reopened =
+          match reopened with
+          | Ok database -> database
+          | Error Ownership_conflict ->
+            Alcotest.fail "the first close left the graph lease held"
+          | Error _ -> Alcotest.fail "reopening the closed graph failed"
+        in
+        Database.close reopened |> T.require_ok ~behavior)))
+;;
+
 let concurrent_commits_publish_in_revision_order database =
   let behavior = "concurrent commits publish in revision order" in
   ignore
@@ -244,6 +299,10 @@ let cases =
       "external unlisten waits for running callback"
       external_unlisten_waits_for_running_callback
   ; T.database_case "close waits for running callback" close_waits_for_running_callback
+  ; Alcotest.test_case
+      "cancelled close releases the graph lease"
+      `Quick
+      cancelled_close_releases_graph_lease
   ; T.database_case
       "concurrent commits publish in revision order"
       concurrent_commits_publish_in_revision_order

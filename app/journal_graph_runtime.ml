@@ -3,6 +3,7 @@ module Error = Logseq_db_worker.Error
 module Projection = Journal_graph_projection
 module Reference = Journal_graph_reference_plan
 module Favorites = Journal_graph_favorites_plan
+module Task_catalog = Journal_task_catalog
 module Feed = Journal_graph_feed_plan
 module Confirmation = Journal_graph_mutation_confirmation
 module Child = Journal_graph_mutation_confirmation.Pure_insertion
@@ -188,12 +189,7 @@ type operation =
   | Reference_read of Reference.read
   | Creator_read of Reference.read
   | Favorite_read of Favorites.read
-  | Task_catalog of
-      { epoch : int64
-      ; seen : string Rrbvec.t
-      ; after : Graph.task_status_definition Worker.continuation option
-      }
-  | Task_definitions of Graph.Uuid.t list
+  | Task_catalog of Task_catalog.read
   | Graph_info
   | Admission_info of Journal_graph_request.admission_request
   | Pull_changes of
@@ -304,6 +300,20 @@ type pending_operation =
   ; mutable delivery : request_delivery
   }
 
+type reference_runner =
+  { mutable state : Reference.t
+  ; targets : (string, unit) Hashtbl.t
+  }
+
+let create_reference_runner () =
+  { state = Result.get_ok (Reference.initial ()); targets = Hashtbl.create 64 }
+;;
+
+let reset_reference_runner runner =
+  runner.state <- (Reference.step runner.state Reset).next;
+  Hashtbl.clear runner.targets
+;;
+
 type t =
   { on_change : Coordination.event -> unit
   ; on_projection_changes : Worker_pure_data.change_window list -> unit
@@ -318,15 +328,7 @@ type t =
   ; creator_queue : Graph.Uuid.t Queue.t
   ; hydration_active : (string, bool) Hashtbl.t
   ; mutable next_request : int64
-  ; task_definitions : (string, int64 * Graph.task_status_definition option) Hashtbl.t
-  ; task_lookup_epochs : (string, int64) Hashtbl.t
-  ; task_catalog_deletions : (string, int64) Hashtbl.t
-  ; mutable task_catalog_loading : bool
-  ; mutable task_catalog_epoch : int64
-  ; mutable task_catalog_started : bool
-  ; mutable task_catalog_complete : bool
-  ; mutable task_property : Graph.Uuid.t option
-  ; mutable default_task_status : Graph.Uuid.t option
+  ; mutable task_catalog : Task_catalog.t
   ; mutable change_generation : string option
   ; mutable change_cursor : string option
   ; block_revisions : (string, string) Hashtbl.t
@@ -338,17 +340,17 @@ type t =
   ; mutable pages : (string * Projection.page) list
   ; mutable block_pages : (string * Projection.page) list
   ; tag_titles : (string, string list) Hashtbl.t
-  ; references : Reference.t
-  ; creators : Reference.t
+  ; references : reference_runner
+  ; creators : reference_runner
   ; projected_blocks : (string, Projection.block) Hashtbl.t
   ; page_tree_interests : (string, page_tree_interest) Hashtbl.t
   ; children_interests : (string, children_interest) Hashtbl.t
   ; detail_pages : (string, Graph.page) Hashtbl.t
   ; detail_children : (string, Projection.children_page) Hashtbl.t
-  ; favorites : Favorites.t
+  ; mutable favorites : Favorites.t
   ; changed_point_epochs : (string, int64) Hashtbl.t
-  ; confirmations : Confirmation.t
-  ; feed : Feed.t
+  ; mutable confirmations : Confirmation.t
+  ; mutable feed : Feed.t
   }
 
 type output =
@@ -360,6 +362,12 @@ let empty = { requests = []; responses = [] }
 let requests values = { empty with requests = values }
 let response payload = { payload }
 let responses values = { empty with responses = values }
+
+let step_confirmation t event =
+  let transition = Confirmation.step t.confirmations event in
+  t.confirmations <- transition.next;
+  transition.effects
+;;
 
 let day_failure ~day request_generation message =
   responses
@@ -381,15 +389,10 @@ let create ?(on_change=fun _->()) ?(on_projection_changes=fun _->()) ?(localtime
   ; creator_queue = Queue.create ()
   ; hydration_active = Hashtbl.create 5
   ; next_request = 1L
-  ; task_definitions = Hashtbl.create 32
-  ; task_lookup_epochs = Hashtbl.create 32
-  ; task_catalog_deletions = Hashtbl.create 32
-  ; task_catalog_loading = false
-  ; task_catalog_epoch = 0L
-  ; task_catalog_started = false
-  ; task_catalog_complete = false
-  ; task_property = None
-  ; default_task_status = None
+  ; task_catalog =
+      Task_catalog.limits ~page_size:Worker_pure_data.maximum_page_size ~max_deletions:10000
+      |> Task_catalog.initial
+      |> Result.get_ok
   ; change_generation = None
   ; change_cursor = None
   ; block_revisions = Hashtbl.create 64
@@ -401,18 +404,30 @@ let create ?(on_change=fun _->()) ?(on_projection_changes=fun _->()) ?(localtime
   ; pages = []
   ; block_pages = []
   ; tag_titles = Hashtbl.create 64
-  ; references = Reference.create ~localtime ()
-  ; creators = Reference.create ~localtime ()
+  ; references = create_reference_runner ()
+  ; creators = create_reference_runner ()
   ; projected_blocks = Hashtbl.create 64
   ; page_tree_interests = Hashtbl.create 32
   ; children_interests = Hashtbl.create 32
   ; detail_pages = Hashtbl.create 32
   ; detail_children = Hashtbl.create 32
-  ; favorites = Favorites.create ()
+  ; favorites = Result.get_ok (Favorites.initial ())
   ; changed_point_epochs = Hashtbl.create 32
-  ; confirmations = Confirmation.create ()
-  ; feed = Feed.create ()
+  ; confirmations = Confirmation.initial () |> Result.get_ok
+  ; feed = Result.get_ok (Feed.initial ())
   }
+;;
+
+let feed_transition ?host t command =
+  let input = Feed.capture t.feed ?host command in
+  let transition = Feed.step t.feed input in
+  t.feed <- transition.next;
+  transition.effects
+
+let advance_task_catalog t event =
+  let { Task_catalog.next; effects } = Task_catalog.step t.task_catalog event in
+  t.task_catalog <- next;
+  effects
 ;;
 
 let reset t =
@@ -424,15 +439,7 @@ let reset t =
   Queue.clear t.hydration_queue;
   Queue.clear t.creator_queue;
   Hashtbl.clear t.hydration_active;
-  Hashtbl.clear t.task_definitions;
-  Hashtbl.clear t.task_catalog_deletions;
-  t.task_catalog_loading <- false;
-  Hashtbl.clear t.task_lookup_epochs;
-  t.task_catalog_epoch <- t.next_request;
-  t.task_catalog_started <- false;
-  t.task_catalog_complete <- false;
-  t.task_property <- None;
-  t.default_task_status <- None;
+  ignore (advance_task_catalog t Reset);
   t.change_generation <- None;
   t.change_cursor <- None;
   Hashtbl.clear t.block_revisions;
@@ -441,19 +448,19 @@ let reset t =
   Hashtbl.clear t.graph_pages;
   t.pages <- [];
   t.block_pages <- [];
-  Reference.reset t.references;
-  Reference.reset t.creators;
+  reset_reference_runner t.references;
+  reset_reference_runner t.creators;
   Hashtbl.clear t.projected_blocks;
   Hashtbl.clear t.tag_titles;
   Hashtbl.clear t.page_tree_interests;
   Hashtbl.clear t.children_interests;
   Hashtbl.clear t.detail_pages;
   Hashtbl.clear t.detail_children;
-  Favorites.reset t.favorites;
+  t.favorites <- (Favorites.step t.favorites Favorites.Reset).next;
   Hashtbl.clear t.changed_point_epochs;
-  Confirmation.reset t.confirmations;
-  Feed.set_filter t.feed ~tags:[] ~statuses:[] ~days:None;
-  Feed.reset t.feed
+  ignore (step_confirmation t Confirmation.Reset);
+  ignore (feed_transition t (Set_filter {tags=[];statuses=[];days=None}));
+  ignore (feed_transition t Reset)
 ;;
 
 let set_calendar t (calendar : Journal_calendar.t) =
@@ -504,11 +511,6 @@ let make_request ?source_epoch ?(background = false) t operation planned =
   (match operation with
    | Changed_block { block_id; _ } | Changed_detail_block { block_id; _ } ->
      Hashtbl.replace t.changed_point_epochs block_id source_epoch
-   | Task_definitions ids ->
-     List.iter
-       (fun uuid ->
-          Hashtbl.replace t.task_lookup_epochs (Graph.Uuid.to_string uuid) source_epoch)
-       ids
    | _ -> ());
   let participates =
     match operation with
@@ -530,28 +532,39 @@ let point ?source_epoch ?background t operation ~page uuid =
   if page then read ?source_epoch ?background t operation (Worker.Page{uuid;revision=None})
   else read ?source_epoch ?background t operation (Worker.Outline_block{uuid;revision=None})
 let mutate = make_request
-let favorites_ports t =
-  Favorites.
-    { plan_read = (fun ~maximum_items value query -> read ~maximum_items t (Favorite_read value) query)
-    ; remember_page = (fun (page : Graph.page) ->
-        Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page)
-    }
+let favorites_response : Favorites.notification -> response = function
+  | Favorites_loaded (request, result) -> response (Favorites_loaded (request, result))
+  | Favorites_failed (request, stale, message) -> response (Favorites_failed (request, stale, message))
+  | Favorites_invalidated -> response Favorites_invalidated
+  | Rejected (Projection_rejection message) -> response (Rejected (Projection_failure message))
+  | Diagnostic { operation; request_id; error } ->
+    response (Diagnostic { operation; request_id; error })
+  | Rejected (Worker_rejection { operation; request_id; error }) ->
+    response (Rejected (Worker_failure { operation; request_id; error }))
 ;;
 
-let favorites_output (value : Favorites.output) =
-  { requests = Rrbvec.to_list value.requests
-  ; responses = Rrbvec.to_list (Rrbvec.map
-      (function
-        | Favorites.Favorites_loaded (request, result) -> response (Favorites_loaded (request, result))
-        | Favorites_failed (request, stale, message) -> response (Favorites_failed (request, stale, message))
-        | Favorites_invalidated -> response Favorites_invalidated
-        | Rejected (Projection_rejection message) -> response (Rejected (Projection_failure message))
-        | Diagnostic { operation; request_id; error } ->
-          response (Diagnostic { operation; request_id; error })
-        | Rejected (Worker_rejection { operation; request_id; error }) ->
-          response (Rejected (Worker_failure { operation; request_id; error })))
-      value.responses)
-  }
+let step_favorites ?(observe = ignore) t event =
+  let transition = Favorites.step t.favorites event in
+  t.favorites <- transition.next;
+  let requests, responses =
+    List.fold_left
+      (fun (requests, responses) -> function
+         | Favorites.Read { demand; maximum_items; operation; query } ->
+           let request =
+             read ~maximum_items ~background:(demand = Favorites.Background)
+               t (Favorite_read operation) query
+           in
+           request :: requests, responses
+         | Favorites.Remember_page page ->
+           Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
+           requests, responses
+         | Favorites.Observe_reference snapshot ->
+           observe snapshot;
+           requests, responses
+         | Favorites.Respond value -> requests, favorites_response value :: responses)
+      ([], []) transition.effects
+  in
+  { requests = List.rev requests; responses = List.rev responses }
 ;;
 
 (* Only a public output boundary issues a demand. Internal completions never
@@ -565,36 +578,54 @@ let issue_request t (request : Graph.Uuid.t) =
   request
 ;;
 
-let task_catalog_response ?error t =
-  let items =
-    Hashtbl.to_seq_values t.task_definitions |> Seq.filter_map snd |> Array.of_seq
-  in
-  Array.sort
-    (fun (a : Graph.task_status_definition) b ->
-       let c = String.compare a.order b.order in
-       if c = 0 then Graph.Uuid.compare a.uuid b.uuid else c)
-    items;
-  let items = Array.to_seq items |> Seq.fold_left Rrbvec.push_back Rrbvec.empty in
-  response
-    (Task_statuses_changed
-       { items
-       ; default_status = t.default_task_status
-       ; complete = t.task_catalog_complete
-       ; error
-       })
+let task_read_name = function
+  | Task_catalog.Catalog_page _ -> "listTaskStatuses"
+  | Task_catalog.Definitions _ -> "readTaskStatuses"
 ;;
 
-let request_task_catalog t =
-  t.task_catalog_started <- true;
-  t.task_catalog_loading <- true;
-  t.task_catalog_complete <- false;
-  Hashtbl.clear t.task_catalog_deletions;
-  let epoch = t.next_request in
-  t.task_catalog_epoch <- epoch;
-  read
-    t
-    (Task_catalog { epoch; seen = Rrbvec.empty; after = None })
-    ~maximum_items:Worker_pure_data.maximum_page_size (Worker.Task_statuses None)
+let dispatch_task_catalog t event =
+  let publication ?error ({ items; default_status; complete } : Task_catalog.snapshot) =
+    response (Task_statuses_changed { items; default_status; complete; error })
+  in
+  let requests, responses =
+    List.fold_left
+      (fun (requests, responses) -> function
+         | Task_catalog.Read_page (page, after) ->
+           let request =
+             read t (Task_catalog (Catalog_page page))
+               ~maximum_items:Worker_pure_data.maximum_page_size (Worker.Task_statuses after)
+           in
+           request :: requests, responses
+         | Read_definitions definitions ->
+           (* Allocate and register from the tail first, as the original
+              change application did, then return requests in UUID order. *)
+           let ordered =
+             List.fold_left
+               (fun requests ({ Task_catalog.epoch; ids } as definitions) ->
+                  let request =
+                    read ~source_epoch:epoch t (Task_catalog (Definitions definitions))
+                      ~maximum_items:(List.length ids) (Worker.Task_status_definitions ids)
+                  in
+                  request :: requests)
+               []
+               (List.rev definitions)
+           in
+           List.rev_append ordered requests, responses
+         | Publish snapshot -> requests, publication snapshot :: responses
+         | Publish_failure (snapshot, failure) ->
+           let diagnostic =
+             response
+               (Diagnostic
+                  { operation = task_read_name failure.read
+                  ; request_id = failure.request_id
+                  ; error = failure.error
+                  })
+           in
+           requests, diagnostic :: publication ~error:failure.message snapshot :: responses)
+      ([], [])
+      (advance_task_catalog t event)
+  in
+  { requests = List.rev requests; responses = List.rev responses }
 ;;
 
 let start t = issue_request t (read t Graph_info Worker.Graph_info)
@@ -706,69 +737,52 @@ let task_status_uuid t = function
   | Journal_model.No_status -> Ok None
   | Status value ->
     Result.bind (parse_uuid "status UUID" value) (fun uuid ->
-      if t.task_catalog_complete && not (Hashtbl.mem t.task_definitions value)
+      if not (Task_catalog.status_available t.task_catalog value)
       then Error "This task status is unavailable. Choose another status before saving."
       else Ok (Some uuid))
   | Default_status ->
-    (match t.default_task_status with
+    (match Task_catalog.default_status t.task_catalog with
      | Some uuid -> Ok (Some uuid)
      | None -> Error "Choose a task status; this graph has no available default.")
   | Invalid_status _ -> Error "Choose a valid task status before saving."
 ;;
 
-let page_of_graph_page (page : Graph.page) =
-  let summary : Graph.page_summary =
-    { uuid = page.uuid
-    ; name = page.name
-    ; title = page.title
-    ; kind = page.kind
-    ; recycled = page.recycled
-    }
-  in
-  Projection.page_of_summary summary
-;;
+let set_timeline_filter t ~tags ~statuses ~days =
+  ignore (feed_transition t (Set_filter {tags;statuses;days}))
 
-let set_timeline_filter t ~tags ~statuses ~days = Feed.set_filter t.feed ~tags ~statuses ~days
-
-let feed_ports t =
+let feed_host (t : t) =
   Feed.
-    { now = (fun () -> t.next_request)
-    ; validate_session = t.validate_session
-    ; plan_read = (fun ~maximum_items operation query -> read ~maximum_items t (Feed_read operation) query)
+    { validate_session = t.validate_session
     ; context = (fun () -> {today=Option.map Journal_calendar.local_day t.calendar;time_context=projection_time_context t})
     ; tag_titles = (fun uuid -> Option.value (Hashtbl.find_opt t.tag_titles (Graph.Uuid.to_string uuid)) ~default:[])
-    ; project_journal_page = page_of_graph_page
-    ; retain_root_interest = (fun page ~minimum_limit ->
-        let limit = Option.fold ~none:minimum_limit ~some:(fun (i:page_tree_interest)->max minimum_limit i.limit)
-          (Hashtbl.find_opt t.page_tree_interests page.id) in
-        Hashtbl.replace t.page_tree_interests page.id {page;limit})
     ; retained_anchor = (fun ~page_id -> Hashtbl.fold
         (fun id block anchor ->
           if Journal_model.page_id block = page_id && Journal_model.parent_id block = None && id <> page_id then
             let key = Journal_model.sibling_order block,id in
             Some (Option.fold ~none:key ~some:(fun old->max old key) anchor)
           else anchor) t.projected_blocks None)
-    ; observe_packet = (function
-        | Dates items -> Seq.iter (fun (i:Worker_pure_data.journal_item)->
-            Hashtbl.replace t.graph_pages (Graph.Uuid.to_string i.page.uuid) i.page;
-            Hashtbl.replace t.page_revisions (Graph.Uuid.to_string i.page.uuid) i.revision) items
-        | Roots items -> Seq.iter (fun (i:Worker_pure_data.tree_member)->
-            Hashtbl.replace t.block_revisions (Graph.Uuid.to_string i.value.block.uuid) i.revision;
-            Hashtbl.replace t.tag_titles (Graph.Uuid.to_string i.value.block.uuid) i.value.tag_titles) items
-        | Preview items -> Seq.iter (fun (i:Worker_pure_data.child_member)->
-            Hashtbl.replace t.block_revisions (Graph.Uuid.to_string i.value.block.uuid) i.revision;
-            Hashtbl.replace t.tag_titles (Graph.Uuid.to_string i.value.block.uuid) i.value.tag_titles) items)
-    ; remember_fragment = (fun {page;members;entries}->
-        remember_page t page;
-        Rrbvec.iter (fun (item:Projection.tree_member)->
-          remember_block_page t page (Graph.Uuid.to_string item.block.uuid)) members;
-        Rrbvec.iter (fun (entry:Projection.timeline_entry)->
-          let id = Journal_model.id entry.block in
-          remember_block_page t page id;
-          Hashtbl.replace t.projected_blocks id entry.block) entries)
-    ; report = report_timeline
     }
 ;;
+
+let observe_feed_packet t = function
+  | Feed.Dates items -> Seq.iter (fun (i:Worker_pure_data.journal_item)->
+      Hashtbl.replace t.graph_pages (Graph.Uuid.to_string i.page.uuid) i.page;
+      Hashtbl.replace t.page_revisions (Graph.Uuid.to_string i.page.uuid) i.revision) items
+  | Feed.Roots items -> Seq.iter (fun (i:Worker_pure_data.tree_member)->
+      Hashtbl.replace t.block_revisions (Graph.Uuid.to_string i.value.block.uuid) i.revision;
+      Hashtbl.replace t.tag_titles (Graph.Uuid.to_string i.value.block.uuid) i.value.tag_titles) items
+  | Feed.Preview items -> Seq.iter (fun (i:Worker_pure_data.child_member)->
+      Hashtbl.replace t.block_revisions (Graph.Uuid.to_string i.value.block.uuid) i.revision;
+      Hashtbl.replace t.tag_titles (Graph.Uuid.to_string i.value.block.uuid) i.value.tag_titles) items
+
+let remember_feed_fragment t ({page;members;entries} : Feed.fragment) =
+  remember_page t page;
+  Rrbvec.iter (fun (item:Projection.tree_member)->
+    remember_block_page t page (Graph.Uuid.to_string item.block.uuid)) members;
+  Rrbvec.iter (fun (entry:Projection.timeline_entry)->
+    let id = Journal_model.id entry.block in
+    remember_block_page t page id;
+    Hashtbl.replace t.projected_blocks id entry.block) entries
 
 
 let worker_error code request_id message =
@@ -782,41 +796,71 @@ let worker_error code request_id message =
   |> fun error -> request_id, error
 ;;
 
-let feed_output ?source (value : Feed.output) =
-  { requests = Rrbvec.to_list value.requests
-  ; responses =
-      Rrbvec.to_list
-        (Rrbvec.map
-           (function
-             | Feed.Refresh_started request_generation ->
-               response (Feed_refresh_started {request_generation})
-             | Feed.Loaded { request_generation; feed; complete } ->
-               response (Feed_loaded { request_generation; feed; complete })
-             | Reconciled { page; value } ->
-               response (Page_tree_reconciled { page; value })
-             | Failed { scope; stale_cursor; message; cause } ->
-               let failure = match source,cause with
-                 | Some (operation,request_id), Some cause ->
-                   let code = match cause with
-                     | Worker.Db_error error -> Error.code error
-                     | Revoked_session | Host_change_in_progress -> Error.Closed_session
-                     | Response_budget_exceeded -> Error.Response_too_large
-                     | Stale_read _ -> Error.Stale_read_cursor
-                     | Invalid_input _ | Protocol_mismatch _ -> Error.Invalid_request
-                     | Resync_required _ | Service_failed _ | Unsupported_operation _ -> Error.Unsupported_semantics in
-                   let error = match cause with Worker.Db_error error -> error
-                     | _ -> snd (worker_error code request_id message) in
-                   Worker_failure {operation;request_id;error}
-                 | _ -> Projection_failure message in
-               response
-                 (match scope with
-                  | Feed request_generation -> Feed_failed { request_generation; failure }
-                  | Day { day; request_generation } ->
-                    Day_blocks_failed { day; request_generation; stale_cursor; failure }
-                  | Reconciliation -> Rejected failure))
-           value.publications)
-  }
+let feed_publication ?source = function
+  | Feed.Refresh_started request_generation ->
+    response (Feed_refresh_started {request_generation})
+  | Feed.Loaded { request_generation; feed; complete } ->
+    response (Feed_loaded { request_generation; feed; complete })
+  | Reconciled { page; value } ->
+    response (Page_tree_reconciled { page; value })
+  | Failed { scope; stale_cursor; message; cause } ->
+    let failure = match source,cause with
+      | Some (operation,request_id), Some cause ->
+        let code = match cause with
+          | Worker.Db_error error -> Error.code error
+          | Revoked_session | Host_change_in_progress -> Error.Closed_session
+          | Response_budget_exceeded -> Error.Response_too_large
+          | Stale_read _ -> Error.Stale_read_cursor
+          | Invalid_input _ | Protocol_mismatch _ -> Error.Invalid_request
+          | Resync_required _ | Service_failed _ | Unsupported_operation _ -> Error.Unsupported_semantics in
+        let error = match cause with Worker.Db_error error -> error
+          | _ -> snd (worker_error code request_id message) in
+        Worker_failure {operation;request_id;error}
+      | _ -> Projection_failure message in
+    response
+      (match scope with
+       | Feed request_generation -> Feed_failed { request_generation; failure }
+       | Day { day; request_generation } ->
+         Day_blocks_failed { day; request_generation; stale_cursor; failure }
+       | Reconciliation -> Rejected failure)
 ;;
+
+let apply_feed ?source t command =
+  let effects = feed_transition ~host:(feed_host t) t command in
+  let reads = ref [] and responses = ref [] and handled = ref true in
+  List.iter (function
+    | Feed.Read {maximum_items;operation;query} ->
+      let request = read ~maximum_items t (Feed_read operation) query in
+      reads := (operation, request) :: !reads
+    | Observe_packet packet -> observe_feed_packet t packet
+    | Remember_fragment fragment -> remember_feed_fragment t fragment
+    | Retain_root_interest (page, minimum_limit) ->
+      let limit = Option.fold ~none:minimum_limit
+        ~some:(fun (i:page_tree_interest) -> max minimum_limit i.limit)
+        (Hashtbl.find_opt t.page_tree_interests page.id) in
+      Hashtbl.replace t.page_tree_interests page.id {page;limit}
+    | Report (request, name, fields) ->
+      let fields = match request with
+        | None -> fields
+        | Some operation ->
+          let id = List.assoc operation !reads in
+          ("request", `String (Graph.Uuid.to_string id)) :: fields in
+      report_timeline name fields
+    | Publish value -> responses := feed_publication ?source value :: !responses
+    | Unhandled -> handled := false) effects;
+  if !handled then Some {requests = List.rev_map snd !reads; responses = List.rev !responses}
+  else None
+
+let feed t command = Option.value ~default:empty (apply_feed t command)
+
+let reconcile_feed_page t ~page ~limit =
+  List.nth_opt (feed t (Reconcile_page {page;limit})).requests 0
+
+let refresh_feed t request_generation =
+  if Feed.has_initial_feed t.feed then
+    let output = feed t (Refresh_initial request_generation) in
+    {output with responses=response (Feed_refresh_started {request_generation})::output.responses}
+  else empty
 
 let child_error_message = function
   | Worker.Db_error error -> Error.message error
@@ -900,7 +944,7 @@ let project_capture_summary t (summary:Worker.block_summary) =
   | Worker_pure_data.V2_present_block{value;revision},Some(Worker_pure_data.V2_present_page{page;revision=page_revision}),Ok time_context ->
     (match Projection.block_on_page ~page ~revision
       ~child_count:(List.length summary.items + if summary.next=None then 0 else 1)
-      ~time_context value.block,page_of_graph_page page with
+      ~time_context value.block,Projection.page_of_graph_page page with
      | Ok block,Some journal ->
        let block=Journal_model.with_tag_titles block ~tag_titles:value.tag_titles in
        (match Projection.timeline_target_entry ~page:journal ~time_context
@@ -943,9 +987,6 @@ let capture_append_root t (command:Projection.capture) =
       else Ok root)))))
 ;;
 let child_action t root chain projection action =
-  let chain,recovery=Child.take_recovery chain in
-  Option.iter(fun recovery->t.insertion_recoveries<-Rrbvec.push_back t.insertion_recoveries(root,recovery))recovery;
-  update_child_root t root chain projection;
   let command=Child.command chain in
   let capture=capture_root_command t root in
   match action with
@@ -988,8 +1029,8 @@ let child_action t root chain projection action =
         if key=Graph.Uuid.to_string root || child_request_root pending.operation=Some root then None
         else Some pending) t.pending;
     let refresh=if Child.canonical chain=None then [] else
-      match page_of_graph_page(Child.page chain) with None->[]|Some page->
-        Option.to_list(Feed.reconcile_page t.feed ~ports:(feed_ports t) ~page ~limit:Worker_pure_data.maximum_page_size) in
+      match Projection.page_of_graph_page(Child.page chain) with None->[]|Some page->
+        Option.to_list(reconcile_feed_page t ~page ~limit:Worker_pure_data.maximum_page_size) in
     {requests=refresh;responses=[response(match capture with
       | Some command->Capture_projection_settled
         {command;presentation=Child.presentation chain;result;failure=Child.failure chain;insert_rejected}
@@ -999,11 +1040,22 @@ let child_action t root chain projection action =
   | Wait message -> responses[response(match capture with
       | Some command->Capture_waiting{command;message}
       | None->Child_waiting{command;message})]
+  | Schedule_recovery recovery ->
+    t.insertion_recoveries <- Rrbvec.push_back t.insertion_recoveries (root,recovery);
+    empty
+  | Binding_refused _ | Retarget_refused _ -> assert false
 ;;
-let child_step t root transition = match child_root t root with
+let apply_child_transition t root projection ({next;effects}:Child.transition) =
+  update_child_root t root next projection;
+  List.fold_left (fun (prior:output) instruction ->
+    let output=child_action t root next projection instruction in
+    {requests=prior.requests @ output.requests;responses=prior.responses @ output.responses})
+    empty effects
+;;
+let child_step t root event = match child_root t root with
   | None -> empty
   | Some(_,chain,projection) ->
-    let next,action=transition chain in child_action t root next projection action
+    apply_child_transition t root projection (Child.step chain event)
 ;;
 let take_insertion_recoveries t =
   let pending=t.insertion_recoveries in t.insertion_recoveries<-Rrbvec.empty;pending
@@ -1011,18 +1063,17 @@ let take_insertion_recoveries t =
 
 let submit_unowned t (request : Journal_graph_request.t) =
   match request with
-  | Load_task_statuses -> requests [ request_task_catalog t ]
-  | Load_favorites request ->
-    requests [ Favorites.load ~ports:(favorites_ports t) request ]
+  | Load_task_statuses -> dispatch_task_catalog t (Reload t.next_request)
+  | Load_favorites request -> step_favorites t (Favorites.Load request)
   | Inspect_admission request ->
     requests [ read t (Admission_info request) Worker.Admission ]
   | Load_feed { cursor; root_limit; day_limit; request_generation } ->
-    Feed.load_feed t.feed ~ports:(feed_ports t) ~cursor ~root_limit ~day_limit ~request_generation |> feed_output
+    feed t (Load_feed {cursor;root_limit;day_limit;request_generation})
   | Load_day_blocks { day; after; limit; request_generation } ->
     (match page_by_day t day with
      | None -> day_failure ~day request_generation "The requested journal page is not retained."
      | Some page ->
-       Feed.load_day t.feed ~ports:(feed_ports t) ~page ~after ~limit ~request_generation |> feed_output)
+       feed t (Load_day {page;after;limit;request_generation}))
   | Load_detail { block_id; request_generation; limit; after } ->
     let cursor = Option.bind after (fun cursor -> cursor.Projection.protocol_cursor) in
     let parsed = match cursor with
@@ -1073,13 +1124,16 @@ let submit_unowned t (request : Journal_graph_request.t) =
          && command.task_state=previous.task_state then Ok(Child.resolved_status chain)
          else task_status_uuid t command.task_state in
        (match resolved with Error message->responses[response(Capture_waiting{command;message})]
-        | Ok resolved_status->match Child.retarget_capture chain ~command ~resolved_status with
-          | Error message->responses[response(Capture_waiting{command;message})]
-          | Ok chain->
+        | Ok resolved_status->
+          match Child.step chain (Retarget_capture (command, resolved_status)) with
+          | { effects = [Retarget_refused message]; _ } ->
+            responses [response (Capture_waiting {command; message})]
+          | { next = chain; effects = [] } ->
             Option.iter(fun pending->Hashtbl.replace t.pending(Graph.Uuid.to_string root)
               {pending with operation=Capture_chain{command;chain;projection}})
               (Hashtbl.find_opt t.pending(Graph.Uuid.to_string root));
-            let next,action=Child.retry chain in child_action t root next projection action)
+            apply_child_transition t root projection (Child.step chain Retry_requested)
+          | _ -> assert false)
      | None->
        if not(calendar_generation_is_current t calendar_generation) then
          responses[response(Capture_not_admitted{command;message="The local calendar changed before capture admission."})]
@@ -1130,12 +1184,13 @@ let submit_unowned t (request : Journal_graph_request.t) =
            else task_status_uuid t command.task_state) with
         | Error message -> responses[child_failure command message]
         | Ok resolved_status ->
-          (match Child.retarget chain ~command ~resolved_status with
-           | Error message->responses[child_failure command message]
-           | Ok chain->
-             let next,action=Child.retry chain in
+          (match Child.step chain (Retarget_child (command, resolved_status)) with
+           | { effects = [Retarget_refused message]; _ } ->
+             responses [child_failure command message]
+           | { next = chain; effects = [] } ->
              let projection=Option.bind(child_root t root)(fun(_,_,projection)->projection) in
-             child_action t root next projection action))
+             apply_child_transition t root projection (Child.step chain Retry_requested)
+           | _ -> assert false))
      | None ->
     let reject message = responses[response(Child_not_admitted{command;message})]in
     if not (calendar_generation_is_current t command.calendar_generation)
@@ -1230,18 +1285,16 @@ let plan_request t (request : Journal_graph_request.t) =
   scope_output t owner (submit_unowned t request)
 ;;
 
-let confirmation_ports t =
-  Confirmation.
-    { now = (fun () -> t.next_request)
-    ; plan_read = (fun ~source_epoch value query ->
-        read ~maximum_items:Worker_pure_data.default_page_size ~source_epoch t (Target_summary value) query) }
-;;
-let confirmation_planning = function
-  | Ok request -> requests [request]
-  | Error message -> reject message
+let request_confirmation_read t ~source_epoch value =
+  requests
+    [ read ~maximum_items:Worker_pure_data.default_page_size ~source_epoch
+        t (Target_summary value) (Confirmation.worker_query value) ]
 ;;
 let request_target_summary_without_interest t refresh =
-  Confirmation.start t.confirmations ~ports:(confirmation_ports t) refresh |> confirmation_planning
+  match step_confirmation t (Confirmation.Start { purpose = refresh; stamp = t.next_request }) with
+  | [Read_summary { source_epoch; read }] -> request_confirmation_read t ~source_epoch read
+  | [Failed message] -> reject message
+  | _ -> assert false
 ;;
 let request_target_summary t page refresh =
   (* Journal interests are optional business subscriptions. The target summary
@@ -1378,11 +1431,10 @@ let retire_timeline t ~before ~after =
         Hashtbl.remove t.page_revisions page.id)) pages;
     if Hashtbl.length retired_pages > 0 then
       t.pages <- List.filter (fun (id,_) -> not (Hashtbl.mem retired_pages id)) t.pages;
-    if not (Journal_timeline_state.has_retained after) then Feed.reset t.feed else
-      Feed.retire t.feed ~ports:(feed_ports t)
-        ~pages:(Rrbvec.map (fun (page:Projection.page) -> page.id) pages) ~entries
-        ~pending:(Hashtbl.to_seq_values t.pending |> Seq.filter_map (fun pending ->
-          match pending.operation with Feed_read operation -> Some operation | _ -> None));
+    if not (Journal_timeline_state.has_retained after)
+    then ignore (feed_transition t Reset)
+    else ignore (feed_transition t
+      (Retire {pages=Rrbvec.map (fun (page:Projection.page) -> page.id) pages;entries}));
     let retired_requests = Hashtbl.create 8 in
     let rec prune output =
       let stale = Hashtbl.to_seq t.pending |> Seq.filter_map (fun (key,pending) ->
@@ -1397,7 +1449,7 @@ let retire_timeline t ~before ~after =
           t.application_context <- Option.map (fun token -> token,pending.original,children)
             pending.change_application;
           let next = Fun.protect ~finally:(fun () -> t.application_context <- previous)
-            (fun () -> Feed.superseded t.feed ~ports:(feed_ports t) operation |> feed_output) in
+            (fun () -> feed t (Superseded operation)) in
           Option.iter (fun token ->
             if not (Rrbvec.is_empty !children) then
               t.on_change (Coordination.Change_consumer_expanded (token,pending.original,!children));
@@ -1475,41 +1527,48 @@ let remember_detail_block t (block : Graph.block) revision =
     t.detail_children
 ;;
 
-let reference_ports ?(creator = false) t =
-  Reference.
-    { now = (fun () -> t.next_request)
-    ; plan_read = (fun ~source_epoch value query ->
-        let operation = if creator then Creator_read value else Reference_read value in
-        read ?source_epoch ~background:true t operation query)
-    ; known_page = (fun id -> Hashtbl.find_opt t.graph_pages id)
-    }
+let reference_step ?(creator = false) t event =
+  let runner = if creator then t.creators else t.references in
+  let { Reference.next; effects } = Reference.step runner.state event in
+  runner.state <- next;
+  let reversed =
+    List.fold_left
+      (fun output -> function
+         | Reference.Track_target id ->
+           (* Keep the hash traversal used by resync. The reducer owns depth
+              and eligibility, while this index preserves registration order. *)
+           Hashtbl.replace runner.targets id ();
+           output
+         | Reference.Read { source_epoch; uuid; read = intent } ->
+           let operation = if creator then Creator_read intent else Reference_read intent in
+           let request = match intent.lookup with
+             | Page_lookup -> read ?source_epoch ~background:true t operation (Worker.Page { uuid; revision = None })
+             | Outline_lookup ->
+               read ?source_epoch ~background:true t operation (Worker.Outline_block { uuid; revision = None })
+           in
+           { output with requests = request :: output.requests }
+         | Reference.Publish updates ->
+           let updates = Rrbvec.to_list updates in
+           let payload = if creator then Creator_names_changed updates else Reference_sources_changed updates in
+           { output with responses = response payload :: output.responses })
+      empty effects
+  in
+  { requests = List.rev reversed.requests; responses = List.rev reversed.responses }
 ;;
 
-let reference_output ?(creator = false) (value : Reference.output) =
-  { requests = Rrbvec.to_list value.requests
-  ; responses =
-      if Rrbvec.is_empty value.updates then []
-      else (
-        let updates = Rrbvec.to_list value.updates in
-        [ response (if creator then Creator_names_changed updates else Reference_sources_changed updates) ])
-  }
-;;
-
-let reference_plan t = function
-  | Creator_read _ -> t.creators, reference_ports ~creator:true t, reference_output ~creator:true
-  | _ -> t.references, reference_ports t, reference_output ~creator:false
+let reference_change ?(creator = false) t change =
+  (reference_step ~creator t (Changed { source_epoch = t.next_request; change })).requests
 ;;
 
 let hydration_for_changes t ~request_generation windows =
   let blocks, pages, structures = changed_interests windows in
-  let favorites =
-    Favorites.changes t.favorites ~ports:(favorites_ports t)
-      ~blocks:(Rrbvec.of_list blocks) ~pages:(Rrbvec.of_list pages)
-      ~structures:(Rrbvec.of_list structures) |> favorites_output
-  in
+  let favorites = step_favorites t (Favorites.Changes { blocks; pages; structures }) in
   (* Fence old fragments before issuing the shared or dedicated point reads. *)
-  List.iter (fun block -> Reference.fence t.references ~now:(fun () -> t.next_request) (Graph.Uuid.to_string block)) blocks;
-  List.iter (fun page -> Reference.fence t.references ~now:(fun () -> t.next_request) (Graph.Uuid.to_string page)) pages;
+  let fence uuid =
+    ignore (reference_step t (Fence { id = Graph.Uuid.to_string uuid; source_epoch = t.next_request }))
+  in
+  List.iter fence blocks;
+  List.iter fence pages;
   let owns_detail_page page =
     Hashtbl.to_seq_values t.children_interests
     |> Seq.exists (fun interest -> Graph.Uuid.equal interest.page.uuid page)
@@ -1542,30 +1601,30 @@ let hydration_for_changes t ~request_generation windows =
       blocks
   in
   let reference_reads =
-    List.filter_map
+    List.concat_map
       (fun block ->
         let id = Graph.Uuid.to_string block in
-        Reference.plan_change t.references ~ports:(reference_ports t)
+        reference_change t
           (Block_changed { id; journal_block_known = Option.is_some (page_by_block t id) }))
       blocks
-    @ List.filter_map
+    @ List.concat_map
         (fun page ->
-          Reference.plan_change t.references ~ports:(reference_ports t)
-            (Page_changed { id = Graph.Uuid.to_string page
-                          ; detail_page_owned = (fun () -> owns_detail_page page) }))
+          let id = Graph.Uuid.to_string page in
+          let detail_page_owned = Reference.tracks t.references.state id && owns_detail_page page in
+          reference_change t (Page_changed { id; detail_page_owned }))
         pages
   in
   let creator_reads =
-    let ports = reference_ports ~creator:true t in
     let seen = Hashtbl.create 16 in
     (* Creator labels have a separate cache from the retained content. *)
     Seq.append (List.to_seq blocks) (List.to_seq pages)
-    |> Seq.filter_map (fun creator ->
-      if Hashtbl.mem seen creator then None
+    |> Seq.flat_map (fun creator ->
+      if Hashtbl.mem seen creator then Seq.empty
       else (
         Hashtbl.add seen creator ();
-        Reference.plan_change t.creators ~ports
-          (Block_changed { id = Graph.Uuid.to_string creator; journal_block_known = false })))
+        reference_change ~creator:true t
+          (Block_changed { id = Graph.Uuid.to_string creator; journal_block_known = false })
+        |> List.to_seq))
     |> List.of_seq
   in
   let tree_reads =
@@ -1573,7 +1632,7 @@ let hydration_for_changes t ~request_generation windows =
       (function
         | Worker_pure_data.V2_page_tree_interest page ->
           Option.bind (registered_tree t page) (fun interest ->
-            if Feed.retained_page t.feed interest.page.id then None else Feed.reconcile_page t.feed ~ports:(feed_ports t)
+            if Feed.retained_page t.feed interest.page.id then None else reconcile_feed_page t
               ~page:interest.page ~limit:interest.limit)
         | Worker_pure_data.V2_children_interest _ | Worker_pure_data.V2_journal_index_interest -> None)
       structures
@@ -1630,16 +1689,12 @@ let hydration_for_changes t ~request_generation windows =
         | Worker_pure_data.V2_page_tree_interest u -> `Assoc ["kind", `String "page-tree"; "target", `String (Graph.Uuid.to_string u)]))
     ; "truncated", `Bool (List.length pages > 16 || List.length blocks > 16 || List.length structures > 16)
     ];
-  let timeline = Feed.validate_retained t.feed ~ports:(feed_ports t) ~request_generation ~refresh:journal_changed |> feed_output in
+  let timeline = feed t (Validate_retained {request_generation;refresh=journal_changed}) in
   let timeline = if journal_changed && Feed.has_retained t.feed then
     {timeline with responses=response (Feed_refresh_started {request_generation})::timeline.responses} else timeline in
   let journal =
-    if not journal_changed || Feed.has_retained t.feed then empty else
-      match Feed.refresh_initial t.feed ~ports:(feed_ports t) ~request_generation with
-      | None -> empty
-      | Some planned ->
-        let output = feed_output planned in
-        {output with responses=response (Feed_refresh_started {request_generation})::output.responses}
+    if not journal_changed || Feed.has_retained t.feed then empty
+    else refresh_feed t request_generation
   in
   background_demands
     t
@@ -1661,28 +1716,19 @@ let rehydrate_current_interests t ~request_generation ~generation =
   Hashtbl.clear t.changed_point_epochs;
   t.change_generation <- Some generation;
   t.change_cursor <- None;
-  t.task_catalog_started <- false;
-  t.task_catalog_loading <- false;
-  Hashtbl.clear t.task_catalog_deletions;
-  t.task_catalog_complete <- false;
-  t.task_catalog_epoch <- t.next_request;
-  Hashtbl.clear t.task_lookup_epochs;
+  ignore (advance_task_catalog t Resync);
   let graph_info = read t Graph_info Worker.Graph_info in
-  let timeline = Feed.validate_retained t.feed ~ports:(feed_ports t) ~request_generation ~refresh:true |> feed_output in
+  let timeline = feed t (Validate_retained {request_generation;refresh=true}) in
   let timeline = if Feed.has_retained t.feed then
     {timeline with responses=response (Feed_refresh_started {request_generation})::timeline.responses} else timeline in
   let journal =
-    if Feed.has_retained t.feed then empty else match Feed.refresh_initial t.feed ~ports:(feed_ports t) ~request_generation with
-    | None -> empty
-    | Some planned ->
-      let output = feed_output planned in
-      {output with responses=response (Feed_refresh_started {request_generation})::output.responses}
+    if Feed.has_retained t.feed then empty else refresh_feed t request_generation
   in
   let tree_requests =
     Hashtbl.to_seq_values t.page_tree_interests
     |> List.of_seq
     |> List.filter_map (fun (interest : page_tree_interest) ->
-      if Feed.retained_page t.feed interest.page.id then None else Feed.reconcile_page t.feed ~ports:(feed_ports t)
+      if Feed.retained_page t.feed interest.page.id then None else reconcile_feed_page t
         ~page:interest.page ~limit:interest.limit)
   in
   let children_requests =
@@ -1699,7 +1745,10 @@ let rehydrate_current_interests t ~request_generation ~generation =
              ~maximum_items:interest.limit (Worker.Child_members{parent;revision=None;after=None})))
   in
   let reference_requests =
-    Reference.resync t.references ~ports:(reference_ports t) |> Rrbvec.to_list
+    Hashtbl.to_seq_keys t.references.targets
+    |> Seq.flat_map (fun id ->
+      reference_change t (Block_changed { id; journal_block_known = false }) |> List.to_seq)
+    |> List.of_seq
   in
   let creator_ids =
     Hashtbl.to_seq_values t.projected_blocks
@@ -1709,8 +1758,8 @@ let rehydrate_current_interests t ~request_generation ~generation =
       else None)
   in
   let creators =
-    Reference.refresh_creators t.creators ~ports:(reference_ports ~creator:true t) creator_ids
-    |> reference_output ~creator:true
+    let ids = Seq.fold_left Rrbvec.push_back Rrbvec.empty creator_ids in
+    reference_step ~creator:true t (Refresh_creators { source_epoch = t.next_request; ids })
   in
   let detail_roots =
     Hashtbl.to_seq_values t.children_interests
@@ -1831,9 +1880,9 @@ let finish_child_parent t ~root ~round ~(summary:Worker.block_summary) parent =
   match child_root t root with
   | None -> empty
   | Some(_,chain,_) ->
-    let next,action=Child.projection_ready chain ~round in
-    (match action,summary.lookup with
-     | Child.Present _,Worker_pure_data.V2_present_block{value;revision} ->
+    let transition=Child.step chain (Parent_projection_ready round) in
+    (match transition.effects,summary.lookup with
+     | [Child.Present _],Worker_pure_data.V2_present_block{value;revision} ->
        remember_block_revision t value.block.uuid revision;
        Hashtbl.replace t.tag_titles (Graph.Uuid.to_string value.block.uuid) value.tag_titles;
        let child=Projection.{block=value.block;revision} in
@@ -1844,10 +1893,10 @@ let finish_child_parent t ~root ~round ~(summary:Worker.block_summary) parent =
          t (Child.command chain) (Child.page chain) child parent in
        (match List.find_map (fun response->match response.payload with
           | Child_created _ as value->Some value|_->None) output.responses with
-        | Some projection->child_action t root next (Some projection) action
+        | Some projection->apply_child_transition t root (Some projection) transition
         | None->scope_output t (Some(Child_owner{mutation_id=(Child.command chain).mutation_id;
             block_id=(Child.command chain).block_id})) output)
-     | Child.Ignore,_->empty
+     | [Child.Ignore],_->empty
      | _->responses[child_failure (Child.command chain) "The canonical child projection is unavailable."])
 ;;
 
@@ -1876,7 +1925,7 @@ let publish_changed_point
          Journal_model.with_tag_titles projected ~tag_titles:value.tag_titles
        in
        Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
-       (match page_of_graph_page page with
+       (match Projection.page_of_graph_page page with
         | Some journal ->
           remember_page t journal;
           remember_block_page t journal block_id
@@ -1934,8 +1983,7 @@ let operation_name = function
   | Reference_read _ -> "readUuidReference"
   | Creator_read _ -> "readTimelineCreator"
   | Favorite_read value -> Favorites.operation_name value
-  | Task_catalog _ -> "listTaskStatuses"
-  | Task_definitions _ -> "readTaskStatuses"
+  | Task_catalog value -> task_read_name value
   | Graph_info -> "graphInfo"
   | Admission_info _ -> "inspectAdmission"
   | Pull_changes _ -> "pullChanges"
@@ -1976,25 +2024,9 @@ let failure_output
     | None -> worker_error code request_id message in
   let worker_failure = { operation = operation_name operation; request_id; error } in
   match operation with
-  | Task_catalog { epoch; _ } when epoch <> t.task_catalog_epoch -> empty
-  | Task_catalog _ ->
-    t.task_catalog_loading <- false;
-    Hashtbl.clear t.task_catalog_deletions;
-    responses [ task_catalog_response ~error:message t; response(Diagnostic worker_failure) ]
-  | Task_definitions ids ->
-    let current = ref false in
-    List.iter
-      (fun uuid ->
-         let id = Graph.Uuid.to_string uuid in
-         if Hashtbl.find_opt t.task_lookup_epochs id = Some source_epoch
-         then (
-           current := true;
-           Hashtbl.remove t.task_lookup_epochs id))
-      ids;
-    if !current then responses [ task_catalog_response ~error:message t;
-      response(Diagnostic worker_failure) ] else empty
-  | Favorite_read value ->
-    Favorites.fail t.favorites value ~request_id ~code ~message ~error |> favorites_output
+  | Task_catalog read -> dispatch_task_catalog t (Failed { read; request_id; error; message })
+  | Favorite_read read ->
+    step_favorites t (Favorites.Read_failed { read; request_id; message; error })
   | Feed_read operation ->
     responses [response (match Feed.failure_scope operation with
       | Feed request_generation -> Feed_failed {request_generation;failure=Worker_failure worker_failure}
@@ -2030,13 +2062,13 @@ let failure_output
              })
       ]
   | Child_chain _ | Capture_chain _ ->
-    let output=child_step t request_id(fun chain->Child.interrupted chain ~index:0 ~round:1L message) in
+    let output=child_step t request_id (Write_interrupted (0,1L,message)) in
     {output with responses=response(Diagnostic worker_failure)::output.responses}
   | Child_write{root;index;round}|Child_ack{root;index;round;_}->
-    let output=child_step t root(fun chain->Child.interrupted chain ~index ~round message) in
+    let output=child_step t root (Write_interrupted (index,round,message)) in
     {output with responses=response(Diagnostic worker_failure)::output.responses}
   | Child_canonical{root;round}|Child_chain_parent{root;round;_}->
-    let output=child_step t root(fun chain->Child.read_failed chain ~round message) in
+    let output=child_step t root (Read_failed (round,message)) in
     {output with responses=response(Diagnostic worker_failure)::output.responses}
   | Child_insert (command, _) ->
     responses
@@ -2047,14 +2079,12 @@ let failure_output
              ; failure = Worker_failure worker_failure
              })
       ]
-  | Reference_read { block_id; depth; _ } | Creator_read { block_id; depth; _ } ->
-    let plan, ports, publish = reference_plan t operation in
-    let output = Reference.read_failed plan ~ports ~source_epoch ~block_id ~depth |> publish in
+  | Reference_read read | Creator_read read ->
+    let output = reference_step ~creator:(is_creator_read operation) t (Read_failed { source_epoch; read }) in
     {output with responses=response(Diagnostic worker_failure)::output.responses}
   | Changed_block { block_id; _ } | Changed_detail_block { block_id; _ } | Changed_point_context {block_id;_} ->
     let invalidation =
-      Reference.shared_read_failed t.references ~ports:(reference_ports t)
-        ~source_epoch ~block_id |> reference_output
+      reference_step t (Shared_read_failed { source_epoch; block_id })
     in
     { invalidation with
       responses =
@@ -2103,41 +2133,48 @@ let resample_confirmation t ~finished durable =
     dispatch_output t (requests[durable.root_request])
 ;;
 
-let receive_result t ~origin ~request_id result =
+let receive_result t ~observe_favorite ~origin ~request_id result =
   let key = Graph.Uuid.to_string request_id in
   match Hashtbl.find_opt t.pending key with
   | None -> empty
   | Some {operation=Feed_read operation;_} when not (Feed.is_current t.feed operation) ->
-    Hashtbl.remove t.pending key; Feed.superseded t.feed ~ports:(feed_ports t) operation |> feed_output
+    Hashtbl.remove t.pending key; feed t (Superseded operation)
   | Some {operation;source_epoch;_} when not(changed_point_current t operation source_epoch)->
     Hashtbl.remove t.pending key;empty
   | Some { operation = Target_summary summary; source_epoch; _ }
-    when not (Confirmation.current t.confirmations summary) ->
+    when not (Confirmation.awaiting t.confirmations summary) ->
     Hashtbl.remove t.pending key;
-    failure_output
-      ~source_epoch
-      t
-      (Target_summary summary)
-      request_id
-      "The target confirmation was superseded."
+    if Confirmation.current t.confirmations summary then empty
+    else
+      failure_output
+        ~source_epoch
+        t
+        (Target_summary summary)
+        request_id
+        "The target confirmation was superseded."
   | Some { operation; source_epoch; _ } ->
     let failure_output = failure_output ~source_epoch in
+    let complete_favorites = step_favorites ~observe:observe_favorite t in
     Hashtbl.remove t.pending key;
-    (match (match operation,result with
-       | Feed_read operation,Query_result(query,value) ->
-         Feed.receive ?session:(Option.map fst origin) t.feed ~ports:(feed_ports t) operation query value
-       | Feed_read operation,Read_failed{code;_} ->
-         Feed.failed t.feed ~ports:(feed_ports t) operation ~code
-       | Feed_read operation,Read_error error ->
-         Feed.failed t.feed ~ports:(feed_ports t) operation ~code:(Error.code error)
-       | _ -> None) with
-     | Some planned -> feed_output ~source:(operation_name operation,request_id) planned
+    let feed_output = match operation, result with
+      | Feed_read read, _ ->
+        let completion = match result with
+          | Query_result (query,value) -> Some (Feed.Query_result (Option.map fst origin,query,value))
+          | Read_failed {code;_} -> Some (Feed.Read_failed code)
+          | Read_error error -> Some (Feed.Read_failed (Error.code error))
+          | _ -> None in
+        (match completion with
+         | Some completion ->
+           apply_feed ~source:(operation_name operation,request_id) t (Complete (read,completion))
+         | None -> ignore (feed_transition t (Abandon read)); None)
+      | _ -> None in
+    (match feed_output with
+     | Some output -> output
      | _ -> (match result with
      | Query_result (Worker.Favorites _, result) ->
        (match operation with
         | Favorite_read read when Favorites.accepts_list read ->
-          Favorites.receive_list t.favorites ~ports:(favorites_ports t) read result
-          |> favorites_output |> background_demands t
+          complete_favorites (Favorites.List_completed (read, result))
         | _ -> failure_output t operation request_id "Unexpected favorites response.")
      | (Read_failed _ | Read_error _) as failed ->
        let code,message,error=match failed with
@@ -2146,9 +2183,17 @@ let receive_result t ~origin ~request_id result =
          | _->assert false in
        (match operation with
         | Target_summary summary when code = Error.Stale_read_cursor ->
-          (match Confirmation.retry_stale t.confirmations ~ports:(confirmation_ports t) summary with
-           | Some planned -> confirmation_planning planned
-           | None -> failure_output ~code ?error t operation request_id message)
+          (match step_confirmation t (Confirmation.Stale_cursor { read = summary; stamp = t.next_request }) with
+           | [] -> empty
+           | [Read_summary { source_epoch; read }] -> request_confirmation_read t ~source_epoch read
+           | [Retry_exhausted] -> failure_output ~code ?error t operation request_id message
+           | [Failed message] -> failure_output t operation request_id message
+           | _ -> assert false)
+        | Target_summary summary ->
+          (match step_confirmation t (Confirmation.Read_failed { read = summary; message }) with
+           | [] -> empty
+           | [Failed message] -> failure_output ~code ?error t operation request_id message
+           | _ -> assert false)
         | Delete_mutation command when code = Error.Conflict ->
           request_delete_summary t command.block_id
         | _ -> failure_output ~code ?error t operation request_id message)
@@ -2160,73 +2205,18 @@ let receive_result t ~origin ~request_id result =
         | Graph_info ->
           if t.change_generation<>Some generation then t.change_cursor<-None;
           t.change_generation<-Some generation;
-          let catalog =
-            if t.task_catalog_started then [] else [ request_task_catalog t ]
-          in
-          { requests = catalog; responses = [ response Graph_ready ] }
+          let catalog = dispatch_task_catalog t (Graph_ready t.next_request) in
+          { catalog with responses = response Graph_ready :: catalog.responses }
         | _ -> failure_output t operation request_id "Unexpected graph-info response.")
      | Query_result (Worker.Task_statuses _, catalog) ->
-       let property_uuid=catalog.Worker.property_uuid and default_status=catalog.default_status
-       and items=catalog.items and next_cursor=catalog.next in
        (match operation with
-        | Task_catalog { epoch; _ } when epoch <> t.task_catalog_epoch -> empty
-        | Task_catalog { epoch; seen; _ } ->
-              t.task_property <- property_uuid;
-              t.default_task_status <- default_status;
-              let seen =
-                List.fold_left
-                  (fun seen (definition : Graph.task_status_definition) ->
-                     let id = Graph.Uuid.to_string definition.uuid in
-                     (match
-                        ( Hashtbl.find_opt t.task_catalog_deletions id
-                        , Hashtbl.find_opt t.task_definitions id )
-                      with
-                      | Some deleted, _ when deleted > epoch -> ()
-                      | _, Some (previous, _) when previous > epoch -> ()
-                      | _ -> Hashtbl.replace t.task_definitions id (epoch, Some definition));
-                     Rrbvec.push_back seen id)
-                  seen
-                  items
-              in
-              let requests =
-                match next_cursor with
-                | Some cursor ->
-                  [ read
-                      t
-                      (Task_catalog { epoch; seen; after = Some cursor })
-                      ~maximum_items:Worker_pure_data.maximum_page_size (Worker.Task_statuses (Some cursor))
-                  ]
-                | None ->
-                  let seen =
-                    Rrbvec.to_seq seen |> Seq.map (fun id -> id, ()) |> Hashtbl.of_seq
-                  in
-                  Hashtbl.filter_map_inplace
-                    (fun id (previous, value) ->
-                       if previous <= epoch && not (Hashtbl.mem seen id)
-                       then None
-                       else Some (previous, value))
-                    t.task_definitions;
-                  t.task_catalog_complete <- true;
-                  t.task_catalog_loading <- false;
-                  Hashtbl.clear t.task_catalog_deletions;
-                  Hashtbl.filter_map_inplace
-                    (fun _ lookup_epoch ->
-                       if lookup_epoch < epoch then None else Some lookup_epoch)
-                    t.task_lookup_epochs;
-                  (match t.default_task_status with
-                   | Some uuid
-                     when not (Hashtbl.mem t.task_definitions (Graph.Uuid.to_string uuid)) ->
-                     t.default_task_status <- None
-                   | _ -> ());
-                  []
-              in
-              { requests
-              ; responses = (if next_cursor = None then [ task_catalog_response t ] else [])
-              }
+        | Task_catalog (Catalog_page page) ->
+          let { Worker.property_uuid; default_status; items; next } = catalog in
+          dispatch_task_catalog t (Page_received (page, { property_uuid; default_status; items; next }))
         | _ -> failure_output t operation request_id "Unexpected status catalog response.")
      | Query_result (Worker.Task_status_definitions _, definitions) ->
        (match operation with
-        | Task_definitions ids
+        | Task_catalog (Definitions { epoch; ids })
           when List.length ids = List.length definitions
                && List.for_all2
                     (fun id ->
@@ -2236,51 +2226,8 @@ let receive_result t ~origin ~request_id result =
                            Graph.Uuid.equal id d.uuid))
                     ids
                     definitions ->
-          let changed = ref false in
-          let restart_catalog = ref false in
-          List.iter2
-            (fun uuid definition ->
-               let id = Graph.Uuid.to_string uuid in
-               if Hashtbl.find_opt t.task_lookup_epochs id = Some source_epoch
-               then (
-                 Hashtbl.remove t.task_lookup_epochs id;
-                 let previous = Hashtbl.find_opt t.task_definitions id in
-                 if
-                   not
-                     (Option.fold
-                        ~none:false
-                        ~some:(fun (epoch, _) -> epoch > source_epoch)
-                        previous)
-                 then (
-                   if Option.bind previous snd <> definition then changed := true;
-                   match definition with
-                   | None ->
-                     Hashtbl.remove t.task_definitions id;
-                     if t.task_catalog_loading
-                     then
-                       if
-                         Hashtbl.length t.task_catalog_deletions < 10000
-                         || Hashtbl.mem t.task_catalog_deletions id
-                       then Hashtbl.replace t.task_catalog_deletions id source_epoch
-                       else restart_catalog := true
-                   | Some _ ->
-                     Hashtbl.replace t.task_definitions id (source_epoch, definition))))
-            ids
-            definitions;
-          (match t.default_task_status with
-           | Some uuid
-             when List.exists (Graph.Uuid.equal uuid) ids
-                  && not
-                       (Option.fold
-                          ~none:false
-                          ~some:(fun (_, d) -> Option.is_some d)
-                          (Hashtbl.find_opt
-                             t.task_definitions
-                             (Graph.Uuid.to_string uuid))) ->
-             t.default_task_status <- None
-           | _ -> ());
-          let requests = if !restart_catalog then [ request_task_catalog t ] else [] in
-          { requests; responses = (if !changed then [ task_catalog_response t ] else []) }
+          let slots = List.combine ids definitions in
+          dispatch_task_catalog t (Definitions_received { epoch; slots; next_epoch = t.next_request })
         | _ -> failure_output t operation request_id "Unexpected status lookup response.")
      | Query_result (Worker.Admission, observation) ->
        (match operation with
@@ -2306,8 +2253,14 @@ let receive_result t ~origin ~request_id result =
         | ( (Worker_pure_data.V2_present_page _ | Worker_pure_data.V2_missing_page _)
           , (Reference_read ({ lookup = Reference.Page_lookup; _ } as value)
             | Creator_read ({ lookup = Reference.Page_lookup; _ } as value)) ) ->
-          let plan, ports, publish = reference_plan t operation in
-          Reference.receive_page plan ~ports ~source_epoch value lookup |> publish
+          let creator = is_creator_read operation in
+          let result = match lookup with
+            | Worker_pure_data.V2_missing_page _ -> Reference.Page_missing
+            | Worker_pure_data.V2_present_page { page; _ } ->
+              if page.recycled then Page_recycled
+              else Page_title (Reference.capture_label ~terminal:creator page.title)
+          in
+          reference_step ~creator t (Page_completed { source_epoch; read = value; result })
         | ( Worker_pure_data.V2_present_page { page; revision }
           , Detail_block { generation; block_id; limit; after } )
           when Graph.Uuid.to_string page.uuid = block_id && not page.recycled ->
@@ -2323,10 +2276,8 @@ let receive_result t ~origin ~request_id result =
           remember_page_revision t page.uuid revision;
           Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
           finish_child_parent t ~root ~round ~summary (page_root_member page revision)
-        | _, Favorite_read value when Favorites.accepts_page t.favorites value ->
-          let planned = Favorites.receive_page t.favorites ~ports:(favorites_ports t) value lookup in
-          let output = favorites_output planned in
-          if planned.background then background_demands t output else output
+        | _, Favorite_read read when Favorites.accepts_page t.favorites read ->
+          complete_favorites (Favorites.Page_completed (read, lookup))
         | Worker_pure_data.V2_present_page { page; revision }, Changed_detail_page _ when not page.recycled ->
           Hashtbl.replace t.graph_pages (Graph.Uuid.to_string page.uuid) page;
           remember_page_revision t page.uuid revision;
@@ -2404,23 +2355,20 @@ let receive_result t ~origin ~request_id result =
             ]
         | _ -> failure_output t operation request_id "Unexpected page response.")
      | Query_result (Worker.Block_summary _, target_summary) ->
-       let lookup=target_summary.Worker.lookup and page=target_summary.page
-       and items=target_summary.items and scope_revision=target_summary.scope_revision
-       and generation=target_summary.generation and projection_revision=target_summary.projection_revision in
        (match operation with
         | Child_canonical{root;round}->
-          child_step t root(fun chain->Child.read_child chain ~round target_summary)
+          child_step t root (Child_read_finished (round,target_summary))
         | Target_summary summary ->
-          (match Confirmation.receive_summary t.confirmations ~ports:(confirmation_ports t) summary
-               ~lookup ~page ~items ~next_cursor:target_summary.next
-               ~scope_revision ~generation ~projection_revision with
-           | Continue planned -> confirmation_planning planned
-           | Failed message -> failure_output t operation request_id message
-           | Absent {purpose=Delete_conflict_refresh _;block_id} ->
+          (match step_confirmation t (Confirmation.Summary
+              { read = summary; stamp = t.next_request; value = target_summary }) with
+           | [] -> empty
+           | [Read_summary { source_epoch; read }] -> request_confirmation_read t ~source_epoch read
+           | [Failed message] -> failure_output t operation request_id message
+           | [Absent {purpose=Delete_conflict_refresh _;block_id}] ->
              responses [response (Subtree_deleted {block_id;deleted_count=Some 0;
                parent=None;timeline_entry_update=None})]
-           | Absent _ -> failure_output t operation request_id "Unexpected absent target owner."
-           | Confirmed {purpose;block_id;value;revision;page;page_revision;scope_revision;children} ->
+           | [Absent _] -> failure_output t operation request_id "Unexpected absent target owner."
+           | [Confirmed {purpose;block_id;value;revision;page;page_revision;scope_revision;children}] ->
                  (match projection_time_context t with
                   | Error message -> failure_output t operation request_id message
                   | Ok time_context ->
@@ -2438,7 +2386,7 @@ let receive_result t ~origin ~request_id result =
                          Journal_model.with_tag_titles block ~tag_titles:value.tag_titles
                        in
                        let timeline =
-                         match page_of_graph_page page with
+                         match Projection.page_of_graph_page page with
                          | Some journal when Graph.Uuid.equal value.block.parent page.uuid
                            ->
                            Projection.timeline_target_entry
@@ -2480,7 +2428,7 @@ let receive_result t ~origin ~request_id result =
                                       journal
                                       (Graph.Uuid.to_string item.value.block.uuid))
                                  children)
-                            (page_of_graph_page page);
+                            (Projection.page_of_graph_page page);
                           Rrbvec.iter
                             (fun (item : Worker_pure_data.child_member) ->
                                Hashtbl.replace
@@ -2500,21 +2448,21 @@ let receive_result t ~origin ~request_id result =
                                ]
                            | Update_conflict_refresh _ -> responses [response (Update_conflict {block;timeline_entry_update=entry})]
                            | Delete_conflict_refresh _ -> responses [response (Delete_conflict {block;timeline_entry_update=entry})]))))
+           | _ -> assert false
           )
         | _ -> failure_output t operation request_id "Unexpected target summary response.")
      | Query_result (Worker.Outline_block _, lookup) ->
-       (match lookup with
-        | Worker_pure_data.V2_present_block { value; _ } ->
+       (match operation, lookup with
+        | Favorite_read _, _ -> ()
+        | _, Worker_pure_data.V2_present_block { value; _ } ->
           Hashtbl.replace
             t.tag_titles
             (Graph.Uuid.to_string value.block.uuid)
             value.tag_titles
-        | Worker_pure_data.V2_missing_block _ -> ());
+        | _, Worker_pure_data.V2_missing_block _ -> ());
        (match lookup, operation with
-        | _, Favorite_read value when Favorites.accepts_block t.favorites value ->
-          let planned = Favorites.receive_block t.favorites ~ports:(favorites_ports t) value lookup in
-          let output = favorites_output planned in
-          if planned.background then background_demands t output else output
+        | _, Favorite_read read when Favorites.accepts_block t.favorites read ->
+          complete_favorites (Favorites.Block_completed (read, lookup))
         | ( Worker_pure_data.V2_present_block { value; revision }
           , Detail_block { generation; limit; after; _ } ) ->
           remember_block_revision t value.block.uuid revision;
@@ -2541,8 +2489,13 @@ let receive_result t ~origin ~request_id result =
         | ( (Worker_pure_data.V2_present_block _ | Worker_pure_data.V2_missing_block _)
           , (Reference_read ({ lookup = Reference.Outline_lookup; _ } as value)
             | Creator_read ({ lookup = Reference.Outline_lookup; _ } as value)) ) ->
-          let plan, ports, publish = reference_plan t operation in
-          Reference.receive_outline plan ~ports ~source_epoch value lookup |> publish
+          let creator = is_creator_read operation in
+          let label = match lookup with
+            | Worker_pure_data.V2_missing_block _ -> None
+            | Worker_pure_data.V2_present_block { value; _ } ->
+              Some (Reference.capture_block_label ~terminal:creator ~localtime:t.localtime value.block)
+          in
+          reference_step ~creator t (Outline_completed { source_epoch; read = value; label })
         | Worker_pure_data.V2_present_block { value; revision }, Find_block_result ->
           remember_block_revision t value.block.uuid revision;
           (match page_by_uuid t value.block.page, projection_time_context t with
@@ -2598,7 +2551,7 @@ let receive_result t ~origin ~request_id result =
             (fun journal_page ->
                remember_block_page t journal_page (Graph.Uuid.to_string root.block.uuid);
                remember_blocks t journal_page children.items)
-            (page_of_graph_page page);
+            (Projection.page_of_graph_page page);
           (match projection_time_context t with
            | Error message ->
              responses
@@ -2631,11 +2584,8 @@ let receive_result t ~origin ~request_id result =
                          ; failure = Projection_failure message
                          })
                   ]))
-        | Favorite_read value when Favorites.accepts_memberships value ->
-          let planned = Favorites.receive_memberships t.favorites ~ports:(favorites_ports t)
-              value items children.next in
-          let output = favorites_output planned in
-          if planned.background then background_demands t output else output
+        | Favorite_read read when Favorites.accepts_memberships read ->
+          complete_favorites (Favorites.Memberships_completed (read, items, children.next))
         | Changed_children { page; root; limit } ->
           let children = children_result items (Option.map (fun after -> ({Projection.after;maximum_items=limit}:Projection.child_cursor)) children.next) in
           let interest =
@@ -2651,7 +2601,7 @@ let receive_result t ~origin ~request_id result =
             (fun journal_page ->
                remember_block_page t journal_page (Graph.Uuid.to_string root.block.uuid);
                remember_blocks t journal_page children.items)
-            (page_of_graph_page page);
+            (Projection.page_of_graph_page page);
           (match projection_time_context t with
            | Error message -> reject message
            | Ok time_context ->
@@ -2681,37 +2631,14 @@ let receive_result t ~origin ~request_id result =
             make_request t (Acknowledge_changes {batch=Some batch;continuation=Option.map(fun _->request_generation)next}) (Query(Acknowledge{batch}))
           in
           let hydration = hydration_for_changes t ~request_generation windows in
-          let catalog_requests =
-            if not t.task_catalog_started
-            then []
-            else (
-              let ids =
-                List.concat_map
-                  (fun (w : Worker_pure_data.change_window) -> w.block_uuids @ w.page_uuids)
-                  windows
-                |> List.sort_uniq Graph.Uuid.compare
-              in
-              if
-                Option.fold
-                  ~none:false
-                  ~some:(fun property -> List.exists (Graph.Uuid.equal property) ids)
-                  t.task_property
-              then [ request_task_catalog t ]
-              else (
-                let rec batches = function
-                  | [] -> []
-                  | ids ->
-                    let batch = List.take Worker_pure_data.maximum_page_size ids in
-                    read
-                      t
-                      (Task_definitions batch)
-                      ~maximum_items:(max 1 (List.length batch)) (Worker.Task_status_definitions batch)
-                    :: batches (List.drop (List.length batch) ids)
-                in
-                batches ids))
+          let ids =
+            List.concat_map
+              (fun (w : Worker_pure_data.change_window) -> w.block_uuids @ w.page_uuids)
+              windows
           in
-          { requests = (acknowledgement :: hydration.requests) @ catalog_requests
-          ; responses = response (Projection_changes windows) :: hydration.responses
+          let catalog = dispatch_task_catalog t (Changes { first_epoch = t.next_request; ids }) in
+          { requests = (acknowledgement :: hydration.requests) @ catalog.requests
+          ; responses = response (Projection_changes windows) :: (hydration.responses @ catalog.responses)
           }
         | _ -> failure_output t operation request_id "Unexpected changes response.")
      | Changes_acknowledged ack ->
@@ -2725,6 +2652,22 @@ let receive_result t ~origin ~request_id result =
         | _ ->
           failure_output t operation request_id "Unexpected acknowledgement response.")
      | Query_result _ -> failure_output t operation request_id "The query has no graph business owner."))
+;;
+
+let favorite_reference_sources t = function
+  | Favorites.Page_snapshot (Worker_pure_data.V2_present_page { page; _ }) ->
+    Rrbvec.singleton (Reference.Page { page; detail_owner = false })
+  | Favorites.Page_snapshot (Worker_pure_data.V2_missing_page { uuid; _ }) ->
+    Rrbvec.singleton (Reference.Missing_page uuid)
+  | Favorites.Block_snapshot (Worker_pure_data.V2_present_block { value; _ }) ->
+    Hashtbl.replace t.tag_titles (Graph.Uuid.to_string value.block.uuid) value.tag_titles;
+    Rrbvec.singleton (Reference.Block value.block)
+  | Favorites.Block_snapshot (Worker_pure_data.V2_missing_block { uuid; _ }) ->
+    Rrbvec.singleton (Reference.Missing_outline uuid)
+  | Favorites.Membership_rows items ->
+    List.to_seq items
+    |> Seq.map (fun (item : Worker_pure_data.child_member) -> Reference.Block item.value.block)
+    |> Rrbvec.of_seq
 ;;
 
 let receive_delivery_body t ~origin ~request_id result =
@@ -2744,25 +2687,32 @@ let receive_delivery_body t ~origin ~request_id result =
   Hashtbl.remove t.hydration_active key;
   let root_current = match pending with
     | Some {operation=Feed_read value;_}->Feed.is_current t.feed value
+    | Some {operation=Target_summary summary;_}->
+      (* Check acceptance before the step. Publication below checks the stamp
+         after the step, when a terminal decision may have finished the read. *)
+      Confirmation.awaiting t.confirmations summary
     | Some {operation;source_epoch;_}->changed_point_current t operation source_epoch
     | None->true in
+  let favorite_sources = ref Rrbvec.empty in
+  let observe_favorite snapshot =
+    favorite_sources := Rrbvec.append !favorite_sources (favorite_reference_sources t snapshot)
+  in
   let output =
     scope_output
       t
       (Option.bind pending (fun pending -> pending.failure_owner))
-      (receive_result t ~origin ~request_id result)
+      (receive_result t ~observe_favorite ~origin ~request_id result)
   in
   let references =
     match pending, result with
     | _ when not root_current -> empty
     | None, _ | Some { operation = (Reference_read _ | Creator_read _); _ }, _ -> empty
-    | Some pending, _ when not (favorite_request_current t pending) -> empty
     | Some { operation = Target_summary summary; _ }, _
       when not (Confirmation.current t.confirmations summary) ->
       empty
     | Some { operation; source_epoch; _ }, result ->
       let block (value : Worker_pure_data.block_record) = Reference.Block value.block in
-      let sources =
+      let sources_of_worker_result () =
         match result with
         | Query_result (Worker.Outline_block _, Worker_pure_data.V2_present_block { value; _ }) -> Rrbvec.singleton (block value)
         | Query_result (Worker.Outline_block _, Worker_pure_data.V2_missing_block { uuid; _ }) ->
@@ -2799,6 +2749,9 @@ let receive_delivery_body t ~origin ~request_id result =
           Rrbvec.of_list items |> Rrbvec.map (fun (item : Worker_pure_data.tree_member) -> block item.value)
         | _ -> Rrbvec.empty
       in
+      let sources = match operation with
+        | Favorite_read _ -> !favorite_sources
+        | _ -> sources_of_worker_result () in
       let changes =
         List.fold_left
           (fun changes response -> match response.payload with
@@ -2848,12 +2801,12 @@ let receive_delivery_body t ~origin ~request_id result =
             {lookup=Worker_pure_data.V2_present_block {value;_};_}) ->
           Option.to_seq (Journal_model.creator_id value.block.properties)
         | _ -> Seq.empty in
-      let references =
-        Reference.observe_fragment t.references ~ports:(reference_ports t)
-          ~source_epoch ~sources ~changes ~property_blocks |> reference_output in
-      let creators =
-        Reference.observe_creators t.creators ~ports:(reference_ports ~creator:true t)
-          ~source_epoch creator_ids |> reference_output ~creator:true in
+      let fragment =
+        Reference.capture_fragment ~localtime:t.localtime
+          ~known_page:(Hashtbl.find_opt t.graph_pages) ~sources ~changes ~property_blocks in
+      let references = reference_step t (Fragment { source_epoch; fragment }) in
+      let ids = Seq.fold_left Rrbvec.push_back Rrbvec.empty creator_ids in
+      let creators = reference_step ~creator:true t (Creators { ids }) in
       { requests = references.requests @ creators.requests
       ; responses = references.responses @ creators.responses }
   in
@@ -3049,6 +3002,10 @@ let receive_delivery t ~origin ~request_id result =
 let receive_worker_read ?resync_generation ?origin t ~request_id result =
   match result with
   | Changes_retired ->
+    (match Hashtbl.find_opt t.pending (Graph.Uuid.to_string request_id) with
+     | Some {operation=Feed_read operation;_} ->
+       ignore (feed_transition t (Abandon operation))
+     | _ -> ());
     Hashtbl.remove t.pending(Graph.Uuid.to_string request_id);
     Hashtbl.remove t.hydration_active(Graph.Uuid.to_string request_id);empty
   | Changes_resync reason ->
@@ -3076,10 +3033,17 @@ let worker_intent t request session =
   | Some {planned=Mutation{mutation_id;command};delivery=Dispatched;_}->
     Worker.mutation_intent session ~mutation_id command |> Result.map(fun intent->Worker.Mutation_intent intent)
   | Some {operation=Capture_append command;planned=Append root;delivery=Dispatched;_}->
-    (match Child.start_capture ~command ~resolved_status:root.task_status ~root with
+    (match Child.initial (Capture {command;resolved_status=root.task_status;root}) with
      |Error message->Error(Worker.Invalid_input message)
-     |Ok(chain,_)->Child.stage_intent session(Child.stage chain 0))
+     |Ok chain->Child.stage_intent session(Child.stage chain 0))
   | _->Error(Worker.Invalid_input "The mutation is no longer owned by its business request.")
+;;
+
+let binding_result (transition : Child.transition) =
+  match transition with
+  | { next; effects = [] } -> Ok next
+  | { effects = [Binding_refused error]; _ } -> Error error
+  | _ -> assert false
 ;;
 
 let bind_mutation t request ~presentation ~intent =
@@ -3089,9 +3053,10 @@ let bind_mutation t request ~presentation ~intent =
     (match pending.planned with
      | Append root->
        let resolved_status=root.task_status in
-       (match Child.start_capture ~command ~resolved_status ~root with
+       (match Child.initial (Capture {command;resolved_status;root}) with
         | Error message->Error (Worker.Invalid_input message)
-        | Ok(chain,_)->match Child.bind chain ~index:0 ~round:1L ~intent ~presentation with
+        | Ok chain->
+          match binding_result (Child.step chain (Bind { index = 0; round = 1L; intent; presentation })) with
           | Error error->Error error
           | Ok chain->Hashtbl.replace t.pending key
             {pending with operation=Capture_chain{chain;projection=None;command};planned=Stage};Ok ())
@@ -3101,10 +3066,10 @@ let bind_mutation t request ~presentation ~intent =
      | Error message->Error (Worker.Invalid_input message)
      | Ok resolved_status->
        (match pending.planned with Mutation{command=insert;_}->
-       (match Child.start ~command ~page ~resolved_status ~insert with
+       (match Child.initial (Create_child {command;page;resolved_status;insert}) with
         | Error message->Error (Worker.Invalid_input message)
-        | Ok(chain,_)->
-          (match Child.bind chain ~index:0 ~round:1L ~intent ~presentation with
+        | Ok chain->
+          (match binding_result (Child.step chain (Bind { index = 0; round = 1L; intent; presentation })) with
            | Error error->Error error
            | Ok chain->Hashtbl.replace t.pending key {pending with operation=Child_chain{chain;projection=None};planned=Stage};Ok ()))
        |_->Error (Worker.Invalid_input "The child request does not contain an insertion plan.")))
@@ -3112,7 +3077,7 @@ let bind_mutation t request ~presentation ~intent =
     (match child_root t root with
      | None->Error (Worker.Invalid_input "The child chain no longer owns this write request.")
      | Some(_,chain,projection)->
-       (match Child.bind chain ~index ~round ~intent ~presentation with
+       (match binding_result (Child.step chain (Bind { index; round; intent; presentation })) with
         | Error error->Error error|Ok chain->update_child_root t root chain projection;Ok ()))
   | Some pending when pending.delivery=Dispatched ->
     (match pending.operation with
@@ -3186,10 +3151,10 @@ let mutation_waiting_unissued t (request:Graph.Uuid.t) message =
     | _->message in
   match Hashtbl.find_opt t.pending(Graph.Uuid.to_string request) with
   | Some {operation=(Child_chain _|Capture_chain _);_} ->
-    child_step t request(fun chain->Child.interrupted chain ~index:0 ~round:1L message)
+    child_step t request (Write_interrupted (0,1L,message))
   | Some {operation=(Child_write{root;index;round}|Child_ack{root;index;round;_});_} ->
     Hashtbl.remove t.pending(Graph.Uuid.to_string request);
-    child_step t root(fun chain->Child.interrupted chain ~index ~round message)
+    child_step t root (Write_interrupted (index,round,message))
   | Some ({durable=Some durable;failure_owner=Some(Mutation_owner _);_}as pending)
     when not durable.submission_recovered ->
     Hashtbl.replace t.pending (Graph.Uuid.to_string request)
@@ -3208,10 +3173,10 @@ let receive_mutation t (request:Graph.Uuid.t) progress =
   let key=Graph.Uuid.to_string request in
   match Hashtbl.find_opt t.pending key with
   | Some {operation=(Child_chain _|Capture_chain _);_} ->
-    dispatch_output t (child_step t request (fun chain->Child.receive chain ~index:0 ~round:1L progress))
+    dispatch_output t (child_step t request (Mutation_progress (0,1L,progress)))
   | Some {operation=(Child_write{root;index;round}|Child_ack{root;index;round;_});_} ->
     Hashtbl.remove t.pending key;
-    dispatch_output t (child_step t root (fun chain->Child.receive chain ~index ~round progress))
+    dispatch_output t (child_step t root (Mutation_progress (index,round,progress)))
   | Some ({durable=Some durable;operation=(Mutation_refresh _ | Delete_mutation _);_} as pending) ->
     if newer_target_point t pending && (match progress with Worker.Confirmed _->true|_->false)
     then resample_confirmation t ~finished:request durable
@@ -3284,13 +3249,13 @@ let rebind_child_ack t (request:Graph.Uuid.t) ~presentation =
     (match child_root t root with
      | None -> Error (Worker.Invalid_input "The child chain no longer owns this acknowledgement.")
      | Some(_,chain,projection)->
-      match Child.rebind_ack chain ~index ~round ~intent ~presentation with
+      match binding_result (Child.step chain (Rebind_ack { index; round; intent; presentation })) with
       | Error error -> Error error
       | Ok chain -> update_child_root t root chain projection; Ok ())
   | _ -> Error (Worker.Invalid_input "The child acknowledgement is no longer dispatched.")
 ;;
 let resume_insertion_recovery t ~root recovery =
-  dispatch_output t(child_step t root(fun chain->Child.resume_recovery chain recovery))
+  dispatch_output t (child_step t root (Recovery_elapsed recovery))
 ;;
 
 let receive_child_ack t (request:Graph.Uuid.t) result =
@@ -3298,11 +3263,11 @@ let receive_child_ack t (request:Graph.Uuid.t) result =
   match Hashtbl.find_opt t.pending key with
   | Some{operation=Child_ack{root;index;round;_};_}->
     Hashtbl.remove t.pending key;
-    dispatch_output t (child_step t root(fun chain->Child.acknowledged chain ~index ~round result))
+    dispatch_output t (child_step t root (Acknowledgement_finished (index,round,result)))
   | _->empty
 ;;
 let child_projection_applied t ~root ~round ~presentation =
-  dispatch_output t (child_step t root(fun chain->Child.applied chain ~round presentation))
+  dispatch_output t (child_step t root (Presentation_applied (round,presentation)))
 ;;
 
 let fail_request ?error t (request : Graph.Uuid.t) ~message =
@@ -3322,20 +3287,14 @@ let fail_request ?error t (request : Graph.Uuid.t) ~message =
 let abandon t (request : Graph.Uuid.t) =
   let key = Graph.Uuid.to_string request in
   (match Hashtbl.find_opt t.pending key with
-   | Some { operation = (Reference_read value | Creator_read value) as operation; source_epoch; _ } ->
-     let plan, _, _ = reference_plan t operation in
-     Reference.abandon plan ~source_epoch value
-   | Some { operation = Task_catalog { epoch; _ }; _ } when epoch = t.task_catalog_epoch
-     ->
-     t.task_catalog_loading <- false;
-     Hashtbl.clear t.task_catalog_deletions
-   | Some { operation = Task_definitions ids; source_epoch; _ } ->
-     List.iter
-       (fun uuid ->
-          let id = Graph.Uuid.to_string uuid in
-          if Hashtbl.find_opt t.task_lookup_epochs id = Some source_epoch
-          then Hashtbl.remove t.task_lookup_epochs id)
-       ids
+   | Some { operation = Favorite_read read; _ } ->
+     ignore (step_favorites t (Favorites.Abandoned read))
+   | Some {operation=Feed_read operation;_} ->
+     ignore (feed_transition t (Abandon operation))
+   | Some { operation = (Reference_read read | Creator_read read) as operation; source_epoch; _ } ->
+     ignore (reference_step ~creator:(is_creator_read operation) t (Abandoned { source_epoch; read }))
+   | Some { operation = Task_catalog read; _ } ->
+     ignore (advance_task_catalog t (Abandoned read))
    | _ -> ());
   Hashtbl.remove t.pending key;
   Hashtbl.remove t.hydration_active key

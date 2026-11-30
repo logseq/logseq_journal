@@ -790,6 +790,7 @@ class Build:
             if "platform_crypto_stubs.o" in self.run("ar", "-t", patched).splitlines():
                 raise ValueError("host DNS/crypto member was not removed from the owned archive copy")
             command, includes = [original[0]], []
+            empty_archive_sha = None
             for index, arg in enumerate(original[1:], 1):
                 previous = original[index - 1]
                 if previous == "-o":
@@ -815,8 +816,21 @@ class Build:
                     path = copied / path.name if path == effects[0] else path
                     arg = str(path)
                     record(path)
-                    if path.suffix in {".cmxa", ".cmx"}:
-                        record(path.with_suffix(".a" if path.suffix == ".cmxa" else ".o"))
+                    if path.suffix == ".cmxa":
+                        companion = path.with_suffix(".a")
+                        if not companion.exists():
+                            # A metadata-only archive has no units or linker options.
+                            # Match the selected compiler's empty archive byte for byte.
+                            if empty_archive_sha is None:
+                                with tempfile.TemporaryDirectory(dir=directory) as temp:
+                                    empty = Path(temp) / "empty.cmxa"
+                                    self.run(original[0], "-a", "-o", empty)
+                                    empty_archive_sha = sha(empty)
+                            if inputs[arg] == empty_archive_sha:
+                                continue
+                        record(companion)
+                    elif path.suffix == ".cmx":
+                        record(path.with_suffix(".o"))
                 command.append(arg)
             runtime = Path(self.run(original[0], "-where"))
             if runtime.resolve() != (self.prefix / "lib/ocaml").resolve():

@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Present timeline metadata and matching children in a native vertical list.
     The caller may provide [empty_state] when the entire timeline is empty. *)
 
@@ -33,21 +32,8 @@ val view
   -> unit
   -> Ui.View.Viewport.Vertical.t
 
-(** {1 Minimal usage example}
-
-    Provide the paired rows and views, the current scroll target and the
-    application's handlers:
-
-    {[
-      view ~key ~test_id ~rows ~children ~scroll_target ~empty_state ~on_scroll_completed
-        ~actions_enabled ~on_visible_range ~on_open ~on_status ~on_delete
-        ~on_copy ()
-    ]}
-
-    {1 Capability details}
-
-    By default [view] wraps each block row with {!open_link}. Set [link_rows]
-    to [false] when the supplied children provide their own navigation. *)
+(** By default [view] wraps each block row with {!open_link}. Set [link_rows]
+    to [false] when children provide their own navigation. *)
 
 val open_link
   :  enabled:bool

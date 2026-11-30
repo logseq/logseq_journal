@@ -1,25 +1,65 @@
-(** {1 TLDR}
-    Own one outline projection and its append composer. Retained composers carry
-    process-local state; restart recovery accepts content only and reloads rows.
-
-    {1 Minimal usage example}
-    Caller-provided [capture] has already passed bounded restart decoding:
-    {[
-      let retained = recover_composer ~parent capture in
-      restore_composer (create ~session_number projection) retained
-    ]}
-    [projection] is freshly read for the same parent.
-
-    {1 Detail capabilities} *)
+(**
+    Own one outline projection and its append composer. The pure reducer admits
+    page and append requests. The caller owns state installation and graph I/O.
+    Duplicate completions and completions for retired page owners leave the
+    current state unchanged. *)
 
 module ID = Journal_ids
+
+type t
 
 type mode =
   | Reading
   | Saving_child
   | Failed of string
 
-type t
+type child_admission =
+  { mutation_id : string
+  ; calendar_generation : int64
+  ; block_id : string
+  ; sibling_order : string
+  ; creation_time : Journal_time.t
+  }
+
+type input_event =
+  | Observe_visible_range of int64 * int64
+  | Load_next
+  | Load_initial_next
+  | Load_more of string
+  | Loaded of int64 * Journal_graph_projection.detail
+  (** A page completion owns membership and continuation. Content changed by a
+      point update since dispatch survives that completion. *)
+  | Load_failed of int64 * bool * string
+  | Append_failed of string * string
+  | Admit_child of child_admission
+  | Retry_child
+  | Edit_child_source of string
+  | Edit_child of Journal_view.Event.Payload.text_edit
+  (** A current editor may continue editing the next draft during submission. *)
+  | Set_child_task of Journal_model.task_state
+  | Toggle_child_task of Journal_model.task_state
+  (** The payload selects the task state used when the current choice is empty. *)
+  | Child_created of { child : Journal_model.t; parent : Journal_model.t }
+  (** A matching completion retires the pending insertion and preserves newer text. *)
+
+type output_instruction = Journal_graph_request.t
+
+type config =
+  { session_number : int64
+  ; projection : Journal_graph_projection.detail
+  }
+
+type init_error = |
+
+include Stm_spec.S
+  with type t := t
+   and type input_event := input_event
+   and type output_instruction := output_instruction
+   and type config := config
+   and type init_error := init_error
+
+(** Install [next] before sending graph requests. Queue completions for later
+    serialized turns. *)
 
 type row =
   | Block of
@@ -33,17 +73,6 @@ type row =
       ; enabled : bool
       ; error : string option
       }
-
-type event =
-  | Observe_visible_range of int64 * int64
-  | Load_next
-  | Load_initial_next
-  | Load_more of string
-  | Loaded of int64 * Journal_graph_projection.detail
-  | Load_failed of int64 * bool * string
-  | Append_failed of string * string
-
-val create : session_number:int64 -> Journal_graph_projection.detail -> t
 
 (** Equality of outline content, actions and reveal commands, excluding child
     draft text and request bookkeeping. *)
@@ -74,15 +103,10 @@ val next_automatic_load : t -> string option
     must preserve these counters rather than starting another automatic round. *)
 val initial_staging : t -> [ `Waiting | `Ready | `Load of string ]
 
-(** A page completion owns membership and continuation. Content changed by a
-    point update since dispatch survives that completion; opaque revisions are
-    never ordered as clocks. *)
-val step : t -> event -> t * Journal_graph_request.t list
 val mode : t -> mode
 val session_id : t -> ID.Text_input.session_id
 val composer_revision : t -> int64
 val reveal_id : t -> string option
-val request_back : t -> [ `Close ]
 val child_capture : t -> Journal_capture.t option
 
 (** Update the owned draft only while editable; an admitted child remains frozen. *)
@@ -95,11 +119,6 @@ val child_attachment_imports
   -> parent:Journal_model.t
   -> (string * Journal_asset_import.staged list) option
 
-val update_child_source : t -> string -> t
-val apply_child_edit : t -> Journal_view.Event.Payload.text_edit -> t
-val set_child_task : t -> Journal_model.task_state -> t
-val toggle_child_task : t -> t
-val fail : t -> message:string -> t
 val retry : t -> t * Journal_graph_request.t option
 
 val admit_child
@@ -118,13 +137,13 @@ val reconcile_children : t -> Journal_graph_projection.detail -> t
     Existing nodes are not charged twice; consumed counters never decrease. *)
 val account_initial_update : previous:t -> t -> t
 
-val apply_child_created : t -> child:Journal_model.t -> parent:Journal_model.t -> t
-
 (** Remove a committed subtree from the materialized outline. Unrelated pending
     reads retain their ownership; removed branches cannot accept completions. *)
 val remove_block : t -> block_id:string -> t option
 
-(** Only composer ownership is retained; reopening loads a fresh outline projection. *)
+(** Only composer ownership is retained. Load a fresh outline when reopening,
+    and decode restart data with the configured bounds before recovering the
+    composer for that parent. *)
 type retained_composer
 
 (** Recover content only; the parent is reloaded before use. No pending mutation,
@@ -199,7 +218,23 @@ val retain_child_chain : t -> command:Journal_graph_projection.create_child ->
 val retain_retained_child_chain : retained_composer -> command:Journal_graph_projection.create_child ->
   Journal_graph_mutation_confirmation.Pure_insertion.t -> retained_composer
 
+(** The generator samples current read and append owners as well as late events.
+    The postcondition checks the returned state and ordered graph requests. *)
+module Test :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition
+
 module Pure_observation : sig
+  (**
+      Route Worker observation samples to the matching Detail presentation.
+      This reducer owns process-local presentation state and performs no I/O.
+      The Worker coordinator retains admission and resource authority. *)
+
   module Worker = Journal_worker_coordination.Worker_api
   module Core = Journal_worker_coordination.Worker_pure_coordinator
 
@@ -213,8 +248,16 @@ module Pure_observation : sig
     }
 
   type ticket = Worker_pure_data.block_lookup Worker.observed Core.ticket
+  (** An Observe ticket issued by Core for an outline block. The host passes it
+      to one presentation context. It is scoped to the coordinator binding and
+      has no authority after that binding is revoked or across a restart. *)
 
-  type instruction =
+  type input_event =
+    | Planned of context * ticket
+    | Retain of (string * int64 * Worker.Uuid.t) Rrbvec.t
+    | Inspect of Core.view
+
+  type output_instruction =
     | Cancel_initial of ticket
     | Forget_initial of ticket
     | Release of Worker_pure_data.block_lookup Worker.observation
@@ -223,25 +266,41 @@ module Pure_observation : sig
     | Failed of context * Worker.error
     | Rejected of context * Worker.error
 
-  type t
+  type init_error = |
 
-  val empty : t
+  include Stm_spec.S
+    with type config = unit
+     and type init_error := init_error
+     and type input_event := input_event
+     and type output_instruction := output_instruction
 
-  (** Retain presentation context, never a second admission or resource authority.
-      Replacement delegates cancellation/release to the Worker coordinator. *)
-  val planned : t -> context -> ticket -> t * instruction Rrbvec.t
+  (** Install [next] before interpreting effects. Queue Worker callbacks for
+      later serialized turns. *)
 
-  (** Forward only coordinator-owned current samples. Missing values and failed
-      reads retain their observation; errors do not imply physical release. *)
-  val inspect : t -> Core.view -> t * instruction Rrbvec.t
+  (**
+      [Planned] associates the ticket with the current presentation generation.
+      Replacing a context retires its previous ticket or registered observation.
+      A competing claim on the same ticket cannot retire its current owner.
+      [Retain] keeps only exact entry, generation and root matches from the native
+      path. Process it before inspecting the Worker view for that turn.
 
-  (** Native path identity includes the entry generation, even for the same UUID.
-      Cleanup ownership remains in Core until its actual physical ACK. *)
-  val retain : t -> (string * int64 * Worker.Uuid.t) Rrbvec.t -> t * instruction Rrbvec.t
+      [Inspect] consumes the coordinator's current view. It forwards newer
+      samples only and retains observations after missing values or read errors.
+      Forget acknowledges the initial reply slot. Retiring a pending entry
+      requests Cancel before Forget if due. Retiring a registered entry requests
+      Release. Core retains cleanup ownership until the physical acknowledgment. *)
 
   val context_count : t -> int
   val handle : t -> entry_id:string -> request_generation:int64 -> root:Worker.Uuid.t ->
     Worker_pure_data.block_lookup Worker.observation option
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type config = config
+     and type init_error = init_error
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
 
 end
 

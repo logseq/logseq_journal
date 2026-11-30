@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Own the lifecycle and transaction boundary of one logical Logseq graph:
     a coherent projection of the durable authoritative mirror and local outbox.
     Inspect an available mirror, {!open_} it, acquire a {!snapshot}, read it,
@@ -27,51 +26,28 @@ val open_
   -> graph_name:string
   -> (t, Types.open_error) result
 
-(** Closes storage and invalidates the database's outstanding snapshots and
-    subscriptions. *)
+(** Invalidates the database's registered snapshots and subscriptions before
+    closing storage. Reads already admitted on registered snapshots and
+    callbacks already running are drained, except that a callback may close its
+    own database without waiting for itself. Repeated close calls return [Ok ()]
+    once shutdown has started. *)
 val close : t -> (unit, Types.close_error) result
 
 (** Captures the current coherent logical projection as a read lease. *)
 val current_snapshot : t -> (snapshot, Types.read_error) result
 
-(** Returns the generation and projection revision captured by the snapshot. *)
 val snapshot_version : snapshot -> Types.snapshot_version
 
-(** Prevents new reads from starting through [snapshot] and releases its pinned
-    roots after already-started reads finish. *)
+(** The first release unregisters [snapshot] and prevents new reads from
+    starting. It waits for already-started reads before returning and their
+    captured roots remain available during that drain. Only the first release
+    waits for the drain. *)
 val release_snapshot : snapshot -> unit
 
-(** Reads graph identity, schema, admission facts, limits, and version from the
-    snapshot. *)
 val graph_info : snapshot -> (Types.graph_info, Types.read_error) result
 
-(** {1 Minimal usage example}
 
-    The caller supplies an Eio [sw], validated [dependencies], the support
-    directory, [graph_id] and [graph_name]. [require_ok] raises on a typed error
-    for this example; production callers should retain and handle those errors.
-    {[
-      let require_ok = function
-        | Ok value -> value
-        | Error _ -> failwith "database operation failed"
-      in
-      let inspection =
-        inspect_mirror ~application_support_directory ~graph_id |> require_ok
-      in
-      let database = open_ ~sw dependencies inspection ~graph_name |> require_ok in
-      Fun.protect
-        ~finally:(fun () -> close database |> require_ok)
-        (fun () ->
-          let snapshot = current_snapshot database |> require_ok in
-          Fun.protect
-            ~finally:(fun () -> release_snapshot snapshot)
-            (fun () -> graph_info snapshot |> require_ok))
-    ]}
-    An absent mirror requires snapshot activation before opening. Detailed examples
-    below use the same caller-defined [require_ok] convention. *)
-
-(** {1 Construction and validation}
-
+(**
     Limits and dependencies are validated before any path is inspected or any
     resource is acquired. Keeping them immutable makes every later admission,
     batching, cursor, and clock decision part of the database's construction. *)
@@ -88,9 +64,8 @@ val dependencies
 (** Immutable limits fixed by [dependencies], before any graph is opened. *)
 val dependency_limits : dependencies -> Types.capability_limits
 
-(** {1 Capability details}
-
-    {2 Discovering a durable mirror}
+(**
+    {1 Discovering a durable mirror}
 
     Opening begins with observation rather than mutation. An inspection records
     what was found at the graph's canonical database path. The recorded mirror
@@ -116,7 +91,75 @@ val mirror_presence : mirror_inspection -> Types.mirror_presence
     staged mirror at the canonical location. *)
 
 type prepared_snapshot_activation
+(** Process-local staging lease owned by the preparation. Publication and
+    cancellation consume it. *)
+
 type unprotection_request
+
+(** Pure lifecycle used by the snapshot staging owner. Each synchronous effect
+    receives one matching completion before the next command. [step] ignores
+    out-of-order completions and leaves all SQLite and filesystem work to the
+    caller. *)
+module Snapshot_activation : sig
+  type t
+  type crypto_generation
+  type crypto_cursor = private { generation : crypto_generation; next_item : int }
+
+  type persistence_receipt =
+    { graph_id : Graph.Uuid.t
+    ; checksum : Types.checksum option
+    }
+
+  type plaintext_failure =
+    | Invalid_result of Types.crypto_result_error
+    | Staging_failed of string
+
+  type input_event =
+    | Request_batch
+    | Scan_finished of (int, Types.snapshot_activation_error) result
+        (** Zero signals exhaustion. A positive count identifies one pending batch. *)
+    | Supply_plaintexts of crypto_generation option
+        (** The owner supplies [None] for another preparation's receipt. *)
+    | Plaintexts_finished of (unit, plaintext_failure) result
+    | Commit
+    | Persistence_finished of (persistence_receipt, Types.snapshot_activation_error) result
+    | Publication_finished of (unit, Types.snapshot_activation_error) result
+    | Effect_interrupted
+        (** An effect raised before completion. The owner can retry the operation. *)
+    | Cancel
+
+  type output_instruction =
+    | Scan_batch of crypto_cursor
+    | Stage_plaintexts
+    | Persist_mirror
+    | Publish_mirror of persistence_receipt
+    | Discard_staging
+    | Reject of Types.snapshot_activation_error
+
+  type init_error = |
+
+  (** Install [next] before running the ordered [effects]. A rejected plaintext
+      response leaves its generation available for retry. Once staging
+      persists, a failed publication retains that receipt and retries
+      publication directly. Successful publication and cancellation are
+      terminal. *)
+  include Stm_spec.S
+    with type t := t
+     and type config = unit
+     and type init_error := init_error
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+
+  (** Test contract for the production reducer. The generator selects commands
+      between effects and matching completions during effects. *)
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type config = config
+     and type init_error = init_error
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+end
 
 (** Validates the snapshot input and parses it into a generation-bound staging
     lease. [path] must name an absolute, single-linked regular file and
@@ -139,8 +182,10 @@ val next_snapshot_unprotection_batch
   :  prepared_snapshot_activation
   -> (unprotection_request option, Types.snapshot_activation_error) result
 
-(** Supplies plaintexts for the outstanding snapshot request. Foreign, stale,
-    incomplete, reordered, or oversized crypto results are rejected. *)
+(** Supplies plaintexts for the outstanding request from this preparation.
+    Foreign and stale requests are rejected. Incomplete, reordered, or oversized
+    plaintexts leave the current request available to retry. A staging write
+    failure reported as a result cancels the preparation. *)
 val supply_snapshot_unprotection_batch
   :  prepared_snapshot_activation
   -> request:unprotection_request
@@ -154,55 +199,10 @@ val commit_snapshot_activation
   :  prepared_snapshot_activation
   -> (mirror_inspection, Types.snapshot_activation_error) result
 
-(** Releases any uncommitted snapshot staging lease, including one already
-    persisted in staging after a failed publication. *)
+(** Release uncommitted staging when leaving the activation workflow, including
+    on exceptions. Keep the preparation while retrying publication. Decrypt
+    requested batches outside the database. *)
 val cancel_snapshot_activation : prepared_snapshot_activation -> unit
-
-(** {3 Example: activating a downloaded snapshot}
-
-    The crypto callback stays outside the database.
-
-    {[
-      let install_snapshot
-            ~decrypt
-            dependencies
-            inspection
-            ~path
-            ~applied_server_cursor
-            ~expected_checksum
-            ~expected_rows
-        =
-        let preparation =
-          prepare_snapshot_activation
-            dependencies
-            inspection
-            ~path
-            ~applied_server_cursor
-            ~expected_checksum
-            ~expected_rows
-          |> require_ok
-        in
-        Fun.protect
-          ~finally:(fun () -> cancel_snapshot_activation preparation)
-          (fun () ->
-             let rec supply_all_plaintexts () =
-               match
-                 next_snapshot_unprotection_batch preparation |> require_ok
-               with
-               | None -> ()
-               | Some request ->
-                 let ciphertexts = unprotection_ciphertexts request in
-                 let plaintexts = decrypt ciphertexts in
-                 supply_snapshot_unprotection_batch
-                   preparation
-                   ~request
-                   ~plaintexts
-                 |> require_ok;
-                 supply_all_plaintexts ()
-             in
-             supply_all_plaintexts ();
-             commit_snapshot_activation preparation |> require_ok)
-    ]} *)
 
 (** {2 Maintaining a closed mirror}
 
@@ -253,7 +253,7 @@ val collect_garbage
   :  mirror_inspection
   -> (Types.garbage_collection, Types.garbage_collection_error) result
 
-(** {2 Opening the logical database}
+(** {1 Opening the logical database}
 
     An open database owns the mirror, the authoritative Datascript lineage, the
     queryable outbox, and the ordered change dispatcher. A snapshot is a leased,
@@ -437,73 +437,31 @@ val get_timeline_filtered_preview_children
   : snapshot -> parent:Graph.block_uuid -> limit:int -> after:member_position option
   -> (Types.child_member list * member_position option, Types.read_error) result
 
-(** {3 Example: reading one coherent projection}
+(**
+    {1 Crossing from a snapshot to live changes}
 
-    Every read in the callback observes the roots captured by the same snapshot.
-    Releasing the lease in [finally] also covers read errors and exceptions.
-
-    {[
-      let read_blocks database uuids =
-        match current_snapshot database with
-        | Error error -> Error error
-        | Ok snapshot ->
-          Fun.protect
-            ~finally:(fun () -> release_snapshot snapshot)
-            (fun () -> get_outline_blocks snapshot uuids)
-    ]} *)
-
-(** {1 Lifecycle and recovery}
-
-    {2 Crossing from a snapshot to live changes}
-
-    Subscription registration and predecessor capture are one atomic operation.
-    The returned subscription starts paused, so a consumer can hydrate from the
-    predecessor snapshot before allowing later projection changes to reach its
-    callback. *)
+    [listen] atomically registers a paused subscriber and captures the predecessor.
+    Hydrate from that snapshot and release it before activation. Unlisten on
+    activation failure or exception. *)
 
 type subscription
 
-(** Registers a paused subscriber and returns the immediate predecessor snapshot
-    for its event cursor. *)
 val listen : t -> (subscription * snapshot, Types.listen_error) result
 
-(** Installs the callback and drains changes retained since [listen]. Retention
-    overflow is represented as one resync notification. *)
+(** Install the callback and start delivery of retained changes. Retention
+    overflow emits one resync notification. *)
 val activate_subscription
   :  subscription
   -> notify:(Types.projection_change -> unit)
   -> (unit, Types.listen_error) result
 
-(** Stops delivery and releases subscription resources. *)
+(** Stops admission of new callbacks. An external caller waits for an admitted
+    callback to finish, including when a previous call has already stopped
+    delivery. A callback may unlisten its own subscription without waiting for
+    itself. *)
 val unlisten : subscription -> unit
 
-(** {2 Example: hydrating without a read/listen gap}
-
-    Hydration precedes activation, but changes committed during hydration remain
-    queued behind the subscription cursor. The owner later calls [unlisten] on the
-    returned subscription.
-
-    {[
-      let subscribe database ~hydrate ~notify =
-        match listen database with
-        | Error error -> Error error
-        | Ok (subscription, predecessor) ->
-          (try
-             Fun.protect
-               ~finally:(fun () -> release_snapshot predecessor)
-               (fun () -> hydrate predecessor);
-             match activate_subscription subscription ~notify with
-             | Ok () -> Ok subscription
-             | Error error ->
-               unlisten subscription;
-               Error error
-           with
-           | exn ->
-             unlisten subscription;
-             raise exn)
-    ]} *)
-
-(** {2 Committing optimistic local intent}
+(** {1 Committing optimistic local intent}
 
     A local mutation is checked against equality tokens obtained from earlier
     logical reads. One serialized operation validates identity and preconditions,
@@ -602,50 +560,11 @@ val discard_blocked
   -> mutation_id:Graph.Uuid.t
   -> (Types.blocked_discard_commit, Types.blocked_discard_error) result
 
-(** {2 Example: appending a block tree to a page}
+(** For page-level insertions, use the page revision and [Children] scope
+    revision from the same snapshot. Unrelated global projection changes do
+    not invalidate either target-local token. *)
 
-    Page-level insertions retain both the page revision and the children revision
-    observed while planning. An unrelated commit may advance the global projection
-    without invalidating either target-local token.
-
-    {[
-      let append_to_page database ~page ~mutation_id ~tree =
-        let snapshot = current_snapshot database |> require_ok in
-        let page_revision, revision_scope, scope_revision =
-          Fun.protect
-            ~finally:(fun () -> release_snapshot snapshot)
-            (fun () ->
-               let page_revision =
-                 match get_pages snapshot [ page ] |> require_ok with
-                 | [ Types.Present_page { revision; _ } ] -> revision
-                 | _ -> failwith "append target page is missing"
-               in
-               match
-                 get_structure
-                   snapshot
-                   (Types.Children { parent = page; limit = 64; cursor = None })
-                 |> require_ok
-               with
-               | Types.Children_result
-                   { revision_scope; scope_revision; _ } ->
-                 page_revision, revision_scope, scope_revision
-               | Types.Page_tree_result _ -> assert false)
-        in
-        let expected =
-          write_precondition
-            ~blocks:[]
-            ~pages:[ page, page_revision ]
-            ~scopes:[ revision_scope, scope_revision ]
-          |> require_ok
-        in
-        commit_local
-          database
-          ~expected
-          (Types.Insert_blocks { mutation_id; tree; parent = page; asset = None })
-        |> require_ok
-    ]} *)
-
-(** {2 Handing cryptography to the caller}
+(** {1 Handing cryptography to the caller}
 
     The database owns durable records and crypto item identities, while the sync
     layer owns encryption and decryption. Requests expose only bounded strings.
@@ -662,7 +581,7 @@ val unprotection_ciphertexts
   :  unprotection_request
   -> (Types.crypto_item_id * string) list
 
-(** {2 Advancing synchronization}
+(** {1 Advancing synchronization}
 
     Sync reads one opaque token and uses it as the compare-and-set boundary for
     either direction. Outbox transitions prepare client submissions and terminal
@@ -743,46 +662,6 @@ val apply_authoritative
   -> decrypted:(unprotection_request * (Types.crypto_item_id * string) list) option
   -> (authoritative_application, Types.authoritative_transition_error) result
 
-(** {2 Examples: completing the two synchronization directions}
-
-    An outbox submission encrypts only when the begin step requests it. The final
-    operation validates the exact request and returned items before persistence.
-
-    {[
-      let apply_outbox_transition database ~encrypt transition =
-        let expected = inspect_sync database |> require_ok |> Types.sync_view_token in
-        let preparation, request =
-          begin_outbox_transition database ~expected transition |> require_ok
-        in
-        let encrypted =
-          match request with
-          | None -> None
-          | Some request ->
-            Some (request, encrypt (protection_plaintexts request))
-        in
-        apply_outbox_transition database preparation ~encrypted |> require_ok
-    ]}
-
-    Authoritative input follows the same shape, except application may defer the
-    batch until a pending submission receives its terminal outcome.
-
-    {[
-      let apply_authoritative database ~decrypt batch =
-        let expected = inspect_sync database |> require_ok |> Types.sync_view_token in
-        let preparation, request =
-          begin_authoritative database ~expected batch |> require_ok
-        in
-        let decrypted =
-          match request with
-          | None -> None
-          | Some request ->
-            let plaintexts = decrypt (unprotection_ciphertexts request) in
-            Some (request, plaintexts)
-        in
-        apply_authoritative database preparation ~decrypted |> require_ok
-    ]} *)
-
-(** {1 Observation and helpers} *)
 
 (** Reads validated metadata for explicit asset identities. Missing/non-asset
     identities are omitted; no binary IO occurs. At most 200 identities per call. *)
@@ -838,3 +717,79 @@ val set_asset_reference
   -> previous:Graph.Uuid.t option
   -> asset:Graph.Uuid.t
   -> (Types.local_commit_outcome, Types.local_commit_error) result
+
+(** The database uses these reducers under its mutex and interprets their
+    effects against Eio resources. *)
+module Test : sig
+  module Snapshot_lease : sig
+    type t = private
+      | Open of int
+      | Released of int
+    (** Each count is the number of admitted reads that have yet to finish. *)
+
+    type input_event =
+      | Begin_read of { owner_closed : bool }
+      | Finish_read
+      | Release
+      | Close_owner
+
+    type output_instruction =
+      | Capture_roots
+      | Reject_read of Types.read_error
+      | Unregister
+      | Clear_roots
+      | Register_drain
+      | Resolve_drains
+
+    type init_error = |
+
+    (** The owner closes only registered leases. Explicit release unregisters
+        before clearing roots or registering to wait for them. The last
+        finishing read on a draining lease clears roots before resolving waiters.
+        A closed owner takes precedence over a released lease for new reads. *)
+    include Stm_spec.TEST
+      with type t := t
+       and type input_event := input_event
+       and type output_instruction := output_instruction
+       and type config = unit
+       and type init_error := init_error
+  end
+
+  module Live_subscription : sig
+    type t = private
+      | Paused
+      | Listening
+      | Calling
+      | Stopped
+      | Draining_callback
+
+    type input_event =
+      | Activate of { owner_closed : bool }
+      | Admit_callback
+      | Finish_callback
+      | Unlisten of { from_callback : bool }
+      | Close_owner of { from_callback : bool }
+
+    type output_instruction =
+      | Start_delivery
+      | Reject_activation of Types.listen_error
+      | Invoke_callback
+      | Clear_notify
+      | Register_callback_drain
+      | Resolve_callback_drains
+      | Stop_delivery
+
+    type init_error = |
+
+    (** Stopping clears the installed callback before registering an external
+        waiter or signaling the stream. Closing the owner signals all its
+        subscriptions, including ones that previously unlistened. The admitted
+        callback alone reports completion and releases drain waiters. *)
+    include Stm_spec.TEST
+      with type t := t
+       and type input_event := input_event
+       and type output_instruction := output_instruction
+       and type config = unit
+       and type init_error := init_error
+  end
+end

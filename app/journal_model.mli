@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Represent a graph block for Journal presentation. The model holds local
     projections of the content, metadata and typed graph properties. *)
 
@@ -34,17 +33,6 @@ val create
   -> last_mutation_id:string
   -> (t, string) result
 
-(** {1 Minimal usage example}
-
-    Given a [block] and its [graph_properties], retain those properties and read
-    the creator UUID when present:
-    {[
-      let block = with_properties block ~properties:graph_properties in
-      creator_id (properties block)
-    ]} *)
-
-(** {1 Construction and validation} *)
-
 val create_on_page
   :  id:string
   -> page_id:string
@@ -58,8 +46,6 @@ val create_on_page
   -> revision:string
   -> last_mutation_id:string
   -> (t, string) result
-
-(** {1 Observation and helpers} *)
 
 val id : t -> string
 val page_id : t -> string

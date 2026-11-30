@@ -1,22 +1,8 @@
-(** {1 TLDR}
-
-    Coordinate App requests, observations and resource ownership for one Worker
-    binding. The caller owns {!t}; {!step} and {!request} perform no I/O or
-    persistence. Each returns a private {!transition}: install [next] before
-    interpreting [instructions] in order. The runner queues later typed events.
-    Queue admission, durable outcomes and presentation confirmation are separate;
-    cancellation does not prove rollback. {!val-shutdown_state} reaches [Stopped]
-    only after real cleanup acknowledgements, not merely [Shutdown_requested].
-
-    The indexed event/instruction families depend on the capabilities below.
-    These are excerpts of the actual entry points, not additional APIs:
-    {[
-      val initial : client_id:Worker.Uuid.t -> t
-      val step : t -> event -> transition
-      val request : t -> Worker.session -> 'a Worker.request
-        -> ('a ticket * transition, Worker.error) result
-      val reply : view -> 'a ticket -> 'a Worker.reply option
-    ]} *)
+(** Coordinate requests, observations and resources for one Worker binding.
+    Install [next] before interpreting effects. Queue admission, durable
+    outcomes and presentation confirmation are distinct. Cancellation does not
+    prove rollback. {!val-shutdown_state} reaches [Stopped] only after actual
+    cleanup acknowledgements. *)
 
 module Worker = Worker_api
 
@@ -25,31 +11,16 @@ type view
 type 'a ticket
 type change_application
 
+(** Construct state directly for callers with a fresh client identity.
+    {!Machine.initial} exposes the same construction in the reducer contract. *)
 val initial : client_id:Worker.Uuid.t -> t
 val view : t -> view
 val bootstrap : view -> Worker.bootstrap_state
 val projection : view -> Worker.projection option
 
-(** {1 Minimal usage example}
-
-    The caller supplies a coordinator [state] that has installed its real binding
-    and Ready bootstrap projection, an Open resident [session], validated [budget]
-    and [query], and the runner's [interpret]:
-    {[
-      let apply transition =
-        state := transition.next;
-        List.iter interpret transition.instructions
-      in
-      match request !state session (Worker.Query (budget, query)) with
-      | Error error -> Error error
-      | Ok (ticket, transition) -> apply transition; Ok ticket
-    ]}
-    The host establishes [state] by applying the real [Worker_bound] and bootstrap
-    events through [step] before this flow. [interpret] queues all callbacks for
-    later serialized turns. Read [reply (view !state) ticket] after
-    completion; feed [Forget ticket] once its result has been consumed. *)
-
-(** {1 Capability details} *)
+(** Apply the real [Worker_bound] and bootstrap events before making requests.
+    Queue runner callbacks for later serialized turns. Issue [Forget ticket]
+    after consuming the reply. *)
 
 (** Latest original notifications accepted by Core for current residents since
     the previous view. Stale/foreign notices never reach this outlet; it retains
@@ -136,8 +107,6 @@ val change_application_ready : view -> Worker.change_batch -> bool
 val change_application_error : view -> Worker.change_batch -> Worker.error option
 val equal_view : view -> view -> bool
 
-(** {1 Lifecycle and recovery} *)
-
 type shutdown_state =
   | Active
   | Draining
@@ -221,7 +190,6 @@ type event =
 (* Return means no presentation consumer retains the capability. It is not an
     I/O ACK: failed/in-flight cleanup and metadata finalization stay owned until
     their matching real completions. Cleanup retries remain possible while owned. *)
-(** {2 Cleanup instructions} *)
 
 (** Cleanup identity allocated by Core before sending a replacement. It records
     an obligation, not successful registration. Runner may inspect it but cannot
@@ -249,9 +217,9 @@ type instruction = private
   | Publish of view
   | Schedule_drain
 
-(** The next state and its instructions are one Core-produced transition.
-    Private fields prevent recombining state from one transition with another's
-    instructions; the host must still apply each transition serially, once. *)
+(** An admission plan is produced with its typed result. Private fields prevent
+    constructing a plan from unrelated state and instructions. The host applies
+    it to the state that issued it, serially and once. *)
 type transition = private
   { next : t
   ; instructions : instruction list
@@ -285,7 +253,16 @@ type transition = private
     fewer than 1000 instructions; remaining work is retained and Schedule_drain
     posts Drain on a later turn. Callbacks only queue events, never call step
     recursively. No new/legacy owner may both consume one terminal response. *)
-val step : t -> event -> transition
+module Machine : sig
+  type init_error = |
+
+  include Stm_spec.S
+    with type t = t
+     and type input_event = event
+     and type output_instruction = instruction
+     and type config = Worker.Uuid.t
+     and type init_error := init_error
+end
 
 (** Pure admission planning. Apply exactly the returned transition to this state
     before planning another operation; host serializes this with step. The caller
@@ -298,8 +275,6 @@ val request
   -> Worker.session
   -> 'a Worker.request
   -> ('a ticket * transition, Worker.error) result
-
-(** {2 Mutation reconciliation} *)
 
 type mutation_reconciliation =
   | Submission_ticket of Worker.submission_outcome ticket
@@ -323,8 +298,6 @@ type mutation_settlement =
 val settle_applied_mutation
   : t -> presentation:Worker.presentation -> applied_presentation:Worker.presentation -> Worker.durable_intent
   -> (mutation_settlement * transition, Worker.error) result
-
-(** {2 Applying change windows} *)
 
 (** Start application of an actually delivered batch. An active successful
     attempt cannot be replaced by a duplicate pull; an explicit retry after a
@@ -389,3 +362,16 @@ val authorize_host_change:t -> Worker.handoff_receipt -> (transition,Worker.erro
 
 (** A new round requires real binding release after a definitely unconsumed action. *)
 val handoff_restartable:view -> Worker.handoff_id -> bool
+
+(** Pure property contract for the production event reducer. It covers binding
+    callbacks, wakeups, shutdown, and callbacks and cancellation for sealed
+    graph-info reads. The generator draws from the current binding and retained
+    tickets. The properties check lifecycle fences, callback ownership and
+    publication order. Diagnostics omit event payloads and identifiers. *)
+module Test : Stm_spec.TEST
+  with type t = t
+   and type input_event = event
+   and type output_instruction = instruction
+   and type transition = Machine.transition
+   and type config = Machine.config
+   and type init_error = Machine.init_error

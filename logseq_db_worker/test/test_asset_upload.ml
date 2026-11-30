@@ -1,4 +1,5 @@
 module U = Logseq_db_worker_pure_reducer.Asset_upload
+module T = U.Test
 module I = Logseq_db_types.Asset_upload_intent
 module A = Logseq_db_types.Asset_descriptor
 module C = Logseq_sync_pure_reducer.Core
@@ -27,38 +28,49 @@ let scope : C.graph_scope =
   }
 ;;
 
-let prepare size =
-  I.prepare
-       ~replace_reference:None
-       ~operation_id:(uuid 2)
-       ~origin:"https://sync.example"
-       ~account:"user"
-       ~graph:(uuid 1)
-       ~asset:(uuid 3)
-       ~version:(get (A.version ~checksum:(String.make 64 'a') ~file_type:"png"))
-       ~title:"Fixture image"
-       ~size
-       ~staged_file:"staged-file"
-       ~target:(uuid 4)
-       ~local_mutation:(uuid 5)
-       ~metadata_mutation:(uuid 6)
+let config size : I.config =
+  { replace_reference = None
+  ; operation_id = uuid 2
+  ; origin = "https://sync.example"
+  ; account = "user"
+  ; graph = uuid 1
+  ; asset = uuid 3
+  ; version = get (A.version ~checksum:(String.make 64 'a') ~file_type:"png")
+  ; title = "Fixture image"
+  ; size
+  ; staged_file = "staged-file"
+  ; target = uuid 4
+  ; local_mutation = uuid 5
+  ; metadata_mutation = uuid 6
+  }
 ;;
 
-let intent = get (prepare 4L)
+let intent = get (I.initial (config 4L))
+
+module Checkpoint_test = I.Test
+
+let checked_checkpoint_step state event =
+  let transition = Checkpoint_test.step state event in
+  if not (Checkpoint_test.precond state event && Checkpoint_test.postcond state event transition)
+  then Alcotest.failf "checkpoint contract failed for %s at %s"
+    (Checkpoint_test.show_input_event event) (Checkpoint_test.show state);
+  transition
+;;
 
 let durable_size_boundary () =
   let maximum = 209715200L in
   let prepared =
-    match prepare maximum with
+    match Checkpoint_test.initial (config maximum) with
     | Ok prepared -> prepared
     | Error message -> Alcotest.fail message
   in
-  let uploading = get (I.advance (get (I.advance prepared Local_committed)) Uploading) in
+  let local = (checked_checkpoint_step prepared (I.Advance Local_committed)).next in
+  let uploading = (checked_checkpoint_step local (I.Advance Uploading)).next in
   let encoded = I.Pure_codec.encode uploading in
   Alcotest.(check bool) "exact ceiling survives recovery" true
     (I.Pure_codec.decode encoded = Ok uploading);
   Alcotest.(check bool) "prepare rejects ceiling plus one" true
-    (Result.is_error (prepare (Int64.succ maximum)));
+    (Result.is_error (Checkpoint_test.initial (config (Int64.succ maximum))));
   let oversized =
     let rec replace index =
       if index + 9 > String.length encoded then Alcotest.fail "missing size"
@@ -71,6 +83,20 @@ let durable_size_boundary () =
   in
   Alcotest.(check bool) "recovery rejects ceiling plus one" true
     (Result.is_error (I.Pure_codec.decode oversized))
+;;
+
+let durable_transition_contract () =
+  let initial = get (Checkpoint_test.initial (config 4L)) in
+  let random = Random.State.make [|0xA55E7|] in
+  let rec walk state remaining =
+    if remaining > 0
+    then (
+      let event = QCheck.Gen.generate1 ~rand:random (Checkpoint_test.arb_input_event state).gen in
+      walk (checked_checkpoint_step state event).next (remaining - 1))
+  in
+  for _ = 1 to 64 do
+    walk initial 16
+  done
 ;;
 
 let one = function
@@ -89,8 +115,22 @@ let ticket = function
   | Release_staging _ -> Alcotest.fail "no ticket"
 ;;
 
+let initial ~available =
+  let (Ok state) = T.initial { scope; available } in
+  state
+;;
+
+let step state event =
+  let transition = T.step state event in
+  if not (T.postcond state event transition)
+  then
+    Alcotest.failf "%s after %s gave %s"
+      (T.show_input_event event) (T.show state) (T.show transition.next);
+  transition.next, transition.effects
+;;
+
 let complete state instruction completion =
-  U.step state (Completed (ticket instruction, completion))
+  step state (Completed (ticket instruction, completion))
 ;;
 
 let persisted state instruction = complete state instruction U.Persisted
@@ -103,7 +143,7 @@ let phase state expected =
 ;;
 
 let started () =
-  let t, e = U.step (U.create ~scope ~available:true) (Start intent) in
+  let t, e = step (initial ~available:true) (Start intent) in
   t, one e
 ;;
 
@@ -124,22 +164,22 @@ let presentation_status () =
   Alcotest.(check bool)
     "empty owner has no upload"
     true
-    (U.status (U.create ~scope ~available:true) = None);
+    (U.status (initial ~available:true) = None);
   let initial, _ = started () in
   status initial Preparing;
   let sending, put = to_put () in
   status sending Sending;
-  let paused, _ = U.step sending (Availability_changed false) in
+  let paused, _ = step sending (Availability_changed false) in
   status paused Waiting;
-  let resumed, effects = U.step paused (Availability_changed true) in
+  let resumed, effects = step paused (Availability_changed true) in
   status resumed Sending;
   let failed, _ = complete resumed (one effects) (Failed Network) in
   status failed (Failed_upload Network);
   let stale, _ = complete failed put Put_succeeded in
   status stale (Failed_upload Network);
-  let retried, _ = U.step failed Retry in
+  let retried, _ = step failed Retry in
   status retried Sending;
-  let cancelling, effects = U.step retried Cancel in
+  let cancelling, effects = step retried Cancel in
   status cancelling Cancelling;
   let save =
     List.find
@@ -150,7 +190,7 @@ let presentation_status () =
   in
   let cancelled, _ = persisted cancelling save in
   status cancelled Cancelled;
-  let stopped, _ = U.step retried Shutdown in
+  let stopped, _ = step retried Shutdown in
   Alcotest.(check bool) "retired owner has no live status" true (U.status stopped = None)
 ;;
 
@@ -199,7 +239,7 @@ let ordered_publication () =
 
 let recover_remote () =
   let restored = get (I.restore intent ~phase:Remote_stored ~revision:3) in
-  let t, e = U.step (U.create ~scope ~available:true) (Restore restored) in
+  let t, e = step (initial ~available:true) (Restore restored) in
   let t, e = complete t (one e) (Inspected Local_present) in
   let _, e = persisted t (one e) in
   Alcotest.(check bool)
@@ -211,7 +251,7 @@ let recover_remote () =
 ;;
 
 let recover_prepared () =
-  let t, e = U.step (U.create ~scope ~available:true) (Restore intent) in
+  let t, e = step (initial ~available:true) (Restore intent) in
   let t, e = complete t (one e) (Inspected Local_present) in
   let t, e = persisted t (one e) in
   let _, e = persisted t (one e) in
@@ -225,7 +265,7 @@ let recover_prepared () =
 
 let cancel_fences () =
   let t, put = to_put () in
-  let t, e = U.step t Cancel in
+  let t, e = step t Cancel in
   let save =
     List.find
       (function
@@ -245,7 +285,7 @@ let failures () =
   let t, e = complete t e (Failed (Persistence_failed "disk full")) in
   Alcotest.(check int) "no mutation before durable prepare" 0 (List.length e);
   Alcotest.(check bool) "failure surfaced" true (Option.is_some (U.failure t));
-  let _, e = U.step t Retry in
+  let _, e = step t Retry in
   Alcotest.(check bool)
     "retry preparation"
     true
@@ -266,7 +306,7 @@ let duplicate () =
 
 let cancellation_recovery () =
   let saved = get (I.restore intent ~phase:Uploading ~revision:2) in
-  let t, e = U.step (U.create ~scope ~available:true) (Restore saved) in
+  let t, e = step (initial ~available:true) (Restore saved) in
   let t, e = complete t (one e) (Inspected Entity_cancelled) in
   let t, _ = persisted t (one e) in
   phase t Cancelled
@@ -274,13 +314,13 @@ let cancellation_recovery () =
 
 let paused_recovery () =
   let saved = get (I.restore intent ~phase:Uploading ~revision:2) in
-  let t, effects = U.step (U.create ~scope ~available:false) (Restore saved) in
+  let t, effects = step (initial ~available:false) (Restore saved) in
   let t, effects = complete t (one effects) (Inspected Local_present) in
   Alcotest.(check int) "offline restore does not PUT" 0 (List.length effects);
   phase t Uploading;
-  let t, effects = U.step t Retry in
+  let t, effects = step t Retry in
   Alcotest.(check int) "retry cannot bypass pause" 0 (List.length effects);
-  let t, effects = U.step t (Availability_changed true) in
+  let t, effects = step t (Availability_changed true) in
   let put = one effects in
   Alcotest.(check bool)
     "resume uploads same durable intent"
@@ -288,7 +328,7 @@ let paused_recovery () =
     (match put with
      | U.Put (_, i) -> i = saved
      | _ -> false);
-  let _, effects = U.step t (Availability_changed true) in
+  let _, effects = step t (Availability_changed true) in
   Alcotest.(check int)
     "repeated availability does not duplicate PUT"
     0
@@ -297,7 +337,7 @@ let paused_recovery () =
 
 let pause_inflight () =
   let t, old_put = to_put () in
-  let t, effects = U.step t (Availability_changed false) in
+  let t, effects = step t (Availability_changed false) in
   Alcotest.(check bool)
     "pause cancels exact PUT"
     true
@@ -309,18 +349,18 @@ let pause_inflight () =
   let t, effects = complete t old_put Put_succeeded in
   Alcotest.(check int) "late success cannot publish" 0 (List.length effects);
   phase t Uploading;
-  let t, effects = U.step t (Availability_changed true) in
+  let t, effects = step t (Availability_changed true) in
   let new_put = one effects in
   Alcotest.(check bool)
     "resume issues a fresh ticket"
     true
     (ticket new_put <> ticket old_put);
-  let t, effects = U.step t (Availability_changed false) in
+  let t, effects = step t (Availability_changed false) in
   Alcotest.(check bool)
     "second pause cancels fresh ticket"
     true
     (one effects = U.Cancel_operation (ticket new_put));
-  let t, effects = U.step t Cancel in
+  let t, effects = step t Cancel in
   let t, effects = persisted t (one effects) in
   phase t Cancelled;
   Alcotest.(check bool)
@@ -329,7 +369,7 @@ let pause_inflight () =
     (match one effects with
      | U.Release_staging _ -> true
      | _ -> false);
-  let _, effects = U.step t (Availability_changed true) in
+  let _, effects = step t (Availability_changed true) in
   Alcotest.(check int)
     "availability cannot revive cancelled upload"
     0
@@ -342,12 +382,12 @@ let pause_during_checkpoint () =
   let t, effects = complete t (one effects) Local_applied in
   let t, effects = persisted t (one effects) in
   let saving = one effects in
-  let t, effects = U.step t (Availability_changed false) in
+  let t, effects = step t (Availability_changed false) in
   Alcotest.(check int) "local persistence is not cancelled" 0 (List.length effects);
   let t, effects = persisted t saving in
   phase t Uploading;
   Alcotest.(check int) "checkpoint completion respects pause" 0 (List.length effects);
-  let _, effects = U.step t (Availability_changed true) in
+  let _, effects = step t (Availability_changed true) in
   Alcotest.(check bool)
     "checkpoint resumes PUT"
     true
@@ -356,11 +396,42 @@ let pause_during_checkpoint () =
      | _ -> false)
 ;;
 
+let generated_traces () =
+  let trace (available, seed) =
+    let rand = Random.State.make [| seed |] in
+    let rec run left history state =
+      if left = 0
+      then true
+      else (
+        let event = QCheck.Gen.generate1 ~rand (T.arb_input_event state).gen in
+        let name = T.show_input_event event in
+        let history = name :: history in
+        let report reason =
+          QCheck.Test.fail_reportf
+            "%s at %s\nTrace: %s"
+            reason (T.show state) (String.concat " -> " (List.rev history))
+        in
+        if not (T.precond state event) then report "inadmissible input";
+        let transition = T.step state event in
+        if not (T.postcond state event transition)
+        then report ("unexpected transition to " ^ T.show transition.next);
+        run (left - 1) history transition.next)
+    in
+    run 40 [] (initial ~available)
+  in
+  QCheck.Test.make ~count:500 ~name:"upload effects respect live tickets and checkpoints"
+    QCheck.(pair bool (int_range 0 0xffffff))
+    trace
+  |> QCheck.Test.check_exn ~rand:(Random.State.make [| 43 |])
+;;
+
 let () =
   Alcotest.run
     "asset upload"
     [ ( "durable intent"
-      , [ Alcotest.test_case "200 MiB checkpoint boundary" `Quick durable_size_boundary ] )
+      , [ Alcotest.test_case "200 MiB checkpoint boundary" `Quick durable_size_boundary
+        ; Alcotest.test_case "checkpoint transition contract" `Quick durable_transition_contract
+        ] )
     ; ( "public worker reducer"
       , List.map
           (fun (n, f) -> Alcotest.test_case n `Quick f)
@@ -375,6 +446,7 @@ let () =
           ; "paused recovery", paused_recovery
           ; "pause active PUT", pause_inflight
           ; "pause during checkpoint", pause_during_checkpoint
+          ; "generated upload traces", generated_traces
           ] )
     ]
 ;;

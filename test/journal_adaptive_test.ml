@@ -1,6 +1,11 @@
 module Tokens = Journal_visual_tokens
 module Ui = Journal_view
 
+let open_detail_fixture routes ~block_id ~request_generation =
+  let target = Journal_routes.prepare_open routes ~block_id in
+  (Journal_routes.Test.step routes (Open_detail (target, request_generation))).next
+;;
+
 let require condition format =
   Printf.ksprintf (fun message -> if not condition then failwith message) format
 ;;
@@ -447,16 +452,10 @@ let test_detail_capsules_mount_outside_toolbars () =
     |> Result.get_ok
   in
   let loading =
-    Journal_routes.open_detail
-      (Journal_routes.create ())
-      ~block_id:(Journal_model.id root)
-      ~request_generation:1L
+    (open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id root) ~request_generation:1L)
   in
   let loaded =
-    Journal_routes.apply_detail_response
-      loading
-      ~request_generation:1L
-      { root; children = { blocks = []; continuation = None } }
+    (Journal_routes.Test.step loading (Detail_loaded (1L, { root; children = { blocks = []; continuation = None } }))).next
   in
   List.iter
     (fun (routes, write_enabled, actions_enabled) ->

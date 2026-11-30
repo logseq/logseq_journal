@@ -11,6 +11,10 @@ type scan_cursor =
   | Favorites_cursor of Worker_pure_data.favorite_item Worker.continuation
   | Assets_cursor of Logseq_db_types.Asset_descriptor.t Worker.continuation
 
+module Machine = Policy.Make (struct
+    type t = scan_cursor
+  end)
+
 type read_result =
   | Read_result :
       { read_id : Graph.Uuid.t
@@ -70,7 +74,7 @@ type t =
   ; demand : graph_generation:int -> name:string -> Worker.asset_priority -> Logseq_db_types.Asset_descriptor.t list -> Worker.asset_demand Coordination.ticket option
   ; changed : int option -> Policy.offline -> Policy.offline -> unit
   ; mutable published : (int option * Policy.offline * Policy.offline) option
-  ; mutable policy : scan_cursor Policy.t
+  ; mutable policy : Machine.t
   ; mutable configuration : (int * int * Policy.settings) option
   ; mutable generation : int option
   ; mutable queued : scan_cursor Policy.instruction Queue.t
@@ -92,6 +96,11 @@ type t =
   }
 
 let create_state ~release_consumer ~read_port ~read_planned ~read_retired ~demand ~changed =
+  let policy =
+    match Machine.initial () with
+    | Ok initial -> initial
+    | Error _ -> .
+  in
   { read_port
   ; release_consumer
   ; bound_consumers=Hashtbl.create 32
@@ -102,7 +111,7 @@ let create_state ~release_consumer ~read_port ~read_planned ~read_retired ~deman
   ; demand
   ; changed
   ; published = None
-  ; policy = Policy.empty
+  ; policy
   ; configuration = None
   ; generation = None
   ; queued = Queue.create ()
@@ -190,8 +199,11 @@ let notice_reads t notice =
     | Service.Asset_demand_accepted consumer -> Some(Policy.Demand_accepted consumer)
     | Asset_backpressure consumer -> Some(Policy.Backpressure consumer)
     | _ -> None in
-  match event with None->[]|Some event->
-    Policy.completed_deferred_reads t.policy event |> List.map dependency_id
+  match event with
+  | None -> []
+  | Some event ->
+    let transition = Machine.step t.policy event in
+    Machine.completed_deferred_reads t.policy transition |> List.map dependency_id
 ;;
 
 let degrade t =
@@ -200,8 +212,8 @@ let degrade t =
     t.degraded <- true;
     retire_policy_reads t;
     clear_dependency_queue t;
-    let policy, _ = Policy.step t.policy Dependencies_unavailable in
-    t.policy <- policy;
+    let transition = Machine.step t.policy Dependencies_unavailable in
+    t.policy <- transition.next;
     let recent = Policy.offline t.policy Recent
     and favorites = Policy.offline t.policy Favorites in
     t.changed t.generation recent favorites)
@@ -391,14 +403,15 @@ let publish t =
 ;;
 
 let dispatch t event =
-  let previous=Policy.read_dependencies t.policy in
-  let policy, instructions, dependencies = Policy.step_with_dependencies t.policy event in
-  t.policy <- policy;
-  let current=Policy.read_dependencies policy in
+  let previous = Policy.read_dependencies t.policy in
+  let transition = Machine.step t.policy event in
+  let dependencies = Machine.planned_reads t.policy event transition in
+  t.policy <- transition.next;
+  let current = Policy.read_dependencies transition.next in
   List.iter(fun dependency->if not(List.mem dependency current)
     then t.read_retired(dependency_id dependency))previous;
   List.iter(fun dependency->t.read_planned(dependency_id dependency))dependencies;
-  List.iter (fun instruction -> Queue.add instruction t.queued) instructions;
+  List.iter (fun instruction -> Queue.add instruction t.queued) transition.effects;
   pump t;
   publish t
 ;;

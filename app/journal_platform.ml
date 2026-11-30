@@ -96,8 +96,6 @@ let decode_network_lifecycle bytes =
 
 let authenticated_user_request = encode_envelope 6 Bytes.empty |> Result.get_ok
 let local_account_binding_request = encode_envelope 20 Bytes.empty |> Result.get_ok
-let online_requested_request = encode_envelope 30 Bytes.empty |> Result.get_ok
-let online_cancelled_request = encode_envelope 32 Bytes.empty |> Result.get_ok
 let scope_json (scope : Graph_service.startup_scope) =
   `Assoc ["accountGeneration",`Int scope.account_generation;"presentationGeneration",`Int scope.presentation_generation]
 ;;
@@ -467,10 +465,13 @@ module Draft_store = struct
         if !total>maximum_media then fail "Draft attachments exceed 128 MiB.")draft.assets)drafts;
       let staged_files=ref [] in
       try List.mapi(fun index (draft:Wire.draft)->
-        let capture=Journal_capture.create ~session_number:(Int64.of_int(index+1)) ~source:draft.source in
+        let capture =
+          Journal_capture.initial { session_number = Int64.of_int (index + 1); source = draft.source }
+          |> Result.get_ok
+        in
         let task=match draft.task with None->Journal_model.No_status
           |Some "default"->Default_status |Some id->Status id in
-        let capture=Journal_capture.with_task_state capture task in
+        let capture=(Journal_capture.step capture (Set_task_state task)).next in
         let capture=List.fold_left(fun capture(asset:Wire.asset)->
           let temporary=Filename.temp_file "journal-import-recovered-" ".tmp" in
           staged_files:=temporary::!staged_files;
@@ -480,12 +481,17 @@ module Draft_store = struct
             "path",`String temporary;"title",`String asset.title;"type",`String asset.kind] in
           let payload=Yojson.Safe.to_string(`Assoc["action",`String "picked";"selection",selection]) in
           match Journal_asset_import.decode_event payload with
-          |Ok(Picked(staged,_))->Journal_capture.add_attachment capture staged
+          |Ok(Picked(staged,_))->(Journal_capture.step capture (Add_attachment staged)).next
           |_->fail "Draft attachment could not be recovered.")capture draft.assets in
-        let capture=if draft.interrupted then
-          Journal_capture.fail (Journal_capture.lock_for_retry capture)
-            ~message:"The previous save could not be confirmed. Check the graph before discarding this draft."
-          else capture in
+        let capture =
+          if draft.interrupted then
+            let capture = (Journal_capture.step capture Lock_for_retry).next in
+            let message =
+              "The previous save could not be confirmed. Check the graph before discarding this draft."
+            in
+            (Journal_capture.step capture (Fail message)).next
+          else capture
+        in
         {graph=draft.graph;parent=draft.parent;capture})drafts
       with error->List.iter(fun path->if exists path then Unix.unlink path)!staged_files;raise error))
 

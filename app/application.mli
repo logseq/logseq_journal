@@ -1,41 +1,66 @@
-val sync_phase_name
-  :  Logseq_db_worker_lui.Logseq_db_worker_lui_service.sync_phase
-  -> string
-
-val graph_phase_name : Logseq_db_worker.graph_phase -> string
-
-val diagnostic_phase_rows
-  :  snapshot:Logseq_db_worker_lui.Logseq_db_worker_lui_service.snapshot option
-  -> graph:Logseq_db_worker.graph_state
-  -> (string * string) list
-
-val diagnostic_rows
-  :  Logseq_db_worker_lui.Logseq_db_worker_lui_service.diagnostics
-  -> (string * string) list
-
-module Admission_refresh = Journal_admission_refresh
-
-val format_bytes : int -> string
-val admission_rows : Admission_refresh.observation -> (string * string) list
-
-(** Pure account admission while previous runtime/resource owners retire.
-    Verified native frames are inputs; only a real retirement fact releases the
-    latest pending identity. Auth/catalog remain Application-owned. *)
 module Account_pure_lifecycle : sig
-  type verification={ticket:Journal_startup.Presentation.ticket;user_id:string option}
+  (**
+      Admit verified native accounts while previous runtime and worker owners
+      retire. This process-local machine is pure. Application verifies native
+      frames and interprets the returned instructions. *)
+
+  type verification =
+    { ticket : Journal_startup.Presentation.ticket
+    ; user_id : string option
+    }
+
   type claim
-  type instruction=Revoke of claim|Retire_previous|Install of claim
   type t
-  val initial:t
-  val waiting:t -> bool
-  val verification:claim -> verification
-  (** Recheck on the actual queued interpretation turn, including None/ABA and stop. *)
-  val current:t -> claim -> bool
-  val invalidate:t -> t
-  val stop:t -> t
-  val resume:t -> t
-  val observe:t -> needs_retirement:bool -> verification -> t * instruction list
-  val retired:t -> t * instruction list
+
+  type input_event =
+    | Verified of { verification : verification; needs_retirement : bool }
+    | Previous_retired
+    | Invalidate
+    | Stop
+    | Resume
+
+  type output_instruction = Revoke of claim | Retire_previous | Install of claim
+  type config = unit
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
+  (** Install [next] before interpreting effects in order. Recheck each claim
+      with {!current} when executing it. Queue [Previous_retired] only after
+      the old owners have retired. *)
+
+  (**
+      During retirement, verification revokes current authority without
+      installing the new account. Further frames replace the pending claim
+      without requesting retirement again. Only the latest signed-in claim
+      can install on retirement. A verification with [user_id = None] revokes
+      immediately.
+
+      [Invalidate], [Stop] and [Resume] clear claims without canceling
+      retirement. [Stop] also suppresses signed-in verifications until
+      [Resume]. Duplicate retirement confirmations after cleanup are ignored.
+      An exhausted claim serial forces revocation in place of installation. *)
+
+  val waiting : t -> bool
+  val verification : claim -> verification
+  val current : t -> claim -> bool
+  (** Claims are bound to a verification ticket and a process-local serial.
+      Check against the latest state before granting or revoking authority.
+      A repeated verification can supersede a queued claim for the same
+      account. Claims do not survive process restart. *)
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error
 end
 
 module For_testing : sig
@@ -55,8 +80,6 @@ module For_testing : sig
     -> Journal_graph_projection.timeline_entry
     -> Journal_view.Event.Handler.t
     -> Journal_view.View.t
-
-  val diagnostics_page : Journal_view.Event.Handler.t -> Journal_view.View.Body.t
 
   val detail_page
     :  routes:Journal_routes.t
@@ -98,12 +121,17 @@ end
 val native_hooks : Journal_bridge.hooks
 
 type cleanup = Discard_staged_file of Journal_asset_import.staged
-type cleanup_plan = cleanup Rrbvec.t
 
+(** Reduce Journal root navigation, capture lifecycle, graph changes, and typed worker
+    completions.
+
+    Check persistence before installing [next], then execute effects in order.
+    Recheck import ownership when executing staging cleanup. A stale picker
+    reply can require cleanup even when it leaves state unchanged. *)
 module Root_navigation : sig
   type t
 
-  type event =
+  type input_event =
     | Select of Journal_routes.destination
     | Capture_opened
     | Capture_closed
@@ -116,6 +144,8 @@ module Root_navigation : sig
     | Capture_task_intent of bool
     | Capture_edited of string
     | Capture_admitted of Journal_capture.t
+    | Initial_feed_started of
+        { request_generation : int64; local_day : int option }
     | Completed of Journal_graph_runtime.response
     | Graph_focused of { generation : int; graph_id : Logseq_db_types.Graph_types.Uuid.t }
     | Graph_replaced of
@@ -125,14 +155,48 @@ module Root_navigation : sig
     | Account_cleared
     | Local_copy_deleted
 
-  val next_graph : current:Logseq_db_types.Graph_types.Uuid.t -> Logseq_db_types.Graph_types.Uuid.t list -> Logseq_db_types.Graph_types.Uuid.t option
+  type output_instruction =
+    | Cleanup of cleanup
+    | Record_feed_loaded of { days : int; entries : int }
+  type config = Startup | Graph_generation of int
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
+  (**
+      A matching picker request may transfer staging ownership to the draft.
+      An unowned stale reply returns cleanup only for paths the composer does
+      not own. Closing Capture keeps its draft. A graph replacement retains
+      drafts under named graphs and retires an anonymous draft. Account clearing
+      also retires retained drafts. [Initial_feed_started] retires the previous
+      presentation and records the first request when a local day is available.
+      Startup telemetry is requested on the first accepted complete feed result.
+      Partial results and stale or duplicate completions do not request telemetry. *)
+
+  val next_graph
+    :  current:Logseq_db_types.Graph_types.Uuid.t
+    -> Logseq_db_types.Graph_types.Uuid.t list
+    -> Logseq_db_types.Graph_types.Uuid.t option
+
   val diagnostic_rows : t -> (string * string) list
-  val create : graph_generation:int -> t
-  (** Compute state and ordered cleanup without executing file operations.
-      An unchanged state can still return cleanup for an unowned completion. *)
-  val step : t -> event -> t * cleanup_plan
   val destination : t -> Journal_routes.destination
   val capture_presented : t -> bool
   val capture : t -> Journal_capture.t option
   val favorites : t -> Journal_routes.Favorites.t
+
+  (** Pure properties for navigation, graph draft ownership, picker lifecycle,
+      and initial feed acceptance. [precond] selects the event scenarios modeled by
+      [arb_input_event] and [postcond]. *)
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition
 end

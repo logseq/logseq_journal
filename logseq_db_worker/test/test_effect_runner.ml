@@ -852,9 +852,9 @@ let test_wrapped_local_asset_fallback mode () =
     let descriptor=Logseq_db_types.Asset_descriptor.create ~uuid:prepared.asset
       ~source:(Managed(Some version)) ~current_checksum:(Some prepared.version.checksum)
       ~size:None ~dimensions:None |> Result.get_ok in
-    let transfer=Transfer.create(Transfer.config ~active:2 ~foreground_reserved:1 ~pending:3 ~retries:0 |> Result.get_ok)
-      ~scope ~online:true ~unlocked:true in
-    let _,work=Transfer.step transfer(Replace{consumer="wrapped-local-fallback";priority=Foreground;assets=[descriptor]}) in
+    let transfer=Transfer.initial
+      {active=2;foreground_reserved=1;pending=3;retries=0;scope;online=true;unlocked=true} |> Result.get_ok in
+    let {Transfer.effects=work;_}=Transfer.step transfer(Replace{consumer="wrapped-local-fallback";priority=Foreground;assets=[descriptor]}) in
     let lookup=List.find_map(function Transfer.Check_cache ticket->Some ticket|_->None)work |> Option.get in
     fixture.set_asset_current(fun ticket->ticket=Transfer.Lookup lookup);
     let completed,resolve=Eio.Promise.create() in
@@ -1656,9 +1656,9 @@ let test_asset_cleanup_ignores_later_unrelated_work () =
     let module Transfer=Logseq_sync_pure_reducer.Asset_transfer in
     let asset=Logseq_db_types.Asset_descriptor.create ~uuid:(Logseq_db_types.Graph_types.Uuid.of_string "22000000-0000-4000-8000-000000000085" |> Result.get_ok)
       ~source:(Managed None) ~current_checksum:(Some(String.make 64 'a')) ~size:None ~dimensions:None |> Result.get_ok in
-    let transfer=Transfer.create(Transfer.config ~active:2 ~foreground_reserved:1 ~pending:3 ~retries:0 |> Result.get_ok)
-      ~scope:fixture.context.scope ~online:true ~unlocked:true in
-    let _,work=Transfer.step transfer(Replace{consumer="cancel-before-unrelated";priority=Foreground;assets=[asset]}) in
+    let transfer=Transfer.initial
+      {active=2;foreground_reserved=1;pending=3;retries=0;scope=fixture.context.scope;online=true;unlocked=true} |> Result.get_ok in
+    let {Transfer.effects=work;_}=Transfer.step transfer(Replace{consumer="cancel-before-unrelated";priority=Foreground;assets=[asset]}) in
     let lookup=List.find_map(function Transfer.Check_cache ticket->Some ticket|_->None)work |> Option.get in
     let reached=fixture.hold_asset_barrier() in
     Runner.submit fixture.runner(Core.Run_asset(fixture.context,Transfer.Cancel(Lookup lookup)));
@@ -1689,16 +1689,16 @@ let test_asset_cleanup_joins_queued_result_child () =
     ignore(fixture.fixture_asset(Sync.Publish_staged_asset{asset=prepared.asset;version=prepared.version;file=prepared.staged_file}));
     let asset=Logseq_db_types.Asset_descriptor.create ~uuid:prepared.asset ~source:(Managed(Some prepared.version))
       ~current_checksum:None ~size:None ~dimensions:None |> Result.get_ok in
-    let transfer=Transfer.create(Transfer.config ~active:2 ~foreground_reserved:1 ~pending:3 ~retries:0 |> Result.get_ok)
-      ~scope:fixture.context.scope ~online:true ~unlocked:true in
-    let active,work=Transfer.step transfer(Replace{consumer="queued-result-child";priority=Foreground;assets=[asset]}) in
+    let transfer=Transfer.initial
+      {active=2;foreground_reserved=1;pending=3;retries=0;scope=fixture.context.scope;online=true;unlocked=true} |> Result.get_ok in
+    let {Transfer.next=active;effects=work}=Transfer.step transfer(Replace{consumer="queued-result-child";priority=Foreground;assets=[asset]}) in
     let active=ref active in
     fixture.set_asset_current(fun ticket->Transfer.ticket_current !active ticket);
     let received,received_resolve=Eio.Promise.create() in
     fixture.on_asset_completed(fun event->Eio.Promise.resolve received_resolve event);
     List.iter(fun instruction->match instruction with Transfer.Check_cache _->Runner.submit fixture.runner(Core.Run_asset(fixture.context,instruction))|_->())work;
     let result=Eio.Promise.await received in
-    let released,cancel=Transfer.step !active(Release "queued-result-child") in
+    let {Transfer.next=released;effects=cancel}=Transfer.step !active(Release "queued-result-child") in
     active:=released;
     let barrier=fixture.hold_asset_barrier() in
     List.iter(fun instruction->match instruction with Transfer.Cancel _->Runner.submit fixture.runner(Core.Run_asset(fixture.context,instruction))|_->())cancel;
@@ -1708,7 +1708,7 @@ let test_asset_cleanup_joins_queued_result_child () =
     Eio.Fiber.both
       (fun()->completed:=Some(Runner.await_asset_cleanup fixture.runner snapshot))
       (fun()->Eio.Promise.await barrier;
-        let stale,children=Transfer.step !active result in active:=stale;
+        let {Transfer.next=stale;effects=children}=Transfer.step !active result in active:=stale;
         List.iter(fun instruction->match instruction with Transfer.Release_handle _->Runner.submit fixture.runner(Core.Run_asset(fixture.context,instruction))|_->())children;
         Eio.Promise.await physical;
         fixture.deliver_asset_barriers();
@@ -1944,7 +1944,13 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
       ~metadata_mutation:(uuid 6)
     |> Result.get_ok
   in
-  let state, instructions = U.step (U.create ~scope ~available:true) (Start intent) in
+  let initial ~available =
+    let (Ok state) = U.initial { scope; available } in
+    state
+  in
+  let { U.next = state; effects = instructions } =
+    U.step (initial ~available:true) (Start intent)
+  in
   let active_upload = ref state in
   let instruction = List.hd instructions in
   T.with_managed (fun fixture ->
@@ -2174,10 +2180,10 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
           ~current_checksum:(Some prepared.version.checksum) ~size:None ~dimensions:None
           |> Result.get_ok in
         let module Transfer = Logseq_sync_pure_reducer.Asset_transfer in
-        let transfer = Transfer.create
-          (Transfer.config ~active:2 ~foreground_reserved:1 ~pending:3 ~retries:0 |> Result.get_ok)
-          ~scope ~online:false ~unlocked:false in
-        let _, instructions = Transfer.step transfer
+        let transfer = Transfer.initial
+          { active = 2; foreground_reserved = 1; pending = 3; retries = 0
+          ; scope; online = false; unlocked = false } |> Result.get_ok in
+        let { Transfer.effects = instructions; _ } = Transfer.step transfer
           (Replace { consumer = "local-original"; priority = Foreground; assets = [local_descriptor] }) in
         let lookup = List.find_map (function Transfer.Check_cache ticket -> Some ticket | _ -> None) instructions |> Option.get in
         transfer_ticket := Some (Transfer.Lookup lookup);
@@ -2235,10 +2241,14 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
            the Worker must keep that reason while retaining Invalid_content. *)
         let uploading = I.advance prepared Local_committed |> Result.get_ok
           |> fun i -> I.advance i Uploading |> Result.get_ok in
-        let upload_state, observe = U.step (U.create ~scope ~available:true) (Restore uploading) in
+        let { U.next = upload_state; effects = observe } =
+          U.step (initial ~available:true) (Restore uploading)
+        in
         let observe = match observe with [U.Inspect (ticket, _)] -> ticket
           | _ -> Alcotest.fail "upload restore must inspect" in
-        let upload_state, put = U.step upload_state (Completed (observe, Inspected Local_present)) in
+        let { U.next = upload_state; effects = put } =
+          U.step upload_state (Completed (observe, Inspected Local_present))
+        in
         let put = match put with [U.Put _ as instruction] -> instruction
           | _ -> Alcotest.fail "upload restore must resume PUT" in
         active_upload := upload_state;
@@ -2263,8 +2273,10 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
               (List.exists (fun detail -> Logseq_db_types.Failure_diagnostic.operation detail = "assetUpload")
                 (failure_details !published)));
         let put_ticket = match put with U.Put (ticket, _) -> ticket | _ -> assert false in
-        let retry_state, _ = U.step upload_state (Completed (put_ticket, Failed Invalid_content)) in
-        let retry_state, retried = U.step retry_state Retry in
+        let { U.next = retry_state; _ } =
+          U.step upload_state (Completed (put_ticket, Failed Invalid_content))
+        in
+        let { U.next = retry_state; effects = retried } = U.step retry_state Retry in
         let retried = match retried with [U.Put _ as instruction] -> instruction
           | _ -> Alcotest.fail "PUT retry must remain PUT" in
         active_upload := retry_state;
@@ -2286,21 +2298,23 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
         let descriptor = Logseq_db_types.Asset_descriptor.create ~uuid:remote_asset
           ~source:(Managed (Some remote_version)) ~current_checksum:None ~size:None ~dimensions:None
           |> Result.get_ok in
-        let transfer = Transfer.create
-          (Transfer.config ~active:2 ~foreground_reserved:1 ~pending:3 ~retries:0 |> Result.get_ok)
-          ~scope ~online:true ~unlocked:true in
-        let transfer, work = Transfer.step transfer (Replace {consumer="first-view";priority=Foreground;assets=[descriptor]}) in
-        let transfer, _ = Transfer.step transfer (Replace {consumer="second-view";priority=Foreground;assets=[descriptor]}) in
+        let transfer = Transfer.initial
+          { active = 2; foreground_reserved = 1; pending = 3; retries = 0
+          ; scope; online = true; unlocked = true } |> Result.get_ok in
+        let { Transfer.next = transfer; effects = work } =
+          Transfer.step transfer (Replace {consumer="first-view";priority=Foreground;assets=[descriptor]}) in
+        let { Transfer.next = transfer; _ } =
+          Transfer.step transfer (Replace {consumer="second-view";priority=Foreground;assets=[descriptor]}) in
         let remote_lookup = List.find_map (function Transfer.Check_cache ticket -> Some ticket | _ -> None) work |> Option.get in
         transfer_ticket := Some (Transfer.Lookup remote_lookup); posted := [];
         Runner.submit runner (Core.Run_asset (context, Transfer.Check_cache remote_lookup));
         let completion = List.find_map (function Core.Asset_completed (_, event) -> Some event | _ -> None) !posted |> Option.get in
-        let transfer, work = Transfer.step transfer completion in
+        let { Transfer.next = transfer; effects = work } = Transfer.step transfer completion in
         let fetch = List.find_map (function Transfer.Fetch ticket -> Some ticket | _ -> None) work |> Option.get in
         transfer_ticket := Some (Transfer.Download fetch); posted := [];
         Runner.submit runner (Core.Run_asset (context, Transfer.Fetch fetch));
         let completion = List.find_map (function Core.Asset_completed (_, event) -> Some event | _ -> None) !posted |> Option.get in
-        let _, work = Transfer.step transfer completion in
+        let { Transfer.effects = work; _ } = Transfer.step transfer completion in
         let failures = List.filter_map (function
           | Transfer.Notify {consumer;asset;descriptor;availability=Failed _ as availability} ->
             Some (Core.Asset_availability {consumer;asset;descriptor;availability})
@@ -2363,8 +2377,8 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
             "terminal checkpoint survives database reopen"
             true
             (terminal = complete);
-          let _, instructions =
-            U.step (U.create ~scope ~available:false) (Restore terminal)
+          let { U.effects = instructions; _ } =
+            U.step (initial ~available:false) (Restore terminal)
           in
           match instructions with
           | [ (U.Release_staging _ as instruction) ] -> instruction

@@ -1,42 +1,9 @@
-(** {1 TLDR}
-
-    Own pure account, graph and synchronization policy. The host owns {!t};
-    {!initial} validates construction and {!step} returns a {!transition} whose
-    [next] must be installed before interpreting ordered [effects]. [Run] goes
-    to the Sync runner, [Delegate] to the Worker and [Publish] to observers.
-    Actual I/O, persistence and callback posting remain with those interpreters.
-    {!state} exposes startup, unlock, resident graph, network and failure facts.
-
-    The runner GADT and dependent event families appear below. Primary excerpts:
-    {[
-      val initial : config -> (t, create_error) result
-      val step : t -> event -> transition
-      val state : t -> state
-      val scope_for_graph : t -> graph_id:graph_id -> graph_scope option
-    ]}
-    Execution, presentation and lifecycle generations are separate. Cancellation
-    or [Shutdown] is not rollback or a physical join; exact cleanup completions
-    and [Websocket_retired] acknowledge their actual retained owners. *)
-
-(** {1 Minimal usage example}
-
-    The caller supplies validated [config], input [event] and [interpret], which
-    dispatches Run/Delegate/Publish to their existing owners:
-    {[
-      match initial config with
-      | Error error -> Error error
-      | Ok first ->
-        let reducer = ref first in
-        let transition = step !reducer event in
-        reducer := transition.next;
-        List.iter interpret transition.effects;
-        Ok reducer
-    ]}
-    Interpreters queue typed completions for later serialized turns rather than
-    recursively calling [step]. On retirement feed [Shutdown] and interpret its
-    effects, while keeping the real I/O and callback owners alive to finish cleanup. *)
-
-(** {1 Construction and validation} *)
+(** Install [next] before interpreting effects in order. Send [Run] to the Sync
+    runner, [Delegate] to Worker and [Publish] to observers. Execution,
+    presentation and lifecycle generations are separate. Cancellation or
+    [Shutdown] proves neither rollback nor physical join. Queue completions for
+    later serialized turns and keep I/O and callbacks alive through cleanup.
+    Cleanup completions and [Websocket_retired] acknowledge their actual owners. *)
 
 type limits
 type config
@@ -58,8 +25,6 @@ val limits_with_websocket_downlink
   -> (limits, config_error) result
 
 val config : managed_sync_origin:Uri.t -> limits:limits -> (config, config_error) result
-
-(** {1 Capability details} *)
 
 type graph_id = Logseq_db_types.Graph_types.Uuid.t
 type graph = Logseq_db_types.Managed_graph.t
@@ -197,8 +162,7 @@ type invalidation =
   ; changed_uuids_truncated : bool
   }
 
-(** {1 Lifecycle and recovery}
-
+(**
     Core allocates execution generations and effect tickets for current owners;
     runners hold the original tickets and return matching completions. Scope data
     is not authority by itself. Account replacement, graph retirement and lifecycle
@@ -288,8 +252,6 @@ val catalog_cache_selected_graph : catalog_cache -> graph_id option
 val encode_catalog_cache : catalog_cache -> string
 val decode_catalog_cache : string -> (catalog_cache, string) result
 
-(** {2 Protected values and assets} *)
-
 type encryption_batch =
   { scope : graph_scope
   ; key : graph_key_handle
@@ -301,7 +263,7 @@ type encrypted_values = (string * string) list
 type decryption_batch =
   { scope : graph_scope
   ; key : graph_key_handle
-  ; protected_values : (string * string) list
+  ; protected_values : encrypted_values
   }
 
 type decrypted_values = string list
@@ -476,7 +438,7 @@ type protected_request =
   }
 
 type protected_value =
-  | Encrypted_values of (string * string) list
+  | Encrypted_values of encrypted_values
   | Decrypted_value of string
 
 type protected_result = (protected_value, effect_error) result
@@ -489,8 +451,6 @@ type protected_output =
 type protected_ticket
 
 val protected_ticket_id : protected_ticket -> string
-
-(** {2 Runner requests and completions} *)
 
 type _ runner_request =
   | Load_catalog : account_scope -> catalog_cache option runner_request
@@ -571,8 +531,6 @@ type runner_completion =
 val runner_effect_scope : runner_effect -> effect_scope
 val equal_runner_effect : runner_effect -> runner_effect -> bool
 val runner_effect_diagnostic : runner_effect -> string
-
-(** {2 Worker delegation} *)
 
 type mirror_request =
   { graph : graph
@@ -701,8 +659,6 @@ type timeline_scope =
   ; graph_generation : graph_generation
   }
 
-(** {2 Serialized events and transitions} *)
-
 type event =
   | Host_fence_started of host_fence
   | Host_fence_released of Logseq_db_types.Graph_types.Uuid.t
@@ -769,19 +725,20 @@ type event =
 type t
 type create_error = Invalid_create of string
 
-val initial : config -> (t, create_error) result
+type input_event = event
+type output_instruction = instruction
+type init_error = create_error
+
+include Stm_spec.S
+  with type t := t
+   and type input_event := input_event
+   and type output_instruction := output_instruction
+   and type config := config
+   and type init_error := init_error
+
 val state : t -> state
 val admitted_graph_scope : t -> graph_scope option
 val asset_context : t -> asset_context option
-
-type transition =
-  { next : t
-  ; effects : instruction list
-  }
-
-val step : t -> event -> transition
-
-(** {1 Observation and helpers} *)
 
 (** Ordered, currently resident graphs; at most three unique authorized entries. *)
 val resident_graphs : t -> graph_id list
@@ -807,3 +764,16 @@ val coordination_state : t -> coordination_state
 
 val host_fence_blocks : t -> graph_id -> bool
 val host_fence_active : t -> host_fence option
+
+(** The generator exercises scoped I/O fences and, on single-graph turns,
+    network permission, cancellation and WebSocket retirement. Stale and
+    duplicate events are admissible where they exercise a delivery fence.
+    [show] and [show_input_event] report reducer status and event names without
+    rendering user identities, credentials, graph content or wire payloads. *)
+module Test : Stm_spec.TEST
+  with type t = t
+   and type input_event = input_event
+   and type output_instruction = output_instruction
+   and type config = config
+   and type init_error = init_error
+   and type transition = transition

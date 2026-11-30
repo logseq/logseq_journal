@@ -1,23 +1,6 @@
-(** {1 TLDR}
-
-    Project bounded graph DTOs into Journal presentation values. This module
-    owns no I/O, persistent state or freshness authority. [timeline_entry_page]
-    projects roots and previews; the feed plan validates their sealed receipts
-    before publishing the assembled values. Detail keeps its independent child
-    continuation and projection policy.
-
-    {1 Minimal usage example}
-
-    The caller supplies [page], [time_context], a bounded [fragment] and handlers:
-    {[
-      match timeline_entry_page ~page ~time_context fragment with
-      | Ok projected -> consume projected.entries projected.continuation
-      | Error message -> report message
-    ]}
-    [consume] and [report] are caller callbacks. A combined Timeline fragment
-    must already have passed the feed plan's same-snapshot receipt check.
-
-    {1 Capability details} *)
+(** The feed plan validates same-snapshot receipts before a combined Timeline
+    projection is published. Detail owns its own child continuation and
+    projection policy. *)
 
 type favorite_target =
   | Page of string
@@ -175,7 +158,7 @@ type tree_member =
   ; depth : int
   }
 
-val page_of_summary : Logseq_db_types.Graph_types.page_summary -> page option
+val page_of_graph_page : Logseq_db_types.Graph_types.page -> page option
 
 val block
   :  page:page

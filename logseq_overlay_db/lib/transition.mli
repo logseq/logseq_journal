@@ -1,11 +1,151 @@
+(**
+    Govern one outbox request from preparation through durable completion.
+    Under the database lock, capture evidence and install [next] before
+    interpreting instructions. A successful preparation carries its state into
+    a later [Commit_requested]. *)
+
 module Graph = Logseq_db_types.Graph_types
 
-val acceptance_barriers_equal
-  :  Types.acceptance_barrier
-  -> Types.acceptance_barrier
-  -> bool
+type member =
+  { id : Graph.Uuid.t
+  ; sequence : int
+  ; transport : Types.transport_state
+  ; operation : Types.outliner_operation
+  ; plaintext_bytes : int
+  ; has_protected_wire : bool
+  ; baseline : Types.server_cursor option
+  ; ordinal : int option
+  ; count : int option
+  ; observed_origin : Types.server_cursor option
+  ; requires : Graph.Uuid.t list
+  ; introduces : Graph.Uuid.t list
+  }
 
-val validate_rejection_partition
-  :  expected:Graph.Uuid.t list
-  -> Types.rejection_member_partition
-  -> (unit, string) result
+type terminal =
+  | Terminal_stale of
+      { through : Types.server_cursor
+      ; executed_through : Types.server_cursor option
+      }
+  | Terminal_accepted of Types.acceptance_barrier
+  | Terminal_proven_unexecuted
+
+type target =
+  | Submission of member list
+  | Existing_batch of
+      { id : Types.submission_batch_id
+      ; members : member list
+      ; terminal : (terminal option, string) result
+      }
+
+(** [Submission] captures existing members in request order. [Existing_batch]
+    captures its members in outbox order, with terminal evidence for accept or reject.
+    [requires] and [introduces] are needed when partitioning a definitive
+    rejection. *)
+
+type config =
+  { checkpoint : Types.server_cursor
+  ; checkpoint_checksum : string
+  ; maximum_wire_bytes : int
+  ; revision : int
+  }
+
+type acceptance_position =
+  | Awaiting_authoritative
+  | Covered of { superseded : bool }
+
+type plan = private
+  | Submit of Graph.Uuid.t list
+  | Retry of Types.submission_batch_id
+  | Accept of Types.submission_batch_id * Types.acceptance_barrier * acceptance_position
+  | Reject_stale of
+      { batch_id : Types.submission_batch_id
+      ; through : Types.server_cursor
+      ; covered : bool
+      }
+  | Reject_definitive of
+      { batch_id : Types.submission_batch_id
+      ; accepted : Graph.Uuid.t list
+      ; blocked : Graph.Uuid.t list
+      ; resend : Graph.Uuid.t list
+      }
+  | Duplicate
+
+type instruction = private
+  | Capture_evidence
+  | Check_dependencies
+  | Apply of plan
+  | Deny of Types.outbox_transition_error
+  | Validate_commit
+  | Write
+  | Complete_duplicate
+  | Publish_commit
+  | Roll_back of Types.outbox_transition_error
+
+type input_event =
+  | Begin of
+      { request : Types.outbox_transition
+      ; database_closed : bool
+      ; token_matches : bool
+      }
+  | Captured of target
+  | Dependencies_observed of Graph.Uuid.t option
+  | Commit_requested of
+      { owner_matches : bool
+      ; database_closed : bool
+      }
+  | Commit_checked of
+      { revision : int
+      ; validation : (unit, Types.outbox_transition_error) result
+      }
+  | Persistence_finished of (unit, string) result
+
+type state
+
+module Machine :
+  Stm_spec.S
+  with type t = state
+   and type input_event = input_event
+   and type output_instruction = instruction
+   and type config = config
+   and type init_error = unit
+
+module Test : sig
+  include
+    Stm_spec.TEST
+    with type t = Machine.t
+     and type input_event = Machine.input_event
+     and type output_instruction = Machine.output_instruction
+     and type transition = Machine.transition
+     and type config = Machine.config
+     and type init_error = Machine.init_error
+
+  (** Generate requests against a supplied evidence fixture. *)
+  val arb_request : config -> target -> Types.outbox_transition QCheck.arbitrary
+end
+
+(**
+    [Capture_evidence] follows request admission. [Check_dependencies] follows
+    member validation and asks for the first requested member with an
+    unselected earlier queued owner, if any. [Apply] creates a preparation.
+
+    Commit checks the owner and closed status before checking consumption.
+    [Validate_commit] asks for the checked wire result. Validation errors take
+    precedence over stale revisions. Both leave the preparation available.
+    [Write] and [Complete_duplicate] consume the preparation and its protection
+    request before effects run. [Persistence_finished] settles a write.
+    [Roll_back] requires restoring the runner's tentative changes. A failed
+    write requires a new preparation from restored durable state.
+    [Publish_commit] allows publishing the settled change.
+
+    A covered acceptance requires durable origin evidence for every member.
+    A matching terminal or pending Stale reply may be a duplicate. *)
+
+val advance_cursor : Types.server_cursor -> int -> (Types.server_cursor, string) result
+
+val expected_origin_cursor
+  :  baseline:Types.server_cursor option
+  -> ordinal:int option
+  -> count:int option
+  -> (Types.server_cursor, string) result
+
+val checksum_payload : string -> string

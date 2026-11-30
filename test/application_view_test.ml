@@ -1,6 +1,21 @@
 module Read = Worker_pure_read
 module Service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
 
+let open_detail_fixture routes ~block_id ~request_generation =
+  let target = Journal_routes.prepare_open routes ~block_id in
+  (Journal_routes.Test.step routes (Open_detail (target, request_generation))).next
+;;
+
+let route_graph_requests routes event =
+  let { Journal_routes.next; effects } = Journal_routes.Test.step routes event in
+  let requests =
+    List.map (function
+      | Journal_routes.Send_graph_request request -> request
+      | Discard_staged_attachment _ -> failwith "unexpected route cleanup") effects
+  in
+  next, requests
+;;
+
 (* Synthetic Timeline packets use a stable scope version. Keep their typed
    receipts and cursor positions on the same owner/query as the real protocol. *)
 let fixture_timeline_packet budget query ~items ~next =
@@ -133,9 +148,18 @@ let fixture_coordination ?account ?(version=1L) ?(phase=Logseq_db_worker.Graph_o
 
 (* A UI fixture uses the public pure permission owner. It proves wiring and
    one-use envelopes only; physical settlement has separate real Service tests. *)
+module Host_handoff_fixture = struct
+  include Logseq_db_worker_pure_reducer.Core.Host_handoff
+
+  let dispatch state_ref event =
+    let {next; effects}=step !state_ref event in
+    state_ref:=next;
+    effects
+end
+
 let fixture_host_handoffs ~lifetime ~registered ~baseline ~apply =
-  let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
-  let state=ref(H.empty ~lifetime) in
+  let module H=Host_handoff_fixture in
+  let state=ref (Result.get_ok (H.initial lifetime)) in
   let facts registration =
     let value=baseline registration in
     let sync=value.Service.baseline.state.sync in
@@ -149,10 +173,9 @@ let fixture_host_handoffs ~lifetime ~registered ~baseline ~apply =
     let request:H.request={version=plan.version;id=plan.id;registration=plan.registration;
       owner=plan.owner;change=plan.change;expected=plan.expected;
       captured=H.capture ~owner:plan.owner ~change:plan.change facts.scopes} in
-    let next,decision=H.prepare !state facts request in state:=next;
-    (match decision with H.Start attempt->
-      state:=H.settled !state attempt ~copy_generation:None;
-      (match H.phase !state plan.id with Some(H.Safe receipt)->Ok(Service.Coordination_host_prepared receipt)
+    (match H.dispatch state (H.Prepare_requested (facts,request)) with [H.Admission (H.Start attempt)]->
+      (match H.dispatch state (H.Preparation_finished (facts,attempt,None)) with
+       |[H.Settlement (Ok receipt)]->Ok(Service.Coordination_host_prepared receipt)
        |_->Error "UI fixture permission settlement failed")
      |_->Error "UI fixture refused host preparation")
   |Coordination_confirm_host_change receipt->
@@ -160,18 +183,20 @@ let fixture_host_handoffs ~lifetime ~registered ~baseline ~apply =
       |> Result.map(fun consumed->Service.Coordination_host_confirmed(receipt,consumed))
   |Coordination_apply_host_change receipt->
     let request=H.receipt_request receipt in
-    let next,result=H.consume !state (facts request.registration)receipt in state:=next;
-    (match result with Error _->Error "UI fixture refused stale or reused permission"
-     |Ok change->Result.map(fun()->state:=H.completed !state receipt;
-       Service.Coordination_host_applied request.id)(apply context change))
+    (match H.dispatch state (H.Consume_requested (facts request.registration,receipt)) with
+     |[H.Consumption (Ok change)]->Result.map(fun()->
+       ignore (H.dispatch state (H.Action_completed receipt) : H.output_instruction list);
+       Service.Coordination_host_applied request.id)(apply context change)
+     |_->Error "UI fixture refused stale or reused permission")
   |_->Error "Not a UI fixture host operation"
 ;;
 
 module Root_state = struct
   include Application.Root_navigation
+  let create ~graph_generation = Result.get_ok (Test.initial (Graph_generation graph_generation))
   let step state event =
-    let next, cleanup = Application.Root_navigation.step state event in
-    Alcotest.(check int) "state-only fixture has no resources to retire" 0 (Rrbvec.length cleanup);
+    let { next; effects } = Test.step state event in
+    Alcotest.(check int) "state-only fixture has no resources to retire" 0 (List.length effects);
     next
 end
 
@@ -387,41 +412,50 @@ let test_byte_formatting () =
 
 let test_admission_refresh_coalesces_and_fences_generations () =
   let open Journal_admission_refresh in
+  let step state event =
+    let transition = Test.step state event in
+    Alcotest.(check bool) (Test.show_input_event event ^ " precondition") true
+      (Test.precond state event);
+    Alcotest.(check bool) (Test.show_input_event event ^ " postcondition") true
+      (Test.postcond state event transition);
+    transition.next, transition.effects
+  in
   let request graph_generation request_generation
     : Journal_graph_request.admission_request
     =
     { graph_generation; request_generation }
   in
-  let state, directive = open_ closed ~graph_generation:4 ~graph_open:true in
+  let initial = match Test.initial () with Ok state -> state | Error _ -> . in
+  let state, effects = step initial (Opened { graph_generation = 4; graph_open = true }) in
   Alcotest.(check bool)
     "open requests inspection"
     true
-    (directive = Request (request 4 1L));
-  let state, directive = trigger state ~graph_generation:4 ~graph_open:true in
-  Alcotest.(check bool) "in-flight trigger coalesces" true (directive = No_request);
-  let state, directive =
-    complete state ~request:(request 4 1L) ~result:(Inspected admission_inspection)
+    (effects = [ Inspect_admission (request 4 1L) ]);
+  let state, effects = step state (Refresh_requested { graph_generation = 4; graph_open = true }) in
+  Alcotest.(check bool) "in-flight trigger coalesces" true (effects = []);
+  let state, effects =
+    step state (Inspection_completed (request 4 1L, Inspected admission_inspection))
   in
-  Alcotest.(check bool) "one follow-up requested" true (directive = Request (request 4 2L));
-  let state, directive =
-    complete state ~request:(request 4 2L) ~result:(Inspected admission_inspection)
+  Alcotest.(check bool) "one follow-up requested" true (effects = [ Inspect_admission (request 4 2L) ]);
+  let state, effects =
+    step state (Inspection_completed (request 4 2L, Inspected admission_inspection))
   in
-  Alcotest.(check bool) "follow-up completes idle" true (directive = No_request);
-  let state, directive = trigger state ~graph_generation:5 ~graph_open:true in
+  Alcotest.(check bool) "follow-up completes idle" true (effects = []);
+  let state, effects = step state (Refresh_requested { graph_generation = 5; graph_open = true }) in
   Alcotest.(check bool)
     "new generation requests inspection"
     true
-    (directive = Request (request 5 3L));
-  let state, directive =
-    complete state ~request:(request 4 2L) ~result:(Inspected admission_inspection)
+    (effects = [ Inspect_admission (request 5 3L) ]);
+  let state, effects =
+    step state (Inspection_completed (request 4 2L, Inspected admission_inspection))
   in
-  Alcotest.(check bool) "stale generation ignored" true (directive = No_request);
+  Alcotest.(check bool) "stale generation ignored" true (effects = []);
   Alcotest.(check bool) "new generation remains loading" true (observation state = Loading);
-  let state = close state in
-  let state, directive =
-    complete state ~request:(request 5 3L) ~result:(Inspected admission_inspection)
+  let state, _ = step state Closed in
+  let state, effects =
+    step state (Inspection_completed (request 5 3L, Inspected admission_inspection))
   in
-  Alcotest.(check bool) "closed view ignores completion" true (directive = No_request);
+  Alcotest.(check bool) "closed view ignores completion" true (effects = []);
   Alcotest.(check bool) "closed view unavailable" true (observation state = Unavailable)
 ;;
 
@@ -432,7 +466,7 @@ let test_block_identity_admission_boundary () =
   in
   let creation_time = time 1_800_000_000_000L in
   let entropy () = Bytes.make 16 '\000' in
-  let draft = Journal_capture.create ~session_number:99L ~source:"Keep this draft" in
+  let draft = Result.get_ok (Journal_capture.Test.initial { session_number = 99L; source = "Keep this draft" }) in
   let admit block_id =
     Journal_capture.admit_save
       draft
@@ -5677,7 +5711,7 @@ let with_timeline_media_row run =
     Lui_app.create_with_extensions
       backend
       Journal_lui_native.registry
-      (Journal_routes.create (), 1)
+      ((Result.get_ok (Journal_routes.Test.initial ())), 1)
       (fun _ next -> next)
       (fun _ source _ ->
          Lui_elements.dyn
@@ -5721,38 +5755,25 @@ let test_timeline_media_identity_across_detail_routes () =
     (fun destination ->
        with_timeline_media_row (fun _ block find_text update ops ->
          let initial =
-           Journal_routes.select_destination (Journal_routes.create ()) destination
+           (Journal_routes.Test.step (Result.get_ok (Journal_routes.Test.initial ())) (Select_destination destination)).next
          in
          update initial 1;
          let source = Journal_model.source block in
          let original = find_text source in
          let loading =
-           Journal_routes.open_detail
-             initial
-             ~block_id:(Journal_model.id block)
-             ~request_generation:10L
+           (open_detail_fixture initial ~block_id:(Journal_model.id block) ~request_generation:10L)
          in
          let loaded =
-           Journal_routes.apply_detail_response
-             loading
-             ~request_generation:10L
-             { root = block; children = { blocks = []; continuation = None } }
+           (Journal_routes.Test.step loading (Detail_loaded (10L, { root = block; children = { blocks = []; continuation = None } }))).next
          in
          let failed =
-           Journal_routes.apply_detail_failure
-             loading
-             ~request_generation:10L
-             ~missing:false
-             ~message:"Retry"
+           (Journal_routes.Test.step loading (Detail_failed { block_id = None; request_generation = 10L; stale_cursor = false; missing = false; message = "Retry" })).next
          in
          let missing =
-           Journal_routes.apply_missing_detail loading ~request_generation:10L
+           (Journal_routes.Test.step loading (Detail_failed { block_id = None; request_generation = 10L; stale_cursor = false; missing = true; message = "Block unavailable" })).next
          in
          let reopened =
-           Journal_routes.open_detail
-             loaded
-             ~block_id:(Journal_model.id block)
-             ~request_generation:11L
+           (open_detail_fixture loaded ~block_id:(Journal_model.id block) ~request_generation:11L)
          in
          List.iter
            (fun (label, routes) ->
@@ -5778,15 +5799,15 @@ let test_timeline_media_identity_across_detail_routes () =
            ; "missing", missing
            ; "reopened", reopened
            ; ( "runtime replacement while Detail is retained"
-             , Journal_routes.runtime_replaced loaded )
-           ; "back", Journal_routes.back reopened
+             , (Journal_routes.Test.step loaded Runtime_replaced).next )
+           ; "back", (Journal_routes.Test.step reopened Back).next
            ]))
     [ Journal_routes.Journals; Favorites ]
 ;;
 
 let test_timeline_media_bounded_body_and_owner_replacement () =
   with_timeline_media_row (fun _ block find_text update ops ->
-    let initial = Journal_routes.create () in
+    let initial = Result.get_ok (Journal_routes.Test.initial ()) in
     let no_expansion () =
       Alcotest.(check bool) "no local expansion action" false
         (List.exists (function
@@ -5794,14 +5815,11 @@ let test_timeline_media_bounded_body_and_owner_replacement () =
           | _ -> false) (ops ())) in
     no_expansion ();
     let loading =
-      Journal_routes.open_detail
-        initial
-        ~block_id:(Journal_model.id block)
-        ~request_generation:10L
+      (open_detail_fixture initial ~block_id:(Journal_model.id block) ~request_generation:10L)
     in
     update loading 1;
     no_expansion ();
-    update (Journal_routes.back loading) 1;
+    update (Journal_routes.Test.step loading Back).next 1;
     no_expansion ();
     let original = find_text (Journal_model.source block) in
     update initial 2;
@@ -5811,7 +5829,7 @@ let test_timeline_media_bounded_body_and_owner_replacement () =
       (original <> find_text (Journal_model.source block));
     no_expansion ();
     let journals = find_text (Journal_model.source block) in
-    update (Journal_routes.select_destination initial Favorites) 2;
+    update (Journal_routes.Test.step initial (Select_destination Favorites)).next 2;
     Alcotest.(check bool)
       "Favorites is an independent presentation owner"
       true
@@ -5871,17 +5889,14 @@ let test_detail_page_property_value_presentation () =
       ~properties:[property] ~child_count:1 in
     let child=make 3 ~parent_id:(if page_root then None else Some (id root_id))
       ~source:"Property value body" ~properties:[marker] ~child_count:0 in
-    let routes=Journal_routes.open_detail (Journal_routes.create ())
-      ~block_id:(id root_id) ~request_generation:1L
-      |> fun routes -> Journal_routes.apply_detail_response routes ~request_generation:1L
-        {root;children={blocks=[child];continuation=None}} in
-    let routes, reads=Journal_routes.load_initial routes in
+    let routes=open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(id root_id) ~request_generation:1L
+      |> fun routes -> (Journal_routes.Test.step routes (Detail_loaded (1L, {root;children={blocks=[child];continuation=None}}))).next in
+    let routes, reads=route_graph_requests routes Load_initial in
     let routes=List.fold_left (fun routes -> function
       | Journal_graph_request.Load_detail request ->
         Alcotest.(check string) "prepare the property's complete leaf body"
           (id 3) request.block_id;
-        Journal_routes.apply_detail_response routes ~request_generation:request.request_generation
-          {root=child;children={blocks=[];continuation=None}}
+        (Journal_routes.Test.step routes (Detail_loaded (request.request_generation, {root=child;children={blocks=[];continuation=None}}))).next
       | _ -> Alcotest.fail "unexpected initial detail request") routes reads in
     Alcotest.(check bool) "initial body is prepared before rendering" true
       (Option.is_some (Journal_routes.detail routes));
@@ -6179,9 +6194,10 @@ let test_timeline_relative_date_headers () =
           ; entries = [{block=block day; child_summaries=[]}]; has_more_entries = false; continuation = None }) days
       ; slot_count = 5; continuation = None; prioritized_day = None }
     in
-    let state = T.empty ~today
-      |> fun state -> T.begin_request state ~generation:1L (Feed { cursor = None })
-      |> fun state -> T.apply_feed state ~generation:1L feed
+    let advance state event = (T.step state event).next in
+    let state = T.initial { today } |> Result.get_ok
+      |> fun state -> advance state (Begin_request { generation = 1L; request = Feed { cursor = None } })
+      |> fun state -> advance state (Apply_feed { generation = 1L; feed })
     in
     let build state = Journal_timeline.view ~state
       ~render_source:Fun.id ~render_media:(fun ~title:_ ~root:_ ~image_children:_ child -> child)
@@ -6210,7 +6226,7 @@ let test_timeline_relative_date_headers () =
       assert_label today (Some "today");
       assert_label yesterday (Some "yesterday");
       assert_label other None;
-      ignore (Lui_app.send app (T.set_today state ~today:yesterday));
+      ignore (Lui_app.send app (advance state (Set_today { today = yesterday })));
       ignore (Lui_app.flush app);
       assert_label yesterday (Some "today");
       assert_label today None)
@@ -6453,43 +6469,7 @@ let test_fixture_exception_cleanup exception_ =
   check_fixture_worker_idle ()
 ;;
 
-(* Build opaque unlock evidence through the production reducer, including its
-   actual key-package and attachment owners. No boolean-to-receipt fixture. *)
-let synthetic_unlock_prompt graph_id =
-  let module C = Logseq_sync_pure_reducer.Core in
-  let limits = C.limits ~maximum_response_bytes:Logseq_db_types.Limits.maximum_response_bytes
-    ~maximum_artifact_bytes:1048576 ~submission_batch_size:32 |> Result.get_ok in
-  let initial = C.config ~managed_sync_origin:(Uri.of_string "https://example.invalid") ~limits
-    |> Result.get_ok |> C.initial |> Result.get_ok in
-  let permitted = C.step initial (C.Sign_in_requested
-    { account_generation = 0; presentation_generation = 0 }) in
-  let auth = C.step permitted.next (C.Account_authenticated { user_id = Some "synthetic-user" }) in
-  let graph : C.graph = { graph_id; name = "Private Journal"; encrypted = true
-    ; schema = { major = 65; minor = 33; exact = true } } in
-  let catalog = List.find_map (function
-    | C.Run (C.Request (ticket, C.Fetch_catalog _)) -> Some (C.step auth.next
-        (C.Runner_completed (C.Completion (ticket, Ok [graph]))))
-    | _ -> None) auth.effects |> Option.get in
-  let selected = C.step catalog.next (C.Graph_selected graph_id) in
-  let mirror = List.find_map (function C.Delegate (C.Inspect_mirror request) -> Some request
-    | _ -> None) selected.effects |> Option.get in
-  let local = C.step selected.next (C.Mirror_inspected (C.Mirror_available mirror)) in
-  let prepare = List.find_map (function
-    | C.Run (C.Request (ticket, C.Load_and_unlock_graph_key _)) -> Some (C.step local.next
-        (C.Runner_completed (C.Completion (ticket, Error (C.Effect_failed "synthetic missing key")))))
-    | _ -> None) local.effects |> Option.get in
-  let wrapped = List.find_map (function
-    | C.Run (C.Request (ticket, C.Fetch_e2ee_graph_key _)) -> Some (C.step prepare.next
-        (C.Runner_completed (C.Completion (ticket, Ok "synthetic-wrapped"))))
-    | _ -> None) prepare.effects |> Option.get in
-  List.find_map (function
-    | C.Run (C.Request (ticket, C.Fetch_e2ee_user_keys _)) -> Some (C.step wrapped.next
-        (C.Runner_completed (C.Completion (ticket, Ok "synthetic-package"))))
-    | _ -> None) wrapped.effects |> Option.get
-;;
-
-(* Application owns password admission and UI. No public pure root event exists
-   for E2EE; this fixture exercises mounted Application through its public hooks. *)
+(* Exercise password-field and worker wiring through mounted Application. *)
 let unlock_fixture ?(worker_failure = false) ?(queue_full = false) ?(fail_init = false) ?(cold_start = false)
     ?(attach_mirror = false) ?(graph_first = false)
     ?(attachment_stage = Atomic.make 0) ?(finish_attachment = Atomic.make true)
@@ -6503,7 +6483,7 @@ let unlock_fixture ?(worker_failure = false) ?(queue_full = false) ?(fail_init =
     |> Result.get_ok
   in
   let module C = Logseq_sync_pure_reducer.Core in
-  let prompt = synthetic_unlock_prompt graph_id in
+  let prompt = Unlock_test_fixture.synthetic_unlock_prompt graph_id in
   let core = ref prompt.next in
   let manager : Service.state =
     { snapshot =
@@ -7004,8 +6984,8 @@ let test_native_authority_precedes_delayed_local_binding () =
     let staged=match Journal_asset_import.decode_event(Yojson.Safe.to_string
       (`Assoc["action",`String "picked";"selection",selection])) with
       |Ok(Picked(staged,_))->staged|_->failwith "invalid account attachment fixture" in
-    let capture=Journal_capture.create ~session_number:1L ~source:"private account draft"
-      |> fun capture->Journal_capture.add_attachment capture staged in
+    let capture=(Result.get_ok (Journal_capture.Test.initial { session_number = 1L; source = "private account draft" }))
+      |> fun capture->(Journal_capture.Test.step capture (Add_attachment staged)).next in
     Result.get_ok(Drafts.save store [Drafts.{graph=identity;parent=None;capture}]);
     Unix.unlink media;
     let startup = Logseq_db_worker.Config.create
@@ -7552,69 +7532,137 @@ let test_picker_presence_native_patch_lifecycle () =
 ;;
 
 let test_account_pure_lifecycle_latest_after_actual_retirement () =
-  let module A=Application.Account_pure_lifecycle in
-  let ticket=Journal_startup.Presentation.create() |> Journal_startup.Presentation.account_ticket in
-  let verified user_id:A.verification={ticket;user_id} in
-  let waiting,effects=A.observe A.initial ~needs_retirement:true(verified(Some "B")) in
+  let module A = Application.Account_pure_lifecycle in
+  let module T = A.Test in
+  let ticket =
+    Journal_startup.Presentation.(initial () |> Result.get_ok |> account_ticket)
+  in
+  let verified user_id : A.verification = { ticket; user_id } in
+  let step state input =
+    Alcotest.(check bool) "admissible event" true (T.precond state input);
+    let transition = T.step state input in
+    Alcotest.(check bool) (T.show_input_event input) true (T.postcond state input transition);
+    transition.next, transition.effects
+  in
+  let verify state ~needs_retirement user_id =
+    step state (A.Verified { verification = verified user_id; needs_retirement })
+  in
+  let initial = Result.get_ok (T.initial ()) in
+  let waiting, effects = verify initial ~needs_retirement:true (Some "B") in
   Alcotest.(check bool) "new account revokes old authority before joining" true
-    (List.exists(function A.Revoke _->true|_->false)effects);
-  Alcotest.(check bool) "old resource owner must retire" true(List.mem A.Retire_previous effects);
+    (List.exists (function A.Revoke _ -> true | _ -> false) effects);
+  Alcotest.(check bool) "old resource owner must retire" true (List.mem A.Retire_previous effects);
   Alcotest.(check bool) "new authority not installed before real retirement" false
-    (List.exists(function A.Install _->true|_->false)effects);
-  let latest,effects=A.observe waiting ~needs_retirement:true(verified(Some "C")) in
-  Alcotest.(check bool) "later verification does not repeat in-flight retirement" false(List.mem A.Retire_previous effects);
-  let settled,effects=A.retired latest in
-  let claim=match effects with [A.Install claim]->claim|_->Alcotest.fail "latest claim missing" in
+    (List.exists (function A.Install _ -> true | _ -> false) effects);
+  let latest, effects = verify waiting ~needs_retirement:true (Some "C") in
+  Alcotest.(check bool) "later verification does not repeat in-flight retirement" false
+    (List.mem A.Retire_previous effects);
+  let settled, effects = step latest A.Previous_retired in
+  let claim =
+    match effects with
+    | [ A.Install claim ] -> claim
+    | _ -> Alcotest.fail "latest claim missing"
+  in
   Alcotest.(check bool) "only latest verified account installs after actual retirement" true
-    (A.verification claim=verified(Some "C") && A.current settled claim && not(A.waiting settled));
-  let revoked,_=A.observe settled ~needs_retirement:false(verified None) in
-  Alcotest.(check bool) "queued old install cannot undo a newer None" false(A.current revoked claim);
-  let changed,_=A.observe settled ~needs_retirement:false(verified(Some "D")) in
-  Alcotest.(check bool) "queued old install cannot undo a newer identity" false(A.current changed claim);
-  Alcotest.(check bool) "termination revokes queued install" false(A.current(A.stop settled)claim);
-  let stopped,pending=A.retired(A.stop latest) in
-  Alcotest.(check bool) "retirement during termination cannot emit an install" true(pending=[] && not(A.waiting stopped));
-  let revoked,effects=A.observe waiting ~needs_retirement:true(verified None) in
-  Alcotest.(check bool) "None revokes immediately during cleanup" true(List.exists(function A.Revoke _->true|_->false)effects);
-  let _,effects=A.retired revoked in
-  Alcotest.(check int) "late cleanup cannot resurrect prior pending account" 0(List.length effects)
+    (A.verification claim = verified (Some "C") && A.current settled claim && not (A.waiting settled));
+  let revoked, _ = verify settled ~needs_retirement:false None in
+  Alcotest.(check bool) "queued old install cannot undo a newer None" false (A.current revoked claim);
+  let changed, _ = verify settled ~needs_retirement:false (Some "D") in
+  Alcotest.(check bool) "queued old install cannot undo a newer identity" false (A.current changed claim);
+  let repeated, _ = verify changed ~needs_retirement:false (Some "C") in
+  Alcotest.(check bool) "same identity and ticket require a fresh claim" false (A.current repeated claim);
+  let stopping, _ = step settled A.Stop in
+  Alcotest.(check bool) "termination revokes queued install" false (A.current stopping claim);
+  let stopping_with_retirement, _ = step latest A.Stop in
+  let stopped, pending = step stopping_with_retirement A.Previous_retired in
+  Alcotest.(check bool) "retirement during termination cannot emit an install" true
+    (pending = [] && not (A.waiting stopped));
+  let revoked, effects = verify waiting ~needs_retirement:true None in
+  Alcotest.(check bool) "None revokes immediately during cleanup" true
+    (List.exists (function A.Revoke _ -> true | _ -> false) effects);
+  let _, effects = step revoked A.Previous_retired in
+  Alcotest.(check int) "late cleanup cannot resurrect prior pending account" 0 (List.length effects)
 ;;
 
 let test_account_pure_lifecycle_properties () =
-  let module A=Application.Account_pure_lifecycle in
-  let ticket=Journal_startup.Presentation.create() |> Journal_startup.Presentation.account_ticket in
-  let run actions=
-    let state=ref A.initial and latest=ref None and stopping=ref false and queued=ref [] in
-    let accept instructions=List.iter(function A.Install claim->queued:=claim::!queued|_->())instructions in
-    List.iter(fun action->
-      let before= !state in
-      let immutable=List.map(fun claim->claim,A.current before claim)!queued in
-      (match action mod 8 with
-       |0|1|2|3->
-         let verification:A.verification={ticket;user_id=(match action mod 3 with 0->None|1->Some "A"|_->Some "B")} in
-         if not !stopping || verification.user_id=None then latest:=Some verification;
-         let next,instructions=A.observe before ~needs_retirement:(action mod 2=0) verification in
-         if verification.user_id=None then Alcotest.(check bool) "None revokes immediately" true
-           (List.exists(function A.Revoke _->true|_->false)instructions);
-         state:=next;accept instructions
-       |4->let next,instructions=A.retired before in state:=next;accept instructions
-       |5->state:=A.stop before;stopping:=true;latest:=None
-       |6->state:=A.resume before;stopping:=false;latest:=None
-       |_->state:=A.invalidate before;latest:=None);
-      List.iter(fun(claim,was_current)->Alcotest.(check bool) "old pure account state remains immutable" was_current(A.current before claim))immutable;
-      List.iter(fun claim->if A.current !state claim then (
-        Alcotest.(check bool) "delayed install belongs to latest native verification" true(!latest=Some(A.verification claim));
-        Alcotest.(check bool) "delayed install cannot reopen a stopping application" false !stopping))!queued)actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=let rec drop prefix=function []->actions
-    |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-    |head::rest->drop(head::prefix)rest in drop [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0x41555448;seed|] in
-    let actions=[2;1;4;0;4;5;4;6;2;4;7;4] @ List.init 80(fun _->Random.State.int random 128) in
-    if fails actions then Alcotest.failf "account lifecycle seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let module A = Application.Account_pure_lifecycle in
+  let module T = A.Test in
+  let initial = Result.get_ok (T.initial ()) in
+  let ticket =
+    Journal_startup.Presentation.(initial () |> Result.get_ok |> account_ticket)
+  in
+  let verify needs_retirement user_id : A.input_event =
+    Verified { verification = { ticket; user_id }; needs_retirement }
+  in
+  let prefix =
+    [ verify true (Some "B"); verify false (Some "A"); A.Previous_retired
+    ; verify true None; A.Previous_retired; A.Stop; A.Previous_retired
+    ; A.Resume; verify true (Some "B"); A.Previous_retired; A.Invalidate; A.Previous_retired
+    ]
+  in
+  let advance state input = (T.step state input).next in
+  let generate random =
+    let rec tail state remaining inputs =
+      if remaining = 0 then List.rev inputs
+      else
+        let input = QCheck.Gen.generate1 ~rand:random (T.arb_input_event state).gen in
+        tail (advance state input) (remaining - 1) (input :: inputs)
+    in
+    tail (List.fold_left advance initial prefix) 80 (List.rev prefix)
+  in
+  let admissible inputs =
+    let rec loop state = function
+      | [] -> true
+      | input :: rest -> T.precond state input && loop (advance state input) rest
+    in
+    loop initial inputs
+  in
+  let run inputs =
+    let state = ref initial and latest = ref None and stopping = ref false and queued = ref [] in
+    List.iter
+      (fun input ->
+        let before = !state in
+        let immutable = List.map (fun claim -> claim, A.current before claim) !queued in
+        let transition = T.step before input in
+        Alcotest.(check bool) "generated event is admissible" true (T.precond before input);
+        Alcotest.(check bool) (T.show_input_event input) true (T.postcond before input transition);
+        (match input with
+         | A.Verified { verification; _ } ->
+           if not !stopping || verification.user_id = None then latest := Some verification;
+           if verification.user_id = None then
+             Alcotest.(check bool) "None revokes immediately" true
+               (List.exists (function A.Revoke _ -> true | _ -> false) transition.effects)
+         | A.Previous_retired -> ()
+         | A.Stop -> stopping := true; latest := None
+         | A.Resume -> stopping := false; latest := None
+         | A.Invalidate -> latest := None);
+        state := transition.next;
+        List.iter
+          (function A.Install claim -> queued := claim :: !queued | _ -> ())
+          transition.effects;
+        List.iter
+          (fun (claim, was_current) ->
+            Alcotest.(check bool) "old pure account state remains immutable"
+              was_current (A.current before claim))
+          immutable;
+        List.iter
+          (fun claim ->
+            if A.current !state claim then (
+              Alcotest.(check bool) "delayed install belongs to latest native verification" true
+                (!latest = Some (A.verification claim));
+              Alcotest.(check bool) "delayed install cannot reopen a stopping application"
+                false !stopping))
+          !queued)
+      inputs;
+    true
+  in
+  let arbitrary =
+    QCheck.make ~print:(QCheck.Print.list T.show_input_event)
+      ~shrink:(QCheck.Shrink.filter admissible QCheck.Shrink.list_spine)
+      generate
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0x41555448 |])
+    (QCheck.Test.make ~count:100 ~name:"account revocation and retirement" arbitrary run)
 ;;
 
 let test_graph_picker_controls scenario () =
@@ -7657,8 +7705,8 @@ let test_graph_picker_controls scenario () =
     fixture_coordination ~version ?account:(if value.snapshot.startup.authenticated then Some(resident_scope first 1).account else None) value registration in
   let coordination_registration=Atomic.make None and coordination_version=Atomic.make 1 in
   let current = Atomic.make manager and commands = Atomic.make [] in
-  let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
-  let handoffs=ref(H.empty ~lifetime:(uuid 90000)) in
+  let module H=Host_handoff_fixture in
+  let handoffs=ref (Result.get_ok (H.initial (uuid 90000))) in
   let host_prepared=Atomic.make 0 and host_applied=Atomic.make 0 in
   let prepare_held=Atomic.make false and release_prepare=Atomic.make false in
   let prepare_failed=Atomic.make false and registration_count=Atomic.make 0 in
@@ -7738,13 +7786,12 @@ let test_graph_picker_controls scenario () =
           let request:H.request={version=plan.version;id=plan.id;registration=plan.registration;
             owner=plan.owner;change=plan.change;expected=plan.expected;
             captured=H.capture ~owner:plan.owner ~change:plan.change scopes} in
-          let next,admission=H.prepare !handoffs facts request in handoffs:=next;
-          (match admission with H.Start attempt->
+          (match H.dispatch handoffs (H.Prepare_requested (facts,request)) with [H.Admission (H.Start attempt)]->
             let copy_generation=match plan.change with H.Remove_graph _->
               Some(Logseq_overlay_db.Types.Mirror_generation.of_string "mirror-generation:v1:ui-fixture-only" |> Result.get_ok)
               |_->None in
-            handoffs:=H.settled !handoffs attempt ~copy_generation;
-            (match H.phase !handoffs plan.id with Some(H.Safe receipt)->
+            (match H.dispatch handoffs (H.Preparation_finished (facts,attempt,copy_generation)) with
+             |[H.Settlement (Ok receipt)]->
               Atomic.incr host_prepared;Ok(Service.Coordination_host_prepared receipt)
              |_->Error "Fixture host settlement refused")
            |_->Error "Fixture host plan refused")
@@ -7760,8 +7807,8 @@ let test_graph_picker_controls scenario () =
             registration=Atomic.get coordination_registration;account=baseline.baseline.state.sync.account;
             scopes=Rrbvec.of_list(List.map fst baseline.baseline.state.sync.residents);
             catalog=Rrbvec.of_list(List.map(fun(g:Service.graph)->g.graph_id)(Atomic.get current).snapshot.catalog)} in
-          let next,result=H.consume !handoffs facts receipt in handoffs:=next;
-          (match result with Ok(H.Close_graph graph_id)->
+          (match H.dispatch handoffs (H.Consume_requested (facts,receipt)) with
+           |[H.Consumption (Ok (H.Close_graph graph_id))]->
             let previous=Atomic.get current in
             let resident_graphs=List.filter((<>)graph_id)previous.snapshot.resident_graphs in
             let resident_scopes=List.filter(fun(scope:Service.asset_scope)->scope.graph_id<>graph_id)previous.snapshot.resident_scopes in
@@ -7772,13 +7819,15 @@ let test_graph_picker_controls scenario () =
                 |Some scope->scope.graph_generation|None->previous.snapshot.startup.graph_generation)selected_graph in
             publish{previous with snapshot={previous.snapshot with resident_graphs;resident_scopes;selected_graph;
               startup={previous.snapshot.startup with graph_generation;awaiting_selection=selected_graph=None}}};
-            handoffs:=H.completed !handoffs receipt;Atomic.incr host_applied;
+            ignore (H.dispatch handoffs (H.Action_completed receipt) : H.output_instruction list);
+            Atomic.incr host_applied;
             Ok(Service.Coordination_host_applied request.id)
-           |Ok(H.Remove_graph(graph_id,_))->
+           |[H.Consumption (Ok (H.Remove_graph(graph_id,_)))]->
              let result=delete_copy{graph_id;account_generation=request.owner.account_generation} in
-             handoffs:=H.completed !handoffs receipt;Atomic.incr host_applied;
+             ignore (H.dispatch handoffs (H.Action_completed receipt) : H.output_instruction list);
+             Atomic.incr host_applied;
              Result.map(fun()->Service.Coordination_host_applied request.id)result
-           |Ok(H.Replace_account|H.Stop_connection)->
+           |[H.Consumption (Ok (H.Replace_account|H.Stop_connection))]->
              let previous=Atomic.get current in
              publish{previous with snapshot={previous.snapshot with selected_graph=None;
                resident_graphs=[];resident_scopes=[];

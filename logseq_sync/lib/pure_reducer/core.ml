@@ -393,7 +393,7 @@ type encrypted_values = (string * string) list
 type decryption_batch =
   { scope : graph_scope
   ; key : graph_key_handle
-  ; protected_values : (string * string) list
+  ; protected_values : encrypted_values
   }
 
 type decrypted_values = string list
@@ -566,7 +566,7 @@ type protected_request =
   }
 
 type protected_value =
-  | Encrypted_values of (string * string) list
+  | Encrypted_values of encrypted_values
   | Decrypted_value of string
 
 type protected_result = (protected_value, effect_error) result
@@ -1088,7 +1088,7 @@ let initial_startup =
   }
 ;;
 
-let initial config =
+let initialize config =
   let snapshot =
     { local_deletion = None
     ; sync_phase = Offline
@@ -1168,9 +1168,13 @@ let asset_context core =
   | _ -> None
 ;;
 
+type input_event = event
+type output_instruction = instruction
+type init_error = create_error
+
 type transition =
   { next : t
-  ; effects : instruction list
+  ; effects : output_instruction list
   }
 
 let unchanged next = { next; effects = [] }
@@ -3091,9 +3095,12 @@ let consume_completion core = function
              (match core.public_state.snapshot.unlock with
               | Unlock_running submission ->
                 let failed = fail core During_e2ee message in
+                (* Reuse the key material with a fresh challenge identity.
+                   The manager can coalesce running and failure snapshots. *)
+                let challenge = { submission.challenge with challenge_id = submission.operation_id } in
                 let next = set_snapshot { failed.next with bootstrap = core.bootstrap }
                   { failed.next.public_state.snapshot with
-                    unlock = Unlock_failed (Retry_password (submission.challenge, message)) } in
+                    unlock = Unlock_failed (Retry_password (challenge, message)) } in
                 { next; effects = [ publish next ] }
               | _ -> fail core During_e2ee message)
            | Fetch_e2ee_graph_key_kind
@@ -3279,7 +3286,7 @@ let deletion_blocks_event core event =
   | _ -> false
 ;;
 
-let step core event =
+let step_graph core event =
   if core.closed || deletion_blocks_event core event
   then unchanged core
   else (
@@ -3911,9 +3918,7 @@ let request_asset core (request : asset_request) =
     { issued with effects = cancelled @ issued.effects })
 ;;
 
-let graph_step = step
-
-let step core event =
+let step_assets core event =
   let transition =
     match event with
     | Asset_requested request -> request_asset core request
@@ -3921,7 +3926,7 @@ let step core event =
       complete_asset core ticket result
     | Runner_completed (Asset_cleanup_completion (ticket, result)) ->
       complete_asset core ticket.cleanup_ticket (Result.map (fun _ -> Asset_unit) result)
-    | _ -> graph_step core event
+    | _ -> step_graph core event
   in
   let current = if transition.next.closed then None else asset_context transition.next in
   let transition =
@@ -3971,8 +3976,6 @@ let step core event =
     retired
 ;;
 
-let asset_step = step
-
 let protected_output request result =
   Publish (Protected_finished { protected_request = request; protected_result = result })
 ;;
@@ -3986,7 +3989,7 @@ let protected_current core request =
     graph_key_handle_scope key = request.protected_scope
 ;;
 
-let step core event =
+let step_protected core event =
   let transition =
     match event with
     | Protected_requested request ->
@@ -4040,7 +4043,7 @@ let step core event =
           else result
         in
         { next; effects = [ protected_output ticket.protected_input result ] })
-    | _ -> asset_step core event
+    | _ -> step_assets core event
   in
   let active, retired =
     List.partition
@@ -4058,10 +4061,6 @@ let step core event =
           retired
   }
 ;;
-
-(* Physical ownership is distinct from the current graph. A scope change may
-   invalidate business events while the old socket still requires retirement. *)
-let step_business = step
 
 let cancel_reconnect core =
   match core.reconnect_timer with
@@ -4205,14 +4204,16 @@ let websocket_retired core scope =
   | _ -> unchanged core
 ;;
 
-let step core event =
+(* Physical ownership is distinct from the current graph. A scope change may
+   invalidate business events while the old socket still requires retirement. *)
+let step_websocket core event =
   match event with
   | Websocket_retired scope -> websocket_retired core scope
   | Websocket_closed (scope, termination) ->
     (match core.websocket_owner with
      | Some owner
        when owner.physical_scope = scope && owner.phase <> Retiring && not core.closed ->
-       let transition = step_business core event in
+       let transition = step_protected core event in
        let retry =
          match termination with
          | Recoverable_close _ -> true
@@ -4244,7 +4245,7 @@ let step core event =
            { core with websocket_owner = Some { owner with phase = Open } }
          | _ -> core
        in
-       let transition = step_business core event in
+       let transition = step_protected core event in
        let transition =
          match event with
          | Websocket_protocol_error _ ->
@@ -4273,7 +4274,7 @@ let step core event =
       in
       if same
       then unchanged core
-      else enforce_websocket_owner core (step_business core event))
+      else enforce_websocket_owner core (step_protected core event))
   | Timer_elapsed id
     when Option.fold ~none:false ~some:(fun (timer, _) -> timer = id) core.reconnect_timer
     ->
@@ -4286,7 +4287,7 @@ let step core event =
       && core.websocket_owner = None
     then enforce_websocket_owner core (start_websocket next scope.graph)
     else unchanged next
-  | _ -> enforce_websocket_owner core (step_business core event)
+  | _ -> enforce_websocket_owner core (step_protected core event)
 ;;
 
 let with_sync_cursor_diagnostics core (state : state) =
@@ -4316,10 +4317,8 @@ let with_sync_cursor_diagnostics core (state : state) =
   { state with diagnostics = { groups } }
 ;;
 
-let step_sync = step
-
-let step core event =
-  let transition = step_sync core event in
+let step_graph_policy core event =
+  let transition = step_websocket core event in
   let transition =
     if transition.next.force_pull_pending && transition.next.foreground
        && not transition.next.closed && network_allowed transition.next
@@ -4549,7 +4548,6 @@ let rec event_graph_scope core = function
           | Awaiting_pull_response timer | Awaiting_pull_retry timer -> timer=id | Applying_pull -> false) s.saved_pull_owner in
       if timer then Some s.saved_identity else None) (remember_current core).resident_sessions
   | _ -> None
-let step_graph_policy = step
 let scoped_publications (scope : graph_scope) effects = List.map (function
   | Publish (State_changed state) -> Publish (Session_state_changed (scope,state))
   | instruction -> instruction) effects
@@ -4594,7 +4592,7 @@ let run_session core (identity : graph_scope) event =
     {next;effects=if visible=Some fresh.graph_id then transition.effects
       else scoped_publications fresh transition.effects}
 let empty_session core =
-  let blank=initial core.config |> Result.get_ok in
+  let blank=initialize core.config |> Result.get_ok in
   let identity=Option.get core.current_graph_scope in
   let empty=freeze_session identity blank in
   let next=restore_session core empty in
@@ -4620,7 +4618,7 @@ let configure_residents core ids =
     if Option.is_some (scope_for_graph core ~graph_id:id) then core,effects else
     let base = match core.current_graph_scope with
       | Some _ -> empty_session core
-      | None -> let blank=initial core.config |> Result.get_ok in
+      | None -> let blank=initialize core.config |> Result.get_ok in
         let base={blank with host_fence=core.host_fence;host_cleanup_scopes=core.host_cleanup_scopes;user_id=core.user_id;next_effect_id=core.next_effect_id;
           pending_effects=List.filter is_catalog_fetch core.pending_effects;
           resident_order=core.resident_order;resident_enabled=true;resident_sessions=core.resident_sessions;
@@ -4663,7 +4661,7 @@ let resume_resident_network core =
       else scoped_publications session.saved_identity resumed.effects)) (remember_current core,[]) sessions in
   {next=restore_visible next original;effects}
 let cleanup_session core session =
-  let empty=freeze_session session.saved_identity (initial core.config |> Result.get_ok) in
+  let empty=freeze_session session.saved_identity (initialize core.config |> Result.get_ok) in
   {empty with saved_asset_known_scopes=session.saved_asset_known_scopes;
     saved_asset_retirement_observed=session.saved_asset_retirement_observed;
     saved_assets_pending=session.saved_assets_pending;
@@ -4683,7 +4681,7 @@ let prune_sessions core =
          key, or execution owner. Keep it for idempotent release even after a
          checked cache close, including a lost per-handle ACK. *)
       Some(cleanup_session core session))) core.resident_sessions}
-let step core event =
+let step_residents core event =
   match event with
   | Resident_graphs_changed ids -> configure_residents core ids
   | Graph_selected id when core.resident_enabled && List.mem id core.resident_order ->
@@ -4771,24 +4769,23 @@ let step core event =
       else {transition with next}
 ;;
 
-let step core event = let transition=step core event in
-  {transition with next=prune_sessions transition.next}
-
-let step core event =
-  let transition=step core event in
-  let scopes c=List.filter_map (fun id->scope_for_graph c ~graph_id:id) (resident_graphs c) in
-  let changed=transition.next.resident_enabled && scopes core<>scopes transition.next in
-  if changed then {transition with effects=transition.effects @ [Publish(Resident_scopes_changed(scopes transition.next))]}
-  else transition
+let step_resident_policy core event =
+  let { next; effects } = step_residents core event in
+  let next = prune_sessions next in
+  let scopes core =
+    List.filter_map (fun graph_id -> scope_for_graph core ~graph_id) (resident_graphs core)
+  in
+  let effects =
+    if next.resident_enabled && scopes core <> scopes next
+    then effects @ [ Publish (Resident_scopes_changed (scopes next)) ]
+    else effects
+  in
+  { next; effects }
 ;;
 
-let step core = function
-  |IO_fence_requested(id,scope)->{next=core;effects=[Run(Await_io(id,scope))]}
-  |IO_fence_completed _->unchanged core
-  |event->step core event
-;;
-
-let step core = function
+let step_host core = function
+  | IO_fence_requested (id, scope) -> { next = core; effects = [ Run (Await_io (id, scope)) ] }
+  | IO_fence_completed _ -> unchanged core
   |Host_fence_started fence->
     let current=Option.map(account_scope core)core.user_id in
     let owner_matches=Option.exists(fun (owner:account_scope)->
@@ -4820,6 +4817,309 @@ let step core = function
       && Option.exists(fun fence->fence.target=All_graphs)core.host_fence->unchanged core
   |(Catalog_refresh_requested _|Sign_in_requested _|Online_recovery_requested _)
     when Option.exists(fun fence->fence.target=All_graphs)core.host_fence->unchanged core
-  |event->step core event
+  |event->step_resident_policy core event
 ;;
 let host_fence_active core=core.host_fence
+
+module Machine : Stm_spec.S
+  with type t = t
+   and type input_event = input_event
+   and type output_instruction = output_instruction
+   and type config = config
+   and type init_error = init_error
+   and type transition = transition = struct
+  type nonrec t = t
+  type nonrec input_event = input_event
+  type nonrec output_instruction = output_instruction
+  type nonrec config = config
+  type nonrec init_error = init_error
+
+  type nonrec transition = transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  let initial = initialize
+  let step = step_host
+
+  let show_input_event = function
+    | Host_fence_started _ -> "Host_fence_started"
+    | Host_fence_released _ -> "Host_fence_released"
+    | IO_fence_requested _ -> "IO_fence_requested"
+    | IO_fence_completed _ -> "IO_fence_completed"
+    | Asset_requested _ -> "Asset_requested"
+    | Protected_requested _ -> "Protected_requested"
+    | Restore_local_account _ -> "Restore_local_account"
+    | Account_authenticated _ -> "Account_authenticated"
+    | Local_feed_acknowledged -> "Local_feed_acknowledged"
+    | Local_outbox_changed -> "Local_outbox_changed"
+    | Resident_graphs_changed _ -> "Resident_graphs_changed"
+    | Visible_graph_changed _ -> "Visible_graph_changed"
+    | Local_graph_outbox_changed _ -> "Local_graph_outbox_changed"
+    | Timeline_presented _ -> "Timeline_presented"
+    | Graph_selected _ -> "Graph_selected"
+    | Graph_picker_requested -> "Graph_picker_requested"
+    | Sign_in_requested _ -> "Sign_in_requested"
+    | Catalog_refresh_requested _ -> "Catalog_refresh_requested"
+    | Online_recovery_requested _ -> "Online_recovery_requested"
+    | Online_cancelled _ -> "Online_cancelled"
+    | Local_account_unavailable _ -> "Local_account_unavailable"
+    | E2ee_password_submitted _ -> "E2ee_password_submitted"
+    | Local_cache_deletion_requested _ -> "Local_cache_deletion_requested"
+    | Foreground_changed _ -> "Foreground_changed"
+    | Graph_detached _ -> "Graph_detached"
+    | Mirror_deleted _ -> "Mirror_deleted"
+    | Mirror_inspected _ -> "Mirror_inspected"
+    | Graph_attached _ -> "Graph_attached"
+    | Graph_attachment_failed _ -> "Graph_attachment_failed"
+    | Sync_inspected _ -> "Sync_inspected"
+    | Outbox_transition_applied _ -> "Outbox_transition_applied"
+    | Outbox_transition_superseded _ -> "Outbox_transition_superseded"
+    | Outbox_transition_failed _ -> "Outbox_transition_failed"
+    | Authoritative_batch_applied _ -> "Authoritative_batch_applied"
+    | Authoritative_batch_deferred _ -> "Authoritative_batch_deferred"
+    | Authoritative_batch_failed _ -> "Authoritative_batch_failed"
+    | Snapshot_activated _ -> "Snapshot_activated"
+    | Snapshot_activation_failed _ -> "Snapshot_activation_failed"
+    | Runner_completed _ -> "Runner_completed"
+    | Snapshot_download_progress _ -> "Snapshot_download_progress"
+    | Websocket_opened _ -> "Websocket_opened"
+    | Websocket_message _ -> "Websocket_message"
+    | Websocket_protocol_error _ -> "Websocket_protocol_error"
+    | Websocket_closed _ -> "Websocket_closed"
+    | Websocket_retired _ -> "Websocket_retired"
+    | Timer_elapsed _ -> "Timer_elapsed"
+    | Shutdown -> "Shutdown"
+
+  let show core =
+    let { sync_phase; startup; _ } = (state core).snapshot in
+    let phase =
+      match sync_phase with
+      | Offline -> "Offline"
+      | Connecting -> "Connecting"
+      | Pulling -> "Pulling"
+      | Submitting -> "Submitting"
+      | Current -> "Current"
+      | Paused -> "Paused"
+      | Failed -> "Failed"
+    in
+    Printf.sprintf
+      "Sync(phase=%s, authenticated=%b, account=%d, presentation=%d, graph=%d, residents=%d, closed=%b)"
+      phase
+      startup.authenticated
+      startup.account_generation
+      startup.presentation_generation
+      startup.graph_generation
+      (List.length (resident_graphs core))
+      core.closed
+  ;;
+end
+
+let initial = Machine.initial
+let step = Machine.step
+let show_input_event = Machine.show_input_event
+let show = Machine.show
+
+module Test : Stm_spec.TEST
+  with type t = t
+   and type input_event = input_event
+   and type output_instruction = output_instruction
+   and type config = config
+   and type init_error = init_error
+   and type transition = transition = struct
+  include Machine
+
+  let global_scope : effect_scope =
+    { account_generation = None
+    ; graph_generation = None
+    ; connection_generation = None
+    ; presentation_generation = None
+    ; lifecycle_generation = None
+    }
+  ;;
+
+  let io_scope core =
+    match admitted_graph_scope core with
+    | Some graph -> effect_scope_of_graph graph
+    | None ->
+      Option.fold ~none:global_scope
+        ~some:(fun user -> effect_scope_of_account (account_scope core user))
+        core.user_id
+  ;;
+
+  (* Account/connection properties below observe the single-graph protocol.
+     Resident routing can independently publish work for other graph owners. *)
+  let single_graph_turn core =
+    not (core.resident_enabled || core.closed || core.force_pull_pending)
+  ;;
+
+  let precond core = function
+    | IO_fence_requested (id, scope) -> id >= 0L && scope = io_scope core
+    | IO_fence_completed (id, _, _) -> id >= 0L
+    | Sign_in_requested _ | Online_cancelled _ ->
+      single_graph_turn core && Option.is_none core.host_fence
+    | Websocket_opened scope ->
+      single_graph_turn core
+      && Option.for_all
+           (fun owner -> owner.phase = Retiring || owner.physical_scope <> scope
+                         || not (connection_is_current core scope))
+           core.websocket_owner
+    | Websocket_closed (scope, _) ->
+      single_graph_turn core
+      && Option.for_all
+           (fun owner -> owner.phase = Retiring || owner.physical_scope <> scope
+                         || connection_is_current core scope)
+           core.websocket_owner
+    | Websocket_retired _ -> single_graph_turn core
+    | _ -> false
+  ;;
+
+  let preserves_graph before next =
+    admitted_graph_scope next = admitted_graph_scope before
+    && (state next).snapshot.selected_graph = (state before).snapshot.selected_graph
+  ;;
+
+  let same_observation before next =
+    state next = state before
+    && preserves_graph before next
+    && next.websocket_owner = before.websocket_owner
+    && next.reconnect_timer = before.reconnect_timer
+    && next.pending_effects = before.pending_effects
+    && next.next_effect_id = before.next_effect_id
+  ;;
+
+  let inert before { next; effects } =
+    effects = [] && same_observation before next
+  ;;
+
+  let postcond before event ({ next; effects } as transition) =
+    let prior = (state before).snapshot.startup in
+    let after = (state next).snapshot.startup in
+    let current (scope : startup_scope) =
+      scope.account_generation = prior.account_generation
+      && scope.presentation_generation = prior.presentation_generation
+    in
+    let same_graph = preserves_graph before next in
+    let socket_effects =
+      List.filter (function
+        | Run (Start_websocket _ | Close_websocket _ | Schedule_timer _) -> true
+        | _ -> false) effects
+    in
+    match event with
+    | IO_fence_requested (id, scope) ->
+      effects = [ Run (Await_io (id, scope)) ]
+      && same_observation before next
+    | IO_fence_completed _ -> inert before transition
+    | Sign_in_requested scope when current scope ->
+      same_graph
+      && after = { prior with network_phase = Online_by_user }
+      && List.mem (Publish (State_changed (state next))) effects
+    | Online_cancelled scope when current scope ->
+      same_graph
+      && after.account_generation = prior.account_generation
+      && after.presentation_generation = prior.presentation_generation + 1
+      && after.network_phase = Local_only
+      && not (after.authenticated || after.bootstrapping)
+      && (state next).snapshot.sync_phase = Offline
+      && not (state next).snapshot.timeline_presentation_pending
+      && List.filter (function
+           | Run (Cancel_network_effects _) | Publish (State_changed _) -> true
+           | _ -> false) effects
+         = [ Run (Cancel_network_effects
+                   { global_scope with account_generation = Some prior.account_generation })
+           ; Publish (State_changed (state next))
+           ]
+      && List.for_all (function Run (Close_websocket _) -> true | _ -> false) socket_effects
+    | Sign_in_requested _ | Online_cancelled _ -> inert before transition
+    | Websocket_closed (scope, _) ->
+      (match before.websocket_owner with
+       | Some owner when owner.physical_scope = scope && owner.phase <> Retiring ->
+         same_graph
+         && not next.websocket_live
+         && next.websocket_owner = Some { physical_scope = scope; phase = Retiring }
+         && next.connection_generation = before.connection_generation + 1
+         && next.reconnect_timer = None
+         && socket_effects = [ Run (Close_websocket scope) ]
+         && (state next).snapshot.sync_phase = Offline
+         && List.filter (function
+              | Publish (State_changed _) | Run (Close_websocket _) -> true
+              | _ -> false) effects
+            = [ Publish (State_changed (state next)); Run (Close_websocket scope) ]
+       | _ -> inert before transition)
+    | Websocket_retired scope ->
+      (match before.websocket_owner with
+       | Some owner when owner.physical_scope = scope && owner.phase = Retiring ->
+         let cancel = Run (Cancel_effects (effect_scope_of_connection scope)) in
+         let retired = Option.for_all
+             (fun owner -> owner.physical_scope <> scope) next.websocket_owner in
+         let retry_expected =
+           before.reconnect_pending && before.foreground
+           && admitted_graph_scope before = Some scope.graph
+           && Option.is_none before.wanted_websocket
+         in
+         same_graph && retired && next.connection_generation = before.connection_generation
+         && (match effects, socket_effects with
+             | first :: _, [ Run (Schedule_timer timer) ] ->
+               retry_expected && first = cancel && timer.delay_seconds > 0.
+               && timer.scope = { (effect_scope_of_connection scope) with
+                                   connection_generation = Some next.connection_generation }
+             | first :: _, _ ->
+               not retry_expected && first = cancel
+             | [], _ -> false)
+       | _ -> inert before transition)
+    | Websocket_opened _ -> inert before transition
+    | _ -> false
+  ;;
+
+  let arb_input_event core =
+    let startup = (state core).snapshot.startup in
+    let scope : startup_scope =
+      { account_generation = startup.account_generation
+      ; presentation_generation = startup.presentation_generation
+      }
+    in
+    let stale = { scope with presentation_generation = scope.presentation_generation - 1 } in
+    let startup_events =
+      [ Sign_in_requested scope; Online_cancelled scope
+      ; Sign_in_requested stale; Online_cancelled stale
+      ]
+    in
+    let socket_events =
+      let close scope =
+        Websocket_closed (scope, Recoverable_close { message = None; attention = Transient_connection })
+      in
+      let stale_events (scope : connection_scope) =
+        let stale = { scope with connection_generation = scope.connection_generation - 1 } in
+        [ Websocket_opened stale; close stale; Websocket_retired stale ]
+      in
+      match core.websocket_owner, admitted_graph_scope core with
+      | Some owner, _ ->
+        let scope = owner.physical_scope in
+        let live_events =
+          if owner.phase = Retiring
+          then [ Websocket_retired scope; Websocket_opened scope; close scope ]
+          else if connection_is_current core scope
+          then [ close scope; Websocket_retired scope ]
+          else []
+        in
+        live_events @ stale_events scope
+      | None, Some graph ->
+        stale_events { graph; connection_generation = core.connection_generation }
+      | None, None -> []
+    in
+    let scope = io_scope core in
+    let io_events =
+      QCheck.Gen.map
+        (fun (id, completed) ->
+          let id = Int64.of_int id in
+          if completed then IO_fence_completed (id, scope, Ok ())
+          else IO_fence_requested (id, scope))
+        QCheck.Gen.(pair nat bool)
+    in
+    (startup_events @ socket_events)
+    |> List.filter (precond core)
+    |> List.map QCheck.Gen.return
+    |> (fun events -> QCheck.Gen.oneof (io_events :: events))
+    |> QCheck.make ~print:show_input_event
+  ;;
+end

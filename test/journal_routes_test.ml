@@ -2,27 +2,89 @@
    complete public result and assert its plan separately. *)
 module Root_state = struct
   include Application.Root_navigation
-  let step state event = fst (Application.Root_navigation.step state event)
+  let create ~graph_generation = Result.get_ok (Test.initial (Graph_generation graph_generation))
+  let step_with_cleanup state event =
+    let { next; effects } = Test.step state event in
+    next, effects
+  let step state event = fst (step_with_cleanup state event)
 end
 
 let cleanup_paths plan =
-  Rrbvec.to_seq plan
-  |> Seq.map (function
-    | Application.Discard_staged_file staged -> Journal_asset_import.staged_path staged)
-  |> List.of_seq
+  List.map (function
+    | Root_state.Cleanup (Application.Discard_staged_file staged) ->
+      Journal_asset_import.staged_path staged
+    | Record_feed_loaded _ -> failwith "unexpected feed telemetry in cleanup plan")
+    plan
 ;;
 
 module ID = Journal_ids
 module Ui = Journal_view
 
-let observe_outline owner =
-  fst (Journal_detail.step owner (Observe_visible_range (0L, 10000L)))
+let open_detail_fixture routes ~block_id ~request_generation =
+  let target = Journal_routes.prepare_open routes ~block_id in
+  (Journal_routes.Test.step routes (Open_detail (target, request_generation))).next
+;;
+
+let route_graph_requests routes event =
+  let { Journal_routes.next; effects } = Journal_routes.Test.step routes event in
+  let requests =
+    List.map (function
+      | Journal_routes.Send_graph_request request -> request
+      | Discard_staged_attachment _ -> failwith "unexpected route cleanup") effects
+  in
+  next, requests
+;;
+
+let route_graph_request routes event =
+  let next, requests = route_graph_requests routes event in
+  next, List.nth_opt requests 0
+;;
+
+let open_favorite_with_request routes ~request_generation item =
+  let target =
+    Journal_routes.prepare_open routes ~block_id:(Journal_routes.favorite_block_id item)
+  in
+  route_graph_request routes (Open_detail (target, request_generation))
+;;
+
+let route_discarded_attachments routes event =
+  let { Journal_routes.next; effects } = Journal_routes.Test.step routes event in
+  let files =
+    List.map (function
+      | Journal_routes.Discard_staged_attachment file -> file
+      | Send_graph_request _ -> failwith "unexpected graph request") effects
+  in
+  next, files
 ;;
 
 let fail format = Printf.ksprintf failwith format
 
 let require condition format =
   Printf.ksprintf (fun message -> if not condition then failwith message) format
+;;
+
+let check_detail_transition owner event =
+  let module M = Journal_detail.Test in
+  let transition = M.step owner event in
+  require (M.postcond owner event transition) "%s on %s violated Detail postcondition"
+    (M.show_input_event event) (M.show owner);
+  transition
+;;
+
+let child_failed owner block_id message =
+  (check_detail_transition owner (Append_failed (block_id, message))).next
+;;
+
+module Detail_machine = struct
+  include Journal_detail
+
+  let step owner event =
+    let { Journal_detail.next; effects } = check_detail_transition owner event in
+    next, effects
+end
+
+let observe_outline owner =
+  fst (Detail_machine.step owner (Observe_visible_range (0L, 10000L)))
 ;;
 
 let require_string expected actual label =
@@ -170,11 +232,9 @@ let test_native_composer_dismissal_and_edit_fences () =
     ""
     (Journal_capture.source (Option.get (R.capture fenced)))
     "old graph edit";
-  let detail = Journal_detail.create ~session_number:91L (detail ()) in
+  let detail = Result.get_ok (Journal_detail.Test.initial { session_number = 91L; projection = (detail ()) }) in
   let changed =
-    Journal_detail.apply_child_edit
-      detail
-      (edit
+    (Journal_detail.Test.step detail (Edit_child (edit
          ~session_id:(Journal_detail.session_id detail)
          ~local_revision:1L
          ~base_document_revision:0L
@@ -182,7 +242,7 @@ let test_native_composer_dismissal_and_edit_fences () =
          ~selection_start:8
          ~selection_end:9
          ~composing:(7, 9)
-         ())
+         ()))).next
   in
   let capture = Option.get (Journal_detail.child_capture changed) in
   require_string "Append 中文" (Journal_capture.source capture) "append editor";
@@ -204,7 +264,7 @@ let generated_block_id minute =
 
 let test_direct_capture_preserves_source_and_mutation_identity () =
   let source = "  中文 👩🏽‍💻 e\204\129 #literal @mention  " in
-  let capture = Journal_capture.create ~session_number:11L ~source in
+  let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 11L; source }) in
   require (Journal_capture.can_save capture) "nonblank direct Capture disabled Save";
   let saving, request =
     Journal_capture.admit_save
@@ -246,29 +306,21 @@ let test_direct_capture_preserves_source_and_mutation_identity () =
     (Journal_capture.phase still_saving = Journal_capture.Saving)
     "rapid repeated Save changed phase";
   let wrong =
-    Journal_capture.fail_attempt
-      saving
-      ~mutation_id:"70000000-0000-4000-9000-000000000012"
-      ~block_id:(generated_block_id 541)
-      ~message:"another attempt failed"
+    (Journal_capture.Test.step saving (Fail_attempt { mutation_id = "70000000-0000-4000-9000-000000000012"; block_id = (generated_block_id 541); message = "another attempt failed" })).next
   in
   require (wrong == saving) "another admitted attempt failed the current Capture";
   let failed =
-    Journal_capture.fail_attempt
-      saving
-      ~mutation_id:"70000000-0000-4000-9000-000000000011"
-      ~block_id:(generated_block_id 541)
-      ~message:"storage unavailable"
+    (Journal_capture.Test.step saving (Fail_attempt { mutation_id = "70000000-0000-4000-9000-000000000011"; block_id = (generated_block_id 541); message = "storage unavailable" })).next
   in
   require_string source (Journal_capture.source failed) "failed direct Capture draft";
-  let changed = Journal_capture.update_source failed ~source:"replacement source" in
+  let changed = (Journal_capture.Test.step failed (Replace_source "replacement source")).next in
   require_string "replacement source" (Journal_capture.source changed)
     "unknown plain Capture did not retain a separate editable buffer";
   require(Journal_capture.pending_command changed=Journal_capture.pending_command failed)
     "editing changed the admitted original source";
   require (Journal_capture.retry_identity_locked failed)
     "unknown plain Capture did not retain its original identity";
-  let changed_choice = Journal_capture.toggle_task_intent failed in
+  let changed_choice = (Journal_capture.Test.step failed Toggle_task_intent).next in
   let _, changed_retry = Journal_capture.retry changed_choice in
   (match request, changed_retry with
    | Some (Journal_graph_request.Capture original), Some (Capture latest) ->
@@ -286,6 +338,37 @@ let test_direct_capture_preserves_source_and_mutation_identity () =
     (Journal_capture.phase retrying = Journal_capture.Saving)
     "direct Capture retry did not return to Saving"
 ;;
+
+let test_capture_stm_traces () =
+  let module Capture = Journal_capture in
+  let module Test = Capture.Test in
+  for seed = 0 to 63 do
+    let random = Random.State.make [| 0xCA97; seed |] in
+    let fresh session =
+      let source = if seed mod 2 = 0 then "" else "Original draft 中文" in
+      Test.initial { session_number = Int64.of_int session; source } |> Result.get_ok
+    in
+    let state = ref (fresh 1) in
+    for turn = 1 to 64 do
+      let before = !state in
+      let arbitrary = Test.arb_input_event before in
+      let event = QCheck.Gen.generate1 ~rand:random arbitrary.gen in
+      let check condition stage =
+        require condition "Capture STM %s at seed %d turn %d: %s, %s"
+          stage seed turn (Test.show before) (Test.show_input_event event)
+      in
+      check (Test.precond before event) "generated inadmissible input";
+      let transition = Test.step before event in
+      check (Test.postcond before event transition) "violated transition contract";
+      state :=
+        match transition.effects with
+        | [ Capture.Discard_draft ] -> fresh (1000 * turn)
+        | _ -> transition.next
+    done
+  done
+;;
+
+let () = test_capture_stm_traces ()
 
 let staged_pick ~operation ~path ~title ~file_type =
   match
@@ -336,7 +419,7 @@ let test_normal_attachment_pick_needs_no_replacement_metadata () =
 ;;
 
 let test_direct_capture_pending_attachments () =
-  let capture = Journal_capture.create ~session_number:13L ~source:"" in
+  let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 13L; source = "" }) in
   require (not (Journal_capture.can_save capture)) "blank Capture admitted Save";
   let pick =
     staged_pick
@@ -345,19 +428,19 @@ let test_direct_capture_pending_attachments () =
       ~title:"a.png"
       ~file_type:"png"
   in
-  let attached = Journal_capture.add_attachment capture pick in
+  let attached = (Journal_capture.Test.step capture (Add_attachment pick)).next in
   require
     (Journal_capture.can_save attached)
     "blank Capture with a pending attachment kept Save disabled";
   let token = Journal_asset_import.staged_token pick in
-  let removed = Journal_capture.remove_attachment attached ~token in
+  let removed = (Journal_capture.Test.step attached (Remove_attachment token)).next in
   require
     (Journal_capture.pending_attachments removed = [])
     "remove_attachment kept the picked asset";
   require
     (not (Journal_capture.can_save removed))
     "removing the only attachment left a blank Capture saveable";
-  let attached = Journal_capture.add_attachment removed pick in
+  let attached = (Journal_capture.Test.step removed (Add_attachment pick)).next in
   let over_limit =
     List.init Journal_capture.attachment_limit (fun ordinal ->
       staged_pick
@@ -365,7 +448,7 @@ let test_direct_capture_pending_attachments () =
         ~path:"/tmp/x.png"
         ~title:"x.png"
         ~file_type:"png")
-    |> List.fold_left Journal_capture.add_attachment attached
+    |> List.fold_left (fun state staged -> (Journal_capture.Test.step state (Add_attachment staged)).next) attached
   in
   require
     (List.length (Journal_capture.pending_attachments over_limit)
@@ -391,7 +474,7 @@ let test_direct_capture_pending_attachments () =
        command.source
        "attachment-only Capture did not name the block after its pick"
    | _ -> fail "attachment-only Capture admitted a non-Capture request");
-  require(Journal_capture.remove_attachment saving ~token==saving)
+  require((Journal_capture.Test.step saving (Remove_attachment token)).next==saving)
     "pending submission allowed removal of its original staged input";
   (match Journal_capture.attachment_imports saving with
    | Some (block_id, [ staged ]) ->
@@ -405,7 +488,7 @@ let test_direct_capture_pending_attachments () =
        "attachment imports lost the staged path"
    | _ -> fail "attachment imports did not expose the pending pick");
   require
-    (Journal_capture.clear_attachments attached
+    ((Journal_capture.Test.step attached Clear_attachments).next
      |> Journal_capture.pending_attachments
      |> List.is_empty)
     "clear_attachments kept pending picks"
@@ -416,9 +499,7 @@ let test_collapse_retains_complete_capture () =
   let state = root_navigation ~graph_generation:3 |> fun s -> R.step s Capture_opened in
   let original = Option.get (R.capture state) in
   let edited =
-    Journal_capture.apply_text_edit
-      original
-      (edit
+    (Journal_capture.Test.step original (Native_edit (edit
          ~session_id:(Journal_capture.session_id original)
          ~local_revision:1L
          ~base_document_revision:0L
@@ -426,7 +507,7 @@ let test_collapse_retains_complete_capture () =
          ~selection_start:7
          ~selection_end:8
          ~composing:(6, 8)
-         ())
+         ()))).next
   in
   let picks =
     List.init 2 (fun index ->
@@ -438,8 +519,8 @@ let test_collapse_retains_complete_capture () =
   in
   let editing =
     List.fold_left
-      Journal_capture.add_attachment
-      (Journal_capture.toggle_task_intent edited)
+      (fun state staged -> (Journal_capture.Test.step state (Add_attachment staged)).next)
+      (Journal_capture.Test.step edited Toggle_task_intent).next
       picks
   in
   let saving, request =
@@ -476,7 +557,7 @@ let test_collapse_retains_complete_capture () =
          "collapse lost ordered staged attachments")
     [ editing
     ; saving
-    ; Journal_capture.fail saving ~message:"synthetic admission failure"
+    ; (Journal_capture.Test.step saving (Fail "synthetic admission failure")).next
     ];
   let discarded = R.step (R.step state (Capture_admitted editing)) Capture_discarded in
   require
@@ -512,8 +593,8 @@ let test_collapse_retains_complete_capture () =
 
 let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
   let source = "  Todo 中文 👩🏽‍💻 exact  " in
-  let capture = Journal_capture.create ~session_number:12L ~source in
-  let task_capture = Journal_capture.toggle_task_intent capture in
+  let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 12L; source }) in
+  let task_capture = (Journal_capture.Test.step capture Toggle_task_intent).next in
   require
     (Journal_capture.task_state task_capture = Journal_model.Default_status)
     "Capture task intent did not toggle to Todo";
@@ -523,16 +604,14 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
     "Capture task toggle changed the exact draft";
   let edited_source = source ^ "!" in
   let edited =
-    Journal_capture.apply_text_edit
-      task_capture
-      (edit
+    (Journal_capture.Test.step task_capture (Native_edit (edit
          ~session_id:(Journal_capture.session_id task_capture)
          ~local_revision:1L
          ~base_document_revision:0L
          ~text:edited_source
          ~selection_start:(Ui.Text_editing.Utf16.length edited_source)
          ~selection_end:(Ui.Text_editing.Utf16.length edited_source)
-         ())
+         ()))).next
   in
   require
     (Journal_capture.task_state edited = Journal_model.Default_status)
@@ -552,11 +631,11 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
           { command = { source; task_state = Journal_model.Default_status; _ }; _ }) ->
      require_string edited_source source "Todo Capture admitted source"
    | _ -> fail "checked Capture did not admit one Todo request");
-  let gated = Journal_capture.toggle_task_intent saving in
+  let gated = (Journal_capture.Test.step saving Toggle_task_intent).next in
   require
     (Journal_capture.task_state gated = Journal_model.Default_status)
     "Saving Capture accepted a contradictory task toggle";
-  let failed = Journal_capture.fail saving ~message:"storage unavailable" in
+  let failed = (Journal_capture.Test.step saving (Fail "storage unavailable")).next in
   require
     (Journal_capture.task_state failed = Journal_model.Default_status)
     "failed Capture lost task intent";
@@ -565,11 +644,11 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
   require
     (Journal_capture.task_state retrying = Journal_model.Default_status)
     "Todo retry lost task intent";
-  let replacement = Journal_capture.toggle_task_intent failed in
+  let replacement = (Journal_capture.Test.step failed Toggle_task_intent).next in
   require
     (Journal_capture.task_state replacement = Journal_model.No_status)
     "failed task recovery did not clear intent";
-  let edited=Journal_capture.update_source replacement ~source:"Another draft" in
+  let edited=(Journal_capture.Test.step replacement (Replace_source "Another draft")).next in
   require_string "Another draft" (Journal_capture.source edited) "failed task draft remains editable";
   require(Journal_capture.pending_command edited=Journal_capture.pending_command replacement)
     "task draft edit changed its admitted payload";
@@ -586,7 +665,7 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
 ;;
 
 let test_detail_page_keeps_newer_point_content () =
-  let module D=Journal_detail in
+  let module D = Detail_machine in
   let root=block ~source:"root A" ~revision:"opaque-A" ~child_count:3 () in
   let root_id=Journal_model.id root in
   let child=block ~id:(generated_block_id 550) ~parent_id:(Some root_id)
@@ -595,7 +674,7 @@ let test_detail_page_keeps_newer_point_content () =
     after_block_id=Journal_model.id child;protocol_cursor=Some(Journal_graph_projection.Child_cursor
       {after=Coordination_test_fixture.child_continuation "point-race";maximum_items=128})} in
   let initial:Journal_graph_projection.detail={root;children={blocks=[child];continuation=Some cursor}} in
-  let state,requests=D.step(D.create ~session_number:69L initial)(Load_more root_id) in
+  let state,requests=D.step(Result.get_ok (Journal_detail.Test.initial { session_number = 69L; projection = initial }))(Load_more root_id) in
   let generation=match requests with [Journal_graph_request.Load_detail{request_generation;_}]->request_generation|_->assert false in
   let root_b=block ~source:"root B" ~revision:"opaque-B" ~child_count:3 () in
   let child_b=block ~id:(Journal_model.id child) ~parent_id:(Some root_id)
@@ -610,7 +689,7 @@ let test_detail_page_keeps_newer_point_content () =
     "preserving point content discarded a valid paginated child";
   require(D.continuation next ~parent_id:root_id=None) "preserving point content discarded the page continuation";
   let run actions=
-    let state,requests=D.step(D.create ~session_number:69L initial)(Load_more root_id) in
+    let state,requests=D.step(Result.get_ok (Journal_detail.Test.initial { session_number = 69L; projection = initial }))(Load_more root_id) in
     let generation=match requests with [Journal_graph_request.Load_detail{request_generation;_}]->request_generation|_->assert false in
     let state=ref state and expected_root=ref "root A" and expected_child=ref "child A" in
     List.iteri(fun index action->
@@ -639,7 +718,7 @@ let test_detail_page_keeps_newer_point_content () =
 ;;
 
 let test_child_refresh_replaces_cursor_and_fences_pending_read () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block ~child_count:3 () in
   let root_id = Journal_model.id root in
   let child = block ~id:(generated_block_id 551) ~parent_id:(Some root_id) () in
@@ -653,7 +732,9 @@ let test_child_refresh_replaces_cursor_and_fences_pending_read () =
   let projection token : Journal_graph_projection.detail =
     { root; children = { blocks = [ child ]; continuation = Some (cursor token) } }
   in
-  let initial = D.create ~session_number:70L (projection "before-write") in
+  let initial =
+    Result.get_ok (Journal_detail.Test.initial { session_number = 70L; projection = (projection "before-write") })
+  in
   let loading, requests = D.step initial (Load_more root_id) in
   let old_generation =
     match requests with
@@ -687,7 +768,7 @@ let test_child_refresh_replaces_cursor_and_fences_pending_read () =
 ;;
 
 let test_append_restarts_partial_children_without_reusing_cursor () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   List.iter
     (fun (partial, pending_read) ->
        let root = block ~child_count:(if partial then 2 else 1) () in
@@ -704,21 +785,19 @@ let test_append_restarts_partial_children_without_reusing_cursor () =
          }
        in
        let initial =
-         D.create
-           ~session_number:70L
-           { root
+         (Result.get_ok (Journal_detail.Test.initial { session_number = 70L; projection = { root
            ; children =
                { blocks = [ child ]
                ; continuation = (if partial then Some cursor else None)
                }
-           }
+           } }))
        in
        let initial, old_requests =
          if pending_read then D.step initial (Load_more root_id) else initial, []
        in
        let saving, _ =
          D.admit_child
-           (D.update_child_source initial "Appended")
+           (Journal_detail.Test.step initial (Edit_child_source "Appended")).next
            ~mutation_id:(generated_block_id 553)
            ~calendar_generation:7L
            ~block_id:(generated_block_id 554)
@@ -736,7 +815,7 @@ let test_append_restarts_partial_children_without_reusing_cursor () =
        let parent =
          block ~revision:"after-append" ~child_count:(if partial then 3 else 2) ()
        in
-       let created = D.apply_child_created saving ~child:appended ~parent in
+       let created = (Journal_detail.Test.step saving (Child_created { child = appended; parent })).next in
        let token = D.composer_revision created in
        let stale =
          D.complete_reveal created ~token:(Int64.pred token) ~outcome:Succeeded
@@ -839,7 +918,7 @@ let test_append_restarts_partial_children_without_reusing_cursor () =
 ;;
 
 let test_outline_branches_append_and_delete () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block ~child_count:2 () in
   let root_id = Journal_model.id root in
   let child =
@@ -864,9 +943,7 @@ let test_outline_branches_append_and_delete () =
     { after_sibling_order = "m"; after_block_id = child_id; protocol_cursor = None }
   in
   let initial =
-    D.create
-      ~session_number:70L
-      { root; children = { blocks = [ child ]; continuation = Some cursor } }
+    (Result.get_ok (Journal_detail.Test.initial { session_number = 70L; projection = { root; children = { blocks = [ child ]; continuation = Some cursor } } }))
   in
   require (D.mode initial = Reading) "detail did not enter reading mode";
   require
@@ -915,7 +992,7 @@ let test_outline_branches_append_and_delete () =
   let retrying, requests = D.step failed (Load_more root_id) in
   require (List.length requests = 1) "failed branch was not retryable";
   let draft =
-    D.update_child_source retrying "One block\nTwo lines" |> D.toggle_child_task
+    (Journal_detail.Test.step retrying (Edit_child_source "One block\nTwo lines")).next |> (fun state -> (Journal_detail.Test.step state (Toggle_child_task Journal_model.Default_status)).next)
   in
   let saving, request =
     D.admit_child
@@ -943,7 +1020,7 @@ let test_outline_branches_append_and_delete () =
       ~creation_time:(creation_time 550)
   in
   require (duplicate = None) "append admitted duplicate submission";
-  let failed = D.fail saving ~message:"Write failed" in
+  let failed = child_failed saving (generated_block_id 550) "Write failed" in
   let late, _ = D.step failed (Append_failed ("another-child", "Unrelated failure")) in
   require (D.mode late = D.mode failed) "late append failure changed another mutation";
   let correlated, _ =
@@ -954,7 +1031,9 @@ let test_outline_branches_append_and_delete () =
     "matching append failure remained Saving";
   let _, retried = D.retry failed in
   require (retried = request) "append retry changed identity or parent";
-  let wrong_child = D.apply_child_created saving ~child:grandchild ~parent:root in
+  let wrong_child =
+    (Journal_detail.Test.step saving (Child_created { child = grandchild; parent = root })).next
+  in
   require (D.mode wrong_child = Saving_child) "unrelated completion committed append";
   let new_child =
     block
@@ -965,7 +1044,7 @@ let test_outline_branches_append_and_delete () =
       ~child_count:0
       ()
   in
-  let created = D.apply_child_created saving ~child:new_child ~parent:root in
+  let created = (Journal_detail.Test.step saving (Child_created { child = new_child; parent = root })).next in
   require
     (D.mode created = Reading && D.child_capture created = None)
     "append did not reset composer";
@@ -1054,46 +1133,52 @@ let test_outline_branches_append_and_delete () =
   require
     (Option.is_some (D.find_block deleted ~block_id:(Journal_model.id new_child)))
     "delete discarded unrelated appended child";
-  require (D.request_back created = `Close) "reading Back was blocked"
+  let routes = Result.get_ok (Journal_routes.Test.initial ()) in
+  let routes = open_detail_fixture routes ~block_id:root_id ~request_generation:1L in
+  let projection : Journal_graph_projection.detail =
+    { root; children = { blocks = []; continuation = None } }
+  in
+  let routes = (Journal_routes.Test.step routes (Detail_loaded (1L, projection))).next in
+  let routes =
+    (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = created })).next
+  in
+  require (Option.get (Journal_routes.detail routes) == created) "reading Detail was not installed";
+  let { Journal_routes.next; _ } = Journal_routes.Test.step routes Back in
+  require (Journal_routes.active_entry_id next = None) "reading Back was blocked"
 ;;
 
 let test_route_generation_background_and_runtime_replacement () =
-  let routes = Journal_routes.create () in
+  let routes = Result.get_ok (Journal_routes.Test.initial ()) in
   let loading =
-    Journal_routes.open_detail
-      routes
-      ~block_id:"70000000-0000-4000-a000-000000000001"
-      ~request_generation:40L
+    (open_detail_fixture routes ~block_id:"70000000-0000-4000-a000-000000000001" ~request_generation:40L)
   in
   let stale =
-    Journal_routes.apply_detail_response loading ~request_generation:39L (detail ())
+    (Journal_routes.Test.step loading (Detail_loaded (39L, (detail ())))).next
   in
   require
     (Journal_routes.route stale = Journal_routes.Detail_loading)
     "stale Worker response replaced the active Detail request";
   let loaded =
-    Journal_routes.apply_detail_response stale ~request_generation:40L (detail ())
+    (Journal_routes.Test.step stale (Detail_loaded (40L, (detail ())))).next
   in
   require
     (Journal_routes.route loaded = Journal_routes.Detail)
     "Detail response did not route";
-  let backgrounded = Journal_routes.background loaded in
+  let backgrounded = (Journal_routes.Test.step loaded Background).next in
   require
     (Journal_routes.route backgrounded = Journal_routes.Detail)
     "backgrounding discarded the Detail route";
-  let replaced = Journal_routes.runtime_replaced backgrounded in
+  let replaced = (Journal_routes.Test.step backgrounded Runtime_replaced).next in
   require
     (Journal_routes.route replaced = Journal_routes.Detail_loading)
     "runtime replacement did not reload the active Detail";
   let missing =
-    Journal_routes.apply_missing_detail
-      replaced
-      ~request_generation:(Journal_routes.detail_request_generation replaced)
+    (Journal_routes.Test.step replaced (Detail_failed { block_id = None; request_generation = (Journal_routes.detail_request_generation replaced); stale_cursor = false; missing = true; message = "Block unavailable" })).next
   in
   require
     (Journal_routes.route missing = Journal_routes.Missing_detail)
     "missing block did not produce a truthful unavailable route";
-  let routes = Journal_routes.back missing in
+  let routes = (Journal_routes.Test.step missing Back).next in
   require
     (Journal_routes.route routes = Journal_routes.Timeline)
     "Back did not return Timeline"
@@ -1107,8 +1192,50 @@ let favorites_cursor_factory ?(graph_generation = 7) () =
     |> Option.get
 ;;
 
+module Favorites_state = struct
+  include Journal_routes.Favorites
+
+  let initial ~graph_generation = Test.initial { graph_generation } |> Result.get_ok
+
+  let step state event =
+    let label = Test.show_input_event event in
+    require (Test.precond state event) "Favorites precondition failed for %s" label;
+    let { next; effects } as transition = Test.step state event in
+    require
+      (Test.postcond state event transition)
+      "Favorites postcondition failed for %s from %s" label (Test.show state);
+    next, effects
+  ;;
+end
+
+let test_favorites_generated_sequences () =
+  let module F = Favorites_state in
+  let rand = Random.State.make [| 0xFA70 |] in
+  for graph_generation = 1 to 40 do
+    let rec exercise state remaining =
+      if remaining > 0
+      then (
+        let event = QCheck.Gen.generate1 ~rand (F.Test.arb_input_event state).gen in
+        let next, _ = F.step state event in
+        exercise next (remaining - 1))
+    in
+    let initial = F.initial ~graph_generation in
+    let initial =
+      if graph_generation mod 2 = 0
+      then (
+        let loading, requests = F.step initial (Select true) in
+        let ticket = List.hd requests in
+        let cursor = favorites_cursor_factory ~graph_generation () None 0 in
+        let result = Coordination_test_fixture.favorites ~graph_generation ~next:(Some cursor) [] in
+        fst (F.step loading (F.loaded ticket result)))
+      else initial
+    in
+    exercise initial 100
+  done
+;;
+
 let test_favorites_state_isolates_requests_and_refreshes () =
-  let module F = Journal_routes.Favorites in
+  let module F = Favorites_state in
   let module G = Logseq_db_types.Graph_types in
   let uuid n =
     G.Uuid.of_string (Printf.sprintf "75000000-0000-4000-8000-%012d" n) |> Result.get_ok
@@ -1131,7 +1258,7 @@ let test_favorites_state_isolates_requests_and_refreshes () =
     | [ r ] -> r
     | _ -> fail "expected exactly one favorites request"
   in
-  let original = F.create ~graph_generation:7 in
+  let original = F.initial ~graph_generation:7 in
   let inactive, commands = F.step original F.Invalidate in
   require (commands = []) "inactive favorites read eagerly";
   let selected, commands = F.step inactive (Select true) in
@@ -1143,12 +1270,12 @@ let test_favorites_state_isolates_requests_and_refreshes () =
   require (commands = []) "reselection duplicated a request";
   let cursor = favorites_cursor_factory () None 0 in
   let selected, commands =
-    F.step selected (Loaded (first, result ~cursor:(Some cursor) []))
+    F.step selected (F.loaded first (result ~cursor:(Some cursor) []))
   in
   let second = request commands in
   require (second.cursor = Some cursor) "empty filtered page did not continue";
   let loaded, commands =
-    F.step selected (Loaded (second, result [ item 1; item 2; item 3 ]))
+    F.step selected (F.loaded second (result [ item 1; item 2; item 3 ]))
   in
   require
     (F.initialized loaded && Rrbvec.length (F.items loaded) = 3 && commands = [])
@@ -1162,43 +1289,43 @@ let test_favorites_state_isolates_requests_and_refreshes () =
   let refreshing, commands = F.step dirty (Select true) in
   let refresh = request commands in
   require (F.items refreshing = F.items loaded) "refresh cleared visible rows";
-  let refreshed, _ = F.step refreshing (Loaded (refresh, result [ item 3; item 1 ])) in
+  let refreshed, _ = F.step refreshing (F.loaded refresh (result [ item 3; item 1 ])) in
   let refreshed, commands = F.step refreshed Invalidate in
   let refresh = request commands in
   let coalesced, commands = F.step refreshed Invalidate in
   require (commands = []) "in-flight refresh was not coalesced";
-  let coalesced, commands = F.step coalesced (Loaded (refresh, result [ item 1 ])) in
+  let coalesced, commands = F.step coalesced (F.loaded refresh (result [ item 1 ])) in
   let followup = request commands in
-  let failed, _ = F.step coalesced (Failed (followup, false, "Read failed")) in
+  let failed, _ = F.step coalesced (Completed (followup, Error (Read_failed "Read failed"))) in
   require
     (F.error failed = Some "Read failed" && not (Rrbvec.is_empty (F.items failed)))
     "refresh failure erased cache";
   let retrying, commands = F.step failed Retry in
   let retry = request commands in
-  let restarted, commands = F.step retrying (Failed (retry, true, "Stale cursor")) in
+  let restarted, commands = F.step retrying (Completed (retry, Error Stale_cursor)) in
   let restart = request commands in
   require
     (restart.cursor = None && F.error restarted = None)
     "stale cursor was not restarted";
-  let replaced = F.create ~graph_generation:8 in
-  let replaced, commands = F.step replaced (Loaded (restart, result [ item 1 ])) in
+  let replaced = F.initial ~graph_generation:8 in
+  let replaced, commands = F.step replaced (F.loaded restart (result [ item 1 ])) in
   require
     (commands = [] && Rrbvec.is_empty (F.items replaced))
     "old graph completion contaminated replacement";
   let hidden, _ = F.step restarted (Select false) in
-  let hidden, commands = F.step hidden (Loaded (restart, result [ item 1 ])) in
+  let hidden, commands = F.step hidden (F.loaded restart (result [ item 1 ])) in
   require
     (commands = [] && Rrbvec.length (F.items hidden) = 1)
     "inactive current completion was discarded"
 ;;
 
 let test_favorites_retains_large_typed_pages () =
-  let module F = Journal_routes.Favorites in
+  let module F = Favorites_state in
   let module U = Logseq_db_types.Graph_types.Uuid in
   let uuid n =
     U.of_string (Printf.sprintf "76000000-0000-4000-8000-%012d" n) |> Result.get_ok
   in
-  let state, requests = F.step (F.create ~graph_generation:7) (Select true) in
+  let state, requests = F.step (F.initial ~graph_generation:7) (Select true) in
   let state = ref state
   and request = ref (List.hd requests) in
   let next_cursor = favorites_cursor_factory () in
@@ -1218,7 +1345,7 @@ let test_favorites_retains_large_typed_pages () =
     let result = Coordination_test_fixture.favorites ~graph_generation:7
       ~favorites_page:(Some (uuid 99999)) ~next:after (Rrbvec.to_list items)
     in
-    let loaded, commands = F.step !state (Loaded (!request, result)) in
+    let loaded, commands = F.step !state (F.loaded !request result) in
     require (commands = []) "nonempty page unexpectedly restarted the scan";
     state := loaded;
     require
@@ -1246,7 +1373,7 @@ let test_favorites_retains_large_typed_pages () =
 
 let test_favorite_target_origin_and_delete () =
   let module G = Logseq_db_types.Graph_types in
-  let module F = Journal_routes.Favorites in
+  let module F = Favorites_state in
   let uuid suffix =
     G.Uuid.of_string ("75000000-0000-4000-8000-" ^ suffix) |> Result.get_ok
   in
@@ -1262,13 +1389,13 @@ let test_favorite_target_origin_and_delete () =
     }
   in
   let origin =
-    Journal_routes.create () |> fun t -> Journal_routes.select_destination t Favorites
+    (Result.get_ok (Journal_routes.Test.initial ())) |> fun t -> (Journal_routes.Test.step t (Select_destination Favorites)).next
   in
   let routes, request =
-    Journal_routes.open_favorite origin ~request_generation:90L item
+    (open_favorite_with_request origin ~request_generation:90L item)
   in
   require
-    (Journal_routes.destination (Journal_routes.back routes) = Favorites)
+    (Journal_routes.destination (Journal_routes.Test.step routes Back).next = Favorites)
     "favorite Back lost its destination";
   (match request with
    | Some (Journal_graph_request.Load_detail { block_id; limit; _ }) ->
@@ -1283,13 +1410,13 @@ let test_favorite_target_origin_and_delete () =
     }
   in
   let untouched, request =
-    Journal_routes.open_favorite origin ~request_generation:91L page_item
+    (open_favorite_with_request origin ~request_generation:91L page_item)
   in
   require (Journal_routes.route untouched = Detail_loading && Option.is_some request)
     "page favorite did not enter shared detail";
-  require (Journal_routes.destination (Journal_routes.back untouched) = Favorites)
+  require (Journal_routes.destination (Journal_routes.Test.step untouched Back).next = Favorites)
     "page favorite Back lost origin";
-  let selected, requests = F.step (F.create ~graph_generation:1) (Select true) in
+  let selected, requests = F.step (F.initial ~graph_generation:1) (Select true) in
   let request =
     match requests with
     | [ request ] -> request
@@ -1298,11 +1425,10 @@ let test_favorite_target_origin_and_delete () =
   let loaded, _ =
     F.step
       selected
-      (Loaded
-         ( request
-         , Coordination_test_fixture.favorites ~favorites_page:(Some membership)
-             ~generation:"generation-1" ~projection_revision:"projection-1"
-             [ item; { page_item with membership_uuid = uuid "000000000003" } ] ))
+      (F.loaded request
+         (Coordination_test_fixture.favorites ~favorites_page:(Some membership)
+            ~generation:"generation-1" ~projection_revision:"projection-1"
+            [ item; { page_item with membership_uuid = uuid "000000000003" } ]))
   in
   let hidden, _ = F.step loaded (Hide_target (G.Uuid.to_string target)) in
   require
@@ -1311,22 +1437,16 @@ let test_favorite_target_origin_and_delete () =
 ;;
 
 let load_parent routes parent generation =
-  Journal_routes.open_detail
-    routes
-    ~block_id:(Journal_model.id parent)
-    ~request_generation:generation
+  (open_detail_fixture routes ~block_id:(Journal_model.id parent) ~request_generation:generation)
   |> fun routes ->
-  Journal_routes.apply_detail_response
-    routes
-    ~request_generation:generation
-    (detail ~root:parent ())
+  (Journal_routes.Test.step routes (Detail_loaded (generation, (detail ~root:parent ())))).next
 ;;
 
 let test_append_drafts_follow_parent_navigation () =
   let module R = Journal_routes in
   let first = block () in
   let second = block ~id:"70000000-0000-4000-a000-000000000002" () in
-  let routes = R.create () |> fun routes -> load_parent routes first 10L in
+  let routes = (Result.get_ok (Journal_routes.Test.initial ())) |> fun routes -> load_parent routes first 10L in
   let owner = Option.get (R.detail routes) in
   let edit =
     edit
@@ -1340,17 +1460,17 @@ let test_append_drafts_follow_parent_navigation () =
       ()
   in
   let owner =
-    Journal_detail.apply_child_edit owner edit |> Journal_detail.toggle_child_task
+    (Journal_detail.Test.step owner (Edit_child edit)).next |> (fun state -> (Journal_detail.Test.step state (Toggle_child_task Journal_model.Default_status)).next)
   in
-  let routes = R.update_detail routes owner |> R.back in
+  let routes =
+    (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = owner })).next |> (fun state -> (Journal_routes.Test.step state Back).next)
+  in
   let routes = load_parent routes second 20L in
   require
     (Journal_detail.child_capture (Option.get (R.detail routes)) = None)
     "Append leaked into another parent";
   let routes =
-    R.update_detail
-      routes
-      (Journal_detail.update_child_source (Option.get (R.detail routes)) "Second")
+    (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = (Journal_detail.Test.step (Option.get (R.detail routes)) (Edit_child_source "Second")).next })).next
   in
   let routes = load_parent routes first 30L in
   let restored = Option.get (R.detail routes) in
@@ -1374,19 +1494,17 @@ let test_append_drafts_follow_parent_navigation () =
           (Journal_capture.session_id capture)))
     "parent return reused a detached editor session";
   let ignored =
-    Journal_detail.apply_child_edit
-      restored
-      { edit with
+    (Journal_detail.Test.step restored (Edit_child { edit with
         text = "Old parent callback"
       ; local_revision = ID.Text_input.Local_revision.of_int64 2L
       ; composing = None
-      }
+      })).next
   in
   require_string
     "Append 中文"
     (Journal_capture.source (Option.get (Journal_detail.child_capture ignored)))
     "detached edit";
-  let routes = R.back routes in
+  let routes = (Journal_routes.Test.step routes Back).next in
   require_string
     "Second"
     (Journal_capture.source
@@ -1399,9 +1517,9 @@ let test_detached_append_completion_and_failure () =
   let first = block () in
   let second = block ~id:"70000000-0000-4000-a000-000000000002" () in
   let child_id = "70000000-0000-4000-a000-000000000009" in
-  let routes = R.create () |> fun routes -> load_parent routes first 10L in
+  let routes = (Result.get_ok (Journal_routes.Test.initial ())) |> fun routes -> load_parent routes first 10L in
   let saving, request =
-    Journal_detail.update_child_source (Option.get (R.detail routes)) "Saved off screen"
+    (Journal_detail.Test.step (Option.get (R.detail routes)) (Edit_child_source "Saved off screen")).next
     |> fun owner ->
     Journal_detail.admit_child
       owner
@@ -1413,14 +1531,14 @@ let test_detached_append_completion_and_failure () =
   in
   require (request <> None) "Append admission failed";
   let routes =
-    R.update_detail routes saving |> R.back |> fun routes -> load_parent routes second 20L
+    (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = saving })).next |> (fun state -> (Journal_routes.Test.step state Back).next) |> fun routes -> load_parent routes second 20L
   in
   let routes =
-    R.update_detail
-      routes
-      (Journal_detail.update_child_source (Option.get (R.detail routes)) "Keep second")
+    (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = (Journal_detail.Test.step (Option.get (R.detail routes)) (Edit_child_source "Keep second")).next })).next
   in
-  let failed = R.apply_child_failure routes ~block_id:child_id ~message:"Offline" in
+  let failed =
+    (Journal_routes.Test.step routes (Child_failed { block_id = child_id; message = "Offline" })).next
+  in
   let returned = load_parent failed first 30L in
   let owner = Option.get (R.detail returned) in
   require (Journal_detail.mode owner = Failed "Offline") "off-screen failure was lost";
@@ -1434,7 +1552,7 @@ let test_detached_append_completion_and_failure () =
       ~child_count:0
       ()
   in
-  let completed = R.apply_child_created routes ~child ~parent:first in
+  let completed = (Journal_routes.Test.step routes (Child_created { child; parent = first })).next in
   require_string
     "Keep second"
     (Journal_capture.source
@@ -1451,7 +1569,7 @@ let test_detached_append_completion_and_failure () =
       ()
   in
   let retained =
-    R.apply_child_created routes ~child:wrong ~parent:first
+    (Journal_routes.Test.step routes (Child_created { child = wrong; parent = first })).next
     |> fun routes -> load_parent routes first 50L
   in
   require
@@ -1586,12 +1704,10 @@ let test_graph_interruption_preserves_capture_attempt () =
 let test_graph_retained_append_owner () =
   let module R = Journal_routes in
   let root = block () in
-  let initial () = R.create () in
+  let initial () = Result.get_ok (Journal_routes.Test.initial ()) in
   let routes = load_parent (initial ()) root 10L in
   let owner, admitted =
-    Journal_detail.update_child_source
-      (Option.get (R.detail routes))
-      "Pending across graph"
+    (Journal_detail.Test.step (Option.get (R.detail routes)) (Edit_child_source "Pending across graph")).next
     |> fun owner ->
     Journal_detail.admit_child
       owner
@@ -1602,10 +1718,10 @@ let test_graph_retained_append_owner () =
       ~creation_time:(creation_time 550)
   in
   require (admitted <> None) "Append admission failed";
-  let routes = R.update_detail routes owner in
+  let routes = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = owner })).next in
   let saved = R.retain_drafts ~interrupted:true routes in
   let returned =
-    R.restore_drafts (initial ()) saved |> fun routes -> load_parent routes root 20L
+    (Journal_routes.Test.step (initial ()) (Restore_drafts saved)).next |> fun routes -> load_parent routes root 20L
   in
   let owner = Option.get (R.detail returned) in
   require
@@ -1637,8 +1753,8 @@ let test_late_capture_completion_preserves_newer_edit () =
       ~creation_time:(creation_time 550)
   in
   require (request <> None) "Capture admission failed";
-  let interrupted = Journal_capture.fail capture ~message:"Known rejection acknowledged"
-    |> Journal_capture.release_rejected_attempt in
+  let interrupted = (Journal_capture.Test.step capture (Fail "Known rejection acknowledged")).next
+    |> (fun state -> (Journal_capture.Test.step state Release_rejected_attempt).next) in
   let state =
     R.step start (Capture_admitted interrupted)
     |> fun state -> R.step state (Capture_edited "Newer text")
@@ -1664,11 +1780,12 @@ let test_late_capture_completion_preserves_newer_edit () =
 
 let test_uncertain_append_keeps_original_attempt () =
   let module D = Journal_detail in
+  let step owner event = (check_detail_transition owner event).next in
   let root = block () in
   let owner, request =
-    D.create ~session_number:11L (detail ~root ())
+    (Result.get_ok (Journal_detail.Test.initial { session_number = 11L; projection = (detail ~root ()) }))
     |> fun owner ->
-    D.update_child_source owner "Original"
+    step owner (Edit_child_source "Original")
     |> fun owner ->
     D.admit_child
       owner
@@ -1690,11 +1807,19 @@ let test_uncertain_append_keeps_original_attempt () =
       ~selection_end:9
       ()
   in
-  let blocked = D.apply_child_edit owner edited in
-  require_string "Corrected" (Journal_capture.source(Option.get(D.child_capture blocked)))
+  let in_flight = step owner (Edit_child edited) in
+  require_string "Corrected" (Journal_capture.source (Option.get (D.child_capture in_flight)))
     "in-flight editor buffer";
-  let failed = D.fail owner ~message:"Offline" in
-  let changed = D.apply_child_edit failed edited in
+  (match request with
+   | Some (Journal_graph_request.Create_child command) ->
+     require (D.has_child_request in_flight command) "in-flight edit replaced the admitted append";
+     require_string "Original" command.source "append froze its submitted text"
+   | _ -> fail "append admission did not produce a child request");
+  require
+    (step in_flight (Toggle_child_task Default_status) == in_flight)
+    "in-flight task toggle changed a frozen append";
+  let failed = child_failed owner "70000000-0000-4000-a000-000000000012" "Offline" in
+  let changed = step failed (Edit_child edited) in
   require_string "Corrected" (Journal_capture.source(Option.get(D.child_capture changed)))
     "failed Append editor buffer";
   require
@@ -1706,11 +1831,20 @@ let test_uncertain_append_keeps_original_attempt () =
       ~parent_id:(Some (Journal_model.id root))
       ()
   in
-  let late = D.apply_child_created changed ~child ~parent:root in
+  let wrong_child = block ~id:(generated_block_id 551) ~parent_id:(Some (Journal_model.id root)) () in
+  require
+    (step in_flight (Child_created { child = wrong_child; parent = root }) == in_flight)
+    "foreign child completion retired a pending append";
+  let completion = D.Child_created { child; parent = root } in
+  let completed = step in_flight completion in
+  require_string "Corrected" (Journal_capture.source (Option.get (D.child_capture completed)))
+    "matching completion erased the draft typed during submission";
+  require (step completed completion == completed) "duplicate child completion republished Detail";
+  let late = step changed completion in
   require_string "Corrected" (Journal_capture.source(Option.get(D.child_capture late)))
     "matching late insertion erased the newer child draft";
   require(Journal_capture.can_save(Option.get(D.child_capture late))) "settled child kept the newer draft blocked";
-  let toggled = D.toggle_child_task failed in
+  let toggled = step failed (Toggle_child_task Default_status) in
   require
     (D.mode toggled = Failed "Offline" && snd (D.retry toggled) <> None)
     "task edit discarded uncertain insertion";
@@ -1718,7 +1852,7 @@ let test_uncertain_append_keeps_original_attempt () =
     (Journal_capture.task_state (Option.get (D.child_capture toggled))
      = Journal_model.Default_status)
     "failed Append task edit ignored";
-  let text_changed = D.update_child_source failed "Replacement" in
+  let text_changed = step failed (Edit_child_source "Replacement") in
   require_string "Replacement" (Journal_capture.source(Option.get(D.child_capture text_changed)))
     "uncertain Append editor buffer";
   require(snd(D.retry text_changed)=request) "editor buffer replaced the original child request"
@@ -1728,10 +1862,10 @@ let test_failed_task_append_retains_identity () =
   let module D = Journal_detail in
   let root = block () in
   let saving, request =
-    D.create ~session_number:12L (detail ~root ())
+    (Result.get_ok (Journal_detail.Test.initial { session_number = 12L; projection = (detail ~root ()) }))
     |> fun t ->
-    D.update_child_source t "Original task"
-    |> D.toggle_child_task
+    (Journal_detail.Test.step t (Edit_child_source "Original task")).next
+    |> (fun state -> (Journal_detail.Test.step state (Toggle_child_task Journal_model.Default_status)).next)
     |> fun t ->
     D.admit_child
       t
@@ -1742,9 +1876,11 @@ let test_failed_task_append_retains_identity () =
       ~creation_time:(creation_time 550)
   in
   require (request <> None) "task Append admission failed";
-  let failed = D.fail saving ~message:"Status deleted after insertion" in
-  let cleared = D.set_child_task failed Journal_model.No_status in
-  let edited = D.update_child_source cleared "Another draft" in
+  let failed =
+    child_failed saving "70000000-0000-4000-a000-000000000012" "Status deleted after insertion"
+  in
+  let cleared = (Journal_detail.Test.step failed (Set_child_task Journal_model.No_status)).next in
+  let edited = (Journal_detail.Test.step cleared (Edit_child_source "Another draft")).next in
   require_string "Another draft" (Journal_capture.source(Option.get(D.child_capture edited)))
     "task Append editor buffer";
   match snd (D.retry edited) with
@@ -1769,10 +1905,10 @@ let test_retained_task_append_keeps_recovery_identity () =
     (fun interrupted ->
        let root = block () in
        let saving, _ =
-         D.create ~session_number:12L (detail ~root ())
+         (Result.get_ok (Journal_detail.Test.initial { session_number = 12L; projection = (detail ~root ()) }))
          |> fun t ->
-         D.update_child_source t "Retained task"
-         |> D.toggle_child_task
+         (Journal_detail.Test.step t (Edit_child_source "Retained task")).next
+         |> (fun state -> (Journal_detail.Test.step state (Toggle_child_task Journal_model.Default_status)).next)
          |> fun t ->
          D.admit_child
            t
@@ -1793,10 +1929,10 @@ let test_retained_task_append_keeps_recovery_identity () =
              ~message:"Lost status response"
        in
        let restored =
-         D.restore_composer (D.create ~session_number:13L (detail ~root ())) retained
+         D.restore_composer (Result.get_ok (Journal_detail.Test.initial { session_number = 13L; projection = (detail ~root ()) })) retained
          |> fun t ->
-         D.set_child_task t Journal_model.No_status
-         |> fun t -> D.update_child_source t "Another draft"
+         (Journal_detail.Test.step t (Set_child_task Journal_model.No_status)).next
+         |> fun t -> (Journal_detail.Test.step t (Edit_child_source "Another draft")).next
        in
        require_string "Another draft" (Journal_capture.source(Option.get(D.child_capture restored)))
          "retained task editor buffer";
@@ -1877,10 +2013,10 @@ let test_append_editor_session_after_save () =
   let module D = Journal_detail in
   let root = block () in
   let drafted =
-    D.create ~session_number:11L (detail ~root ())
+    (Result.get_ok (Journal_detail.Test.initial { session_number = 11L; projection = (detail ~root ()) }))
     |> fun owner ->
-    D.update_child_source owner "Original"
-    |> fun owner -> D.update_child_source owner "Updated"
+    (Journal_detail.Test.step owner (Edit_child_source "Original")).next
+    |> fun owner -> (Journal_detail.Test.step owner (Edit_child_source "Updated")).next
   in
   let old = Option.get (D.child_capture drafted) in
   let saving, request =
@@ -1900,8 +2036,8 @@ let test_append_editor_session_after_save () =
       ()
   in
   let reopened =
-    D.apply_child_created saving ~child ~parent:root
-    |> fun owner -> D.update_child_source owner ""
+    (Journal_detail.Test.step saving (Child_created { child; parent = root })).next
+    |> fun owner -> (Journal_detail.Test.step owner (Edit_child_source "")).next
   in
   let obsolete =
     edit
@@ -1913,26 +2049,26 @@ let test_append_editor_session_after_save () =
       ~selection_end:0
       ()
   in
-  let changed = D.apply_child_edit reopened obsolete in
+  let changed = (Journal_detail.Test.step reopened (Edit_child obsolete)).next in
   require_string
     ""
     (Journal_capture.source (Option.get (D.child_capture changed)))
     "completed Append editor session was reused";
   let routes =
-    Journal_routes.create ()
+    (Result.get_ok (Journal_routes.Test.initial ()))
     |> fun routes ->
     load_parent routes root 10L
     |> fun routes ->
-    Journal_routes.update_detail routes saving
+    (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = saving })).next
     |> fun routes ->
-    Journal_routes.apply_child_created routes ~child ~parent:root
-    |> Journal_routes.back
+    (Journal_routes.Test.step routes (Child_created { child; parent = root })).next
+    |> (fun state -> (Journal_routes.Test.step state Back).next)
     |> fun routes -> load_parent routes root 11L
   in
   let owner =
     Option.get (Journal_routes.detail routes)
     |> fun owner ->
-    D.update_child_source owner "" |> fun owner -> D.apply_child_edit owner obsolete
+    (Journal_detail.Test.step owner (Edit_child_source "")).next |> fun owner -> (Journal_detail.Test.step owner (Edit_child obsolete)).next
   in
   require_string
     ""
@@ -1941,7 +2077,7 @@ let test_append_editor_session_after_save () =
 ;;
 
 let test_automatic_outline_reads_are_bounded_and_idempotent () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block ~child_count:130 () in
   let children = List.init 130 (fun n ->
     block ~id:(generated_block_id (1000 + n)) ~parent_id:(Some (Journal_model.id root))
@@ -1949,9 +2085,8 @@ let test_automatic_outline_reads_are_bounded_and_idempotent () =
   let cursor : Journal_graph_projection.block_cursor =
     { after_sibling_order = "000127"; after_block_id = Journal_model.id (List.nth children 127)
     ; protocol_cursor = None } in
-  let owner = D.create ~session_number:91L
-      { root; children = { blocks = List.filteri (fun n _ -> n < 128) children
-        ; continuation = Some cursor } } |> observe_outline in
+  let owner = (Result.get_ok (Journal_detail.Test.initial { session_number = 91L; projection = { root; children = { blocks = List.filteri (fun n _ -> n < 128) children
+        ; continuation = Some cursor } } })) |> observe_outline in
   let owner, requests = D.step owner (Load_more (Journal_model.id root)) in
   let generation = match requests with
     | [ Journal_graph_request.Load_detail { request_generation; _ } ] -> request_generation
@@ -1997,7 +2132,7 @@ let test_automatic_outline_reads_are_bounded_and_idempotent () =
 ;;
 
 let test_favorites_hidden_rows_do_not_block_pagination () =
-  let module F = Journal_routes.Favorites in
+  let module F = Favorites_state in
   let module G = Logseq_db_types.Graph_types in
   let uuid n =
     G.Uuid.of_string (Printf.sprintf "76000000-0000-4000-8000-%012d" n) |> Result.get_ok
@@ -2026,13 +2161,12 @@ let test_favorites_hidden_rows_do_not_block_pagination () =
     | _ -> fail "expected one continuation request"
   in
   let loaded count =
-    let selected, requests = F.step (F.create ~graph_generation:1) (Select true) in
+    let selected, requests = F.step (F.initial ~graph_generation:1) (Select true) in
     let state, _ =
       F.step
         selected
-        (Loaded
-           ( one requests
-           , result (List.init count (fun i -> item (i + 1) (i + 1))) (Some (cursor 1)) ))
+        (F.loaded (one requests)
+           (result (List.init count (fun i -> item (i + 1) (i + 1))) (Some (cursor 1))))
     in
     state
   in
@@ -2052,7 +2186,7 @@ let test_favorites_hidden_rows_do_not_block_pagination () =
   require (request.cursor = Some (cursor 1)) "visible List end lost its continuation";
   let _, requests = F.step paging (Visible { first_index = 0; last_exclusive = 2 }) in
   require (requests = []) "repeated native visibility duplicated pagination";
-  let failed, _ = F.step paging (Failed (request, false, "Unavailable")) in
+  let failed, _ = F.step paging (Completed (request, Error (Read_failed "Unavailable"))) in
   let _, requests = F.step failed (Visible { first_index = 0; last_exclusive = 2 }) in
   require (requests = []) "visibility retried a failed read without user action";
   let inactive, _ = F.step (loaded 2) (Select false) in
@@ -2068,7 +2202,7 @@ let test_favorites_hidden_rows_do_not_block_pagination () =
     "hiding the final row stranded the continuation";
   let request = one requests in
   let _, requests =
-    F.step empty (Loaded (request, result [ item 17 1; item 18 2 ] (Some (cursor 2))))
+    F.step empty (F.loaded request (result [ item 17 1; item 18 2 ] (Some (cursor 2))))
   in
   require
     ((one requests).cursor = Some (cursor 2))
@@ -2106,7 +2240,7 @@ let test_root_noops_preserve_observable_owner () =
     edit
       ~session_id:
         (Journal_capture.session_id
-           (Journal_capture.create ~session_number:99L ~source:""))
+           (Result.get_ok (Journal_capture.Test.initial { session_number = 99L; source = "" })))
       ~local_revision:2L
       ~base_document_revision:0L
       ~text:"Wrong draft"
@@ -2149,29 +2283,26 @@ let test_root_noops_preserve_observable_owner () =
 
 let test_detail_noop_completion_retains_route_owner () =
   let routes =
-    Journal_routes.create ()
+    (Result.get_ok (Journal_routes.Test.initial ()))
     |> fun routes ->
-    Journal_routes.open_detail
-      routes
-      ~block_id:(Journal_model.id (block ()))
-      ~request_generation:30L
+    (open_detail_fixture routes ~block_id:(Journal_model.id (block ())) ~request_generation:30L)
     |> fun routes ->
-    Journal_routes.apply_detail_response routes ~request_generation:30L (detail ())
+    (Journal_routes.Test.step routes (Detail_loaded (30L, (detail ())))).next
   in
   let retained = Option.get (Journal_routes.detail routes) in
   require
-    (Journal_routes.update_detail routes retained == routes)
+    ((Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = retained })).next == routes)
     "unchanged Detail republishes its route owner";
   let stale = Journal_detail.complete_reveal retained ~token:0L ~outcome:Succeeded in
   require (stale == retained) "stale reveal completion changed its detail owner";
   require
-    (Journal_routes.update_detail routes stale == routes)
+    ((Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = stale })).next == routes)
     "stale reveal completion republishes its route owner";
   let foreign =
     edit
       ~session_id:
         (Journal_capture.session_id
-           (Journal_capture.create ~session_number:999L ~source:""))
+           (Result.get_ok (Journal_capture.Test.initial { session_number = 999L; source = "" })))
       ~local_revision:1L
       ~base_document_revision:0L
       ~text:"Foreign Append"
@@ -2179,13 +2310,13 @@ let test_detail_noop_completion_retains_route_owner () =
       ~selection_end:0
       ()
   in
-  let ignored = Journal_detail.apply_child_edit retained foreign in
+  let ignored = (Journal_detail.Test.step retained (Edit_child foreign)).next in
   require (ignored == retained) "foreign Append editor event changed its detail owner";
   require
-    (Journal_routes.update_detail routes ignored == routes)
+    ((Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = ignored })).next == routes)
     "foreign Append editor event republishes its route owner";
-  let changed = Journal_detail.update_child_source retained "Changed Append" in
-  let updated = Journal_routes.update_detail routes changed in
+  let changed = (Journal_detail.Test.step retained (Edit_child_source "Changed Append")).next in
+  let updated = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = changed })).next in
   require (updated != routes) "changed Append did not publish its route owner";
   require_string
     "Changed Append"
@@ -2207,28 +2338,24 @@ let test_public_nested_detail_owners () =
       errors := label :: !errors
   in
   check "A -> B -> Back preserves A" (fun () ->
-    let first = load_parent (R.create ()) parent 100L in
+    let first = load_parent (Result.get_ok (Journal_routes.Test.initial ())) parent 100L in
     let original = Option.get (R.detail first) in
     let covered = load_parent first other 200L in
-    let returned = R.back covered in
+    let returned = (Journal_routes.Test.step covered Back).next in
     require
       (R.detail_block_id returned = Some (Journal_model.id parent))
       "Back discarded the covered parent";
     require (R.detail returned = Some original) "Back recreated the covered detail state");
   check "same block presentations own independent composers" (fun () ->
-    let first = load_parent (R.create ()) parent 300L in
+    let first = load_parent (Result.get_ok (Journal_routes.Test.initial ())) parent 300L in
     let first =
-      R.update_detail
-        first
-        (Journal_detail.update_child_source
-           (Option.get (R.detail first))
-           "First entry draft")
+      (Journal_routes.Test.step first (Update_detail { entry_id = None; detail = (Journal_detail.Test.step (Option.get (R.detail first)) (Edit_child_source "First entry draft")).next })).next
     in
     let second = load_parent first parent 400L in
     require
       (Journal_detail.child_capture (Option.get (R.detail second)) = None)
       "new same-block entry cloned a live entry's composer";
-    let returned = R.back second in
+    let returned = (Journal_routes.Test.step second Back).next in
     require_string
       "First entry draft"
       (Journal_capture.source
@@ -2249,70 +2376,104 @@ let path_ids routes =
   |> List.map (fun (entry : string Lui_navigation.entry) -> entry.id)
 ;;
 
+let check_route_step state input =
+  let module Contract = Journal_routes.Test in
+  if not (Contract.precond state input)
+  then QCheck.Test.fail_reportf "inadmissible %s in %s"
+      (Contract.show_input_event input) (Contract.show state);
+  let transition = Contract.step state input in
+  if not (Contract.postcond state input transition)
+  then QCheck.Test.fail_reportf "%s in %s produced %s"
+      (Contract.show_input_event input) (Contract.show state) (Contract.show transition.next);
+  transition
+;;
+
+let open_route state root generation =
+  let target = Journal_routes.prepare_open state ~block_id:(Journal_model.id root) in
+  (check_route_step state (Open_detail (target, generation))).next
+;;
+
+let test_generated_route_lifecycles () =
+  let module R = Journal_routes in
+  let property = QCheck.Test.make ~count:200 ~name:"route lifecycle commands" QCheck.int (fun seed ->
+    let rand = Random.State.make [| seed |] in
+    let parent = block () in
+    let nested = block ~id:"70000000-0000-4000-a000-000000000002" () in
+    let initial = Result.get_ok (R.Test.initial ()) in
+    let target = R.prepare_open initial ~block_id:(Journal_model.id parent) in
+    let pending = (check_route_step initial (Open_detail (target, 500L))).next in
+    let retired = (check_route_step pending Back).next in
+    let stale = check_route_step retired (Open_detail (target, 500L)) in
+    require (stale.next == retired && stale.effects = []) "retired native entry reopened";
+    let parent_state =
+      if seed mod 2 = 0 then pending
+      else (check_route_step pending (Detail_loaded (500L, detail ~root:parent ()))).next
+    in
+    let nested_state = open_route parent_state nested 600L in
+    let rec trace remaining state =
+      if remaining = 0 then true
+      else
+        let input = QCheck.Gen.generate1 ~rand (R.Test.arb_input_event state).gen in
+        trace (remaining - 1) (check_route_step state input).next
+    in
+    trace 32 nested_state)
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 20261129 |]) property
+;;
+
 let test_typed_path_prefix_and_loading_owners () =
   let module R = Journal_routes in
   let a = block ()
   and b = block ~id:"70000000-0000-4000-a000-000000000002" () in
-  let loading_a =
-    R.open_detail (R.create ()) ~block_id:(Journal_model.id a) ~request_generation:500L
-  in
+  let initial = Result.get_ok (R.Test.initial ()) in
+  let step routes input = (check_route_step routes input).next in
+  let loaded routes root generation = step routes (Detail_loaded (generation, detail ~root ())) in
+  let loading_a = open_route initial a 500L in
   let a_id = entry_id loading_a in
-  let loading_b =
-    R.open_detail loading_a ~block_id:(Journal_model.id b) ~request_generation:600L
-  in
+  let loading_b = open_route loading_a b 600L in
   let b_id = entry_id loading_b in
-  let loaded_a =
-    R.apply_detail_response loading_b ~request_generation:500L (detail ~root:a ())
-  in
+  let loaded_a = loaded loading_b a 500L in
   require (R.route loaded_a = Detail_loading) "covered success replaced top loading owner";
   require (R.route (entry loaded_a a_id) = Detail) "covered initial success was discarded";
   let failed_b =
-    R.apply_detail_failure
-      ~block_id:(Journal_model.id b)
-      loaded_a
-      ~request_generation:600L
-      ~missing:false
-      ~message:"Blocked"
+    step loaded_a (Detail_failed
+      { block_id = Some (Journal_model.id b); request_generation = 600L
+      ; stale_cursor = false; missing = false; message = "Blocked"
+      })
   in
   require
     (R.route failed_b = Failed_detail "Blocked")
     "matching top failure was discarded";
-  let retry, request = R.retry_detail failed_b ~request_generation:700L in
+  let { R.next = retry; effects } =
+    check_route_step failed_b (Retry_detail { entry_id = None; request_generation = 700L })
+  in
   require
     (path_ids retry = [ a_id; b_id ] && entry_id retry = b_id)
     "Retry changed presentation identity or path depth";
-  require (Option.is_some request) "Retry did not request the same entry";
-  let stale =
-    R.apply_detail_response retry ~request_generation:600L (detail ~root:b ())
-  in
+  require (List.length effects = 1) "Retry did not request the same entry";
+  let stale = loaded retry b 600L in
   require (stale == retry) "Retry accepted its obsolete initial response";
-  let retry =
-    R.apply_detail_response retry ~request_generation:700L (detail ~root:b ())
-  in
-  let foreign =
-    R.open_detail (R.create ()) ~block_id:(Journal_model.id a) ~request_generation:800L
-  in
+  let retry = loaded retry b 700L in
+  let foreign = open_route initial a 800L in
   require
-    (R.accept_path retry (R.path foreign) == retry)
+    (step retry (Native_path_changed (R.path foreign)) == retry)
     "native path accepted foreign entries";
   require
-    (R.accept_path retry (R.path retry) == retry)
+    (step retry (Native_path_changed (R.path retry)) == retry)
     "identical native path republished owner";
-  let shortened = R.accept_path retry (R.path loading_a) in
+  let shortened = step retry (Native_path_changed (R.path loading_a)) in
   require
     (path_ids shortened = [ a_id ]
      && R.detail_block_id shortened = Some (Journal_model.id a))
     "prefix pop lost covered presentation";
   require (R.at_entry shortened ~entry_id:b_id = None) "popped entry remained live";
-  let late =
-    R.apply_detail_response shortened ~request_generation:700L (detail ~root:b ())
-  in
+  let late = loaded shortened b 700L in
   require (late == shortened) "popped initial response recreated an entry";
-  let root = R.pop_to_root shortened in
+  let root = step shortened Pop_to_root in
   require
     (path_ids root = [] && R.route root = Timeline && R.active_entry_id root = None)
     "pop_to_root retained a presentation";
-  require (R.back root == root) "empty back republished owner"
+  require (step root Back == root) "empty back republished owner"
 ;;
 
 let test_typed_covered_failure_missing_and_branch () =
@@ -2327,51 +2488,37 @@ let test_typed_covered_failure_missing_and_branch () =
       ()
   in
   let initial =
-    R.open_detail (R.create ()) ~block_id:(Journal_model.id a) ~request_generation:810L
+    (open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id a) ~request_generation:810L)
   in
   let a_id = entry_id initial in
   let covered = load_parent initial b 820L in
   let b_id = entry_id covered in
   let b_owner = entry_detail covered b_id in
   let wrong =
-    R.apply_detail_failure
-      ~block_id:(Journal_model.id b)
-      covered
-      ~request_generation:810L
-      ~missing:true
-      ~message:"wrong target"
+    (Journal_routes.Test.step covered (Detail_failed { block_id = Some (Journal_model.id b); request_generation = 810L; stale_cursor = false; missing = true; message = "wrong target" })).next
   in
   require (wrong == covered) "failure for another block changed the loading owner";
   let failed =
-    R.apply_detail_failure
-      ~block_id:(Journal_model.id a)
-      covered
-      ~request_generation:810L
-      ~missing:false
-      ~message:"covered failure"
+    (Journal_routes.Test.step covered (Detail_failed { block_id = Some (Journal_model.id a); request_generation = 810L; stale_cursor = false; missing = false; message = "covered failure" })).next
   in
   require
     (R.route (entry failed a_id) = Failed_detail "covered failure"
      && entry_detail failed b_id == b_owner)
     "covered failure changed the top owner";
-  let retry, _ = R.retry_detail_at failed ~entry_id:a_id ~request_generation:830L in
+  let retry, _ = route_graph_request failed (Retry_detail { entry_id = Some a_id; request_generation = 830L }) in
   require (entry_id retry = b_id) "covered Retry changed the top owner";
   let ready =
-    R.apply_detail_response
-      retry
-      ~request_generation:830L
-      (detail ~root:a ())
+    (Journal_routes.Test.step retry (Detail_loaded (830L, (detail ~root:a ())))).next
   in
   (* This regression concerns a later branch read on an already published
      owner. Reconcile the newly observed child through the public outline API. *)
-  let ready = R.update_detail_at ready ~entry_id:a_id
-      (Journal_detail.reconcile_children (entry_detail ready a_id)
+  let ready = (Journal_routes.Test.step ready (Update_detail { entry_id = Some a_id; detail = (Journal_detail.reconcile_children (entry_detail ready a_id)
          { Journal_graph_projection.root = a
          ; children = { blocks = [ child ]; continuation = None }
-         }) in
+         }) })).next in
   let owner = entry_detail ready a_id in
   let owner, requests =
-    Journal_detail.step owner (Load_more (Journal_model.id child))
+    Detail_machine.step owner (Load_more (Journal_model.id child))
   in
   let generation =
     match requests with
@@ -2379,21 +2526,15 @@ let test_typed_covered_failure_missing_and_branch () =
       request_generation
     | _ -> fail "branch event did not produce one owned request"
   in
-  let loading = R.update_detail_at ready ~entry_id:a_id owner in
+  let loading = (Journal_routes.Test.step ready (Update_detail { entry_id = Some a_id; detail = owner })).next in
   let failed =
-    R.apply_detail_failure
-      ~block_id:(Journal_model.id child)
-      ~stale_cursor:true
-      loading
-      ~request_generation:generation
-      ~missing:false
-      ~message:"stale branch"
+    (Journal_routes.Test.step loading (Detail_failed { block_id = Some (Journal_model.id child); request_generation = generation; stale_cursor = true; missing = false; message = "stale branch" })).next
   in
   require
     (entry_detail failed b_id == b_owner)
     "covered branch failure changed sibling owner";
   let owner, requests =
-    Journal_detail.step (entry_detail failed a_id) (Load_more (Journal_model.id child))
+    Detail_machine.step (entry_detail failed a_id) (Load_more (Journal_model.id child))
   in
   let fresh =
     match requests with
@@ -2401,7 +2542,7 @@ let test_typed_covered_failure_missing_and_branch () =
       request_generation
     | _ -> fail "stale branch retry reused its old cursor"
   in
-  let loading = R.update_detail_at failed ~entry_id:a_id owner in
+  let loading = (Journal_routes.Test.step failed (Update_detail { entry_id = Some a_id; detail = owner })).next in
   let grandchild =
     block
       ~id:"70000000-0000-4000-a000-000000000004"
@@ -2414,9 +2555,9 @@ let test_typed_covered_failure_missing_and_branch () =
     }
   in
   require
-    (R.apply_detail_response loading ~request_generation:generation projection == loading)
+    ((Journal_routes.Test.step loading (Detail_loaded (generation, projection))).next == loading)
     "covered branch accepted obsolete generation";
-  let completed = R.apply_detail_response loading ~request_generation:fresh projection in
+  let completed = (Journal_routes.Test.step loading (Detail_loaded (fresh, projection))).next in
   require
     (Journal_detail.find_block
        (entry_detail completed a_id)
@@ -2426,20 +2567,20 @@ let test_typed_covered_failure_missing_and_branch () =
   require
     (entry_detail completed b_id == b_owner)
     "covered branch success rebuilt the sibling owner";
-  let cleared = R.graph_unavailable completed in
+  let cleared = (Journal_routes.Test.step completed Graph_unavailable).next in
   require
     (path_ids cleared = [] && R.at_entry cleared ~entry_id:a_id = None)
     "graph replacement retained the path or live map";
   require
-    (R.apply_detail_response cleared ~request_generation:fresh projection == cleared)
+    ((Journal_routes.Test.step cleared (Detail_loaded (fresh, projection))).next == cleared)
     "old graph branch completion revived an owner";
   let missing =
-    R.open_detail (R.create ()) ~block_id:(Journal_model.id a) ~request_generation:840L
+    (open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id a) ~request_generation:840L)
   in
   let a_id = entry_id missing in
   let missing =
     load_parent missing b 850L
-    |> fun t -> R.apply_missing_detail t ~request_generation:840L
+    |> fun t -> (Journal_routes.Test.step t (Detail_failed { block_id = None; request_generation = 840L; stale_cursor = false; missing = true; message = "Block unavailable" })).next
   in
   require
     (R.route (entry missing a_id) = Missing_detail && R.route missing = Detail)
@@ -2449,21 +2590,15 @@ let test_typed_covered_failure_missing_and_branch () =
 let test_typed_shared_data_delete_and_drafts () =
   let module R = Journal_routes in
   let parent = block () in
-  let first = load_parent (R.create ()) parent 900L in
+  let first = load_parent (Result.get_ok (Journal_routes.Test.initial ())) parent 900L in
   let first_id = entry_id first in
   let first =
-    R.update_detail
-      first
-      (Journal_detail.update_child_source (Option.get (R.detail first)) "First retained")
+    (Journal_routes.Test.step first (Update_detail { entry_id = None; detail = (Journal_detail.Test.step (Option.get (R.detail first)) (Edit_child_source "First retained")).next })).next
   in
   let second = load_parent first parent 910L in
   let second_id = entry_id second in
   let second =
-    R.update_detail
-      second
-      (Journal_detail.update_child_source
-         (Option.get (R.detail second))
-         "Second retained")
+    (Journal_routes.Test.step second (Update_detail { entry_id = None; detail = (Journal_detail.Test.step (Option.get (R.detail second)) (Edit_child_source "Second retained")).next })).next
   in
   require
     (not
@@ -2474,7 +2609,7 @@ let test_typed_shared_data_delete_and_drafts () =
   let latest =
     block ~task_state:(Journal_model.Status "00000002-1827-5820-8200-000000000000") ()
   in
-  let shared = R.map_details second ~f:(fun d -> Journal_detail.apply_block d latest) in
+  let shared = (check_route_step second (Block_updated latest)).next in
   List.iter
     (fun id ->
        require
@@ -2487,22 +2622,24 @@ let test_typed_shared_data_delete_and_drafts () =
     (Journal_capture.source
        (Option.get (Journal_detail.child_capture (entry_detail shared first_id))))
     "first independent draft after graph update";
-  let deleted, _ = R.commit_delete shared ~block_id:(Journal_model.id parent) in
+  let deleted, _ = route_discarded_attachments shared (Commit_delete (Journal_model.id parent)) in
   List.iter
     (fun id -> require (R.route (entry deleted id) = Missing_detail)
         "delete left a matching live root visible")
     [ first_id; second_id ];
-  let deleted_reopened = R.pop_to_root deleted |> fun t -> load_parent t parent 925L in
+  let deleted_reopened =
+    (Journal_routes.Test.step deleted Pop_to_root).next |> fun t -> load_parent t parent 925L
+  in
   require (Journal_detail.child_capture (Option.get (R.detail deleted_reopened)) = None)
     "committed deletion retained a root draft";
-  let detached = R.pop_to_root shared in
+  let detached = (Journal_routes.Test.step shared Pop_to_root).next in
   let reopened = load_parent detached parent 920L in
   require_string
     "Second retained"
     (Journal_capture.source
        (Option.get (Journal_detail.child_capture (Option.get (R.detail reopened)))))
     "most recently detached same-parent draft";
-  let next = R.back reopened |> fun t -> load_parent t parent 930L in
+  let next = (Journal_routes.Test.step reopened Back).next |> fun t -> load_parent t parent 930L in
   require_string
     "Second retained"
     (Journal_capture.source
@@ -2515,7 +2652,7 @@ let test_typed_detached_duplicate_pending_mutations () =
   let parent = block () in
   let save routes child_id text =
     let detail, request =
-      Journal_detail.update_child_source (Option.get (R.detail routes)) text
+      (Journal_detail.Test.step (Option.get (R.detail routes)) (Edit_child_source text)).next
       |> fun owner ->
       Journal_detail.admit_child
         owner
@@ -2528,20 +2665,20 @@ let test_typed_detached_duplicate_pending_mutations () =
     require
       (Option.is_some request)
       "duplicate owner did not admit an independent mutation";
-    R.update_detail routes detail
+    (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = detail })).next
   in
   let child1 = "70000000-0000-4000-a000-000000000031" in
   let child2 = "70000000-0000-4000-a000-000000000032" in
   let first =
-    load_parent (R.create ()) parent 950L |> fun t -> save t child1 "First pending"
+    load_parent (Result.get_ok (Journal_routes.Test.initial ())) parent 950L |> fun t -> save t child1 "First pending"
   in
   let second = load_parent first parent 960L |> fun t -> save t child2 "Second pending" in
-  let detached = R.pop_to_root second in
+  let detached = (Journal_routes.Test.step second Pop_to_root).next in
   let child id source =
     block ~id ~parent_id:(Some (Journal_model.id parent)) ~source ()
   in
   let completed =
-    R.apply_child_created detached ~child:(child child1 "First pending") ~parent
+    (Journal_routes.Test.step detached (Child_created { child = (child child1 "First pending"); parent })).next
   in
   let reopened = load_parent completed parent 970L in
   require
@@ -2552,19 +2689,18 @@ let test_typed_detached_duplicate_pending_mutations () =
     (Journal_capture.source
        (Option.get (Journal_detail.child_capture (Option.get (R.detail reopened)))))
     "independent detached pending mutation";
-  let failed = R.apply_child_failure reopened ~block_id:child2 ~message:"offline" in
+  let failed =
+    (Journal_routes.Test.step reopened (Child_failed { block_id = child2; message = "offline" })).next
+  in
   require
     (Journal_detail.mode (Option.get (R.detail failed)) = Failed "offline")
     "matching owner lost its pending failure";
-  let old_epoch = R.runtime_replaced failed in
+  let old_epoch = (Journal_routes.Test.step failed Runtime_replaced).next in
   require
     (path_ids old_epoch = path_ids failed && R.route old_epoch = Detail_loading)
     "runtime reload changed entry identity";
   let reloaded =
-    R.apply_detail_response
-      old_epoch
-      ~request_generation:(R.detail_request_generation old_epoch)
-      (detail ~root:parent ())
+    (Journal_routes.Test.step old_epoch (Detail_loaded ((R.detail_request_generation old_epoch), (detail ~root:parent ())))).next
   in
   require
     (Journal_detail.child_capture (Option.get (R.detail reloaded)) <> None)
@@ -2661,19 +2797,17 @@ let test_multiselect_order_duplicates_and_readd () =
         (List.map Journal_asset_import.staged_path (current selected) = [ a; b; c ])
         "selection order was lost";
       let duplicate_pick = multiselect_staged 4 duplicate "files:1" in
-      let deduped, plan = Application.Root_navigation.step selected (Capture_asset_picked (duplicate_pick, Some 1)) in
+      let deduped, plan = R.step_with_cleanup selected (Capture_asset_picked (duplicate_pick, Some 1)) in
       require (current deduped = picks) "same source added a duplicate attachment";
       require (cleanup_paths plan = [duplicate]) "duplicate copy was not retired";
-      let repeated, plan = Application.Root_navigation.step deduped (Capture_asset_picked (List.hd picks, Some 1)) in
+      let repeated, plan = R.step_with_cleanup deduped (Capture_asset_picked (List.hd picks, Some 1)) in
       require
-        (current repeated = picks && Rrbvec.length plan = 0)
+        (current repeated = picks && plan = [])
         "replayed event removed an owned source or added a duplicate";
       let removed =
-        Journal_capture.remove_attachment
-          (Option.get (R.capture repeated))
-          ~token:(Journal_asset_import.staged_token (List.nth picks 1))
+        (Journal_capture.Test.step (Option.get (R.capture repeated)) (Remove_attachment (Journal_asset_import.staged_token (List.nth picks 1)))).next
       in
-      let readded = Journal_capture.add_attachment removed (List.nth picks 1) in
+      let readded = (Journal_capture.Test.step removed (Add_attachment (List.nth picks 1))).next in
       require
         (List.map
            Journal_asset_import.staged_path
@@ -2703,7 +2837,7 @@ let test_multiselect_rejected_resource_ownership () =
         (List.filteri (fun i _ -> i < Journal_capture.attachment_limit) picks)
     in
     let overflow = List.nth picks Journal_capture.attachment_limit in
-    let next, plan = Application.Root_navigation.step full (Capture_asset_picked (overflow, Some 1)) in
+    let next, plan = R.step_with_cleanup full (Capture_asset_picked (overflow, Some 1)) in
     require
       (List.length (Journal_capture.pending_attachments (Option.get (R.capture next)))
        = Journal_capture.attachment_limit)
@@ -2712,7 +2846,7 @@ let test_multiselect_rejected_resource_ownership () =
       (cleanup_paths plan = [Journal_asset_import.staged_path overflow])
       "capacity rejection did not retire its staging copy";
     let saving =
-      Journal_capture.update_source (Option.get (R.capture start)) ~source:"Saving owner"
+      (Journal_capture.Test.step (Option.get (R.capture start)) (Replace_source "Saving owner")).next
       |> fun capture ->
       fst
         (Journal_capture.admit_save
@@ -2725,7 +2859,7 @@ let test_multiselect_rejected_resource_ownership () =
     in
     let rejected = List.nth picks (Journal_capture.attachment_limit + 1) in
     let after, plan =
-      Application.Root_navigation.step
+      R.step_with_cleanup
         (R.step start (Capture_admitted saving))
         (Capture_asset_picked (rejected, Some 1))
     in
@@ -2756,16 +2890,16 @@ let test_multiselect_graph_owner_and_cancel () =
       require
         (Journal_asset_import.is_dismissal {|{"action":"dismissed","request":{"id":1}}|})
         "picker cancellation did not decode";
-      let collapsed, plan = Application.Root_navigation.step selected Capture_closed in
+      let collapsed, plan = R.step_with_cleanup selected Capture_closed in
       require
-        (R.capture collapsed = R.capture selected && Rrbvec.length plan = 0)
+        (R.capture collapsed = R.capture selected && plan = [])
         "cancellation/collapse erased owned attachments";
-      let switched, plan = Application.Root_navigation.step collapsed
+      let switched, plan = R.step_with_cleanup collapsed
         (Graph_replaced { graph_id = Some (graph 2); generation = 2 }) in
       let other = R.step switched Capture_opened in
-      require (Rrbvec.length plan = 0) "graph retention retired owned attachment";
+      require (plan = []) "graph retention retired owned attachment";
       let stale, plan =
-        Application.Root_navigation.step
+        R.step_with_cleanup
           other
           (Capture_asset_picked (multiselect_staged 2 late "photos:late", Some 1))
       in
@@ -2774,16 +2908,16 @@ let test_multiselect_graph_owner_and_cancel () =
         "old graph completion acquired a new draft";
       require (cleanup_paths plan = [late]) "old graph completion did not retire orphan";
       let returned, plan =
-        Application.Root_navigation.step stale (Graph_replaced { graph_id = Some (graph 1); generation = 3 })
+        R.step_with_cleanup stale (Graph_replaced { graph_id = Some (graph 1); generation = 3 })
       in
       require
         (Journal_capture.pending_attachments (Option.get (R.capture returned)) = [ pick ]
-         && Rrbvec.length plan = 0)
+         && plan = [])
         "returning graph lost staged ownership";
       let other =
         R.step returned (Graph_replaced { graph_id = Some (graph 2); generation = 4 })
       in
-      let _, plan = Application.Root_navigation.step other Account_cleared in
+      let _, plan = R.step_with_cleanup other Account_cleared in
       require (cleanup_paths plan = [kept]) "sign-out did not retire retained graph staging"
     | _ -> assert false)
 ;;
@@ -2791,12 +2925,10 @@ let test_multiselect_graph_owner_and_cancel () =
 let test_retained_detail_picker_owner_and_terminal_delete () =
   let module R = Journal_routes in
   let root = block () in
-  let live = load_parent (R.create ()) root 980L in
+  let live = load_parent (Result.get_ok (Journal_routes.Test.initial ())) root 980L in
   let owner = entry_id live in
   let live =
-    R.update_detail
-      live
-      (Journal_detail.update_child_source (Option.get (R.detail live)) "Owned draft")
+    (Journal_routes.Test.step live (Update_detail { entry_id = None; detail = (Journal_detail.Test.step (Option.get (R.detail live)) (Edit_child_source "Owned draft")).next })).next
   in
   let path = Filename.temp_file "journal-import-" ".txt" in
   Fun.protect
@@ -2809,13 +2941,14 @@ let test_retained_detail_picker_owner_and_terminal_delete () =
            ~title:"Retained selection"
            ~file_type:"txt"
        in
-       let detached = R.pop_to_root live in
+       let detached = (Journal_routes.Test.step live Pop_to_root).next in
+       let capture = R.child_capture_at detached ~entry_id:owner ~request_generation:980L
+         |> Option.get in
        let updated =
-         R.map_child_capture_at
-           detached
-           ~entry_id:owner
-           ~request_generation:980L
-           ~f:(fun capture -> Journal_capture.add_attachment capture pick)
+         (check_route_step detached (Update_child_capture
+            { entry_id = owner; request_generation = 980L
+            ; capture = (Journal_capture.Test.step capture (Add_attachment pick)).next
+            })).next
        in
        require
          (List.length
@@ -2825,24 +2958,17 @@ let test_retained_detail_picker_owner_and_terminal_delete () =
           = 1)
          "late picker lost the detached draft owner";
        require
-         (R.map_child_capture_at
-            updated
-            ~entry_id:owner
-            ~request_generation:979L
-            ~f:(fun capture ->
-              Journal_capture.remove_attachment
-                capture
-                ~token:(Journal_asset_import.staged_token pick))
-          == updated)
+         ((check_route_step updated (Update_child_capture
+             { entry_id = owner; request_generation = 979L; capture })).next == updated)
          "stale picker generation modified a retained draft";
        let reopened = load_parent updated root 990L in
        let committed, released =
-         R.commit_delete reopened ~block_id:(Journal_model.id root)
+         (route_discarded_attachments reopened (Commit_delete (Journal_model.id root)))
        in
        require
          (List.length released = 1 && R.pending_attachments committed = [])
          "committed root deletion retained a draft or lost cleanup ownership";
-       let fresh = R.pop_to_root committed |> fun t -> load_parent t root 1000L in
+       let fresh = (Journal_routes.Test.step committed Pop_to_root).next |> fun t -> load_parent t root 1000L in
        require
          (Journal_detail.child_capture (Option.get (R.detail fresh)) = None)
          "committed deletion revived its retired draft")
@@ -2875,8 +3001,10 @@ let test_projected_unknown_children_are_read_once () =
   let projection = project root [ child ] in
   require (Journal_model.child_count (List.hd projection.children.blocks) = 0)
     "public projection fixture must retain unknown child count";
-  let module D = Journal_detail in
-  let owner = D.create ~session_number:134L projection |> observe_outline in
+  let module D = Detail_machine in
+  let owner =
+    (Result.get_ok (Journal_detail.Test.initial { session_number = 134L; projection })) |> observe_outline
+  in
   let child_id = G.Uuid.to_string child.block.uuid in
   require (D.next_automatic_load owner = Some child_id)
     "projected zero child count is unknown and must admit discovery";
@@ -2907,7 +3035,7 @@ let test_projected_unknown_children_are_read_once () =
 ;;
 
 let test_detail_default_outline_depth_and_cycle_boundaries () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let id n = generated_block_id (1300 + n) in
   let chain = List.init 12 (fun n ->
     block ~id:(id n) ~parent_id:(if n = 0 then None else Some (id (n - 1)))
@@ -2915,7 +3043,9 @@ let test_detail_default_outline_depth_and_cycle_boundaries () =
   let projection n : Journal_graph_projection.detail =
     { root = List.nth chain n; children =
         { blocks = [ List.nth chain (n + 1) ]; continuation = None } } in
-  let owner = D.create ~session_number:131L (projection 0) |> observe_outline in
+  let owner =
+    (Result.get_ok (Journal_detail.Test.initial { session_number = 131L; projection = (projection 0) })) |> observe_outline
+  in
   require
     (List.exists
        (function
@@ -2960,8 +3090,9 @@ let test_detail_default_outline_depth_and_cycle_boundaries () =
       | _ -> None) (D.rows cycle) = [ id 0; id 1; id 2 ])
     "ancestor cycle must terminate without hiding valid ancestors";
   let leaf = block ~id:(id 20) ~parent_id:(Some (id 0)) ~child_count:0 () in
-  let leaf_owner = D.create ~session_number:132L
-      { root = List.hd chain; children = { blocks = [ leaf ]; continuation = None } } |> observe_outline in
+  let leaf_owner =
+    (Result.get_ok (Journal_detail.Test.initial { session_number = 132L; projection = { root = List.hd chain; children = { blocks = [ leaf ]; continuation = None } } })) |> observe_outline
+  in
   let leaf_owner, requests = D.step leaf_owner Load_next in
   let generation = match requests with
     | [ Journal_graph_request.Load_detail { request_generation; _ } ] -> request_generation
@@ -2980,13 +3111,14 @@ let test_detail_default_outline_depth_and_cycle_boundaries () =
 ;;
 
 let test_detail_serial_reads_and_retry_feedback () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block ~child_count:2 () in
   let child n = block ~id:(generated_block_id (1400 + n))
       ~parent_id:(Some (Journal_model.id root)) () in
   let a, b = child 1, child 2 in
-  let owner = D.create ~session_number:140L
-      { root; children = { blocks = [ a; b ]; continuation = None } } in
+  let owner =
+    Result.get_ok (Journal_detail.Test.initial { session_number = 140L; projection = { root; children = { blocks = [ a; b ]; continuation = None } } })
+  in
   let owner, requests = D.step owner (Load_more (Journal_model.id a)) in
   let generation = match requests with
     | [ Journal_graph_request.Load_detail { request_generation; _ } ] -> request_generation
@@ -3005,7 +3137,7 @@ let test_detail_serial_reads_and_retry_feedback () =
 ;;
 
 let test_detail_128_item_pages_preserve_order_and_completion () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = block () in
   let parent = block ~id:(generated_block_id 1099)
       ~parent_id:(Some (Journal_model.id root)) ~child_count:260 () in
@@ -3030,8 +3162,9 @@ let test_detail_128_item_pages_preserve_order_and_completion () =
       require (limit = 128) "Detail page budget expected 128, got %d" limit;
       request_generation
     | _ -> fail "Detail paging must issue exactly one bounded read" in
-  let initial = D.create ~session_number:128L
-      { root; children = { blocks = [ parent ]; continuation = None } } in
+  let initial =
+    Result.get_ok (Journal_detail.Test.initial { session_number = 128L; projection = { root; children = { blocks = [ parent ]; continuation = None } } })
+  in
   let first, requests = D.step initial (Load_more parent_id) in
   let generation = request None requests in
   let first, _ = D.step first (Loaded (generation, page 0 128 (Some (cursor 128)))) in
@@ -3068,10 +3201,10 @@ let test_detail_128_item_pages_preserve_order_and_completion () =
 let test_detail_retry_uses_128_item_first_page () =
   let module R = Journal_routes in
   let root = block () in
-  let routes = R.create () |> fun t ->
-      R.open_detail t ~block_id:(Journal_model.id root) ~request_generation:127L in
-  let routes = R.apply_detail_response routes ~request_generation:127L (detail ~root ()) in
-  let _, request = R.retry_detail routes ~request_generation:128L in
+  let routes = (Result.get_ok (Journal_routes.Test.initial ())) |> fun t ->
+      (open_detail_fixture t ~block_id:(Journal_model.id root) ~request_generation:127L) in
+  let routes = (Journal_routes.Test.step routes (Detail_loaded (127L, (detail ~root ())))).next in
+  let _, request = route_graph_request routes (Retry_detail { entry_id = None; request_generation = 128L }) in
   match request with
   | Some (Journal_graph_request.Load_detail { block_id; after = None; limit; request_generation = 128L }) ->
     require (block_id = Journal_model.id root && limit = 128)
@@ -3098,18 +3231,18 @@ let test_unicode_blank_capture_admission () =
   let pick = staged_pick ~operation:"70000000-0000-4000-a000-00000000a014"
     ~path:"/tmp/blank-title.txt" ~title:"blank-title.txt" ~file_type:"txt" in
   List.iter (fun source ->
-    let capture = Journal_capture.create ~session_number:14L ~source in
+    let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 14L; source }) in
     require (not (Journal_capture.can_save capture)) "Unicode blank %S enabled Send" source;
     require (Option.is_none (snd (admit capture))) "Unicode blank %S admitted Save" source;
-    let attached = Journal_capture.add_attachment capture pick in
+    let attached = (Journal_capture.Test.step capture (Add_attachment pick)).next in
     require (Journal_capture.can_save attached) "Unicode blank attachment-only disabled Save";
     match snd (admit attached) with
     | Some (Journal_graph_request.Capture {command;_}) ->
       require_string "blank-title.txt" command.source "blank attachment-only title"
     | _ -> fail "Unicode blank attachment-only did not admit Save") blank_sources;
   List.iter (fun source ->
-    let capture = Journal_capture.create ~session_number:15L ~source:"" in
-    let capture = Journal_capture.update_source capture ~source in
+    let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 15L; source = "" }) in
+    let capture = (Journal_capture.Test.step capture (Replace_source source)).next in
     require (Journal_capture.can_save capture) "Meaningful text %S disabled Send" source;
     match snd (admit capture) with
     | Some (Journal_graph_request.Capture {command;_}) ->
@@ -3133,8 +3266,37 @@ let followup_page root children continuation : Journal_graph_projection.detail =
   { root; children = { blocks = children; continuation } }
 ;;
 
+let test_detail_machine_generated_traces () =
+  let module M = Journal_detail.Test in
+  let root = followup_block 1 None in
+  let children = List.init 4 (fun n -> followup_block (n + 2) (Some (Journal_model.id root))) in
+  let projection = followup_page root children None in
+  let initial =
+    M.initial { session_number = 159L; projection }
+    |> Result.get_ok
+    |> fun owner -> (Journal_detail.Test.step owner (Edit_child_source "Generated child draft")).next
+  in
+  let trace seed =
+    let random = Random.State.make [| seed |] in
+    let rec run remaining owner =
+      if remaining = 0 then true
+      else
+        let event = QCheck.Gen.generate1 ~rand:random (M.arb_input_event owner).gen in
+        let admissible = M.precond owner event in
+        if not admissible then
+          QCheck.Test.fail_reportf "%s was inadmissible on %s"
+            (M.show_input_event event) (M.show owner);
+        let transition = check_detail_transition owner event in
+        run (remaining - 1) transition.next
+    in
+    run 64 initial
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0xDE71 |])
+    (QCheck.Test.make ~count:100 ~name:"Detail stateful reducer" (QCheck.int_bound 1_000_000) trace)
+;;
+
 let followup_read owner event =
-  let owner, requests = Journal_detail.step owner event in
+  let owner, requests = Detail_machine.step owner event in
   match requests with
   | [ Journal_graph_request.Load_detail
         { block_id; limit = 128; request_generation; after }
@@ -3144,7 +3306,7 @@ let followup_read owner event =
 
 let followup_visible owner first last =
   fst
-    (Journal_detail.step
+    (Detail_machine.step
        owner
        (Observe_visible_range (Int64.of_int first, Int64.of_int last)))
 ;;
@@ -3161,14 +3323,16 @@ let followup_counts owner =
 ;;
 
 let test_followup_branch_loading_preserves_unrelated_errors () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = followup_block 1 None in
   let a, b, c =
     ( followup_block 2 (Some (Journal_model.id root))
     , followup_block 3 (Some (Journal_model.id root))
     , followup_block 4 (Some (Journal_model.id root)) )
   in
-  let owner = D.create ~session_number:151L (followup_page root [ a; b; c ] None) in
+  let owner =
+    Result.get_ok (Journal_detail.Test.initial { session_number = 151L; projection = (followup_page root [ a; b; c ] None) })
+  in
   let owner, _, generation, _ = followup_read owner (Load_more (Journal_model.id a)) in
   let owner, _ = D.step owner (Load_failed (generation, false, "A offline")) in
   let owner, _, generation, _ = followup_read owner (Load_more (Journal_model.id b)) in
@@ -3200,7 +3364,7 @@ let test_followup_branch_loading_preserves_unrelated_errors () =
 ;;
 
 let test_followup_materialized_rows_are_bounded () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   List.iteri
     (fun scenario (initial_count, pages) ->
        let root = followup_block (10000 + (scenario * 1000)) None in
@@ -3209,9 +3373,7 @@ let test_followup_materialized_rows_are_bounded () =
            followup_block (10001 + (scenario * 1000) + n) (Some (Journal_model.id root)))
        in
        let owner =
-         D.create
-           ~session_number:(Int64.of_int (152 + scenario))
-           (followup_page root children None)
+         (Result.get_ok (Journal_detail.Test.initial { session_number = (Int64.of_int (152 + scenario)); projection = (followup_page root children None) }))
          |> fun owner -> followup_visible owner 0 10000
        in
        let returned = ref 0
@@ -3293,12 +3455,14 @@ let test_followup_materialized_rows_are_bounded () =
 ;;
 
 let test_followup_visible_discovery_and_presentation_reuse () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = followup_block 50000 None in
   let children =
     List.init 128 (fun n -> followup_block (50001 + n) (Some (Journal_model.id root)))
   in
-  let owner = D.create ~session_number:156L (followup_page root children None) in
+  let owner =
+    Result.get_ok (Journal_detail.Test.initial { session_number = 156L; projection = (followup_page root children None) })
+  in
   require
     (D.next_automatic_load owner = None)
     "Detail read offscreen before its first native range";
@@ -3339,7 +3503,7 @@ let test_followup_visible_discovery_and_presentation_reuse () =
       (same == owner && requests = [] && D.rows same == rows)
       "repeated pump performed work"
   done;
-  let draft = D.update_child_source owner "Unrelated draft edit" in
+  let draft = (Journal_detail.Test.step owner (Edit_child_source "Unrelated draft edit")).next in
   require (D.rows draft == rows) "composer edit rebuilt unchanged outline rows";
   let stale, _ = D.step draft (Loaded (0L, followup_page root [] None)) in
   require (stale == draft && D.rows stale == rows) "stale completion rebuilt rows";
@@ -3357,13 +3521,17 @@ let test_followup_visible_discovery_and_presentation_reuse () =
 ;;
 
 let test_followup_snapshot_invalidation_and_owner_isolation () =
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let root = followup_block 60000 None in
   let child = followup_block 60001 (Some (Journal_model.id root)) in
-  let owner = D.create ~session_number:157L (followup_page root [ child ] None) in
+  let owner =
+    Result.get_ok (Journal_detail.Test.initial { session_number = 157L; projection = (followup_page root [ child ] None) })
+  in
   let rows = D.rows owner in
   require (D.rows owner == rows) "same owner rebuilt rows";
-  let other = D.create ~session_number:158L (followup_page root [ child ] None) in
+  let other =
+    Result.get_ok (Journal_detail.Test.initial { session_number = 158L; projection = (followup_page root [ child ] None) })
+  in
   require (D.rows other != rows) "row snapshot crossed Detail sessions";
   let changed =
     block
@@ -3398,7 +3566,7 @@ let test_followup_snapshot_invalidation_and_owner_isolation () =
     "delete retained stale rows";
   let owner = D.reconcile_children owner (followup_page root [] None) in
   require (fst (followup_counts owner) = 1) "authoritative refresh retained removed rows";
-  let owner = D.update_child_source owner "Appended QA block" in
+  let owner = (Journal_detail.Test.step owner (Edit_child_source "Appended QA block")).next in
   let owner, request =
     D.admit_child
       owner
@@ -3410,7 +3578,7 @@ let test_followup_snapshot_invalidation_and_owner_isolation () =
   in
   require (request <> None) "append admission missing";
   let rows = D.rows owner in
-  let owner = D.apply_child_created owner ~child ~parent:root in
+  let owner = (Journal_detail.Test.step owner (Child_created { child; parent = root })).next in
   require
     (D.rows owner != rows && fst (followup_counts owner) = 2)
     "append retained stale rows";
@@ -3453,18 +3621,24 @@ let test_detail_initial_loading_delay_and_ownership () =
   let cases =
     [ ( "fast completion"
       , fun () ->
-      let t = R.open_detail (R.create ()) ~block_id:(Journal_model.id (block ())) ~request_generation:9000L in
+      let t =
+        open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id (block ())) ~request_generation:9000L
+      in
       require (not (R.loading_indicator t)) "initial Detail shows loading before 100ms";
-      let t = R.observe_loading_delay t ~entry_id:(entry_id t) ~request_generation:9000L ~elapsed:0.099 in
+      let t =
+        (Journal_routes.Test.step t (Observe_loading_delay { entry_id = (entry_id t); request_generation = 9000L; elapsed = 0.099 })).next
+      in
       require (not (R.loading_indicator t)) "99ms exposes the indicator";
       let root = block () in
       let child = block ~id:"70000000-0000-4000-a000-000000000099" ~parent_id:(Some (Journal_model.id root)) () in
-      let staged = R.apply_detail_response t ~request_generation:9000L { root; children={blocks=[child];continuation=None} } in
-      let pending, requests = R.load_initial staged in
+      let staged =
+        (Journal_routes.Test.step t (Detail_loaded (9000L, { root; children={blocks=[child];continuation=None} }))).next
+      in
+      let pending, requests = route_graph_requests staged Load_initial in
       let generation = match requests with
         | [Journal_graph_request.Load_detail {request_generation;_}] -> request_generation
         | _ -> fail "fast initial child discovery was not admitted" in
-      let ready = R.apply_detail_response pending ~request_generation:generation (detail ~root:child ()) in
+      let ready = (Journal_routes.Test.step pending (Detail_loaded (generation, (detail ~root:child ())))).next in
       require (R.route ready = Detail && not (R.loading_indicator ready)) "fast body is artificially delayed";
           require
             (List.length
@@ -3476,83 +3650,89 @@ let test_detail_initial_loading_delay_and_ownership () =
              = 2)
             "root published without its bounded children page";
           require
-            (R.observe_loading_delay
-               ready
-               ~entry_id:(entry_id ready)
-               ~request_generation:9000L
-               ~elapsed:1.
+            ((Journal_routes.Test.step ready (Observe_loading_delay { entry_id = (entry_id ready); request_generation = 9000L; elapsed = 1. })).next
              == ready)
             "late timer changes ready body" )
     ; ( "slow delay boundary"
       , fun () ->
-      let t = R.open_detail (R.create ()) ~block_id:(Journal_model.id (block ())) ~request_generation:9001L in
+      let t =
+        open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id (block ())) ~request_generation:9001L
+      in
       let id = entry_id t in
       require (not (R.loading_indicator t)) "slow route starts with a spinner";
-      require (R.observe_loading_delay t ~entry_id:id ~request_generation:9001L ~elapsed:(-1.) == t) "negative elapsed time changes owner";
-      require (R.observe_loading_delay t ~entry_id:id ~request_generation:9001L ~elapsed:nan == t) "NaN elapsed time changes owner";
-      require (R.observe_loading_delay t ~entry_id:id ~request_generation:9001L ~elapsed:0.099 == t) "early callback changes owner";
-      require (R.observe_loading_delay t ~entry_id:id ~request_generation:9001L ~elapsed:0.099999999 == t) "one nanosecond before 100ms shows loading";
-      let slow = R.observe_loading_delay t ~entry_id:id ~request_generation:9001L ~elapsed:0.1 in
+      require ((Journal_routes.Test.step t (Observe_loading_delay { entry_id = id; request_generation = 9001L; elapsed = (-1.) })).next == t) "negative elapsed time changes owner";
+      require ((Journal_routes.Test.step t (Observe_loading_delay { entry_id = id; request_generation = 9001L; elapsed = nan })).next == t) "NaN elapsed time changes owner";
+      require ((Journal_routes.Test.step t (Observe_loading_delay { entry_id = id; request_generation = 9001L; elapsed = 0.099 })).next == t) "early callback changes owner";
+      require ((Journal_routes.Test.step t (Observe_loading_delay { entry_id = id; request_generation = 9001L; elapsed = 0.099999999 })).next == t) "one nanosecond before 100ms shows loading";
+      let slow =
+        (Journal_routes.Test.step t (Observe_loading_delay { entry_id = id; request_generation = 9001L; elapsed = 0.1 })).next
+      in
       require (R.loading_indicator slow) "100ms pending route has no indicator";
-      require (R.loading_indicator (R.observe_loading_delay t ~entry_id:id ~request_generation:9001L ~elapsed:3600.)) "suspended pending route loses its elapsed loading delay";
+      require (R.loading_indicator (Journal_routes.Test.step t (Observe_loading_delay { entry_id = id; request_generation = 9001L; elapsed = 3600. })).next) "suspended pending route loses its elapsed loading delay";
       require (R.detail slow = None) "pending route exposes a partial root";
           require
-            (R.observe_loading_delay
-               slow
-               ~entry_id:id
-               ~request_generation:9001L
-               ~elapsed:0.2
+            ((Journal_routes.Test.step slow (Observe_loading_delay { entry_id = id; request_generation = 9001L; elapsed = 0.2 })).next
              == slow)
             "duplicate delay republishes owner" )
     ; ( "failure and retry"
       , fun () ->
-      let t = R.open_detail (R.create ()) ~block_id:(Journal_model.id (block ())) ~request_generation:9002L in
+      let t =
+        open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id (block ())) ~request_generation:9002L
+      in
       let id = entry_id t in
-      let failed = R.apply_detail_failure t ~request_generation:9002L ~missing:false ~message:"read failed" in
+      let failed =
+        (Journal_routes.Test.step t (Detail_failed { block_id = None; request_generation = 9002L; stale_cursor = false; missing = false; message = "read failed" })).next
+      in
       require (not (R.loading_indicator failed)) "failure retains spinner";
-      require (R.observe_loading_delay failed ~entry_id:id ~request_generation:9002L ~elapsed:1. == failed) "late timer overwrites failure";
-      let retry, request = R.retry_detail failed ~request_generation:9003L in
+      require ((Journal_routes.Test.step failed (Observe_loading_delay { entry_id = id; request_generation = 9002L; elapsed = 1. })).next == failed) "late timer overwrites failure";
+      let retry, request =
+        route_graph_request failed (Retry_detail { entry_id = None; request_generation = 9003L })
+      in
       require (Option.is_some request && not (R.loading_indicator retry)) "retry skips its fresh grace period";
-      require (R.observe_loading_delay retry ~entry_id:id ~request_generation:9002L ~elapsed:1. == retry) "old timer activates retry";
-      require (R.apply_detail_response retry ~request_generation:9002L (detail ()) == retry) "old completion activates retry";
-      let missing = R.apply_missing_detail retry ~request_generation:9003L in
+      require ((Journal_routes.Test.step retry (Observe_loading_delay { entry_id = id; request_generation = 9002L; elapsed = 1. })).next == retry) "old timer activates retry";
+      require ((Journal_routes.Test.step retry (Detail_loaded (9002L, (detail ())))).next == retry) "old completion activates retry";
+      let missing =
+        (Journal_routes.Test.step retry (Detail_failed { block_id = None; request_generation = 9003L; stale_cursor = false; missing = true; message = "Block unavailable" })).next
+      in
           require
             (R.route missing = Missing_detail && not (R.loading_indicator missing))
             "missing route retains progress" )
     ; ( "back and new route"
       , fun () ->
-      let t = R.open_detail (R.create ()) ~block_id:(Journal_model.id (block ())) ~request_generation:9004L in
+      let t =
+        open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id (block ())) ~request_generation:9004L
+      in
       let old = entry_id t in
-      let back = R.back t in
-      require (R.observe_loading_delay back ~entry_id:old ~request_generation:9004L ~elapsed:1. == back) "cancelled timer recreates route";
-      require (R.apply_detail_response back ~request_generation:9004L (detail ()) == back) "cancelled completion recreates route";
-      let fresh = R.open_detail back ~block_id:(Journal_model.id (block ())) ~request_generation:9005L in
+      let back = (Journal_routes.Test.step t Back).next in
+      require ((Journal_routes.Test.step back (Observe_loading_delay { entry_id = old; request_generation = 9004L; elapsed = 1. })).next == back) "cancelled timer recreates route";
+      require ((Journal_routes.Test.step back (Detail_loaded (9004L, (detail ())))).next == back) "cancelled completion recreates route";
+      let fresh = open_detail_fixture back ~block_id:(Journal_model.id (block ())) ~request_generation:9005L in
       require (entry_id fresh <> old && not (R.loading_indicator fresh)) "reentry inherits progress";
-      require (R.observe_loading_delay fresh ~entry_id:old ~request_generation:9004L ~elapsed:1. == fresh) "retired timer affects reentry";
-      let reset = R.graph_unavailable fresh in
+      require ((Journal_routes.Test.step fresh (Observe_loading_delay { entry_id = old; request_generation = 9004L; elapsed = 1. })).next == fresh) "retired timer affects reentry";
+      let reset = (Journal_routes.Test.step fresh Graph_unavailable).next in
           require
-            (R.observe_loading_delay
-               reset
-               ~entry_id:(entry_id fresh)
-               ~request_generation:9005L
-               ~elapsed:1.
+            ((Journal_routes.Test.step reset (Observe_loading_delay { entry_id = (entry_id fresh); request_generation = 9005L; elapsed = 1. })).next
              == reset)
             "graph reset accepts timer" )
     ; ( "rapid nested routes"
       , fun () ->
       let a = block () and b = block ~id:"70000000-0000-4000-a000-000000000002" () in
-      let t = R.open_detail (R.create ()) ~block_id:(Journal_model.id a) ~request_generation:9006L in
+      let t =
+        open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id a) ~request_generation:9006L
+      in
       let a_id = entry_id t in
-      let t = R.open_detail t ~block_id:(Journal_model.id b) ~request_generation:9007L in
+      let t = open_detail_fixture t ~block_id:(Journal_model.id b) ~request_generation:9007L in
       let b_id = entry_id t in
-      let t = R.observe_loading_delay t ~entry_id:a_id ~request_generation:9006L ~elapsed:0.2 in
+      let t =
+        (Journal_routes.Test.step t (Observe_loading_delay { entry_id = a_id; request_generation = 9006L; elapsed = 0.2 })).next
+      in
           require
             ((not (R.loading_indicator t)) && R.loading_indicator (entry t a_id))
             "covered timer leaks into top route";
-      require (R.observe_loading_delay t ~entry_id:b_id ~request_generation:9006L ~elapsed:0.2 == t) "timer accepts wrong generation";
-      let t = R.apply_detail_response t ~request_generation:9006L (detail ~root:a ()) in
+      require ((Journal_routes.Test.step t (Observe_loading_delay { entry_id = b_id; request_generation = 9006L; elapsed = 0.2 })).next == t) "timer accepts wrong generation";
+      let t = (Journal_routes.Test.step t (Detail_loaded (9006L, (detail ~root:a ())))).next in
       require (R.route t = Detail_loading && not (R.loading_indicator t)) "covered completion reveals top body";
-      let t = R.apply_detail_response t ~request_generation:9007L (detail ~root:b ()) in
+      let t = (Journal_routes.Test.step t (Detail_loaded (9007L, (detail ~root:b ())))).next in
           require (R.route t = Detail) "current completion does not reveal body" )
   ] in
   let failures = ref [] in
@@ -3570,7 +3750,7 @@ let test_detail_initial_loading_delay_and_ownership () =
    requests and matching completions are used to verify publication. *)
 let test_detail_initial_nested_body_staging () =
   let module R = Journal_routes in
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let id n = Printf.sprintf "70000000-0000-4000-a000-%012d" (6000+n) in
   let node ?parent ?(order="a") ?(source="Initial text") n =
     block ~id:(id n) ~parent_id:parent ~order ~source ~child_count:0 ()
@@ -3579,8 +3759,8 @@ let test_detail_initial_nested_body_staging () =
     {root;children={blocks;continuation}}
   in
   let start ?(generation=9500L) projection =
-    R.open_detail (R.create ()) ~block_id:(Journal_model.id projection.Journal_graph_projection.root) ~request_generation:generation
-    |> fun t -> R.apply_detail_response t ~request_generation:generation projection
+    (open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(Journal_model.id projection.Journal_graph_projection.root) ~request_generation:generation)
+    |> fun t -> (Journal_routes.Test.step t (Detail_loaded (generation, projection))).next
   in
   let text_ids t =
     D.rows (Option.get (R.detail t))
@@ -3590,12 +3770,12 @@ let test_detail_initial_nested_body_staging () =
   in
   let admit t =
     let _, parent = Option.get (R.initial_load t) in
-    let pending, commands = R.load_initial t in
+    let pending, commands = route_graph_requests t Load_initial in
     match commands with
     | [Journal_graph_request.Load_detail {block_id;after=None;limit=128;request_generation}] ->
       require_string parent block_id "initial read parent";
       require (R.route pending = Detail_loading && R.detail pending = None) "admitted read exposes partial text";
-      require (R.initial_load pending = None && R.load_initial pending = (pending, [])) "initial read is duplicated while pending";
+      require (R.initial_load pending = None && (route_graph_requests pending Load_initial) = (pending, [])) "initial read is duplicated while pending";
       pending, parent, request_generation
     | _ -> fail "initial staging must admit one bounded first page"
   in
@@ -3607,8 +3787,8 @@ let test_detail_initial_nested_body_staging () =
         require (R.detail t = None) "initial partial text is visible";
         let pending, parent, generation = admit t in
         let value = List.find (fun p -> Journal_model.id p.Journal_graph_projection.root = parent) projections in
-        let next = R.apply_detail_response pending ~request_generation:generation value in
-        require (R.apply_detail_response next ~request_generation:generation value == next) "duplicate completion changes initial owner";
+        let next = (Journal_routes.Test.step pending (Detail_loaded (generation, value))).next in
+        require ((Journal_routes.Test.step next (Detail_loaded (generation, value))).next == next) "duplicate completion changes initial owner";
         drain next (parent::calls)
     in
     drain t []
@@ -3678,23 +3858,32 @@ let test_detail_initial_nested_body_staging () =
       let t=start small in
       require (R.detail t=None) "partial body visible before failure";
       let pending,parent,generation=admit t in
-      let failed=R.apply_detail_failure ~block_id:parent pending ~request_generation:generation ~missing:true ~message:"descendant unavailable" in
+      let failed=
+        (Journal_routes.Test.step pending (Detail_failed { block_id = Some parent; request_generation = generation; stale_cursor = false; missing = true; message = "descendant unavailable" })).next
+      in
       require (R.route failed=Failed_detail "descendant unavailable" && R.detail failed=None && not (R.loading_indicator failed)) "descendant failure exposes partial body or wrong missing-root state";
-      let retry,request=R.retry_detail failed ~request_generation:9600L in
+      let retry,request=
+        route_graph_request failed (Retry_detail { entry_id = None; request_generation = 9600L })
+      in
       require (Option.is_some request && not (R.loading_indicator retry)) "explicit Retry has no fresh initial grace period";
-      require (R.apply_detail_response retry ~request_generation:generation (projection child [grandchild]) == retry) "late staging completion contaminates Retry";
-      let ready,_=finish (R.apply_detail_response retry ~request_generation:9600L small) small_pages in
+      require ((Journal_routes.Test.step retry (Detail_loaded (generation, (projection child [grandchild])))).next == retry) "late staging completion contaminates Retry";
+      let ready,_=finish (Journal_routes.Test.step retry (Detail_loaded (9600L, small))).next small_pages in
       require (List.length (text_ids ready)=5) "Retry never publishes complete small tree";
       let prior = start (projection root []) in
-      let edited = D.update_child_source (Option.get (R.detail prior)) "Retained initial draft" in
-      let detached = R.back (R.update_detail prior edited) in
-      let reopened = R.open_detail detached ~block_id:(id 0) ~request_generation:9650L
-        |> fun t -> R.apply_detail_response t ~request_generation:9650L small in
+      let edited =
+        (Journal_detail.Test.step (Option.get (R.detail prior)) (Edit_child_source "Retained initial draft")).next
+      in
+      let detached =
+        (Journal_routes.Test.step ((Journal_routes.Test.step prior (Update_detail { entry_id = None; detail = edited })).next) Back).next
+      in
+      let reopened = open_detail_fixture detached ~block_id:(id 0) ~request_generation:9650L
+        |> fun t -> (Journal_routes.Test.step t (Detail_loaded (9650L, small))).next in
       let pending,parent,generation = admit reopened in
-      let failed = R.apply_detail_failure ~block_id:parent pending
-        ~request_generation:generation ~missing:false ~message:"initial branch failed" in
-      let retry,_ = R.retry_detail failed ~request_generation:9651L in
-      let restored,_ = finish (R.apply_detail_response retry ~request_generation:9651L small) small_pages in
+      let failed =
+        (Journal_routes.Test.step pending (Detail_failed { block_id = Some parent; request_generation = generation; stale_cursor = false; missing = false; message = "initial branch failed" })).next
+      in
+      let retry,_ = route_graph_request failed (Retry_detail { entry_id = None; request_generation = 9651L }) in
+      let restored,_ = finish (Journal_routes.Test.step retry (Detail_loaded (9651L, small))).next small_pages in
       require_string "Retained initial draft"
         (Option.fold ~none:"" ~some:Journal_capture.source
            (D.child_capture (Option.get (R.detail restored))))
@@ -3705,19 +3894,19 @@ let test_detail_initial_nested_body_staging () =
       require (R.detail t=None) "staging owner prematurely visible";
       let pending,_,generation=admit t in
       let response=projection child [] in
-      let back=R.back pending in
-      require (R.apply_detail_response back ~request_generation:generation response==back) "Back accepts retired staging completion";
-      let reset=R.graph_unavailable pending in
-      require (R.apply_detail_response reset ~request_generation:generation response==reset) "graph replacement accepts old staging completion";
+      let back=(Journal_routes.Test.step pending Back).next in
+      require ((Journal_routes.Test.step back (Detail_loaded (generation, response))).next==back) "Back accepts retired staging completion";
+      let reset=(Journal_routes.Test.step pending Graph_unavailable).next in
+      require ((Journal_routes.Test.step reset (Detail_loaded (generation, response))).next==reset) "graph replacement accepts old staging completion";
       let b=node 90 in
-      let nested=R.open_detail pending ~block_id:(id 90) ~request_generation:9700L
-        |> fun t -> R.apply_detail_response t ~request_generation:9700L (projection b []) in
-      let ready=R.apply_detail_response nested ~request_generation:generation response in
+      let nested=open_detail_fixture pending ~block_id:(id 90) ~request_generation:9700L
+        |> fun t -> (Journal_routes.Test.step t (Detail_loaded (9700L, (projection b [])))).next in
+      let ready=(Journal_routes.Test.step nested (Detail_loaded (generation, response))).next in
       require (text_ids ready=[id 90]) "covered completion replaces current target";
-      require (text_ids (R.back ready)=[id 0;id 1]) "covered completed owner loses staged text";
-      let replaced=R.runtime_replaced pending in
+      require (text_ids (Journal_routes.Test.step ready Back).next=[id 0;id 1]) "covered completed owner loses staged text";
+      let replaced=(Journal_routes.Test.step pending Runtime_replaced).next in
           require
-            (R.apply_detail_response replaced ~request_generation:generation response
+            ((Journal_routes.Test.step replaced (Detail_loaded (generation, response))).next
              == replaced)
             "runtime replacement accepts old staged read" )
     ; ( "asset-bearing text never waits for asset availability"
@@ -3750,9 +3939,13 @@ let test_detail_initial_nested_body_staging () =
       let t=start (projection root [child]) in
       require (R.route t=Detail_loading && not (R.loading_indicator t)) "root response ends the grace period with partial body";
       let identity=entry_id t in
-      let early=R.observe_loading_delay t ~entry_id:identity ~request_generation:9500L ~elapsed:0.099 in
+      let early=
+        (Journal_routes.Test.step t (Observe_loading_delay { entry_id = identity; request_generation = 9500L; elapsed = 0.099 })).next
+      in
       require (early==t) "root response restarts or changes grace period";
-      let slow=R.observe_loading_delay t ~entry_id:identity ~request_generation:9500L ~elapsed:0.1 in
+      let slow=
+        (Journal_routes.Test.step t (Observe_loading_delay { entry_id = identity; request_generation = 9500L; elapsed = 0.1 })).next
+      in
       require (R.loading_indicator slow) "staging at 100ms lacks initial indicator";
       let ready,_=finish slow [projection child []] in
       require (not (R.loading_indicator ready)) "completed body retains indicator";
@@ -3775,7 +3968,7 @@ let test_detail_initial_nested_body_staging () =
 
 let test_initial_staging_refresh_and_delete () =
   let module R = Journal_routes in
-  let module D = Journal_detail in
+  let module D = Detail_machine in
   let id n = Printf.sprintf "98000000-0000-4000-8000-%012d" n in
   let node ?parent n =
     block ~id:(id n) ~parent_id:parent ~order:(Printf.sprintf "%08d" n) ~child_count:0 ()
@@ -3785,13 +3978,13 @@ let test_initial_staging_refresh_and_delete () =
   in
   let root = node 0
   and child = node ~parent:(id 0) 1 in
-  let start ?(routes = R.create ()) ?(generation = 500L) children =
-    R.open_detail routes ~block_id:(id 0) ~request_generation:generation
+  let start ?(routes = (Result.get_ok (Journal_routes.Test.initial ()))) ?(generation = 500L) children =
+    (open_detail_fixture routes ~block_id:(id 0) ~request_generation:generation)
     |> fun t ->
-    R.apply_detail_response t ~request_generation:generation (page root children)
+    (Journal_routes.Test.step t (Detail_loaded (generation, (page root children)))).next
   in
   let admit t =
-    match R.load_initial t with
+    match (route_graph_requests t Load_initial) with
     | ( pending
       , [ Journal_graph_request.Load_detail
             { block_id; request_generation; limit = 128; after = None }
@@ -3799,7 +3992,7 @@ let test_initial_staging_refresh_and_delete () =
     | _ -> fail "expected public initial admission"
   in
   let refresh t root blocks =
-    R.map_details t ~f:(fun d -> D.reconcile_children d (page root blocks))
+    (check_route_step t (Children_reconciled (page root blocks))).next
   in
   let ids t =
     D.rows (Option.get (R.detail t))
@@ -3818,10 +4011,7 @@ let test_initial_staging_refresh_and_delete () =
         let pending, _, generation = admit t in
         let parent_node = node ~parent:(id 0) (int_of_string (String.sub parent 24 12)) in
         drain
-          (R.apply_detail_response
-             pending
-             ~request_generation:generation
-             (page parent_node []))
+          (Journal_routes.Test.step pending (Detail_loaded (generation, (page parent_node [])))).next
     in
     drain t
   in
@@ -3837,13 +4027,10 @@ let test_initial_staging_refresh_and_delete () =
             (R.route ready = Detail && List.length (ids ready) = 257)
             "refresh bypasses root-inclusive 384-block reservation";
           require
-            (R.initial_load ready = None && snd (R.load_initial ready) = [])
+            (R.initial_load ready = None && snd (route_graph_requests ready Load_initial) = [])
             "refresh allows 385th initial block";
           require
-            (R.apply_detail_response
-               ready
-               ~request_generation:generation
-               (page (List.hd branches) descendants)
+            ((Journal_routes.Test.step ready (Detail_loaded (generation, (page (List.hd branches) descendants)))).next
              == ready)
             "late refreshed read is accepted";
           require
@@ -3861,10 +4048,7 @@ let test_initial_staging_refresh_and_delete () =
             refresh pending (List.nth branches 1) (children 128 (id 101) 600)
           in
           let late =
-            R.apply_detail_response
-              refreshed
-              ~request_generation:generation
-              (page (List.hd branches) (children 128 (id 100) 300))
+            (Journal_routes.Test.step refreshed (Detail_loaded (generation, (page (List.hd branches) (children 128 (id 100) 300))))).next
           in
           require
             (late == refreshed && R.route late = Detail && List.length (ids late) = 257)
@@ -3886,10 +4070,7 @@ let test_initial_staging_refresh_and_delete () =
             let next = refresh pending !expected values in
             let duplicate = refresh next !expected values in
             require
-              (R.apply_detail_response
-                 duplicate
-                 ~request_generation:generation
-                 (page !expected values)
+              ((Journal_routes.Test.step duplicate (Detail_loaded (generation, (page !expected values)))).next
                == duplicate)
               "refresh late completion changed owner";
             current := duplicate;
@@ -3922,24 +4103,24 @@ let test_initial_staging_refresh_and_delete () =
     ; ( "root deletion fences pending completion"
       , fun () ->
           let pending, _, old = admit (start [ child ]) in
-          let missing, _ = R.commit_delete pending ~block_id:(id 0) in
+          let missing, _ = route_discarded_attachments pending (Commit_delete (id 0)) in
           require
             (R.route missing = Missing_detail && not (R.loading_indicator missing))
             "committed root deletion is ignored";
           require
-            (R.apply_detail_response missing ~request_generation:old (page child [])
+            ((Journal_routes.Test.step missing (Detail_loaded (old, (page child [])))).next
              == missing)
             "deleted root is republished by late completion" )
     ; ( "sibling deletion preserves an unaffected pending initial read"
       , fun () ->
           let tail = node ~parent:(id 0) 2 in
           let pending, _, generation = admit (start [ child; tail ]) in
-          let hidden, _ = R.commit_delete pending ~block_id:(id 2) in
+          let hidden, _ = route_discarded_attachments pending (Commit_delete (id 2)) in
           require
             (R.initial_load hidden = None && R.detail hidden = None)
             "sibling deletion cancels and repeats an unrelated read";
           let ready =
-            R.apply_detail_response hidden ~request_generation:generation (page child [])
+            (Journal_routes.Test.step hidden (Detail_loaded (generation, (page child [])))).next
           in
           require
             (ids ready = [ id 0; id 1 ])
@@ -3950,19 +4131,16 @@ let test_initial_staging_refresh_and_delete () =
           and grandchild = node ~parent:(id 1) 3 in
           let pending, _, generation = admit (start [ child; tail ]) in
           let staged =
-            R.apply_detail_response
-              pending
-              ~request_generation:generation
-              (page child [ grandchild ])
+            (Journal_routes.Test.step pending (Detail_loaded (generation, (page child [ grandchild ])))).next
           in
           let pending, parent, old = admit staged in
           require_string (id 3) parent "grandchild read";
-          let hidden, _ = R.commit_delete pending ~block_id:(id 1) in
+          let hidden, _ = route_discarded_attachments pending (Commit_delete (id 1)) in
           require
             (Option.map snd (R.initial_load hidden) = Some (id 2))
             "deletion leaves subtree read pending";
           require
-            (R.apply_detail_response hidden ~request_generation:old (page grandchild [])
+            ((Journal_routes.Test.step hidden (Detail_loaded (old, (page grandchild [])))).next
              == hidden)
             "removed subtree is revived";
           let ready = finish hidden in
@@ -3993,22 +4171,22 @@ let test_page_detail_append_matches_exact_page () =
       ~last_mutation_id:"00000000-0000-0000-0000-000000000000" |> Result.get_ok in
   let root = make page_id page_id "Empty page" in
   let child_id = "75000000-0000-4000-8000-000000000004" in
-  let owner = Journal_detail.create ~session_number:80L (detail ~root ())
-    |> fun t -> Journal_detail.update_child_source t "New page child" in
+  let owner = (Result.get_ok (Journal_detail.Test.initial { session_number = 80L; projection = (detail ~root ()) }))
+    |> fun t -> (Journal_detail.Test.step t (Edit_child_source "New page child")).next in
   let saving, request = Journal_detail.admit_child owner ~mutation_id:"mutation"
     ~calendar_generation:1L ~block_id:child_id ~sibling_order:"z"
     ~creation_time:(creation_time 550) in
   require (Option.is_some request) "page cannot admit child";
   let child = make child_id page_id "New page child" in
   let wrong = make child_id "75000000-0000-4000-8000-000000000099" "Wrong page" in
-  require (Journal_detail.apply_child_created saving ~child:wrong ~parent:root == saving)
+  require ((Journal_detail.Test.step saving (Child_created { child = wrong; parent = root })).next == saving)
     "append completion accepted another page";
-  let completed = Journal_detail.apply_child_created saving ~child ~parent:root in
+  let completed = (Journal_detail.Test.step saving (Child_created { child; parent = root })).next in
   require (Journal_detail.mode completed = Reading && Journal_detail.child_capture completed = None)
     "page append did not complete its exact owner";
   require (List.map Journal_model.id (Journal_detail.children completed) = [child_id])
     "page append went to another root";
-  let drafted = Journal_detail.update_child_source completed "Surviving page draft" in
+  let drafted = (Journal_detail.Test.step completed (Edit_child_source "Surviving page draft")).next in
   let deleted = Journal_detail.remove_block drafted ~block_id:child_id |> Option.get in
   require (Journal_model.id (Journal_detail.root deleted) = page_id
            && Journal_detail.children deleted = [])
@@ -4016,16 +4194,16 @@ let test_page_detail_append_matches_exact_page () =
   require (Journal_capture.source (Option.get (Journal_detail.child_capture deleted))
            = "Surviving page draft")
     "child deletion retired the enclosing page composer";
-  let routes = load_parent (Journal_routes.create ()) root 8080L
-    |> fun routes -> Journal_routes.update_detail routes drafted in
-  let deleted, released = Journal_routes.commit_delete routes ~block_id:child_id in
+  let routes = load_parent (Result.get_ok (Journal_routes.Test.initial ())) root 8080L
+    |> fun routes -> (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = drafted })).next in
+  let deleted, released = route_discarded_attachments routes (Commit_delete child_id) in
   require (Journal_routes.route deleted = Detail && released = []
            && Journal_detail.children (Option.get (Journal_routes.detail deleted)) = [])
     "route deletion confused a page owner with the deleted outline child"
 ;;
 
 let test_root_cleanup_plan_contract () =
-  let module R = Application.Root_navigation in
+  let module R = Root_state in
   let failures = ref [] in
   let check name f =
     try f () with error ->
@@ -4044,7 +4222,7 @@ let test_root_cleanup_plan_contract () =
       (String.concat ";" (paths expected)) (String.concat ";" (cleanup_paths plan))
   in
   let step state event =
-    let next, plan = R.step state event in
+    let next, plan = R.step_with_cleanup state event in
     expect [] plan;
     next
   in
@@ -4055,7 +4233,7 @@ let test_root_cleanup_plan_contract () =
   in
   let owned state = Journal_capture.pending_attachments (Option.get (R.capture state)) in
   let own state items =
-    let capture = List.fold_left Journal_capture.add_attachment (Option.get (R.capture state)) items in
+    let capture = List.fold_left (fun state staged -> (Journal_capture.Test.step state (Add_attachment staged)).next) (Option.get (R.capture state)) items in
     step state (Capture_admitted capture)
   in
   let graph index = Logseq_db_types.Graph_types.Uuid.of_string
@@ -4068,7 +4246,7 @@ let test_root_cleanup_plan_contract () =
     let closed = step selected Capture_closed in
     require (owned closed = [a;b]) "Close changed owned attachments";
     let opened = step closed Capture_opened in
-    let next, plan = R.step opened Capture_discarded in
+    let next, plan = R.step_with_cleanup opened Capture_discarded in
     expect [a;b] plan;
     require (R.capture next = None) "Discard kept Capture";
     let reopened = step next Capture_opened in
@@ -4076,94 +4254,161 @@ let test_root_cleanup_plan_contract () =
       "Discard reused old input session");
   check "stale completion same-state carries cleanup without dedup" (fun () ->
     let state = fresh () in
-    let next, plan = R.step state (Capture_assets_picked ([c;c],Some 99,None)) in
+    let next, plan = R.step_with_cleanup state (Capture_assets_picked ([c;c],Some 99,None)) in
     require (next == state) "stale completion changed model identity";
     expect [c;c] plan);
   check "same path replay owns by path rather than token" (fun () ->
     let selected = select (fresh ()) [a] in
     let replay = multiselect_staged 9 (Journal_asset_import.staged_path a) "different-source" in
-    let next, plan = R.step selected (Capture_asset_picked (replay,Some 99)) in
+    let next, plan = R.step_with_cleanup selected (Capture_asset_picked (replay,Some 99)) in
     require (next == selected && owned next = [a]) "replay changed current owner";
     expect [] plan);
   check "duplicate source independent copy retires only copy" (fun () ->
     let selected = select (fresh ()) [a] in
     let armed = step selected (Capture_picker_requested Files) in
     let duplicate = pick 3 "files:a" in
-    let next, plan = R.step armed (Capture_asset_picked (duplicate,Some 2)) in
+    let next, plan = R.step_with_cleanup armed (Capture_asset_picked (duplicate,Some 2)) in
     require (owned next = [a]) "duplicate replaced original";
     expect [duplicate] plan);
   check "batch ownership updates before subsequent replay" (fun () ->
     let state = step (fresh ()) (Capture_picker_requested Files) in
     let duplicate = pick 3 "files:a" in
-    let next, plan = R.step state (Capture_assets_picked ([a;a;duplicate;b],Some 1,None)) in
+    let next, plan = R.step_with_cleanup state (Capture_assets_picked ([a;a;duplicate;b],Some 1,None)) in
     require (owned next = [a;b]) "ordered accepted siblings changed";
     expect [duplicate] plan);
   check "capacity emits ordered overflow only" (fun () ->
     let state = step (fresh ()) (Capture_picker_requested Files) in
     let items = List.init (Journal_capture.attachment_limit+2)
       (fun i -> pick i ("files:" ^ string_of_int i)) in
-    let next, plan = R.step state (Capture_assets_picked (items,Some 1,None)) in
+    let next, plan = R.step_with_cleanup state (Capture_assets_picked (items,Some 1,None)) in
     require (List.length (owned next) = Journal_capture.attachment_limit) "capacity changed";
     expect (List.filteri (fun i _ -> i >= Journal_capture.attachment_limit) items) plan);
   check "Saving rejects orphan but keeps current path" (fun () ->
     let selected = select (fresh ()) [a] in
-    let capture = Journal_capture.update_source (Option.get (R.capture selected)) ~source:"Saving" in
+    let capture = (Journal_capture.Test.step (Option.get (R.capture selected)) (Replace_source "Saving")).next in
     let saving, request = Journal_capture.admit_save capture
       ~mutation_id:"71000000-0000-4000-9000-000000000090"
       ~block_id:"71000000-0000-4000-a000-000000000090" ~sibling_order:"z"
       ~calendar_generation:1L ~creation_time:(creation_time 1) in
     require (Option.is_some request) "saving fixture not admitted";
     let admitted = step selected (Capture_admitted saving) in
-    let next, plan = R.step admitted (Capture_assets_picked ([a;c],Some 1,None)) in
+    let next, plan = R.step_with_cleanup admitted (Capture_assets_picked ([a;c],Some 1,None)) in
     require (next == admitted && R.capture next = Some saving) "Saving accepted async pick";
     expect [c] plan;
     let unchanged = step admitted Capture_discarded in
     require (unchanged == admitted) "Discard cancelled Saving";
-    let failed = step admitted (Capture_admitted (Journal_capture.fail saving ~message:"interrupted")) in
+    let failed = step admitted (Capture_admitted (Journal_capture.Test.step saving (Fail "interrupted")).next) in
     require (step failed Capture_discarded == failed) "Discard cancelled Failed attempt");
   check "named graphs retain and account clears in graph then active order" (fun () ->
     let one = switch (R.create ~graph_generation:1) 1 1
       |> fun s -> own (step s Capture_opened) [a] in
     let two = switch one 2 2 |> fun s -> own (step s Capture_opened) [b] in
     let three = switch two 3 3 |> fun s -> own (step s Capture_opened) [c] in
-    let next, plan = R.step three Account_cleared in
+    let next, plan = R.step_with_cleanup three Account_cleared in
     expect [a;b;c] plan;
     require (R.capture next = None) "account retained active draft";
     let returned = switch next 1 4 in
     require (R.capture returned = None) "account retained prior graph draft");
   check "unnamed graph replacement retires active draft" (fun () ->
     let selected = select (fresh ()) [a;b] in
-    let next, plan = R.step selected (Graph_replaced {graph_id=Some (graph 1);generation=2}) in
+    let next, plan = R.step_with_cleanup selected (Graph_replaced {graph_id=Some (graph 1);generation=2}) in
     expect [a;b] plan;
     require (R.capture next = None) "anonymous draft gained named ownership");
   check "local delete keeps other retained graph owner" (fun () ->
     let one = switch (R.create ~graph_generation:1) 1 1
       |> fun s -> own (step s Capture_opened) [a] in
     let two = switch one 2 2 |> fun s -> own (step s Capture_opened) [b] in
-    let deleted, plan = R.step two Local_copy_deleted in
+    let deleted, plan = R.step_with_cleanup two Local_copy_deleted in
     expect [b] plan;
     let returned = switch deleted 1 3 in
     require (owned returned = [a]) "local deletion erased another graph owner";
-    let _, plan = R.step returned Account_cleared in expect [a] plan);
+    let _, plan = R.step_with_cleanup returned Account_cleared in expect [a] plan);
   check "public reducer defers actual unlink until adapter" (fun () ->
     let path = Filename.temp_file "journal-import-cleanup-" ".png" in
     Fun.protect ~finally:(fun () -> if Sys.file_exists path then Sys.remove path)
       (fun () ->
         let staged = multiselect_staged 50 path "files:purity-boundary" in
         let state = select (fresh ()) [staged] in
-        let next, plan = R.step state Capture_discarded in
+        let next, plan = R.step_with_cleanup state Capture_discarded in
         require (R.capture next = None) "Discard did not change state";
         require (Sys.file_exists path) "public reducer performed unlink before adapter";
         expect [staged] plan;
-        Rrbvec.iter (function Application.Discard_staged_file item ->
-          Journal_asset_import.discard_staged_file item) plan;
+        List.iter (function
+          | R.Cleanup (Application.Discard_staged_file item) ->
+            Journal_asset_import.discard_staged_file item
+          | Record_feed_loaded _ -> fail "unexpected feed telemetry in cleanup plan") plan;
         require (not (Sys.file_exists path)) "adapter did not apply returned plan"));
   check "ordinary no-op has empty plan and stable identity" (fun () ->
     let state = R.create ~graph_generation:1 in
-    let next, plan = R.step state Capture_closed in
+    let next, plan = R.step_with_cleanup state Capture_closed in
     require (next == state) "closed no-op changed state";
     expect [] plan);
   require (!failures = []) "%d cleanup contract cases failed" (List.length !failures)
+;;
+
+let test_root_navigation_properties () =
+  let module Root = Application.Root_navigation in
+  let module Test = Root.Test in
+  QCheck.Test.make ~name:"root navigation preserves draft and staging ownership" ~count:120
+    (QCheck.int_range 0 1_000_000)
+    (fun seed ->
+      let rand = Random.State.make [| seed |] in
+      let config = if seed mod 2 = 0 then Root.Startup else Root.Graph_generation 1 in
+      let rec run remaining state =
+        if remaining = 0 then true
+        else
+          let event = QCheck.Gen.generate1 ~rand (QCheck.gen (Test.arb_input_event state)) in
+          let fail property =
+            QCheck.Test.fail_reportf "%s at turn %d: %s / %s"
+              property (49 - remaining) (Test.show state) (Test.show_input_event event)
+          in
+          if not (Test.precond state event) then fail "generator precondition";
+          let transition = Test.step state event in
+          if not (Test.postcond state event transition) then fail "transition postcondition";
+          run (remaining - 1) transition.next
+      in
+      run 48 (Result.get_ok (Test.initial config)))
+  |> QCheck.Test.check_exn ~rand:(Random.State.make [| 710 |])
+;;
+
+let test_root_feed_loaded_instruction () =
+  let module Root = Application.Root_navigation in
+  let module Test = Root.Test in
+  let graph_generation = 7 in
+  let request_generation = 9L in
+  let day = 20260809 in
+  let feed : Journal_graph_projection.feed =
+    { days =
+        [ { page = { id = "71000000-0000-4000-b000-000000000001"; day; title = "Journal" }
+          ; entries = [{ block = block (); child_summaries = [] }]
+          ; has_more_entries = false
+          ; continuation = None
+          } ]
+    ; slot_count = 1
+    ; continuation = None
+    ; prioritized_day = Some day
+    }
+  in
+  let complete request_generation complete =
+    Root.Completed { payload = Feed_loaded { request_generation; feed; complete } }
+  in
+  let check state event expected =
+    let transition = Test.step state event in
+    let event_name = Test.show_input_event event in
+    require (Test.precond state event) "%s is outside the feed test contract" event_name;
+    require (transition.effects = expected) "%s emitted the wrong telemetry" event_name;
+    require (Test.postcond state event transition) "%s violated the feed test contract" event_name;
+    transition.next
+  in
+  let initial = Result.get_ok (Test.initial (Graph_generation graph_generation)) in
+  let started =
+    check initial
+      (Initial_feed_started { request_generation; local_day = Some day }) []
+  in
+  let partial = check started (complete request_generation false) [] in
+  let stale = check partial (complete (Int64.pred request_generation) true) [] in
+  let loaded = check stale (complete request_generation true) [Record_feed_loaded { days = 1; entries = 1 }] in
+  ignore (check loaded (complete request_generation true) [] : Root.t)
 ;;
 
 let test_staged_file_adapter_guard_and_failures () =
@@ -4198,47 +4443,56 @@ let test_staged_file_adapter_guard_and_failures () =
 
 let child_equal expected actual label = if expected<>actual then failwith label
 let child_identity_detail () =
-  Journal_detail.create ~session_number:11L
-    {root=block();children={blocks=[];continuation=None}}
+  (Result.get_ok (Journal_detail.Test.initial { session_number = 11L; projection = {root=block();children={blocks=[];continuation=None}} }))
 ;;
 let child_identity_append detail =
-  Journal_detail.admit_child detail ~mutation_id:"70000000-0000-4000-9000-000000000071"
-    ~calendar_generation:1L ~block_id:"70000000-0000-4000-a000-000000000071"
-    ~sibling_order:"a" ~creation_time:(creation_time 550)
+  let { Journal_detail.next; effects } =
+    check_detail_transition detail
+      (Admit_child
+         { mutation_id = "70000000-0000-4000-9000-000000000071"
+         ; calendar_generation = 1L
+         ; block_id = "70000000-0000-4000-a000-000000000071"
+         ; sibling_order = "a"
+         ; creation_time = creation_time 550
+         })
+  in
+  next, List.nth_opt effects 0
 ;;
 let test_child_oversize_is_editable_before_admission () =
   let source=String.make(Worker_pure_data.maximum_title_bytes+1)'x' in
-  let detail=child_identity_detail() |> fun detail->Journal_detail.update_child_source detail source in
+  let detail=child_identity_detail() |> fun detail->(Journal_detail.Test.step detail (Edit_child_source source)).next in
   let next,request=child_identity_append detail in
   require(request<>None) "refactor changed the existing Child submission boundary";
   let command=match request with Some(Journal_graph_request.Create_child command)->command
     |_->fail "Child submission lost its command" in
   let next=Journal_detail.release_rejected_child next ~command ~message:"Known not admitted" in
-  let next=Journal_detail.update_child_source next "Shortened child" in
+  let next=(Journal_detail.Test.step next (Edit_child_source "Shortened child")).next in
   require(Option.map Journal_capture.source(Journal_detail.child_capture next)=Some "Shortened child")
     "unadmitted oversized Child could not be corrected"
 ;;
 let child_status_a=Journal_model.Status "00000002-1615-5853-7700-000000000000"
 let child_status_b=Journal_model.Status "00000002-1827-5820-8200-000000000000"
-let failed_child_choice_from task_state =
-  let draft=child_identity_detail() |> fun t->Journal_detail.update_child_source t "Frozen child source"
-    |> fun t->Journal_detail.set_child_task t task_state in
-  let saving,request=child_identity_append draft in
-  Journal_detail.fail saving ~message:"Accepted response unknown",Option.get request
-;;
-let failed_child_choice () = failed_child_choice_from child_status_a
 let child_command = function
   | Journal_graph_request.Create_child command->command
   | _->failwith "Child owner lost its pending request"
 ;;
+
+let failed_child_choice_from task_state =
+  let draft=child_identity_detail() |> fun t->(Journal_detail.Test.step t (Edit_child_source "Frozen child source")).next
+    |> fun t->(Journal_detail.Test.step t (Set_child_task task_state)).next in
+  let saving,request=child_identity_append draft in
+  let request = Option.get request in
+  child_failed saving (child_command request).block_id "Accepted response unknown", request
+;;
+let failed_child_choice () = failed_child_choice_from child_status_a
 let test_child_reselected_status_intent () =
   let failed,first=failed_child_choice() in
-  let duplicate=Journal_detail.set_child_task failed child_status_a in
+  let duplicate=(Journal_detail.Test.step failed (Set_child_task child_status_a)).next in
   child_equal (Some first)(snd(Journal_detail.retry duplicate)) "duplicate choice keeps its intent";
-  let second=Journal_detail.set_child_task failed child_status_b in
+  let second=(Journal_detail.Test.step failed (Set_child_task child_status_b)).next in
   let second,request_b=Journal_detail.retry second in
-  let second=Journal_detail.fail second ~message:"Second response unknown" in
-  let third=Journal_detail.set_child_task second child_status_a in
+  let second = child_failed second (child_command first).block_id "Second response unknown" in
+  let third=(Journal_detail.Test.step second (Set_child_task child_status_a)).next in
   let _,request_a2=Journal_detail.retry third in
   require(Option.get request_a2<>first) "A to B to A reused the first child status intent";
   let original=child_command first and actual=child_command(Option.get request_a2) in
@@ -4252,7 +4506,7 @@ let test_retained_child_status_keeps_frozen_attempt () =
   let failed,first=failed_child_choice() in
   let retained=Journal_detail.retain_composer failed |> Option.get in
   let retained=Journal_detail.map_retained_capture retained
-    ~f:(fun capture->Journal_capture.with_task_state capture child_status_b) in
+    ~f:(fun capture->(Journal_capture.Test.step capture (Set_task_state child_status_b)).next) in
   let restored=Journal_detail.restore_composer(child_identity_detail())retained in
   let _,request=Journal_detail.retry restored in
   let current=Option.get request |> child_command and original=child_command first in
@@ -4263,13 +4517,13 @@ let test_retained_child_status_keeps_frozen_attempt () =
 
 let test_uncertain_plain_child_keeps_identity () =
   let saving, request = child_identity_detail ()
-    |> fun t -> Journal_detail.update_child_source t "Frozen plain child"
+    |> fun t -> (Journal_detail.Test.step t (Edit_child_source "Frozen plain child")).next
     |> child_identity_append in
   let original = Option.get request |> child_command in
-  let failed = Journal_detail.fail saving ~message:"Accepted insertion response unknown" in
+  let failed = child_failed saving original.block_id "Accepted insertion response unknown" in
   List.iter (fun owner ->
-    let owner = Journal_detail.set_child_task owner child_status_a in
-    let owner = Journal_detail.update_child_source owner "Unsafe replacement" in
+    let owner = (Journal_detail.Test.step owner (Set_child_task child_status_a)).next in
+    let owner = (Journal_detail.Test.step owner (Edit_child_source "Unsafe replacement")).next in
     let _, request = Journal_detail.retry owner in
     require (request <> None) "uncertain plain insertion lost its retry owner";
     let actual = Option.get request |> child_command in
@@ -4277,7 +4531,7 @@ let test_uncertain_plain_child_keeps_identity () =
     child_equal original.block_id actual.block_id "plain child ID replaced";
     child_equal original.source actual.source "uncertain plain child source replaced";
     require actual.status_confirmation "new status choice was not retained as a sub-operation";
-    let cleared = Journal_detail.set_child_task owner Journal_model.No_status in
+    let cleared = (Journal_detail.Test.step owner (Set_child_task Journal_model.No_status)).next in
     let command = snd (Journal_detail.retry cleared) |> Option.get |> child_command in
     require command.status_confirmation "returning to No status silently skipped Clear";
     child_equal 2L command.status_intent_revision "plain child lost A to Clear choice history")
@@ -4304,29 +4558,28 @@ let test_child_choice_traces () =
         selected := pick
       in
       current := (match action / 3 with
-        | 0 -> choose (); Journal_detail.set_child_task before pick
+        | 0 -> choose (); (Journal_detail.Test.step before (Set_child_task pick)).next
         | 1 -> choose (); Journal_detail.map_child_capture before
-            ~f:(fun capture -> Journal_capture.with_task_state capture pick)
+            ~f:(fun capture -> (Journal_capture.Test.step capture (Set_task_state pick)).next)
         | 2 ->
           choose ();
           let draft = Journal_detail.retain_composer before |> Option.get in
           let draft = Journal_detail.map_retained_capture draft
-            ~f:(fun capture -> Journal_capture.with_task_state capture pick) in
+            ~f:(fun capture -> (Journal_capture.Test.step capture (Set_task_state pick)).next) in
           Journal_detail.restore_composer (child_identity_detail ()) draft
-        | 3 -> Journal_detail.update_child_source before "Do not replace frozen source"
+        | 3 -> (Journal_detail.Test.step before (Edit_child_source "Do not replace frozen source")).next
         | 4 ->
           let saving, admitted = Journal_detail.retry before in
           child_equal before_request admitted "retry replaced the frozen request";
-          let ignored = Journal_detail.set_child_task saving pick in
-          child_equal admitted (snd (Journal_detail.retry
-            (Journal_detail.fail ignored ~message:"Still uncertain")))
+          let ignored = (Journal_detail.Test.step saving (Set_child_task pick)).next in
+          let failed = child_failed ignored original.block_id "Still uncertain" in
+          child_equal admitted (snd (Journal_detail.retry failed))
             "in-flight status edit changed an admitted operation";
-          Journal_detail.fail ignored ~message:"Still uncertain"
+          failed
         | _ ->
           let draft = Journal_detail.retain_composer before |> Option.get in
-          let other = Journal_detail.create ~session_number:99L
-            { root=block ~id:"70000000-0000-4000-a000-000000000099" ();
-              children={blocks=[];continuation=None} } in
+          let other = (Result.get_ok (Journal_detail.Test.initial { session_number = 99L; projection = { root=block ~id:"70000000-0000-4000-a000-000000000099" ();
+              children={blocks=[];continuation=None} } })) in
           require (Journal_detail.child_capture (Journal_detail.restore_composer other draft)=None)
             "foreign root adopted a retained child";
           before);
@@ -4366,17 +4619,31 @@ let test_child_choice_traces () =
 
 module Detail_observation_fixture = struct
   module M=Journal_detail.Pure_observation
+  module T=M.Test
   module W=Journal_worker_coordination.Worker_api
   module C=Journal_worker_coordination.Worker_pure_coordinator
   module Read=Worker_pure_read
   module S=Logseq_db_worker_lui.Logseq_db_worker_lui_service
   module Id=Journal_worker_ids
+  let initial () = T.initial () |> Result.get_ok
+
+  let step state event =
+    let description = T.show_input_event event in
+    require (T.precond state event) "Invalid Detail observation input: %s" description;
+    let transition = T.step state event in
+    require (T.postcond state event transition) "Invalid Detail observation transition: %s" description;
+    transition
+
+  let advance state event =
+    let { T.next; effects } = step state event in
+    next, effects
+
   let root=W.Uuid.of_string "70000000-0000-4000-a000-000000005540" |> Result.get_ok
   let make ?(failed=false) () =
     let issuer,raw,projection,session=Coordination_test_fixture.fixture 5540L in
     let module I=(val issuer:Worker_effect_authority.ISSUER) in
-    let ready=(C.step(C.initial ~client_id:root)(C.Worker_bound I.binding)).next
-      |> fun state->(C.step state(C.Bootstrap_received(I.binding,W.Ready projection))).next in
+    let ready=(C.Machine.step(C.initial ~client_id:root)(C.Worker_bound I.binding)).next
+      |> fun state->(C.Machine.step state(C.Bootstrap_received(I.binding,W.Ready projection))).next in
     let budget=W.read_budget session ~maximum_items:1 ~maximum_bytes:65536 |> Result.get_ok in
     let operation=W.Observe(budget,W.Outline_block{uuid=root;revision=None}) in
     let ticket,planned=C.request ready session operation |> Result.get_ok in
@@ -4390,11 +4657,11 @@ module Detail_observation_fixture = struct
       |_->assert false in
     let response=S.Coordination_observed{registration;owner;observation_id;request_id;epoch=0L;answer} in
     let handle,epoch=I.observation_registration session ~request_id:(C.ticket_id ticket) operation response |> Result.get_ok in
-    let admitted=(C.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.one))).next in
-    let registered=(C.step admitted(C.Observation_registered(ticket,handle,epoch))).next in
+    let admitted=(C.Machine.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.one))).next in
+    let registered=(C.Machine.step admitted(C.Observation_registered(ticket,handle,epoch))).next in
     let reply=if failed then W.Answered(Error W.Response_budget_exceeded) else I.reply session
       ~request_id:(C.ticket_id ticket) operation response |> Result.get_ok in
-    let completed=(C.step registered(C.Completed(ticket,reply))).next in
+    let completed=(C.Machine.step registered(C.Completed(ticket,reply))).next in
     let context:M.context={entry_id="detail-observation-fixture";request_generation=1L;root;owner;original=request_id;maximum_children=128} in
     context,ticket,handle,planned.next,completed,issuer,session,raw
   let refresh issuer session handle state =
@@ -4412,45 +4679,45 @@ module Detail_observation_fixture = struct
     let response=S.Coordination_observed{registration;owner;observation_id;request_id;epoch=1L;answer} in
     let value=match I.reply session ~request_id:(C.ticket_id ticket) operation response |> Result.get_ok with
       | W.Answered(Ok value)->value|_->assert false in
-    let admitted=(C.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.of_int64 2L))).next in
-    let registered=(C.step admitted(C.Observation_registered(ticket,handle,value.epoch))).next in
-    (C.step registered(C.Completed(ticket,W.Answered(Ok value)))).next
+    let admitted=(C.Machine.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.of_int64 2L))).next in
+    let registered=(C.Machine.step admitted(C.Observation_registered(ticket,handle,value.epoch))).next in
+    (C.Machine.step registered(C.Completed(ticket,W.Answered(Ok value)))).next
 
 end
 
 let test_detail_observation_context_retains_empty_and_releases () =
   let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
   let context,ticket,handle,pending,ready,_,_,_=F.make() in
-  let model,effects=M.planned M.empty context ticket in
-  require(Rrbvec.is_empty effects) "new Detail observation cancelled an unrelated owner";
-  let waiting,effects=M.inspect model(C.view pending) in
-  require(Rrbvec.is_empty effects && M.context_count waiting=1) "pending Observe fabricated a sample";
-  let current,effects=M.inspect waiting(C.view ready) in
-  require(Rrbvec.exists(function M.Initial(_,sample)->(match sample.value with Worker_pure_data.V2_missing_block _->true|_->false)|_->false)effects)
+  let model,effects=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  require(effects = []) "new Detail observation cancelled an unrelated owner";
+  let waiting,effects=F.advance model (M.Inspect(C.view pending)) in
+  require(effects = [] && M.context_count waiting=1) "pending Observe fabricated a sample";
+  let current,effects=F.advance waiting (M.Inspect(C.view ready)) in
+  require(List.exists(function M.Initial(_,sample)->(match sample.value with Worker_pure_data.V2_missing_block _->true|_->false)|_->false)effects)
     "missing/empty Detail observation was discarded";
-  require(not(Rrbvec.exists(function M.Release _->true|_->false)effects)) "empty Detail observation was released";
-  let current,again=M.inspect current(C.view ready) in
-  require(Rrbvec.is_empty again) "one observation epoch was forwarded twice";
+  require(not(List.exists(function M.Release _->true|_->false)effects)) "empty Detail observation was released";
+  let current,again=F.advance current (M.Inspect(C.view ready)) in
+  require(again = []) "one observation epoch was forwarded twice";
   let previous=current in
-  let retired,effects=M.retain current Rrbvec.empty in
+  let retired,effects=F.advance current (M.Retain Rrbvec.empty) in
   require(M.context_count previous=1 && M.context_count retired=0) "retirement mutated an earlier pure state";
-  require(Rrbvec.exists(function M.Release actual->F.W.same_observation actual handle<>None|_->false)effects)
+  require(List.exists(function M.Release actual->F.W.same_observation actual handle<>None|_->false)effects)
     "native Back did not release the exact registered observation";
-  let retired,effects=M.inspect retired(C.view ready) in
-  require(M.context_count retired=0 && Rrbvec.is_empty effects) "late observed DTO revived a retired Detail"
+  let retired,effects=F.advance retired (M.Inspect(C.view ready)) in
+  require(M.context_count retired=0 && effects = []) "late observed DTO revived a retired Detail"
 ;;
 
 let test_detail_observation_failure_recovers_same_handle () =
   let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
   let context,ticket,handle,_,failed,issuer,session,_=F.make ~failed:true () in
-  let model,_=M.planned M.empty context ticket in
-  let model,_=M.inspect model(C.view failed) in
-  let refreshed=F.refresh issuer session handle (C.step failed(C.Forget ticket)).next in
-  let model,effects=M.inspect model(C.view refreshed) in
+  let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  let model,_=F.advance model (M.Inspect(C.view failed)) in
+  let refreshed=F.refresh issuer session handle (C.Machine.step failed(C.Forget ticket)).next in
+  let model,effects=F.advance model (M.Inspect(C.view refreshed)) in
   require(M.context_count model=1) "failed observation lost its presentation context";
-  require(Rrbvec.exists(function M.Updated(_,sample)->F.W.same_observation sample.observation handle<>None|_->false)effects)
+  require(List.exists(function M.Updated(_,sample)->F.W.same_observation sample.observation handle<>None|_->false)effects)
     "recovery replaced the original observation or initial read owner";
-  require(not(Rrbvec.exists(function M.Release _|Cancel_initial _->true|_->false)effects))
+  require(not(List.exists(function M.Release _|Cancel_initial _->true|_->false)effects))
     "read recovery retired its live registration"
 ;;
 
@@ -4473,43 +4740,43 @@ let test_detail_observation_binding_revocation_is_visible () =
   let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
   let context,ticket,_,_,ready,issuer,_,_=F.make() in
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
-  let model,_=M.planned M.empty context ticket in
-  let model,_=M.inspect model(C.view ready) in
-  let forgotten=(C.step ready(C.Forget ticket)).next in
-  let revoked=(C.step forgotten(C.Binding_invalidated I.binding)).next in
-  let retired,effects=M.inspect model(C.view revoked) in
+  let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  let model,_=F.advance model (M.Inspect(C.view ready)) in
+  let forgotten=(C.Machine.step ready(C.Forget ticket)).next in
+  let revoked=(C.Machine.step forgotten(C.Binding_invalidated I.binding)).next in
+  let retired,effects=F.advance model (M.Inspect(C.view revoked)) in
   require(M.context_count retired=0) "binding revocation silently retained a dead Detail observation";
-  require(Rrbvec.exists(function M.Failed(actual,F.W.Revoked_session)->actual=context|_->false)effects)
+  require(List.exists(function M.Failed(actual,F.W.Revoked_session)->actual=context|_->false)effects)
     "binding revocation left Detail without an explicit resubscription path";
-  let _,again=M.inspect retired(C.view revoked) in
-  require(Rrbvec.is_empty again) "retired binding emitted repeated presentation failures"
+  let _,again=F.advance retired (M.Inspect(C.view revoked)) in
+  require(again = []) "retired binding emitted repeated presentation failures"
 ;;
 
 let test_detail_observation_generated_lifetimes () =
-  let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
+  let module F=Detail_observation_fixture in
+  let module M=F.M in let module T=F.T in let module C=F.C in
   let run actions =
     let context,ticket,handle,pending,ready,issuer,session,_=F.make() in
-    let refreshed=F.refresh issuer session handle (C.step ready(C.Forget ticket)).next in
-    let current=ref(fst(M.planned M.empty context ticket)) and retired=ref false
+    let refreshed=F.refresh issuer session handle (C.Machine.step ready(C.Forget ticket)).next in
+    let current=ref(fst(F.advance (F.initial ()) (M.Planned(context,ticket)))) and retired=ref false
       and cleanup_count=ref 0 and last_epoch=ref None and latest_view=ref 0 in
     List.iter(fun action->
       let before= !current in let snapshot=Marshal.to_string before [] in
       (* Core views are authoritative snapshots. Packet reordering is reduced by
          Core before this boundary; a caller never republishes an older view. *)
-      if action mod 7<=2 then latest_view:=max !latest_view (action mod 7);
-      let current_view=C.view(match !latest_view with 0->pending|1->ready|_->refreshed) in
-      let transition model=match action mod 7 with
-        | 0|1|2->M.inspect model current_view
-        | 3->M.retain model(Rrbvec.singleton(context.entry_id,context.request_generation,context.root))
-        | 4->M.retain model Rrbvec.empty
-        | 5 when not !retired->M.planned model context ticket
-        | 6 when not !retired->M.planned model {context with entry_id="foreign-context"} ticket
-        | _->M.inspect model current_view in
-      let next,effects=transition before and again,repeated=transition before in
-      require(next=again && effects=repeated && snapshot=Marshal.to_string before [])
+      let event =
+        if action mod 7 <= 2 then (
+          latest_view := max !latest_view (action mod 7);
+          M.Inspect (C.view (match !latest_view with 0 -> pending | 1 -> ready | _ -> refreshed)))
+        else
+          QCheck.Gen.generate1 ~rand:(Random.State.make [|action|]) (T.arb_input_event before).gen
+      in
+      let transition=F.step before event in
+      let next=transition.next and effects=transition.effects in
+      require(transition=T.step before event && snapshot=Marshal.to_string before [])
         "Detail observation transition mutated its input or was nondeterministic";
       require(M.context_count next<=1) "one observation acquired two native owners";
-      Rrbvec.iter(function
+      List.iter(function
         | M.Initial(actual,sample)|Updated(actual,sample)->
           require(not !retired && actual=context) "late DTO crossed native context ownership";
           require(Option.fold ~none:true ~some:(fun previous->F.W.compare_observation_epoch sample.epoch previous>0)!last_epoch)
@@ -4538,45 +4805,105 @@ let test_detail_observation_generated_lifetimes () =
 let test_detail_observation_ticket_has_one_context_owner () =
   let module F=Detail_observation_fixture in let module M=F.M in
   let context,ticket,_,_,_,_,_,_=F.make() in
-  let model,_=M.planned M.empty context ticket in
+  let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
   let other={context with entry_id="foreign-native-entry"} in
-  let attempted,effects=M.planned model other ticket in
+  let attempted,effects=F.advance model (M.Planned(other,ticket)) in
   require(M.context_count attempted=1) "one Observe ticket acquired two context owners";
-  require(not(Rrbvec.exists(function M.Cancel_initial _|Forget_initial _|Release _->true|_->false)effects))
+  require(not(List.exists(function M.Cancel_initial _|Forget_initial _|Release _->true|_->false)effects))
     "a foreign context retired the legitimate Observe ticket";
   let wrong_root=F.W.Uuid.of_string "70000000-0000-4000-a000-000000005541" |> Result.get_ok in
-  let attempted,effects=M.planned model {other with root=wrong_root} ticket in
-  require(M.context_count attempted=1 && not(Rrbvec.exists(function M.Cancel_initial _|Release _->true|_->false)effects))
+  let attempted,effects=F.advance model (M.Planned({other with root=wrong_root},ticket)) in
+  require(M.context_count attempted=1 && not(List.exists(function M.Cancel_initial _|Release _->true|_->false)effects))
     "malformed reattachment cancelled another context's observation"
 ;;
 
 let test_detail_observation_failure_and_pending_cancel () =
   let module F=Detail_observation_fixture in let module M=F.M in let module C=F.C in
   let context,ticket,handle,_,failed,_,_,_=F.make ~failed:true () in
-  let model,_=M.planned M.empty context ticket in
-  let model,effects=M.inspect model(C.view failed) in
+  let model,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  let model,effects=F.advance model (M.Inspect(C.view failed)) in
   require(M.context_count model=1) "read failure erased a registered Detail observation";
-  require(Rrbvec.exists(function M.Failed(_,F.W.Response_budget_exceeded)->true|_->false)effects)
+  require(List.exists(function M.Failed(_,F.W.Response_budget_exceeded)->true|_->false)effects)
     "failed initial sample lost its owned error";
-  require(not(Rrbvec.exists(function M.Release _->true|_->false)effects)) "read failure pretended to release a resource";
-  let _,effects=M.retain model(Rrbvec.singleton(context.entry_id,2L,context.root)) in
-  require(Rrbvec.exists(function M.Release actual->F.W.same_observation actual handle<>None|_->false)effects)
+  require(not(List.exists(function M.Release _->true|_->false)effects)) "read failure pretended to release a resource";
+  let _,effects=F.advance model (M.Retain(Rrbvec.singleton(context.entry_id,2L,context.root))) in
+  require(List.exists(function M.Release actual->F.W.same_observation actual handle<>None|_->false)effects)
     "new route generation retained an old observation";
-  let pending,_=M.planned M.empty context ticket in
-  let _,effects=M.retain pending Rrbvec.empty in
-  require(Rrbvec.exists(function M.Cancel_initial actual->C.ticket_id actual=C.ticket_id ticket|_->false)effects)
+  let pending,_=F.advance (F.initial ()) (M.Planned(context,ticket)) in
+  let _,effects=F.advance pending (M.Retain Rrbvec.empty) in
+  require(List.exists(function M.Cancel_initial actual->C.ticket_id actual=C.ticket_id ticket|_->false)effects)
     "pop racing registration did not cancel the exact initial ticket";
-  require(Rrbvec.exists(function M.Forget_initial _->true|_->false)effects)
+  require(List.exists(function M.Forget_initial _->true|_->false)effects)
     "cancelled initial ticket leaked its presentation slot"
 ;;
 
 module Child_chain_fixture = struct
-  module C = Journal_graph_mutation_confirmation.Pure_insertion
+  module C = struct
+    include Journal_graph_mutation_confirmation.Pure_insertion
+
+    let transition state event =
+      let result=Test.step state event in
+      require (Test.postcond state event result) "Insertion contract failed in %s for %s"
+        (Test.show state) (Test.show_input_event event);
+      result
+
+    let lifecycle_instruction = function
+      | [action] | [Schedule_recovery _; (Wait _ as action)] -> action
+      | _ -> fail "expected one insertion lifecycle instruction"
+
+    let continue state event =
+      let {next;effects}=transition state event in
+      next,lifecycle_instruction effects
+
+    let start ~command ~page ~resolved_status ~insert =
+      Test.initial (Create_child {command;page;resolved_status;insert})
+      |> Result.map (fun state -> state,Write (0,1L))
+
+    let start_capture ~command ~resolved_status ~root =
+      Test.initial (Capture {command;resolved_status;root})
+      |> Result.map (fun state -> state,Write (0,1L))
+
+    let bind state ~index ~round ~intent ~presentation =
+      match transition state (Bind {index;round;intent;presentation}) with
+      | {next;effects=[]} -> Ok next
+      | {effects=[Binding_refused error];_} -> Error error
+      | _ -> fail "unexpected binding instructions"
+
+    let rebind_ack state ~index ~round ~intent ~presentation =
+      match transition state (Rebind_ack {index;round;intent;presentation}) with
+      | {next;effects=[]} -> Ok next
+      | {effects=[Binding_refused error];_} -> Error error
+      | _ -> fail "unexpected acknowledgement binding instructions"
+
+    let retarget_choice state event =
+      match transition state event with
+      | {next;effects=[]} -> Ok next
+      | {effects=[Retarget_refused message];_} -> Error message
+      | _ -> fail "unexpected retargeting instructions"
+
+    let retarget state ~command ~resolved_status =
+      retarget_choice state (Retarget_child (command,resolved_status))
+
+    let retarget_capture state ~command ~resolved_status =
+      retarget_choice state (Retarget_capture (command,resolved_status))
+
+    let retry state = continue state Retry_requested
+    let receive state ~index ~round progress =
+      continue state (Mutation_progress (index,round,progress))
+    let interrupted state ~index ~round message =
+      continue state (Write_interrupted (index,round,message))
+    let read_child state ~round summary = continue state (Child_read_finished (round,summary))
+    let projection_ready state ~round = continue state (Parent_projection_ready round)
+    let applied state ~round presentation = continue state (Presentation_applied (round,presentation))
+    let acknowledged state ~index ~round result =
+      continue state (Acknowledgement_finished (index,round,result))
+    let resume_recovery state recovery = continue state (Recovery_elapsed recovery)
+  end
   module W = Journal_worker_coordination.Worker_api
   module G = Logseq_db_types.Graph_types
   type t =
     { initial : C.t
-    ; action : C.action
+    ; action : C.output_instruction
     ; command : Journal_graph_projection.create_child
     ; session : W.session
     ; presentation : W.presentation
@@ -4590,8 +4917,8 @@ module Child_chain_fixture = struct
     let module I=(val issuer:Worker_effect_authority.ISSUER) in
     let presentation=Option.get(W.selected projection) in
     let uuid s=G.Uuid.of_string s |> Result.get_ok in
-    let _,request=child_identity_detail() |> fun t->Journal_detail.update_child_source t "Frozen child source"
-      |> fun t->Journal_detail.set_child_task t task_state |> child_identity_append in
+    let _,request=child_identity_detail() |> fun t->(Journal_detail.Test.step t (Edit_child_source "Frozen child source")).next
+      |> fun t->(Journal_detail.Test.step t (Set_child_task task_state)).next |> child_identity_append in
     let command=Option.get request |> child_command in
     let page:G.page={uuid=uuid "70000000-0000-4000-b000-000020260809";name="Child fixture";title="Child fixture";
       kind=(if append then Journal_page{journal_day=20260809} else Ordinary_page);created_at_ms=1L;updated_at_ms=1L;tags=[];properties=[];recycled=false} in
@@ -4658,6 +4985,8 @@ module Child_chain_fixture = struct
       let state,action=C.read_child state ~round(Option.get(C.canonical state)) in flush_prefix fixture state action
     | Wait message ->fail "prefix settlement failed: %s" message
     | Ignore ->fail "prefix settlement ignored its current operation"
+    | Schedule_recovery _ | Binding_refused _ | Retarget_refused _ ->
+      fail "unexpected instruction while settling the insertion prefix"
 end
 
 (* Transport owns admission of Runtime's canonical follow-up; the pure insertion
@@ -4707,7 +5036,7 @@ let () = test_child_canonical_admission_keeps_recovery ()
 
 let test_capture_oversize_is_editable_before_admission () =
   let source=String.make (Worker_pure_data.maximum_title_bytes+1) 'x' in
-  let original=Journal_capture.create ~session_number:5518L ~source in
+  let original=Result.get_ok (Journal_capture.Test.initial { session_number = 5518L; source }) in
   let next,request=Journal_capture.admit_save original
     ~mutation_id:"70000000-0000-4000-9000-000000005518"
     ~block_id:"70000000-0000-4000-a000-000000005518" ~sibling_order:"a1"
@@ -4715,8 +5044,8 @@ let test_capture_oversize_is_editable_before_admission () =
   require(request<>None) "refactor changed the existing Capture submission boundary";
   require(Journal_capture.phase next=Journal_capture.Saving)
     "Capture did not preserve its existing saving transition";
-  let rejected=Journal_capture.release_rejected_attempt next in
-  let shortened=Journal_capture.update_source rejected ~source:"Shortened draft" in
+  let rejected=(Journal_capture.Test.step next Release_rejected_attempt).next in
+  let shortened=(Journal_capture.Test.step rejected (Replace_source "Shortened draft")).next in
   require_string "Shortened draft" (Journal_capture.source shortened)
     "known non-admission could not be corrected"
 ;;
@@ -4730,7 +5059,7 @@ let test_capture_retained_attempt_survives_runtime_reset () =
   let calendar=Journal_calendar.Sampler.sample sampler |> Result.get_ok in
   let runtime=R.create ~localtime:Unix.gmtime () in R.set_calendar runtime calendar;
   let capture,request=Journal_capture.admit_save
-    (Journal_capture.create ~session_number:5519L ~source:fixture.command.source)
+    (Result.get_ok (Journal_capture.Test.initial { session_number = 5519L; source = fixture.command.source }))
     ~mutation_id:fixture.command.mutation_id ~block_id:fixture.command.block_id
     ~sibling_order:fixture.command.sibling_order ~calendar_generation:(Journal_calendar.generation calendar)
     ~creation_time:fixture.command.creation_time in
@@ -4747,8 +5076,10 @@ let test_capture_retained_attempt_survives_runtime_reset () =
   ignore(R.receive_mutation runtime initial F.W.Outcome_unknown);
   let command=Journal_capture.pending_command capture |> Option.get in
   let chain=R.capture_chain runtime ~command |> Option.get in
-  let capture=Journal_capture.retain_chain capture chain |> fun capture->Journal_capture.fail capture ~message:"Unknown original Append" in
-  let capture=Journal_capture.with_task_state capture child_status_a in
+  let capture=
+    (Journal_capture.Test.step capture (Retain_capture_chain chain)).next |> fun capture->(Journal_capture.Test.step capture (Fail "Unknown original Append")).next
+  in
+  let capture=(Journal_capture.Test.step capture (Set_task_state child_status_a)).next in
   R.reset runtime;R.set_calendar runtime calendar;
   let capture,request=Journal_capture.retry capture in
   let resumed=R.submit ?capture_chain:(Journal_capture.retained_chain capture) runtime (Option.get request) |> only in
@@ -4771,7 +5102,9 @@ let test_capture_retained_attempt_survives_runtime_reset () =
   ignore(R.receive_mutation runtime status F.W.Outcome_unknown);
   let command=Journal_capture.pending_command capture |> Option.get in
   let chain=R.capture_chain runtime ~command |> Option.get in
-  let capture=Journal_capture.retain_chain capture chain |> fun capture->Journal_capture.fail capture ~message:"Unknown original status" in
+  let capture=
+    (Journal_capture.Test.step capture (Retain_capture_chain chain)).next |> fun capture->(Journal_capture.Test.step capture (Fail "Unknown original status")).next
+  in
   R.reset runtime;R.set_calendar runtime calendar;
   let capture,request=Journal_capture.retry capture in
   let resumed=R.submit ?capture_chain:(Journal_capture.retained_chain capture) runtime (Option.get request) |> only in
@@ -4844,15 +5177,15 @@ let test_child_retained_chain_survives_projection_reopen () =
   let fixture=F.make ~task_state:child_status_a () in
   List.iter(fun(chain,index)->
     let expected=F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage chain index) |> Result.get_ok) in
-    let saving,_=child_identity_detail() |> fun detail->D.update_child_source detail fixture.command.source
-      |> fun detail->D.set_child_task detail child_status_a |> child_identity_append in
+    let saving,_=child_identity_detail() |> fun detail->(Journal_detail.Test.step detail (Edit_child_source fixture.command.source)).next
+      |> fun detail->(Journal_detail.Test.step detail (Set_child_task child_status_a)).next |> child_identity_append in
     let saving=D.retain_child_chain saving ~command:fixture.command chain in
     require(Option.exists(fun retained->retained==chain)(D.child_chain saving ~command:fixture.command))
       "Saving Child did not retain its bound pure chain";
     let retained=D.retain_composer saving |> Option.get |> D.interrupt_retained_composer in
     require(Option.exists(fun retained->retained==chain)(D.retained_child_chain retained ~command:fixture.command))
       "interruption discarded the original Child stage";
-    let reopened=D.restore_composer(child_identity_detail())retained |> fun detail->D.set_child_task detail child_status_b in
+    let reopened=D.restore_composer(child_identity_detail())retained |> fun detail->(Journal_detail.Test.step detail (Set_child_task child_status_b)).next in
     let _,request=D.retry reopened in
     let command=Option.get request |> child_command in
     let chain=D.child_chain reopened ~command |> Option.get in
@@ -4872,33 +5205,35 @@ let test_child_retained_chain_generated_roundtrips () =
     let fixture=F.make ~task_state:child_status_a () in
     let chain,index=List.nth(child_unknown_stages fixture)stage in
     let expected=(F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage chain index) |> Result.get_ok)) in
-    let saving,_=child_identity_detail() |> fun detail->D.update_child_source detail fixture.command.source
-      |> fun detail->D.set_child_task detail child_status_a |> child_identity_append in
+    let saving,_=child_identity_detail() |> fun detail->(Journal_detail.Test.step detail (Edit_child_source fixture.command.source)).next
+      |> fun detail->(Journal_detail.Test.step detail (Set_child_task child_status_a)).next |> child_identity_append in
+    let block_id = fixture.command.block_id in
     let current=ref(D.retain_child_chain saving ~command:fixture.command chain
-      |> fun detail->D.fail detail ~message:"Unknown original Child") in
+      |> fun detail->child_failed detail block_id "Unknown original Child") in
     List.iter(fun action->
       let before= !current in
       current:=(match action mod 6 with
         | 0->let draft=D.retain_composer before |> Option.get |> D.interrupt_retained_composer in
           D.restore_composer(child_identity_detail())draft
-        | 1->D.set_child_task before (if (action/6) mod 3=0 then Journal_model.No_status
-            else if (action/6) mod 3=1 then child_status_a else child_status_b)
-        | 2->D.update_child_source before "Do not replace accepted source"
-        | 3->let saving,_=D.retry before in D.fail saving ~message:"Still unknown"
+        | 1->(Journal_detail.Test.step before (Set_child_task (if (action/6) mod 3=0 then Journal_model.No_status
+            else if (action/6) mod 3=1 then child_status_a else child_status_b))).next
+        | 2->(Journal_detail.Test.step before (Edit_child_source "Do not replace accepted source")).next
+        | 3->let saving,_=D.retry before in child_failed saving block_id "Still unknown"
         | 4->let draft=D.retain_composer before |> Option.get in
-          let foreign=D.create ~session_number:5531L
-            {root=block ~id:"70000000-0000-4000-a000-000000005531" ();children={blocks=[];continuation=None}} in
+          let foreign=
+            Result.get_ok (Journal_detail.Test.initial { session_number = 5531L; projection = {root=block ~id:"70000000-0000-4000-a000-000000005531" ();children={blocks=[];continuation=None}} })
+          in
           require(D.child_capture(D.restore_composer foreign draft)=None) "foreign Detail adopted the original chain";
           before
-        | _->D.fail before ~message:"Duplicate interruption");
-      let _,request=D.retry(D.fail !current ~message:"Read pending") in
+        | _->child_failed before block_id "Duplicate interruption");
+      let _,request=D.retry(child_failed !current block_id "Read pending") in
       let command=Option.get request |> child_command in
       let retained=D.child_chain !current ~command |> Option.get in
       require((F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage retained index) |> Result.get_ok))=expected) "retained Child acquired a new payload";
       require(command.source=fixture.command.source) "retained Child admitted source changed";
       require(command.mutation_id=fixture.command.mutation_id && command.block_id=fixture.command.block_id)
         "retained Child replaced an original identity";
-      let _,previous_request=D.retry(D.fail before ~message:"Old snapshot") in
+      let _,previous_request=D.retry(child_failed before block_id "Old snapshot") in
       require(previous_request<>None) "later transition mutated an old pending owner")actions in
   let fails stage actions=try run stage actions;false with _->true in
   let rec shrink stage actions=
@@ -4988,8 +5323,8 @@ let test_child_chain_sdk_capacity_progress () =
   let module Id=Journal_worker_ids in
   let fixture=F.make() in
   let client=F.G.Uuid.of_string "98000000-0000-4000-8000-000000005515" |> Result.get_ok in
-  let boot=K.step(K.initial ~client_id:client)(Worker_bound fixture.binding) in
-  let core=ref(K.step boot.next(Bootstrap_received(fixture.binding,F.W.Ready fixture.projection))).next in
+  let boot=K.Machine.step(K.initial ~client_id:client)(Worker_bound fixture.binding) in
+  let core=ref(K.Machine.step boot.next(Bootstrap_received(fixture.binding,F.W.Ready fixture.projection))).next in
   let serial=ref 0L and acknowledgements=ref 0 in
   let run : type a. a F.W.request -> a -> unit = fun operation value ->
     match K.request !core fixture.session operation with
@@ -4998,9 +5333,9 @@ let test_child_chain_sdk_capacity_progress () =
     | Ok(ticket,transition)->
       serial:=Int64.succ !serial;
       core:=transition.next;
-      core:=(K.step !core(Admitted(ticket,Id.Worker.Request_id.of_int64 !serial))).next;
-      core:=(K.step !core(Completed(ticket,F.W.Answered(Ok value)))).next;
-      core:=(K.step !core(Forget ticket)).next in
+      core:=(K.Machine.step !core(Admitted(ticket,Id.Worker.Request_id.of_int64 !serial))).next;
+      core:=(K.Machine.step !core(Completed(ticket,F.W.Answered(Ok value)))).next;
+      core:=(K.Machine.step !core(Forget ticket)).next in
   let state=ref fixture.initial and action=ref fixture.action in
   for n=1 to 70 do
     let bound,index,round,intent=F.bind fixture !state !action in
@@ -5035,7 +5370,8 @@ let test_child_chain_sdk_capacity_progress () =
           | Confirmed_block value->value|_->assert false in
         let next,action=B.read_child state ~round summary in drain(fuel-1)next action
       | Wait message->fail "child prefix stopped instead of settling: %s" message
-      | Ignore|Complete->fail "pending newer child choice was discarded" in
+      | Ignore | Complete | Schedule_recovery _ | Binding_refused _ | Retarget_refused _ ->
+        fail "pending newer child choice was discarded" in
     let next,out=drain 16 next out in
     state:=next;action:=out
   done;
@@ -5092,6 +5428,15 @@ let test_child_chain_generated_traces ?(append=false) () =
         let before= !state in
         let same,out=C.applied before ~round:0L fixture.presentation in
         require(same==before && out=C.Ignore) "obsolete UI application changed lifecycle"
+      | 3 ->
+        let random=Random.State.make [|0x5A71;n|] in
+        let event=QCheck.Gen.generate1 ~rand:random (C.Test.arb_input_event !state).gen in
+        require (C.Test.precond !state event) "generated inadmissible insertion event";
+        let {C.next;effects}=C.transition !state event in
+        state:=next;
+        (match effects with
+         | [] | [C.Ignore] | [Binding_refused _] | [Retarget_refused _] -> ()
+         | effects -> action:=C.lifecycle_instruction effects)
       | _ -> match !action with
         | C.Write(index,round) ->
           let wire=F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage !state index) |> Result.get_ok) in
@@ -5114,6 +5459,8 @@ let test_child_chain_generated_traces ?(append=false) () =
           take(fun state->C.acknowledged state ~index ~round
             (if n mod 5=0 then Error "Generated ACK interruption" else Ok()))
         | Wait _ | Ignore ->take C.retry
+        | Schedule_recovery _ | Binding_refused _ | Retarget_refused _ ->
+          fail "unexpected insertion lifecycle instruction"
         | Complete ->
           let same,out=C.retry !state in
           require(same== !state && out=C.Ignore) "terminal child resurrected") actions in
@@ -5154,7 +5501,8 @@ let test_child_known_rejection_is_terminal () =
 
 
 let tests =
-  [ "Child generated lifecycle traces",(fun ()->test_child_chain_generated_traces ())
+  [ "Detail stateful reducer contract", test_detail_machine_generated_traces
+  ; "Child generated lifecycle traces",(fun ()->test_child_chain_generated_traces ())
   ; "Rejected child status rebind reaches canonical ACK",test_child_rejected_status_rebound_canonical
   ; "Child prefixes progress through actual SDK capacity",test_child_chain_sdk_capacity_progress
   ; "Known child non-insertion is terminal",test_child_known_rejection_is_terminal
@@ -5165,6 +5513,8 @@ let tests =
   ; "Retained child status preserves its admitted owner",test_retained_child_status_keeps_frozen_attempt
   ; "Child choice retained/retry pure generated traces",test_child_choice_traces
   ; "pure Root cleanup plan contract", test_root_cleanup_plan_contract
+  ; "pure Root navigation properties", test_root_navigation_properties
+  ; "pure Root first feed telemetry", test_root_feed_loaded_instruction
   ; "staging adapter guard and failures", test_staged_file_adapter_guard_and_failures
   ; "Page append exact page ownership", test_page_detail_append_matches_exact_page
   ; ( "Initial staging refresh and delete review regressions"
@@ -5188,6 +5538,7 @@ let tests =
   [ ( "retained picker and terminal delete"
     , test_retained_detail_picker_owner_and_terminal_delete )
   ; "typed path prefix and loading owners", test_typed_path_prefix_and_loading_owners
+  ; "generated route lifecycles", test_generated_route_lifecycles
   ; "multiselect batch boundary", test_multiselect_batch_boundary
     ; ( "multiselect order duplicates and readd"
       , test_multiselect_order_duplicates_and_readd )
@@ -5236,30 +5587,28 @@ let tests =
   ; ( "detail rejects another root even with matching generation"
     , fun () ->
         let routes =
-          Journal_routes.create ()
+          (Result.get_ok (Journal_routes.Test.initial ()))
           |> fun routes ->
-          Journal_routes.select_destination routes Favorites
+          (Journal_routes.Test.step routes (Select_destination Favorites)).next
           |> fun routes ->
-          Journal_routes.open_detail
-            routes
-            ~block_id:"70000000-0000-4000-a000-000000000001"
-            ~request_generation:40L
+          (open_detail_fixture routes ~block_id:"70000000-0000-4000-a000-000000000001" ~request_generation:40L)
         in
         let wrong =
           detail ~root:(block ~id:"70000000-0000-4000-a000-000000000002" ()) ()
         in
         let routes =
-          Journal_routes.apply_detail_response routes ~request_generation:40L wrong
+          (Journal_routes.Test.step routes (Detail_loaded (40L, wrong))).next
         in
         require
           (Journal_routes.route routes = Detail_loading)
           "completion for another root replaced the requested block";
-        let returned = Journal_routes.back routes in
+        let returned = (Journal_routes.Test.step routes Back).next in
         require
           (Journal_routes.destination returned = Favorites)
           "loading Back lost Favorites origin" )
   ; ( "favorites isolated cache and refresh reducer"
     , test_favorites_state_isolates_requests_and_refreshes )
+  ; "Favorites generated sequences", test_favorites_generated_sequences
   ; ( "Favorites retains large typed pages", test_favorites_retains_large_typed_pages )
   ; ( "direct Capture source and mutation identity"
     , test_direct_capture_preserves_source_and_mutation_identity )
@@ -5455,78 +5804,149 @@ let test_insertion_recovery_budgets_follow_stages () =
 ;;
 let () = test_insertion_recovery_budgets_follow_stages ()
 
-let source_recovery_fixture () =
-  let module W=Journal_worker_coordination.Worker_api in
-  let module C=Journal_worker_coordination.Worker_pure_coordinator in
-  let fixture=Child_chain_fixture.make()in
-  let ready=(C.step (C.step(C.initial ~client_id:(W.Uuid.of_string "70000000-0000-4000-9000-000000005590" |> Result.get_ok))
-    (C.Worker_bound fixture.binding)).next (C.Bootstrap_received(fixture.binding,W.Ready fixture.projection))).next in
-  let source:Logseq_db_types.Asset_import.t={operation=W.Uuid.of_string "70000000-0000-4000-9000-000000005591" |> Result.get_ok;
-    asset=W.Uuid.of_string "70000000-0000-4000-9000-000000005592" |> Result.get_ok;
-    target=W.Uuid.of_string fixture.command.block_id |> Result.get_ok;replace_reference=None;
-    local_mutation=W.Uuid.of_string "70000000-0000-4000-9000-000000005593" |> Result.get_ok;
-    metadata_mutation=W.Uuid.of_string "70000000-0000-4000-9000-000000005594" |> Result.get_ok;
-    source_file="/isolated/synthetic-source.png";title="Synthetic source";file_type="png"}in
-  let intent=W.asset_import_intent fixture.session source |> Result.get_ok in
-  ready,intent
-;;
-let test_source_lookup_completion_after_owner_retirement () =
-  let module M=Journal_worker_coordination_host.Pure_source_recovery in
-  let ready,intent=source_recovery_fixture()in
-  let state,reads=M.plan M.empty ready(Rrbvec.singleton intent)in
-  require(Rrbvec.length reads=1) "pending source did not plan one read";
-  let read=Rrbvec.nth reads 0 in
-  let state,retired=M.plan state ready Rrbvec.empty in
-  require(Rrbvec.is_empty retired) "retired source created another request";
-  let _,completion=M.completed state read ~retryable:true in
-  require(match completion with M.Ignored->true|_->false) "late source error must not notify a retired owner"
-;;
-let () = test_source_lookup_completion_after_owner_retirement ()
+module Source_recovery_cases = struct
+  module M = Journal_worker_coordination_host.Pure_source_recovery
+  module W = Journal_worker_coordination.Worker_api
+  module C = Journal_worker_coordination.Worker_pure_coordinator
 
-let test_source_recovery_generated_lifetimes () =
-  let module M=Journal_worker_coordination_host.Pure_source_recovery in
-  let module W=Journal_worker_coordination.Worker_api in
-  let ready,intent=source_recovery_fixture()in
-  let encoded=W.encode_asset_import_intent intent in
-  let run actions =
-    let state=ref M.empty and active=ref true and current=ref None and old=ref [] and sent=ref 0 in
-    let observe read =
-      incr sent;
-      require(!sent<=2) "one pending source exceeded its bounded read attempts";
-      require(W.encode_asset_import_intent read.M.intent=encoded) "recovery changed the frozen input";
-      current:=Some read in
-    List.iter(fun action->
-      let before= !state and snapshot=Marshal.to_string !state [] in
-      (match action mod 5 with
-       |0|1->let intents=if !active then Rrbvec.singleton intent else Rrbvec.empty in
-         let next,reads=M.plan before ready intents and again,duplicates=M.plan before ready intents in
-         require(Marshal.to_string next []=Marshal.to_string again []
-           && Marshal.to_string reads []=Marshal.to_string duplicates []) "source planning is nondeterministic";
-         state:=next;Rrbvec.iter observe reads
-       |2->Option.iter(fun read->
-         let next,result=M.completed before read ~retryable:(action land 8<>0)in
-         state:=next;old:=read::!old;
-         (match result with M.Retry read->observe read|Ignored|Settled->current:=None))!current
-       |3->(match !old with []->()|read::_->
-         let next,result=M.completed before read ~retryable:true in
-         require(match result with M.Ignored->true|_->false) "duplicate source completion notified or retried";
-         state:=next)
-       |_->active:=false;state:=fst(M.plan before ready Rrbvec.empty));
-      require(snapshot=Marshal.to_string before []) "source transition mutated a shared prior snapshot")actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions =
-    let rec drop prefix=function
-      |[]->actions
-      |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      |action::rest->drop(action::prefix)rest in drop []actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0x5011CE;seed|]in
-    let actions=List.init 60(fun _->Random.State.int random 80)in
-    if fails actions then fail "source recovery seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let fixture () =
+    let child = Child_chain_fixture.make () in
+    let uuid text = W.Uuid.of_string text |> Result.get_ok in
+    let unavailable = C.initial ~client_id:(uuid "70000000-0000-4000-9000-000000005590") in
+    let bound = (C.Machine.step unavailable (C.Worker_bound child.binding)).next in
+    let ready = (C.Machine.step bound (C.Bootstrap_received (child.binding, W.Ready child.projection))).next in
+    let make_intent session operation =
+      let source : Logseq_db_types.Asset_import.t =
+        { operation = uuid operation
+        ; asset = uuid "70000000-0000-4000-9000-000000005592"
+        ; target = uuid child.command.block_id
+        ; replace_reference = None
+        ; local_mutation = uuid "70000000-0000-4000-9000-000000005593"
+        ; metadata_mutation = uuid "70000000-0000-4000-9000-000000005594"
+        ; source_file = "/isolated/synthetic-source.png"
+        ; title = "Synthetic source"
+        ; file_type = "png"
+        }
+      in
+      W.asset_import_intent session source |> Result.get_ok
+    in
+    let _, _, _, foreign_session =
+      Coordination_test_fixture.fixture ~graph:(uuid "70000000-0000-4000-9000-000000005595") 5515L
+    in
+    let intent = make_intent child.session "70000000-0000-4000-9000-000000005591" in
+    let second = make_intent child.session "70000000-0000-4000-9000-000000005596" in
+    let foreign = make_intent foreign_session "70000000-0000-4000-9000-000000005597" in
+    ready, unavailable, child.session, intent, second, foreign
+  ;;
+
+  let expect_read (transition : M.transition) =
+    match transition.effects with
+    | [ M.Request_read read ] -> read
+    | _ -> fail "expected exactly one source read"
+  ;;
+
+  let retirement () =
+    let ready, _, _, intent, _, _ = fixture () in
+    let step state pending = M.step state (Reconcile { coordinator = ready; pending }) in
+    let complete state read error = M.step state (Read_completed { coordinator = ready; read; error }) in
+    let pending = Rrbvec.singleton intent in
+    let first = step (Result.get_ok (M.initial { coordinator = ready; sample_inputs = [] })) pending in
+    let read = expect_read first in
+    let retired = step first.next Rrbvec.empty in
+    let transient = Some (W.Service_failed "synthetic failure") in
+    require (retired.effects = []) "retired source created another request";
+    require ((complete retired.next read transient).effects = [])
+      "late source error must not notify a retired owner";
+    let reintroduced = step retired.next pending in
+    let current = expect_read reintroduced in
+    let stale = complete reintroduced.next read transient in
+    require (stale.effects = []) "retired attempt must not retry a reintroduced source";
+    let retried = complete stale.next current transient in
+    let retry = expect_read retried in
+    require (retry.attempt = 1) "reintroduced source did not retain its retry";
+    let settled = complete retried.next retry transient in
+    require
+      (match settled.effects with
+       | [ M.Report_failure (session, error) ] ->
+         W.compare_session session retry.session = 0 && Some error = transient
+       | _ -> false)
+      "a second service failure must report once";
+    require ((complete settled.next retry transient).effects = []) "settlement repeated";
+    require ((step settled.next pending).effects = []) "settled candidate issued another read"
+  ;;
+
+  let ordered_reads () =
+    let ready, _, session, intent, second, foreign = fixture () in
+    let canonical = List.sort Bytes.compare (List.map W.encode_asset_import_intent [ intent; second ]) in
+    let pending = Rrbvec.of_list [ second; foreign; intent; second ] in
+    let state = Result.get_ok (M.initial { coordinator = ready; sample_inputs = [] }) in
+    let transition = M.step state (Reconcile { coordinator = ready; pending }) in
+    let requested =
+      List.map
+        (function
+          | M.Request_read read ->
+            require (W.compare_session session read.session = 0 && read.attempt = 0)
+              "reconciliation issued a read outside the authorized session";
+            W.encode_asset_import_intent read.intent
+          | Report_failure _ -> fail "planning reported a read failure")
+        transition.effects
+    in
+    require (requested = canonical) "reconciliation must deduplicate and order restored inputs"
+  ;;
+
+  let generated_lifetimes () =
+    let ready, unavailable, _, intent, second, foreign = fixture () in
+    let pending = Rrbvec.of_list [ intent; intent; foreign ] in
+    let sample_inputs =
+      [ ready, pending
+      ; ready, Rrbvec.of_list [ second; intent ]
+      ; ready, Rrbvec.singleton foreign
+      ; unavailable, pending
+      ]
+    in
+    let module Contract = M.Test in
+    let run draws =
+      let seen = ref [] in
+      let advance state draw =
+        let rand = Random.State.make [| draw |] in
+        let event =
+          match !seen with
+          | reads when draw land 7 = 0 && reads <> [] ->
+            let read = QCheck.Gen.generate1 ~rand (QCheck.Gen.oneof_list reads) in
+            M.Read_completed { coordinator = ready; read; error = Some (W.Service_failed "late reply") }
+          | _ -> QCheck.Gen.generate1 ~rand (QCheck.gen (Contract.arb_input_event state))
+        in
+        let snapshot = Marshal.to_string state [] in
+        let transition = Contract.step state event in
+        let repeated = Contract.step state event in
+        let description = Contract.show_input_event event in
+        require (Contract.precond state event) "source generator rejected %s" description;
+        require (Contract.postcond state event transition) "%s failed from %s" description (Contract.show state);
+        require (Marshal.to_string transition [] = Marshal.to_string repeated [])
+          "%s is nondeterministic" description;
+        require (snapshot = Marshal.to_string state []) "%s mutated its prior state" description;
+        require ((Contract.step transition.next event).effects = [])
+          "%s repeated its effect from the returned state" description;
+        List.iter
+          (function M.Request_read read -> seen := read :: !seen | Report_failure _ -> ())
+          transition.effects;
+        transition.next
+      in
+      let state = Result.get_ok (Contract.initial { coordinator = ready; sample_inputs }) in
+      ignore (List.fold_left advance state draws);
+      true
+    in
+    let traces = QCheck.(list_size (Gen.return 60) int) in
+    QCheck.Test.check_exn ~rand:(Random.State.make [| 0x5011CE |])
+      (QCheck.Test.make ~name:"source recovery lifetimes" ~count:100 traces run)
+  ;;
+end
+
+let () =
+  Source_recovery_cases.retirement ();
+  Source_recovery_cases.ordered_reads ();
+  Source_recovery_cases.generated_lifetimes ()
 ;;
-let () = test_source_recovery_generated_lifetimes ()
 
 (* Root owns the editable buffer; its admitted submission remains immutable
    until the real settled completion supplied by Runtime. *)
@@ -5566,18 +5986,22 @@ let test_insertion_delayed_recovery_tokens () =
   let state,index,round,_=F.bind fixture fixture.initial fixture.action in
   let state,action=C.receive state ~index ~round F.W.Outcome_unknown in
   let state,index,round,_=F.bind fixture state action in
-  let state,wait=C.receive state ~index ~round F.W.Outcome_unknown in
-  require(match wait with C.Wait _->true|_->false) "exhausted immediate recovery replayed without a timer";
-  let current=ref state and previous=ref None and last_delay=ref 0. in
+  let schedule state index round =
+    let snapshot=Marshal.to_string state [] in
+    let {C.next;effects}=C.transition state (Mutation_progress (index,round,F.W.Outcome_unknown)) in
+    require(snapshot=Marshal.to_string state []) "scheduling recovery mutated its old snapshot";
+    match effects with
+    | [C.Schedule_recovery token; Wait _] -> next,token
+    | _ -> fail "exhausted immediate recovery did not schedule one timer before waiting" in
+  let state,recovery=schedule state index round in
+  let current=ref state and pending=ref recovery and previous=ref None and last_delay=ref 0. in
   for _=0 to 10 do
-    let snapshot=Marshal.to_string !current []in
-    let armed,recovery=C.take_recovery !current in
-    require(snapshot=Marshal.to_string !current []) "arming recovery mutated its old snapshot";
-    let recovery=Option.get recovery in
+    let armed= !current and recovery= !pending in
     require(recovery.delay>= !last_delay && recovery.delay<=30.) "recovery backoff is unbounded or decreasing";
     last_delay:=recovery.delay;
-    let duplicate,twice=C.take_recovery armed in
-    require(twice=None && duplicate==armed) "duplicate publish created a second recovery timer";
+    let {C.effects;_}=C.transition armed (Mutation_progress (0,recovery.round,F.W.Outcome_unknown)) in
+    require((match effects with [C.Wait _] -> true | _ -> false))
+      "duplicate completion created a second recovery timer";
     Option.iter(fun old->let same,ignored=C.resume_recovery armed old in
       require(same==armed && ignored=C.Ignore) "obsolete timer restarted a later attempt")!previous;
     let retrying,action=C.resume_recovery armed recovery in
@@ -5586,9 +6010,8 @@ let test_insertion_delayed_recovery_tokens () =
     let duplicate,ignored=C.resume_recovery retrying recovery in
     require(duplicate==retrying && ignored=C.Ignore) "timer fired the same attempt twice";
     let bound,index,round,_=F.bind fixture retrying action in
-    let failed,wait=C.receive bound ~index ~round F.W.Outcome_unknown in
-    require(match wait with C.Wait _->true|_->false) "persistent error caused an immediate retry loop";
-    previous:=Some recovery;current:=failed
+    let failed,token=schedule bound index round in
+    previous:=Some recovery;current:=failed;pending:=token
   done;
   require(!last_delay=30.) "background recovery never reached its capped interval"
 ;;
@@ -5628,7 +6051,7 @@ let test_pending_capture_buffer_traces () =
     List.iteri(fun index action->
       let before= !state and snapshot=Marshal.to_string !state []in
       let current=Option.get(R.capture before)in
-      let event:R.event=match action mod 5 with
+      let event : R.input_event = match action mod 5 with
         |0|1->let text=if action land 8=0 then original else Printf.sprintf "Buffer 中文 %d"index in
           expected:=text;
           let offset=Ui.Text_editing.Utf16.length text in
@@ -5676,8 +6099,10 @@ let test_delayed_recovery_cannot_borrow_another_submission () =
     let state,index,round,_=F.bind fixture state action in
     let state,action=C.receive state ~index ~round F.W.Outcome_unknown in
     let state,index,round,_=F.bind fixture state action in
-    let state,_=C.receive state ~index ~round F.W.Outcome_unknown in
-    let state,token=C.take_recovery state in state,Option.get token in
+    let {C.next;effects}=C.transition state (Mutation_progress (index,round,F.W.Outcome_unknown)) in
+    match effects with
+    | [C.Schedule_recovery token; Wait _] -> next,token
+    | _ -> fail "persistent unknown insertion did not schedule its recovery" in
   let _,old=arm fixture.initial fixture.action in
   let command={fixture.command with mutation_id="70000000-0000-4000-9000-000000005604";
     block_id="70000000-0000-4000-a000-000000005604"}in
@@ -5705,7 +6130,7 @@ let test_restart_draft_store () =
   let binding : Journal_platform.local_account_binding =
     {user_id="synthetic-user";managed_sync_origin="https://api.logseq.io"} in
   let graph = "70000000-0000-4000-a000-000000000001" in
-  let capture = Journal_capture.create ~session_number:1L ~source:"unsaved 中文" in
+  let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 1L; source = "unsaved 中文" }) in
   let item : S.draft = {graph;parent=None;capture} in
   let store = S.create ~directory:root ~binding in
   let cleanup () =
@@ -5724,16 +6149,15 @@ let test_restart_draft_store () =
     require(Result.get_ok(S.load other)=[]) "draft leaked across accounts";
     let other=S.create ~directory:root ~binding:{binding with managed_sync_origin="https://other.example"} in
     require(Result.get_ok(S.load other)=[]) "draft leaked across origins";
-    let oversized={item with capture=Journal_capture.create ~session_number:2L
-      ~source:(String.make (256*1024+1) 'x')} in
+    let oversized={item with capture=(Result.get_ok (Journal_capture.Test.initial { session_number = 2L; source = (String.make (256*1024+1) 'x') }))} in
     require(Result.is_error(S.save store [oversized])) "oversized source accepted";
     require(List.length(Result.get_ok(S.load store))=1) "failed write destroyed last good snapshot";
-    let interrupted=Journal_capture.begin_submission capture in
+    let interrupted=(Journal_capture.Test.step capture Begin_submission).next in
     Result.get_ok(S.save store [{item with parent=Some graph;capture=interrupted}]);
     let restored=List.hd(Result.get_ok(S.load store)) in
     require(restored.parent=Some graph) "append parent not retained";
     require(not(Journal_capture.can_save restored.capture)) "interrupted save became a new mutation";
-    let edited=Journal_capture.update_source restored.capture ~source:"must not become editable" in
+    let edited=(Journal_capture.Test.step restored.capture (Replace_source "must not become editable")).next in
     require(Journal_capture.source edited="unsaved 中文") "interrupted recovery allowed editing an unknown submission";
     let _,retry=Journal_capture.retry edited in
     require(retry=None) "interrupted recovery admitted another mutation";
@@ -5746,7 +6170,7 @@ let test_restart_draft_store () =
     let staged=match Journal_asset_import.decode_event(Yojson.Safe.to_string
       (`Assoc["action",`String "picked";"selection",selection])) with
       |Ok(Picked(staged,_))->staged |_->failwith "invalid synthetic pick" in
-    let with_media=Journal_capture.add_attachment capture staged in
+    let with_media=(Journal_capture.Test.step capture (Add_attachment staged)).next in
     Result.get_ok(S.save store [{item with capture=with_media}]);
     Unix.unlink media;
     let recovered=List.hd(Result.get_ok(S.load store)) in
@@ -5786,8 +6210,7 @@ let test_restart_draft_store () =
       |>List.filter(fun name->String.ends_with ~suffix:".media" name) in
     let uncertain=S.For_testing.with_directory_sync store
       (fun path->raise(Unix.Unix_error(Unix.EIO,"fsync",path))) in
-    let result=S.save uncertain [{item with capture=Journal_capture.create
-      ~session_number:3L ~source:"published uncertain"}] in
+    let result=S.save uncertain [{item with capture=(Result.get_ok (Journal_capture.Test.initial { session_number = 3L; source = "published uncertain" }))}] in
     require(match result with Error cause->String.starts_with ~prefix:"Draft manifest was published" cause|Ok()->false)
       "directory-sync failure falsely reported rollback or success";
     require(List.for_all(fun name->Sys.file_exists(Filename.concat account name))old_media)
@@ -5799,7 +6222,7 @@ let test_restart_draft_store () =
     Unix.mkdir cleanup_obstacle 0o700;
     let cleanup_warning=ref None in
     let published=S.save ~on_cleanup_warning:(fun cause->cleanup_warning:=Some cause) store
-      [{item with capture=Journal_capture.create ~session_number:3L ~source:"published replacement"}] in
+      [{item with capture=(Result.get_ok (Journal_capture.Test.initial { session_number = 3L; source = "published replacement" }))}] in
     Unix.rmdir cleanup_obstacle;
     require(Result.is_ok published) "post-publication cleanup reported a failed save after replacing the manifest";
     require(!cleanup_warning=Some "Draft saved, but cleanup is pending: Draft recovery file is unsafe or exceeds its size limit.")
@@ -5824,7 +6247,7 @@ let test_serial_draft_writer () =
   let store=S.create ~directory:root ~binding in
   let graph="70000000-0000-4000-a000-000000000001" in
   let draft source=S.{graph;parent=None;
-    capture=Journal_capture.create ~session_number:1L ~source} in
+    capture=(Result.get_ok (Journal_capture.Test.initial { session_number = 1L; source }))} in
   let entered=Atomic.make false and release=Atomic.make false in
   let evaluated=Atomic.make 0 in
   let writer=S.Writer.create store in
@@ -5875,7 +6298,7 @@ let test_writer_invalidates_uncertain_snapshot () =
     Result.get_ok(save []);
     Atomic.set fail_sync true;
     let draft:S.draft={graph="70000000-0000-4000-a000-000000000001";parent=None;
-      capture=Journal_capture.create ~session_number:1L ~source:"must not resurrect"} in
+      capture=(Result.get_ok (Journal_capture.Test.initial { session_number = 1L; source = "must not resurrect" }))} in
     require(Result.is_error(save [draft])) "uncertain publication reported success";
     require(List.length(Result.get_ok(S.load store))=1) "failure did not follow rename";
     Atomic.set fail_sync false;
@@ -5903,7 +6326,9 @@ let test_writer_cleanup_warning_and_retry () =
   Fun.protect ~finally:(fun()->ignore(S.Writer.close writer);
     (try Unix.rmdir obstacle with Unix.Unix_error(Unix.ENOENT,_,_)->());
     ignore(S.clear store);Unix.rmdir parent;Unix.rmdir root) (fun()->
-    let capture=Journal_capture.create ~session_number:1L ~source:"committed despite cleanup" in
+    let capture=
+      Result.get_ok (Journal_capture.Test.initial { session_number = 1L; source = "committed despite cleanup" })
+    in
     let drafts=[S.{graph="70000000-0000-4000-a000-000000000001";parent=None;capture}] in
     let save ()=Result.get_ok(S.Writer.enqueue writer (fun()->drafts));S.Writer.flush writer in
     Result.get_ok(save());

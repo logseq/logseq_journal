@@ -8,6 +8,8 @@ license: "MIT"
 homepage: "https://github.com/logseq/logseq_journal"
 bug-reports: "https://github.com/logseq/logseq_journal/issues"
 depends: [
+  "qcheck-core" {= "0.91"}
+  "stm_spec" {= "dev"}
   "angstrom" {= "dev"}
   "asn1-combinators" {= "0.3.3"}
   "astring" {= "0.8.5"}
@@ -132,6 +134,7 @@ depends: [
 ]
 build: ["dune" "build" "-p" name "-j" jobs]
 pin-depends: [
+  ["stm_spec.dev" "git+https://github.com/logseq/stm_spec.git#4b22db3dee2ffd2a473db2d1904f6f3042887d0f"]
   [
   "angstrom.dev"
   "git+https://github.com/logseq/angstrom.git#fork"

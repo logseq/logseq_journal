@@ -1,5 +1,4 @@
-(** {1 TLDR}
-
+(**
     Present the caller-owned account and graph state with [view]. Use the
     picker status to communicate progress, a notice, or an actionable problem. *)
 
@@ -78,9 +77,3 @@ val view
   -> props
   -> on_action:(action -> unit)
   -> Journal_view.View.Body.t
-
-(** {1 Minimal usage example}
-
-    Mount the picker and send actions to the caller-owned dispatcher:
-
-    {[ view (Picker snapshot) ~on_action:dispatch ]} *)

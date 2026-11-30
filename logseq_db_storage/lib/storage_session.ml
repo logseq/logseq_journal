@@ -1,7 +1,297 @@
-type lifecycle =
-  | Open
-  | Fatal_state of string
-  | Closed_state
+type error =
+  | Closed
+  | Fatal of string
+  | Stage_failed of string
+  | Persistence_failed of string
+  | Already_consumed
+
+module Machine_core = struct
+  type t =
+    | Open
+    | Fatal_state of string
+    | Closed_state
+
+  type request =
+    | Stage
+    | Write
+    | Read
+    | Close
+
+  type staging_failure =
+    | Begin_rejected of string
+    | Finish_rejected of string
+    | Raised_during_stage of string
+
+  type storage_result = (unit, string) result
+
+  type input_event =
+    | Requested of request
+    | Staging_failed of staging_failure
+    | Write_completed of storage_result
+    | Close_completed of { checkpoint : storage_result; release : storage_result }
+
+  type output_instruction =
+    | Stage_transaction
+    | Write_durably
+    | Read_session
+    | Checkpoint_and_close
+    | Abort_staging
+    | Return of (unit, error) result
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = unit
+  type init_error = |
+
+  let initial () : (t, init_error) result = Ok Open
+
+  let admission_error state request =
+    match state with
+    | Closed_state -> Some Closed
+    | Fatal_state message when request <> Close -> Some (Fatal message)
+    | Open | Fatal_state _ -> None
+  ;;
+
+  let close_result checkpoint release =
+    match checkpoint, release with
+    | Ok (), Ok () -> Ok ()
+    | Error message, Ok () | Ok (), Error message -> Error (Persistence_failed message)
+    | Error checkpoint, Error release ->
+      let module D = Logseq_db_types.Failure_diagnostic in
+      let diagnostic =
+        D.of_source ~operation:"closeDatabase" ~reason:"closeFailed"
+      in
+      Error
+        (Persistence_failed
+           (D.with_related (diagnostic checkpoint) (diagnostic release) |> D.encode))
+  ;;
+
+  let step state event =
+    let respond ?(next = state) result = { next; effects = [ Return result ] } in
+    let perform instruction = { next = state; effects = [ instruction ] } in
+    match event with
+    | Requested request ->
+      (match admission_error state request with
+       | Some error -> respond (Error error)
+       | None ->
+         perform
+           (match request with
+            | Stage -> Stage_transaction
+            | Write -> Write_durably
+            | Read -> Read_session
+            | Close -> Checkpoint_and_close))
+    | Staging_failed (Begin_rejected message) -> respond (Error (Stage_failed message))
+    | Staging_failed (Finish_rejected message | Raised_during_stage message) ->
+      { next = state; effects = [ Abort_staging; Return (Error (Stage_failed message)) ] }
+    | Write_completed (Ok ()) -> respond (Ok ())
+    | Write_completed (Error message) ->
+      respond ~next:(Fatal_state message) (Error (Persistence_failed message))
+    | Close_completed { checkpoint; release } ->
+      respond ~next:Closed_state (close_result checkpoint release)
+  ;;
+
+  let show = function
+    | Open -> "open"
+    | Fatal_state _ -> "fatal"
+    | Closed_state -> "closed"
+  ;;
+
+  let show_input_event = function
+    | Requested Stage -> "request staging"
+    | Requested Write -> "request durable write"
+    | Requested Read -> "request read"
+    | Requested Close -> "request close"
+    | Staging_failed (Begin_rejected _) -> "begin staging rejected"
+    | Staging_failed (Finish_rejected _) -> "finish staging rejected"
+    | Staging_failed (Raised_during_stage _) -> "exception during staging"
+    | Write_completed (Ok ()) -> "durable write succeeded"
+    | Write_completed (Error _) -> "durable write failed"
+    | Close_completed { checkpoint = Ok (); release = Ok () } -> "close succeeded"
+    | Close_completed { checkpoint = Error _; release = Ok () } -> "checkpoint failed"
+    | Close_completed { checkpoint = Ok (); release = Error _ } -> "release failed"
+    | Close_completed { checkpoint = Error _; release = Error _ } ->
+      "checkpoint and release failed"
+  ;;
+end
+
+module Machine = struct
+  include Machine_core
+
+  module Preparation = struct
+    module Reducer = struct
+      type session = Machine_core.t
+      type t = Prepared | Consumed
+      type input_event = Commit_requested of session
+      type output_instruction = Write_staged | Reject of error
+
+      type transition =
+        { next : t
+        ; effects : output_instruction list
+        }
+
+      type config = unit
+      type init_error = |
+
+      let initial () : (t, init_error) result = Ok Prepared
+
+      let step state (Commit_requested session) =
+        let reject error = { next = state; effects = [ Reject error ] } in
+        match Machine_core.admission_error session Write with
+        | Some error -> reject error
+        | None ->
+          (match state with
+           | Prepared -> { next = Consumed; effects = [ Write_staged ] }
+           | Consumed -> reject Already_consumed)
+      ;;
+
+      let show = function
+        | Prepared -> "prepared"
+        | Consumed -> "consumed"
+      ;;
+
+      let show_input_event (Commit_requested session) =
+        "request staged commit while " ^ Machine_core.show session
+      ;;
+    end
+
+    include Reducer
+
+    module Test = struct
+      include Reducer
+
+      let precond _ _ = true
+
+      let postcond state (Commit_requested session) { next; effects } =
+        let rejects error = next = state && effects = [ Reject error ] in
+        match session with
+        | Closed_state -> rejects Closed
+        | Fatal_state message -> rejects (Fatal message)
+        | Open ->
+          (match state with
+           | Prepared -> next = Consumed && effects = [ Write_staged ]
+           | Consumed -> rejects Already_consumed)
+      ;;
+
+      let arb_input_event state =
+        let open QCheck.Gen in
+        let open_weight = match state with Prepared -> 1 | Consumed -> 3 in
+        QCheck.make
+          ~print:show_input_event
+          (oneof_weighted
+             [ open_weight, return (Commit_requested Open)
+             ; 1, return (Commit_requested (Fatal_state "durable write failed"))
+             ; 1, return (Commit_requested Closed_state)
+             ])
+      ;;
+    end
+  end
+
+  module Test = struct
+    include Machine_core
+
+    module Diagnostic = Logseq_db_types.Failure_diagnostic
+
+    let precond state event =
+      match state, event with
+      | _, Requested _
+      | Open, (Staging_failed _ | Write_completed _ | Close_completed _)
+      | Fatal_state _, Close_completed _ -> true
+      | _ -> false
+    ;;
+
+    let both_close_errors checkpoint release result =
+      let matches input diagnostic =
+        let expected =
+          Diagnostic.of_source ~operation:"closeDatabase" ~reason:"closeFailed" input
+        in
+        Diagnostic.code expected = Diagnostic.code diagnostic
+        && Diagnostic.source_class expected = Diagnostic.source_class diagnostic
+      in
+      match result with
+      | Error (Persistence_failed report) ->
+        (match Diagnostic.decode report with
+         | Some primary ->
+           matches checkpoint primary
+           && Option.fold ~none:false ~some:(matches release) (Diagnostic.related primary)
+         | None -> false)
+      | _ -> false
+    ;;
+
+    let postcond state event { next; effects } =
+      let retains expected = next = state && effects = expected in
+      let returns result = retains [ Return result ] in
+      let rejects error = returns (Error error) in
+      precond state event
+      &&
+      match event with
+      | Requested request ->
+        (match state, request with
+         | Closed_state, _ -> rejects Closed
+         | (Open | Fatal_state _), Close -> retains [ Checkpoint_and_close ]
+         | Fatal_state message, _ -> rejects (Fatal message)
+         | Open, Stage -> retains [ Stage_transaction ]
+         | Open, Write -> retains [ Write_durably ]
+         | Open, Read -> retains [ Read_session ])
+      | Staging_failed (Begin_rejected message) -> rejects (Stage_failed message)
+      | Staging_failed (Finish_rejected message | Raised_during_stage message) ->
+        retains [ Abort_staging; Return (Error (Stage_failed message)) ]
+      | Write_completed (Ok ()) -> returns (Ok ())
+      | Write_completed (Error message) ->
+        next = Fatal_state message && effects = [ Return (Error (Persistence_failed message)) ]
+      | Close_completed { checkpoint; release } ->
+        (match next, effects with
+         | Closed_state, [ Return result ] ->
+           (match checkpoint, release with
+            | Ok (), Ok () -> result = Ok ()
+            | Error message, Ok () | Ok (), Error message ->
+              result = Error (Persistence_failed message)
+            | Error checkpoint, Error release -> both_close_errors checkpoint release result)
+         | _ -> false)
+    ;;
+
+    let request_events =
+      List.map
+        (fun request -> Requested request)
+        [ Stage; Read; Write; Close ]
+    ;;
+
+    let close_events =
+      let outcomes reason =
+        [ Ok ()
+        ; Error (Diagnostic.create ~operation:"workerOperation" ~reason () |> Diagnostic.encode)
+        ]
+      in
+      List.concat_map
+        (fun checkpoint ->
+           List.map
+             (fun release -> Close_completed { checkpoint; release })
+             (outcomes "storageCloseFailed"))
+        (outcomes "storageCheckpointFailed")
+    ;;
+
+    let write_and_stage_events =
+      [ Write_completed (Ok ())
+      ; Write_completed (Error "durable write failed")
+      ; Staging_failed (Begin_rejected "capture already active")
+      ; Staging_failed (Finish_rejected "capture rejected")
+      ; Staging_failed (Raised_during_stage "staging exception")
+      ]
+    ;;
+
+    let arb_input_event state =
+      let events =
+        match state with
+        | Open -> request_events @ write_and_stage_events @ close_events
+        | Fatal_state _ -> request_events @ close_events
+        | Closed_state -> request_events
+      in
+      QCheck.oneof_list ~print:show_input_event events
+    ;;
+  end
+end
 
 type physical_indexes =
   { eavt : Datascript.datom Persistent_sorted_set.t
@@ -18,7 +308,7 @@ type t =
   ; mutable tail : Datascript.datom list list
   ; mutable unreachable_address_count : int option
   ; mutable garbage_collection_size_baseline : int64
-  ; mutable lifecycle : lifecycle
+  ; mutable lifecycle : Machine.t
   }
 
 type staged =
@@ -27,15 +317,8 @@ type staged =
   ; batch : Logseq_sqlite_storage.batch
   ; tail_after : Datascript.datom list list
   ; physical_after : physical_indexes option
-  ; mutable consumed : bool
+  ; mutable preparation : Machine.Preparation.t
   }
-
-type error =
-  | Closed
-  | Fatal of string
-  | Stage_failed of string
-  | Persistence_failed of string
-  | Already_consumed
 
 let garbage_collection_unreachable_address_threshold = 256
 let garbage_collection_file_growth_threshold_bytes = Int64.of_int (16 * 1_024 * 1_024)
@@ -197,11 +480,12 @@ let create ~tail ~(callbacks : Logseq_sqlite_storage.callbacks) =
     Option.is_some (callbacks.storage.storage_restore Datascript.Storage.root_address)
   in
   let unreachable_address_count = if attached then None else Some 0 in
+  let (Ok lifecycle) = Machine.initial () in
   { callbacks
   ; tail
   ; unreachable_address_count
   ; garbage_collection_size_baseline = callbacks.database_size_bytes ()
-  ; lifecycle = Open
+  ; lifecycle
   }
 ;;
 
@@ -341,11 +625,30 @@ let compact_physical callbacks physical db tail =
     ] )
 ;;
 
+let step t event =
+  let transition = Machine.step t.lifecycle event in
+  t.lifecycle <- transition.next;
+  transition.effects
+;;
+
+let run_requested t request instruction perform =
+  match step t (Machine.Requested request) with
+  | [ Return (Error error) ] -> Error error
+  | [ requested ] when requested = instruction -> perform ()
+  | _ -> assert false
+;;
+
+let staging_failed t failure =
+  match step t (Machine.Staging_failed failure) with
+  | [ Return (Error error) ] -> Error error
+  | [ Abort_staging; Return (Error error) ] ->
+    t.callbacks.abort_staging ();
+    Error error
+  | _ -> assert false
+;;
+
 let stage_transact_batch ?tx_meta t ~authoritative_before transaction_batches =
-  match t.lifecycle with
-  | Closed_state -> Error Closed
-  | Fatal_state message -> Error (Fatal message)
-  | Open ->
+  run_requested t Stage Stage_transaction (fun () ->
     (try
        let tx_meta =
          ("skip-store?", Datascript.Bool true) :: Option.value tx_meta ~default:[]
@@ -366,7 +669,7 @@ let stage_transact_batch ?tx_meta t ~authoritative_before transaction_batches =
          > Datascript.Storage.tail_compaction_threshold db_after
        in
        match t.callbacks.begin_staging () with
-       | Error message -> Error (Stage_failed message)
+       | Error message -> staging_failed t (Begin_rejected message)
        | Ok () ->
          let physical_after, entries =
            if compact
@@ -385,22 +688,19 @@ let stage_transact_batch ?tx_meta t ~authoritative_before transaction_batches =
          in
          let metadata = Option.map (fun physical -> physical.metadata) physical_after in
          (match t.callbacks.finish_staging metadata entries with
-          | Error message ->
-            t.callbacks.abort_staging ();
-            Error (Stage_failed message)
+          | Error message -> staging_failed t (Finish_rejected message)
           | Ok batch ->
+            let (Ok preparation) = Machine.Preparation.initial () in
             Ok
               { db_after
               ; tx_data
               ; batch
               ; tail_after = (if compact then [] else tail_after)
               ; physical_after
-              ; consumed = false
+              ; preparation
               })
      with
-     | exn ->
-       t.callbacks.abort_staging ();
-       Error (Stage_failed (Printexc.to_string exn)))
+     | exn -> staging_failed t (Raised_during_stage (Printexc.to_string exn))))
 ;;
 
 let stage_transact ?tx_meta t ~authoritative_before tx_ops =
@@ -411,9 +711,14 @@ let storage_error_message error =
   Logseq_sqlite_storage.diagnostic_error ~operation:"workerOperation" error
 ;;
 
-let terminalize t message =
-  t.lifecycle <- Fatal_state message;
-  Error (Persistence_failed message)
+let complete t event =
+  match step t event with
+  | [ Return result ] -> result
+  | _ -> assert false
+;;
+
+let complete_write t result =
+  complete t (Write_completed (Result.map_error storage_error_message result))
 ;;
 
 let commit_staged_internal
@@ -425,45 +730,46 @@ let commit_staged_internal
       mutation_receipts
       terminal_batch_receipts
   =
-  match t.lifecycle with
-  | Closed_state -> Error Closed
-  | Fatal_state message -> Error (Fatal message)
-  | Open ->
-    if staged.consumed
-    then Error Already_consumed
-    else (
-      staged.consumed <- true;
-      let batch =
-        { staged.batch with
-          Logseq_sqlite_storage.sync_metadata
-        ; sync_outbox
-        ; mutation_receipts
-        ; terminal_batch_receipts
-        }
-      in
-      match Logseq_sqlite_storage.commit_batch ?outbox_delta t.callbacks batch with
-      | Error error -> terminalize t (storage_error_message error)
-      | Ok () ->
-        t.tail <- staged.tail_after;
-        (match staged.physical_after with
-         | None -> Ok ()
-         | Some _ ->
-           let new_index_nodes =
-             List.fold_left
-               (fun count (write : Logseq_sqlite_storage.write) ->
-                  if
-                    String.equal write.address Datascript.Storage.root_address
-                    || String.equal write.address Datascript.Storage.tail_address
-                  then count
-                  else count + 1)
-               0
-               staged.batch.writes
-           in
-           t.unreachable_address_count
-           <- Option.map
-                (fun count -> count + new_index_nodes)
-                t.unreachable_address_count;
-           Ok ()))
+  let transition =
+    Machine.Preparation.step staged.preparation (Commit_requested t.lifecycle)
+  in
+  staged.preparation <- transition.next;
+  match transition.effects with
+  | [ Reject error ] -> Error error
+  | [ Write_staged ] ->
+    let batch =
+      { staged.batch with
+        Logseq_sqlite_storage.sync_metadata
+      ; sync_outbox
+      ; mutation_receipts
+      ; terminal_batch_receipts
+      }
+    in
+    let persisted = Logseq_sqlite_storage.commit_batch ?outbox_delta t.callbacks batch in
+    (match complete_write t persisted with
+     | Error _ as result -> result
+     | Ok () ->
+       t.tail <- staged.tail_after;
+       (match staged.physical_after with
+        | None -> Ok ()
+        | Some _ ->
+          let new_index_nodes =
+            List.fold_left
+              (fun count (write : Logseq_sqlite_storage.write) ->
+                 if
+                   String.equal write.address Datascript.Storage.root_address
+                   || String.equal write.address Datascript.Storage.tail_address
+                 then count
+                 else count + 1)
+              0
+              staged.batch.writes
+          in
+          t.unreachable_address_count
+          <- Option.map
+               (fun count -> count + new_index_nodes)
+               t.unreachable_address_count;
+          Ok ()))
+  | _ -> assert false
 ;;
 
 let commit_staged t staged = commit_staged_internal t staged None None None None
@@ -496,29 +802,18 @@ let commit_staged_with_sync_metadata_outbox_and_receipts
 ;;
 
 let persist_sync_metadata t metadata =
-  match t.lifecycle with
-  | Closed_state -> Error Closed
-  | Fatal_state message -> Error (Fatal message)
-  | Open ->
-    (match Logseq_sqlite_storage.commit_sync_metadata t.callbacks metadata with
-     | Ok () -> Ok ()
-     | Error error -> terminalize t (storage_error_message error))
+  run_requested t Write Write_durably (fun () ->
+    complete_write t (Logseq_sqlite_storage.commit_sync_metadata t.callbacks metadata))
 ;;
 
 let load_sync_outbox t =
-  match t.lifecycle with
-  | Closed_state -> Error Closed
-  | Fatal_state message -> Error (Fatal message)
-  | Open ->
+  run_requested t Read Read_session (fun () ->
     t.callbacks.load_sync_outbox ()
-    |> Result.map_error (fun message -> Persistence_failed message)
+    |> Result.map_error (fun message -> Persistence_failed message))
 ;;
 
 let commit_sync_outbox_insert t records =
-  match t.lifecycle with
-  | Closed_state -> Error Closed
-  | Fatal_state message -> Error (Fatal message)
-  | Open ->
+  run_requested t Write Write_durably (fun () ->
     let batch =
       Logseq_sqlite_storage.
         { writes = []
@@ -528,16 +823,11 @@ let commit_sync_outbox_insert t records =
         ; terminal_batch_receipts = None
         }
     in
-    (match Logseq_sqlite_storage.commit_batch t.callbacks batch with
-     | Ok () -> Ok ()
-     | Error error -> terminalize t (storage_error_message error))
+    complete_write t (Logseq_sqlite_storage.commit_batch t.callbacks batch))
 ;;
 
 let garbage_collection_needed t =
-  match t.lifecycle with
-  | Closed_state -> Error Closed
-  | Fatal_state message -> Error (Fatal message)
-  | Open ->
+  run_requested t Read Read_session (fun () ->
     let unreachable_address_count =
       match t.unreachable_address_count with
       | Some count -> count
@@ -551,47 +841,33 @@ let garbage_collection_needed t =
     in
     Ok
       (unreachable_address_count >= garbage_collection_unreachable_address_threshold
-       || Int64.compare growth garbage_collection_file_growth_threshold_bytes >= 0)
+       || Int64.compare growth garbage_collection_file_growth_threshold_bytes >= 0))
 ;;
 
 let collect_garbage t =
-  match t.lifecycle with
-  | Closed_state -> Error Closed
-  | Fatal_state message -> Error (Fatal message)
-  | Open ->
-    (match Logseq_sqlite_storage.collect_garbage t.callbacks with
-     | Ok () ->
-       t.unreachable_address_count <- Some 0;
-       t.garbage_collection_size_baseline <- t.callbacks.database_size_bytes ();
-       Ok ()
-     | Error error -> terminalize t (storage_error_message error))
+  run_requested t Write Write_durably (fun () ->
+    match complete_write t (Logseq_sqlite_storage.collect_garbage t.callbacks) with
+    | Error _ as result -> result
+    | Ok () ->
+      t.unreachable_address_count <- Some 0;
+      t.garbage_collection_size_baseline <- t.callbacks.database_size_bytes ();
+      Ok ())
 ;;
 
 let close t =
-  match t.lifecycle with
-  | Closed_state -> Error Closed
-  | Open | Fatal_state _ ->
+  run_requested t Close Checkpoint_and_close (fun () ->
     let checkpoint = Logseq_sqlite_storage.checkpoint t.callbacks in
-    let close = Logseq_sqlite_storage.close t.callbacks in
-    t.lifecycle <- Closed_state;
-    (match checkpoint, close with
-     | Ok (), Ok () -> Ok ()
-     | Error checkpoint, Ok () ->
-       Error (Persistence_failed (storage_error_message checkpoint))
-     | Ok (), Error close -> Error (Persistence_failed (storage_error_message close))
-     | Error checkpoint, Error close ->
-       Error
-         (Persistence_failed
-            (let module D = Logseq_db_types.Failure_diagnostic in
-             let diagnostic error =
-               D.of_source ~operation:"closeDatabase" ~reason:"closeFailed"
-                 (storage_error_message error)
-             in
-             D.with_related (diagnostic checkpoint) (diagnostic close) |> D.encode)))
+    let release = Logseq_sqlite_storage.close t.callbacks in
+    complete
+      t
+      (Close_completed
+         { checkpoint = Result.map_error storage_error_message checkpoint
+         ; release = Result.map_error storage_error_message release
+         }))
 ;;
 
 let is_fatal t =
   match t.lifecycle with
-  | Fatal_state _ -> true
+  | Machine.Fatal_state _ -> true
   | Open | Closed_state -> false
 ;;

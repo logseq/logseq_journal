@@ -1,29 +1,6 @@
-(** {1 TLDR}
+(** Native components put their Swift-decoded JSON content in [payload]. Native
+    lists take their scroll command separately in [scroll_request]. *)
 
-   Journal-specific LUI extension components. The Apple host provides the
-   native views, while the caller supplies their properties and handles events.
-
-   Components ship their content as one [payload] string field holding
-   the JSON object decoded by the Swift view. Native lists carry their
-   independent scroll command in a separate [scroll_request] string property.
-
-   {1 Minimal usage example}
-
-   Compose a video cover for the caller's leased [path] and play handler:
-   {[
-     let payload = Yojson.Safe.to_string (`Assoc
-       [ "path", `String path
-       ; "width", `Int 102
-       ; "height", `Int 102
-       ; "accessibility_id", `String accessibility_id
-       ]) in
-     let tile = video_thumbnail ~payload ~on_event in
-     Lui_elements.column [tile]
-   ]}
-
-   {1 Capability details} *)
-
-(** Lui extension identifiers (slugs). *)
 val chrome_identifier : string
 
 val asset_import_identifier : string
@@ -33,7 +10,6 @@ val list_identifier : string
 (** Extension schemas shared with the Apple iOS/macOS hosts. *)
 val registry : Lui_extension.extension_registry
 
-(** A journal extension event decoded from the lui event stream. *)
 type event =
   { identifier : string
   ; node : int
@@ -41,10 +17,7 @@ type event =
   ; payload : string
   }
 
-(** Low-level mount helper shared by the element constructors and the
-    [Journal_view.Native_widget] shim.  [payload] is the JSON-encoded
-    properties object (the same JSON the previous [~encode_props] produced);
-    [on_event] receives decoded journal extension events. *)
+(** [payload] contains the JSON-encoded properties object. *)
 val mount
   :  ?key:string
   -> payload:string

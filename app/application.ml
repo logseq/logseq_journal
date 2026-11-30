@@ -7,6 +7,14 @@ module Worker = Logseq_db_worker_lui.Journal_worker
 module Journal_worker_runtime = Logseq_db_worker_lui.Journal_worker_runtime
 module Journal_worker_ids = Journal_worker_ids
 
+let initial_timeline ~today =
+  match Journal_timeline_state.initial { today } with
+  | Ok timeline -> timeline
+  | Error _ -> .
+;;
+
+let advance_timeline timeline event = (Journal_timeline_state.step timeline event).next
+
 let unlock_log_count = Atomic.make 0
 
 let unlock_log format =
@@ -45,67 +53,23 @@ module Effect = struct
   let run (t : unit t) = t ()
 end
 
-module Unlock = Graph_service.Unlock
+module Unlock_presentation = Journal_unlock_presentation
 
-type unlock_ui =
-  | Unlock_idle
-  | Unlock_waiting of Unlock.unlock_challenge
-  | Unlock_queued of Unlock.unlock_challenge
-  | Unlock_active of Unlock.unlock_submission
-  | Unlock_downloading of Unlock.unlock_submission
-  | Unlock_retry of Unlock.unlock_challenge * string
-  | Unlock_preparation_error of string
-  | Unlock_complete of Unlock.unlock_attached
-
-let unlock_pending = function Unlock_queued _ | Unlock_active _ -> true | _ -> false
-let unlock_ui_challenge = function
-  | Unlock_waiting challenge | Unlock_queued challenge | Unlock_retry (challenge, _) -> Some challenge
-  | Unlock_active submission -> Some (Unlock.unlock_submission_challenge submission)
-  | Unlock_idle | Unlock_downloading _ | Unlock_preparation_error _ | Unlock_complete _ -> None
-;;
-let unlock_ui_error = function
-  | Unlock_retry (_, message) | Unlock_preparation_error message -> Some message
-  | _ -> None
-;;
-
-let unlock_rejected = function
-  | Unlock_queued challenge -> Unlock_retry (challenge, "Unable to unlock the graph. Try again.")
-  | Unlock_active submission -> Unlock_retry
-      (Unlock.unlock_submission_challenge submission, "Unable to unlock the graph. Try again.")
-  | phase -> phase
-;;
-
-let reconcile_unlock previous (snapshot : Graph_service.snapshot) =
-  let current_scope (scope : Unlock.graph_scope) =
-    scope.account.account_generation = snapshot.startup.account_generation
-    && scope.graph_generation = snapshot.startup.graph_generation
-    && snapshot.selected_graph = Some scope.graph_id in
-  let same_challenge challenge = Option.fold ~none:false
-    ~some:(Unlock.equal_unlock_challenge challenge) (unlock_ui_challenge previous) in
-  match snapshot.unlock with
-  | Unlock.Unlock_challenge challenge when current_scope (Unlock.unlock_challenge_scope challenge) ->
-    if unlock_pending previous && same_challenge challenge then previous
-    else Unlock_waiting challenge
-  | Unlock_running submission when current_scope
-      (Unlock.unlock_challenge_scope (Unlock.unlock_submission_challenge submission)) ->
-    (match previous with
-     | Unlock_complete receipt when Unlock.equal_unlock_submission submission
-         (Unlock.unlock_attached_submission receipt) -> previous
-     | _ -> Unlock_active submission)
-  | Unlock_bootstrapping submission when current_scope
-      (Unlock.unlock_challenge_scope (Unlock.unlock_submission_challenge submission)) ->
-    Unlock_downloading submission
-  | Unlock_presentable receipt when current_scope (Unlock.unlock_attached_scope receipt) ->
-    Unlock_complete receipt
-  | Unlock_failed (Retry_password (challenge, message))
-    when current_scope (Unlock.unlock_challenge_scope challenge) -> Unlock_retry (challenge, message)
-  | Unlock_failed (Retry_preparation message) -> Unlock_preparation_error message
-  | Unlock_inactive | Unlock_cancelled _ | Unlock_challenge _ | Unlock_running _
-  | Unlock_bootstrapping _ | Unlock_presentable _ | Unlock_failed (Retry_password _) -> Unlock_idle
+let unlock_scope (snapshot : Graph_service.snapshot) : Unlock_presentation.scope =
+  { account_generation = snapshot.startup.account_generation
+  ; graph_generation = snapshot.startup.graph_generation
+  ; selected_graph = snapshot.selected_graph
+  }
 ;;
 
 
 module Admission_refresh = Journal_admission_refresh
+
+let initial_admission_refresh =
+  match Admission_refresh.initial () with
+  | Ok state -> state
+  | Error _ -> .
+;;
 
 type pending_delete =
   { mutation_id:string
@@ -175,7 +139,13 @@ type feed_refresh =
 
 module Timeline_filter = Journal_timeline_filter.Timeline_filter
 
-let initial_filters = Timeline_filter.restore Timeline_filter.empty_preferences
+let initialize_filters preferences =
+  match Timeline_filter.initial preferences with
+  | Ok state -> state
+  | Error _ -> .
+;;
+
+let initial_filters = initialize_filters Timeline_filter.empty_preferences
 
 type modal =
   | No_modal
@@ -351,15 +321,21 @@ type state =
   ; worker_errors : worker_error_occurrence list
   ; next_sync_error_sequence : int64
   ; e2ee_password : Journal_capture.t
-  ; unlock : unlock_ui
+  ; unlock : Unlock_presentation.t
   ; modal : modal
   ; confirmation_sequence : int64
   ; environment : Journal_environment.snapshot
   ; startup_presentation : Journal_startup.Presentation.t
   }
 
+let initial_favorites ~graph_generation =
+  Journal_routes.Favorites.initial { graph_generation } |> Result.get_ok
+;;
+
 let favorites_event state event =
-  let favorites, requests = Journal_routes.Favorites.step state.favorites event in
+  let { Journal_routes.Favorites.next = favorites; effects = requests } =
+    Journal_routes.Favorites.step state.favorites event
+  in
   let favorites_media_roots =
     if
       Journal_routes.Favorites.revision favorites
@@ -394,10 +370,14 @@ let with_cleanup (transition : discard:(Journal_asset_import.staged -> unit) -> 
   state, !cleanup
 ;;
 
-let run_cleanup ?(allow_discard=fun _->true) cleanup =
-  Rrbvec.iter (function
-    | Discard_staged_file staged -> if allow_discard staged then Journal_asset_import.discard_staged_file staged)
-    cleanup
+let run_cleanup_instruction ?(allow_discard = fun _ -> true) = function
+  | Discard_staged_file staged when allow_discard staged ->
+    Journal_asset_import.discard_staged_file staged
+  | Discard_staged_file _ -> ()
+;;
+
+let run_cleanup ?allow_discard cleanup =
+  Rrbvec.iter (run_cleanup_instruction ?allow_discard) cleanup
 ;;
 
 let finish_cleanup ?allow_discard (state, cleanup) =
@@ -418,8 +398,18 @@ let cleanup_batches batches =
 
 let cancel_filters state =
   if state.modal = Filters_sheet
-  then { state with modal = No_modal; filters = Timeline_filter.cancel state.filters }
+  then { state with modal = No_modal; filters = (Timeline_filter.step state.filters Cancel).next }
   else state
+;;
+
+let route_state routes event =
+  let transition = Journal_routes.step routes event in
+  assert (transition.effects = []);
+  transition.next
+;;
+
+let update_route_detail ?entry_id routes detail =
+  route_state routes (Update_detail { entry_id; detail })
 ;;
 
 let select_destination state destination =
@@ -431,13 +421,13 @@ let select_destination state destination =
        && state.modal = No_modal
        && state.graph_ready
     then
-      let timeline = Journal_timeline_state.request_top state.timeline in
+      let timeline = advance_timeline state.timeline Request_top in
       if timeline == state.timeline then state else { state with timeline }
     else state)
   else
     { state with
-      routes = Journal_routes.select_destination state.routes destination
-    ; timeline = Journal_timeline_state.cancel_scroll state.timeline
+      routes = route_state state.routes (Select_destination destination)
+    ; timeline = advance_timeline state.timeline Cancel_scroll
     }
     |> fun state ->
     favorites_event state (Select (destination = Journal_routes.Favorites))
@@ -467,20 +457,21 @@ let initial_feed_root_limit = 30
 let feed_root_limit = 30
 let sync_error_card_lifetime = 5.
 
-let initial_state =
+let root_startup_state =
+  let (Ok startup_presentation) = Journal_startup.Presentation.initial () in
   { resident_states = Graph_drafts.empty
   ; graph_preview = None
   ; resident_replacement = None
   ; graph_preview_revision = 0
-  ; favorites = Journal_routes.Favorites.create ~graph_generation:(-1)
+  ; favorites = initial_favorites ~graph_generation:(-1)
   ; favorites_media_roots = Rrbvec.empty
   ; favorites_requests = []
-  ; routes = Journal_routes.create ()
+  ; routes = Result.get_ok (Journal_routes.initial ())
   ; filter_tag_picker = { sheet_epoch = 0; search_epoch = 0; prefix = ""; labels = []; page = Tag_loading }
   ; filters = initial_filters
   ; filter_error = None
   ; filters_restored = false
-  ; timeline = Journal_timeline_state.empty ~today:0
+  ; timeline = initial_timeline ~today:0
   ; timeline_structure_revision = 0
   ; next_request_generation = 1L
   ; next_local_sequence = 1L
@@ -525,24 +516,30 @@ let initial_state =
   ; local_copy_message = None
   ; graph_state = { generation = -1; graph_id = None; phase = Graph_closed; error = None }
   ; diagnostics = None
-  ; admission_refresh = Admission_refresh.closed
+  ; admission_refresh = initial_admission_refresh
   ; bootstrap_progress = None
   ; next_worker_error_sequence = 1L
   ; worker_errors = []
   ; next_sync_error_sequence = 1L
-  ; e2ee_password = Journal_capture.create ~session_number:9_000_000L ~source:""
-  ; unlock = Unlock_idle
+  ; e2ee_password =
+      Journal_capture.initial { session_number = 9_000_000L; source = "" }
+      |> Result.get_ok
+  ; unlock = Result.get_ok (Unlock_presentation.initial ())
   ; modal = No_modal
   ; confirmation_sequence = 0L
   ; environment = Journal_environment.fallback
-  ; startup_presentation = Journal_startup.Presentation.create ()
+  ; startup_presentation
   }
 ;;
 
+let step_startup_presentation presentation event =
+  (Journal_startup.Presentation.step presentation event).next
+;;
+
 let sync_startup_presentation state =
-  let startup_presentation = Journal_startup.Presentation.step state.startup_presentation
+  let startup_presentation = step_startup_presentation state.startup_presentation
     (Observe {manager=state.manager;graph=state.graph_state;graph_ready=state.graph_ready;
-      feed_loaded=state.feed_loaded;password_pending=(unlock_pending state.unlock);
+      feed_loaded=state.feed_loaded;password_pending=(Unlock_presentation.pending state.unlock);
       graph_error=Option.is_some state.graph_error}) in
   if startup_presentation == state.startup_presentation then state
   else {state with startup_presentation}
@@ -579,10 +576,13 @@ let map_composer_capture state owner ~f =
   match owner with
   | Timeline_composer -> { state with direct_capture = Option.map f state.direct_capture }
   | Detail_composer (entry_id, request_generation) ->
-    let routes =
-      Journal_routes.map_child_capture_at state.routes ~entry_id ~request_generation ~f
-    in
-    if routes == state.routes then state else { state with routes }
+    if composer_saving state owner then state else
+    match composer_capture state owner with
+    | None -> state
+    | Some previous ->
+      let capture = f previous in
+      let routes = route_state state.routes (Update_child_capture { entry_id; request_generation; capture }) in
+      if routes == state.routes then state else { state with routes }
 ;;
 
 let composer_error state owner =
@@ -699,15 +699,15 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
        then 1
        else 0)
   ; favorites =
-      Journal_routes.Favorites.create ~graph_generation:state.graph_state.generation
+      initial_favorites ~graph_generation:state.graph_state.generation
   ; favorites_media_roots = Rrbvec.empty
   ; favorites_requests = []
-  ; routes = Journal_routes.create ()
+  ; routes = Result.get_ok (Journal_routes.initial ())
   ; filter_tag_picker = { sheet_epoch = 0; search_epoch = 0; prefix = ""; labels = []; page = Tag_loading }
   ; filters = initial_filters
   ; filter_error = None
   ; filters_restored = false
-  ; timeline = Journal_timeline_state.empty ~today:0
+  ; timeline = initial_timeline ~today:0
   ; feed_loaded = false
   ; task_catalog = Task_catalog.empty
   ; task_status_page = 0
@@ -723,7 +723,7 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
   ; graph_ready = false
   ; feed_refresh = None
   ; presented_feed_context = None
-  ; admission_refresh = Admission_refresh.closed
+  ; admission_refresh = initial_admission_refresh
   ; next_request_generation = Int64.succ state.next_request_generation
   ; next_local_sequence = Int64.succ state.next_local_sequence
   ; modal = No_modal
@@ -776,9 +776,8 @@ let switch_draft_graph ~discard state graph_id =
           (fun capture ->
              match Journal_capture.phase capture with
              | Saving ->
-               Journal_capture.fail
-                 capture
-                 ~message:"Save was interrupted. Your original attempt is retained."
+               let message = "Save was interrupted. Your original attempt is retained." in
+               (Journal_capture.step capture (Fail message)).next
              | Editing | Failed _ -> capture)
           state.direct_capture
       in
@@ -808,9 +807,9 @@ let switch_draft_graph ~discard state graph_id =
     | Some retained ->
       ( Option.map
           (fun capture ->
-             Journal_capture.rebind capture ~session_number:state.next_local_sequence)
+             (Journal_capture.step capture (Rebind state.next_local_sequence)).next)
           retained.capture_draft
-      , Journal_routes.restore_drafts state.routes retained.append_drafts )
+      , route_state state.routes (Restore_drafts retained.append_drafts) )
   in
   { state with draft_graph = graph_id; graph_drafts; direct_capture; routes }
   |> track_capture_session
@@ -889,7 +888,8 @@ let apply_manager_state ~discard state (manager_state : Graph_service.state) =
        && not (owner_changed || graph_context_changed)
     then state.e2ee_password, state.next_local_sequence
     else
-      ( Journal_capture.create ~session_number:state.next_local_sequence ~source:""
+      ( Journal_capture.initial { session_number = state.next_local_sequence; source = "" }
+        |> Result.get_ok
       , Int64.succ state.next_local_sequence )
   in
   let modal =
@@ -915,7 +915,9 @@ let apply_manager_state ~discard state (manager_state : Graph_service.state) =
     ; graph_picker_open = state.graph_picker_open && not owner_changed
     ; diagnostics = Some manager_state.diagnostics
     ; e2ee_password
-    ; unlock = reconcile_unlock (if owner_changed || graph_context_changed then Unlock_idle else state.unlock) snapshot
+    ; unlock =
+        (Unlock_presentation.step state.unlock
+           (Manager_updated (unlock_scope snapshot, snapshot.unlock))).next
     ; next_local_sequence
     ; modal
     ; manager_attention =
@@ -961,7 +963,7 @@ let block_in_timeline timeline block_id =
 
 let open_detail_state state detail request_generation =
   let routes =
-    Journal_routes.apply_detail_response state.routes ~request_generation detail
+    route_state state.routes (Detail_loaded (request_generation, detail))
   in
   if routes == state.routes then state else
     let accepted=Lui_navigation.Path.entries(Journal_routes.path routes) |> List.to_seq
@@ -972,7 +974,7 @@ let open_detail_state state detail request_generation =
         else Option.map Journal_detail.root after) in
     let timeline=match accepted with
       | Some root when Journal_model.id root<>Journal_model.page_id root
-          && Journal_model.journal_day_opt root<>None->Journal_timeline_state.replace_block state.timeline root
+          && Journal_model.journal_day_opt root<>None->advance_timeline state.timeline (Replace_block root)
       | _->state.timeline in
     {state with routes;timeline}
 ;;
@@ -983,19 +985,25 @@ let capture_failure_message = function
 ;;
 
 let commit_deleted ~discard state block_id =
-  let routes, released = Journal_routes.commit_delete state.routes ~block_id in
-  List.iter discard released;
+  let { Journal_routes.next = routes; effects } =
+    Journal_routes.step state.routes (Commit_delete block_id)
+  in
+  List.iter
+    (function
+      | Journal_routes.Discard_staged_attachment file -> discard file
+      | Send_graph_request _ -> assert false)
+    effects;
   favorites_event
     { state with
       routes
-    ; timeline = Journal_timeline_state.remove_block state.timeline ~block_id
+    ; timeline = advance_timeline state.timeline (Remove_block { block_id })
     }
     (Hide_target block_id)
 ;;
 
 let terminal_graph_state state graph_error =
   { state with
-    routes = Journal_routes.graph_unavailable state.routes
+    routes = route_state state.routes Graph_unavailable
   ; write_enabled = false
   ; graph_ready = false
   ; feed_loaded = true
@@ -1253,11 +1261,11 @@ let report_app_response before after (response : Journal_graph_runtime.response)
 
 let back_state state =
   let detail_root = Option.map Journal_detail.root (Journal_routes.detail state.routes) in
-  let routes = Journal_routes.back state.routes in
+  let routes = route_state state.routes Back in
   let timeline =
     match detail_root, Journal_routes.route routes with
     | Some root, Journal_routes.Timeline when Journal_model.journal_day_opt root <> None
-      -> Journal_timeline_state.replace_block state.timeline root
+      -> advance_timeline state.timeline (Replace_block root)
     | _ -> state.timeline
   in
   { state with routes; timeline }
@@ -1276,75 +1284,89 @@ let report_coordination_error state ~operation ~phase ?recovery error =
 let owns_capture state command =
   Option.bind state.direct_capture Journal_capture.pending_command=Some command
 ;;
-let rec apply_worker_response ?(settling=false) ~discard state (response : Journal_graph_runtime.response) =
+let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded state
+    (response : Journal_graph_runtime.response) =
   match response.payload with
   | Capture_projection_ready{command;result;failure;_} ->
     if not(owns_capture state command) then state else
     let timeline=match result with
       | Block_captured{timeline_entry_update=Some entry;_}->
-        Journal_timeline_state.prepend_timeline_entry state.timeline entry
+        advance_timeline state.timeline (Prepend_timeline_entry entry)
       | _->state.timeline in
     let state=Option.fold ~none:state ~some:(report_coordination_error state
       ~operation:"appendJournal" ~phase:"presentation") failure in
     let message=Option.map coordinated_error_message failure in
-    {state with timeline;direct_capture=Option.map Journal_capture.lock_for_retry state.direct_capture;
+    let direct_capture =
+      Option.map (fun capture -> (Journal_capture.step capture Lock_for_retry).next) state.direct_capture
+    in
+    {state with timeline;direct_capture;
       capture_error=Option.map(fun message->Local_capture_failure message)message;
       capture_error_owner=Option.map(fun _->Timeline_composer)message}
   | Capture_not_admitted{command;message}->
     if not(owns_capture state command) then state else
-    {state with direct_capture=Option.map Journal_capture.release_rejected_attempt state.direct_capture;
+    let direct_capture =
+      Option.map
+        (fun capture -> (Journal_capture.step capture Release_rejected_attempt).next)
+        state.direct_capture
+    in
+    {state with direct_capture;
       capture_error=Some(Local_capture_failure message);capture_error_owner=Some Timeline_composer}
   | Capture_waiting{command;message}->
     if not(owns_capture state command) then state else
     let state=report_unknown_outcome state ~operation:"appendJournal" ~message in
-    {state with direct_capture=Option.map Journal_capture.await_confirmation state.direct_capture;
+    let direct_capture =
+      Option.map
+        (fun capture -> (Journal_capture.step capture Await_confirmation).next)
+        state.direct_capture
+    in
+    {state with direct_capture;
       capture_error=None;capture_error_owner=None}
   | Capture_projection_settled{command;result;failure;insert_rejected;_}->
     if not(owns_capture state command) then state else
     (match failure with
      | Some error when not insert_rejected->
-       let state=apply_worker_response ~settling:true ~discard state {payload=result}in
+       let state=apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result}in
        report_coordination_error state ~operation:"captureTaskStatus" ~phase:"mutation"
          ~recovery:"The stored entry is retained." error
      | Some error->let message=coordinated_error_message error in
        let state=report_coordination_error state ~operation:"appendJournal" ~phase:"mutation" error in
        {state with direct_capture=Option.map(fun capture->
-         Journal_capture.release_rejected_attempt capture)state.direct_capture;
+         (Journal_capture.step capture Release_rejected_attempt).next)state.direct_capture;
          capture_error=Some(Local_capture_failure message);capture_error_owner=Some Timeline_composer}
-     | None->apply_worker_response ~settling:true ~discard state {payload=result})
+     | None->apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result})
   | Child_projection_ready {command;result;failure;_} ->
     if not(Journal_routes.has_child_request state.routes command) then state
     else (let state=Option.fold ~none:state ~some:(report_coordination_error state
       ~operation:"insertChild" ~phase:"presentation") failure in
       match result with
       | Child_created{child;parent;_}->
-        {state with routes=Journal_routes.preview_child_created state.routes ~command ~child ~parent
-          ~error:(Option.map coordinated_error_message failure)}
+        {state with routes=route_state state.routes (Preview_child_created
+          { command; child; parent; error = Option.map coordinated_error_message failure })}
       | Child_failed{failure;_}->
-        {state with routes=Journal_routes.preview_child_failure state.routes ~command
-          ~message:(failure_source_message failure)}
+        {state with routes=route_state state.routes (Preview_child_failed
+          { command; message = failure_source_message failure })}
       | _->state)
   | Child_not_admitted{command;message}->
-    {state with routes=Journal_routes.release_rejected_child state.routes ~command ~message}
+    {state with routes=route_state state.routes (Reject_child { command; message })}
   | Child_waiting{command;message}->
     if Journal_routes.has_child_request state.routes command then
       let state=report_unknown_outcome state ~operation:"insertChild" ~message in
-      {state with routes=Journal_routes.await_child_confirmation state.routes ~block_id:command.block_id}
+      {state with routes=route_state state.routes (Await_child_confirmation command.block_id)}
     else state
   | Child_projection_settled{command;result;failure;insert_rejected;_}->
     if not(Journal_routes.has_child_request state.routes command) then state
     else (match failure with
       | Some failure when insert_rejected ->
         let state=report_coordination_error state ~operation:"insertChild" ~phase:"mutation" failure in
-        {state with routes=Journal_routes.release_rejected_child state.routes ~command
-          ~message:(coordinated_error_message failure)}
+        {state with routes=route_state state.routes (Reject_child
+          { command; message = coordinated_error_message failure })}
       | Some failure ->
-        let state=apply_worker_response ~settling:true ~discard state {payload=result}in
+        let state=apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result}in
         report_coordination_error state ~operation:"childTaskStatus" ~phase:"mutation"
           ~recovery:"The stored child and attachments are retained." failure
-      | None->apply_worker_response ~settling:true ~discard state {payload=result})
+      | None->apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result})
   | Mutation_settled(intent,presentation,payload)->
-    let next=apply_worker_response ~settling:true ~discard state {payload} in
+    let next=apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload} in
     (match state.pending_status with
      | Some pending when pending.mutation_id=Logseq_db_types.Graph_types.Uuid.to_string
          (Journal_worker_coordination.Worker_api.durable_intent_id intent)->
@@ -1407,9 +1429,15 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     if reference_sources == state.reference_sources
     then state
     else { state with reference_sources }
-  | Favorites_loaded (request, result) -> favorites_event state (Loaded (request, result))
+  | Favorites_loaded (request, result) ->
+    favorites_event state (Journal_routes.Favorites.loaded request result)
   | Favorites_failed (request, stale, message) ->
-    let next = favorites_event state (Failed (request, stale, message)) in
+    let failure =
+      if stale
+      then Journal_routes.Favorites.Stale_cursor
+      else Journal_routes.Favorites.Read_failed message
+    in
+    let next = favorites_event state (Completed (request, Error failure)) in
     if next == state || stale then next
     else report_ui_error next ~operation:"listFavorites" ~phase:"read"
   | Favorites_invalidated -> favorites_event state Invalidate
@@ -1423,8 +1451,9 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        state
      | Some calendar, _ when state.graph_ready ->
        { state with
-         timeline = Journal_timeline_state.begin_request state.timeline
-           ~generation:request_generation (Feed {cursor=None})
+         timeline =
+           advance_timeline state.timeline
+             (Begin_request { generation = request_generation; request = Feed { cursor = None } })
        ; feed_refresh =
            Some
              { generation = request_generation
@@ -1447,42 +1476,27 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        then (
          let today = refresh.context.local_day in
          let timeline =
-           Journal_timeline_state.set_today state.timeline ~today
+           advance_timeline state.timeline (Set_today { today })
            |> fun timeline ->
-           Journal_timeline_state.begin_request timeline
-             ~generation:request_generation (Feed { cursor = None })
+           advance_timeline timeline
+             (Begin_request { generation = request_generation; request = Feed { cursor = None } })
          in
          let timeline =
            match refresh.cause with
            | Calendar_refresh ->
-             Journal_timeline_state.apply_feed timeline ~generation:request_generation feed
+             advance_timeline timeline (Apply_feed { generation = request_generation; feed })
            | Sync_refresh ->
-             Journal_timeline_state.refresh_feed timeline
-               ~generation:request_generation ~complete feed
+             advance_timeline timeline (Refresh_feed { generation = request_generation; complete; feed })
          in
          let timeline =
            if complete
            then timeline
            else
-             Journal_timeline_state.begin_request
-               timeline
-               ~generation:request_generation
-               (Feed { cursor = None })
+             advance_timeline timeline
+               (Begin_request { generation = request_generation; request = Feed { cursor = None } })
          in
          let next_feed_loaded = state.feed_loaded || complete in
-         if (not state.feed_loaded) && next_feed_loaded
-         then (
-           let day_count = List.length feed.Journal_graph_projection.days in
-           let entry_count =
-             List.fold_left
-               (fun acc (day : Journal_graph_projection.day_feed) -> acc + List.length day.entries)
-               0
-               feed.days
-           in
-           log_startup_stage
-             ~stage:"app.feed_loaded"
-             ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" day_count entry_count)
-             ());
+         if not state.feed_loaded && next_feed_loaded then record_feed_loaded feed;
          { state with
            timeline
          ; feed_loaded = next_feed_loaded
@@ -1498,34 +1512,17 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
          | Some (_, Feed { cursor = Some _ }) | Some (_, Day _) | None -> false
        in
        let timeline =
-         Journal_timeline_state.apply_feed
-           state.timeline
-           ~generation:request_generation
-           feed
+         advance_timeline state.timeline (Apply_feed { generation = request_generation; feed })
        in
        let timeline =
          if complete || not accepted_initial_feed
          then timeline
          else
-           Journal_timeline_state.begin_request
-             timeline
-             ~generation:request_generation
-             (Feed { cursor = None })
+           advance_timeline timeline
+             (Begin_request { generation = request_generation; request = Feed { cursor = None } })
        in
        let next_feed_loaded = state.feed_loaded || (accepted_initial_feed && complete) in
-       if (not state.feed_loaded) && next_feed_loaded
-       then (
-         let day_count = List.length feed.Journal_graph_projection.days in
-         let entry_count =
-           List.fold_left
-             (fun acc (day : Journal_graph_projection.day_feed) -> acc + List.length day.entries)
-             0
-             feed.days
-         in
-         log_startup_stage
-           ~stage:"app.feed_loaded"
-           ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" day_count entry_count)
-           ());
+       if not state.feed_loaded && next_feed_loaded then record_feed_loaded feed;
        { state with
          timeline
        ; feed_loaded = next_feed_loaded
@@ -1541,25 +1538,23 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        let state = if stale_cursor then state else record_failure_source state failure in
        { state with
          timeline =
-           Journal_timeline_state.fail_day_request
-             state.timeline
-             ~generation:request_generation
-             ~day
-             ~stale_cursor
-             ~message:(failure_source_message failure)
+           advance_timeline state.timeline
+             (Fail_day_request
+                { generation = request_generation
+                ; day
+                ; stale_cursor
+                ; message = failure_source_message failure
+                })
        }
      | _ -> state)
   | Detail_loaded { request_generation; detail } ->
     open_detail_state state detail request_generation
   | Detail_failed { request_generation; block_id; missing; stale_cursor; failure } ->
     let routes =
-      Journal_routes.apply_detail_failure
-        state.routes
-        ~block_id
-        ~stale_cursor
-        ~request_generation
-        ~missing
-        ~message:(failure_source_message failure)
+      route_state state.routes (Detail_failed
+        { block_id = Some block_id; stale_cursor; request_generation; missing
+        ; message = failure_source_message failure
+        })
     in
     if routes == state.routes then state
     else
@@ -1569,8 +1564,8 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     let accept_failure state =
       let state =
         { state with
-          timeline = Journal_timeline_state.fail_feed_request state.timeline
-            ~generation:request_generation
+          timeline =
+            advance_timeline state.timeline (Fail_feed_request { generation = request_generation })
         ; feed_refresh =
             (match state.feed_refresh with
              | Some refresh when refresh.generation = request_generation -> None
@@ -1637,7 +1632,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     ; timeline =
         Option.fold
           ~none:state.timeline
-          ~some:(Journal_timeline_state.prepend_timeline_entry state.timeline)
+          ~some:(fun entry -> advance_timeline state.timeline (Prepend_timeline_entry entry))
           timeline_entry_update
     }
   | Block_updated { block; timeline_entry_update } ->
@@ -1652,8 +1647,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
       | None | Some _ -> state.pending_status, state.timeline_notice
     in
     let routes =
-      Journal_routes.map_details state.routes ~f:(fun detail ->
-        Journal_detail.apply_block detail block)
+      route_state state.routes (Block_updated block)
     in
     { state with
       routes
@@ -1664,19 +1658,19 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
           ~none:
             (if Journal_model.journal_day_opt block = None
              then state.timeline
-             else Journal_timeline_state.replace_block state.timeline block)
-          ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+             else advance_timeline state.timeline (Replace_block block))
+          ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
           timeline_entry_update
     }
   | Block_removed { block_id } -> commit_deleted ~discard state block_id
   | Block_observed_missing { block_id } ->
     favorites_event
-      {state with timeline=Journal_timeline_state.remove_block state.timeline ~block_id}
+      { state with timeline = advance_timeline state.timeline (Remove_block { block_id }) }
       Invalidate
   | Page_tree_reconciled { page; value } ->
     { state with
       timeline =
-        Journal_timeline_state.replace_timeline_entry_page state.timeline ~page value
+        advance_timeline state.timeline (Replace_timeline_entry_page { page; value })
     }
   | Projection_unavailable operation ->
     let operation, message = match operation with
@@ -1691,23 +1685,21 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
       ~recovery:"Reopen this page. If it persists, reopen Journal."
   | Children_reconciled detail ->
     let routes =
-      Journal_routes.map_details state.routes ~f:(fun current ->
-        Journal_detail.reconcile_children current detail)
+      route_state state.routes (Children_reconciled detail)
     in
     { state with routes }
   | Update_conflict {block=latest;timeline_entry_update} ->
     let routes =
-      Journal_routes.map_details state.routes ~f:(fun detail ->
-        Journal_detail.apply_block detail latest)
+      route_state state.routes (Block_updated latest)
     in
     let state = { state with routes;
       timeline=Option.fold ~none:state.timeline
-        ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+        ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
         timeline_entry_update } in
     (match state.pending_status with
      | Some pending when String.equal pending.block_id (Journal_model.id latest) ->
        { state with
-         timeline = Journal_timeline_state.replace_block state.timeline latest
+         timeline = advance_timeline state.timeline (Replace_block latest)
        ; pending_status = None
        ; timeline_notice = Some (Status_failed "Status changed elsewhere. Try again.")
        }
@@ -1716,10 +1708,8 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     let state = record_failure_source state failure in
     { state with
       routes =
-        Journal_routes.apply_child_failure
-          state.routes
-          ~block_id
-          ~message:(failure_source_message failure)
+        route_state state.routes (Child_failed
+          { block_id; message = failure_source_message failure })
     }
   | Child_created { child; parent; timeline_entry_update } ->
     let imports = Journal_routes.child_attachment_imports state.routes ~child ~parent in
@@ -1727,7 +1717,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
       Option.bind (Journal_routes.detail state.routes) Journal_detail.child_capture
       <> None
     in
-    let routes = Journal_routes.apply_child_created state.routes ~child ~parent in
+    let routes = route_state state.routes (Child_created { child; parent }) in
     let state =
       match state.capture_error_owner with
       | Some (Detail_composer _ as owner)
@@ -1756,7 +1746,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
     ; timeline =
         Option.fold
           ~none:state.timeline
-          ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+          ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
           timeline_entry_update
     }
   | Block_found _ -> state
@@ -1770,9 +1760,9 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
              ~none:
                (Option.fold
                   ~none:state.timeline
-                  ~some:(Journal_timeline_state.replace_block state.timeline)
+                  ~some:(fun block -> advance_timeline state.timeline (Replace_block block))
                   parent)
-             ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+             ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
              timeline_entry_update
        ; pending_delete = None
        ; timeline_notice = None
@@ -1787,8 +1777,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
        let state =
          { state with
            routes =
-             Journal_routes.map_details state.routes ~f:(fun detail ->
-               Journal_detail.apply_block detail latest)
+             route_state state.routes (Block_updated latest)
          }
        in
        { state with
@@ -1796,8 +1785,8 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
            (if Journal_model.journal_day_opt latest = None
             then state.timeline
             else Option.fold
-              ~none:(Journal_timeline_state.replace_block state.timeline latest)
-              ~some:(Journal_timeline_state.replace_timeline_entry state.timeline)
+              ~none:(advance_timeline state.timeline (Replace_block latest))
+              ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
               timeline_entry_update)
        ; pending_delete = None
        ; timeline_notice =
@@ -1817,7 +1806,7 @@ let rec apply_worker_response ?(settling=false) ~discard state (response : Journ
         | None -> state
         | Some capture ->
           let failed =
-            Journal_capture.fail_attempt capture ~mutation_id ~block_id ~message
+            (Journal_capture.step capture (Fail_attempt { mutation_id; block_id; message })).next
           in
           if failed == capture
           then state
@@ -1883,10 +1872,10 @@ let application_error_rows errors =
     errors
 ;;
 
-module Root_navigation = struct
+module Root_navigation_machine = struct
   type t = state
 
-  type event =
+  type input_event =
     | Select of Journal_routes.destination
     | Capture_opened
     | Capture_closed
@@ -1899,6 +1888,8 @@ module Root_navigation = struct
     | Capture_task_intent of bool
     | Capture_edited of string
     | Capture_admitted of Journal_capture.t
+    | Initial_feed_started of
+        { request_generation : int64; local_day : int option }
     | Completed of Journal_graph_runtime.response
     | Graph_focused of { generation : int; graph_id : Logseq_db_types.Graph_types.Uuid.t }
     | Graph_replaced of
@@ -1907,6 +1898,13 @@ module Root_navigation = struct
         }
     | Account_cleared
     | Local_copy_deleted
+
+  type output_instruction =
+    | Cleanup of cleanup
+    | Record_feed_loaded of { days : int; entries : int }
+  type config = Startup | Graph_generation of int
+  type init_error = |
+  type transition = { next : t; effects : output_instruction list }
 
   let replace_graph ~discard state generation graph_id =
     let retired_manager_scope =
@@ -1927,12 +1925,12 @@ module Root_navigation = struct
     in
     let state = switch_draft_graph ~discard state graph_id in
     { state with
-      favorites = Journal_routes.Favorites.create ~graph_generation:generation
+      favorites = initial_favorites ~graph_generation:generation
     ; favorites_media_roots = Rrbvec.empty
     ; favorites_requests = []
     ; pending_delete = None
     ; pending_status = None
-    ; timeline = Journal_timeline_state.empty ~today:0
+    ; timeline = initial_timeline ~today:0
     ; task_catalog = Task_catalog.empty
     ; task_status_page = 0
     ; reference_sources = Reference_sources.empty
@@ -1963,15 +1961,14 @@ module Root_navigation = struct
 
   let diagnostic_rows state = application_error_rows state.worker_errors
 
-  let create ~graph_generation =
-    (* Initial state has no owned resources, so creation cannot emit cleanup. *)
-    let state, cleanup = with_cleanup (fun ~discard ->
-      replace_graph ~discard initial_state graph_generation None) in
-    assert (Rrbvec.length cleanup = 0);
-    state
+  let initial : config -> (t, init_error) result = function
+    | Startup -> Ok root_startup_state
+    | Graph_generation generation ->
+      (* The startup state owns no staged files. *)
+      Ok (replace_graph ~discard:(fun _ -> assert false) root_startup_state generation None)
   ;;
 
-  let step_transition ~discard state event =
+  let step_transition ~discard ~record_feed_loaded state event =
     let state =
       match event with
       | Select destination -> select_destination state destination
@@ -1984,9 +1981,8 @@ module Root_navigation = struct
             { state with
               direct_capture =
                 Some
-                  (Journal_capture.create
-                     ~session_number:state.next_local_sequence
-                     ~source:"")
+                  (Journal_capture.initial { session_number = state.next_local_sequence; source = "" }
+                   |> Result.get_ok)
             ; next_local_sequence = Int64.succ state.next_local_sequence
             }
         in
@@ -2054,7 +2050,7 @@ module Root_navigation = struct
            let capture, rejected =
              List.fold_left
                (fun (capture, rejected) staged ->
-                  let next = Journal_capture.add_attachment capture staged in
+                  let next = (Journal_capture.step capture (Add_attachment staged)).next in
                   if next == capture
                   then (
                     discard_from (Journal_capture.pending_attachments capture) staged;
@@ -2093,7 +2089,7 @@ module Root_navigation = struct
         (match state.direct_capture with
          | None -> state
          | Some capture ->
-           let next = Journal_capture.apply_text_edit capture edit in
+           let next = (Journal_capture.step capture (Native_edit edit)).next in
            if next == capture then state else { state with direct_capture = Some next })
       | Capture_task_intent selected ->
         (match state.direct_capture with
@@ -2106,11 +2102,10 @@ module Root_navigation = struct
              then (
                match state.task_catalog.default_status with
                | Some uuid ->
-                 Journal_capture.with_task_state
-                   capture
-                   (Journal_model.Status (Logseq_db_types.Graph_types.Uuid.to_string uuid))
+                 let status = Journal_model.Status (Logseq_db_types.Graph_types.Uuid.to_string uuid) in
+                 (Journal_capture.step capture (Set_task_state status)).next
                | None -> capture)
-             else Journal_capture.with_task_state capture Journal_model.No_status
+             else (Journal_capture.step capture (Set_task_state Journal_model.No_status)).next
            in
            if
              selected
@@ -2125,10 +2120,11 @@ module Root_navigation = struct
         let capture, next_local_sequence =
           match state.direct_capture with
           | None ->
-            ( Journal_capture.create ~session_number:state.next_local_sequence ~source
+            ( Journal_capture.initial { session_number = state.next_local_sequence; source }
+              |> Result.get_ok
             , Int64.succ state.next_local_sequence )
           | Some capture ->
-            Journal_capture.update_source capture ~source, state.next_local_sequence
+            (Journal_capture.step capture (Replace_source source)).next, state.next_local_sequence
         in
         if
           (match state.direct_capture with
@@ -2142,7 +2138,26 @@ module Root_navigation = struct
         (match state.direct_capture with
          | Some previous when previous == capture -> state
          | _ -> { state with direct_capture = Some capture })
-      | Completed response -> apply_worker_response ~discard state response
+      | Initial_feed_started { request_generation; local_day } ->
+        let state =
+          { state with
+            graph_ready = false
+          ; feed_loaded = false
+          ; presented_feed_context = None
+          ; feed_refresh = None
+          ; graph_error = None
+          }
+        in
+        (match local_day with
+         | None -> state
+         | Some today ->
+           { state with
+             timeline =
+               advance_timeline (initial_timeline ~today)
+                 (Begin_request { generation = request_generation; request = Feed { cursor = None } })
+           ; next_request_generation = Int64.succ request_generation
+           })
+      | Completed response -> apply_worker_response ~discard ~record_feed_loaded state response
       | Graph_focused { generation; graph_id } ->
         let key id generation=Logseq_db_types.Graph_types.Uuid.to_string id ^ ":" ^ string_of_int generation in
         let states=match state.graph_state.graph_id with
@@ -2151,7 +2166,7 @@ module Root_navigation = struct
               {state with resident_states=Graph_drafts.empty;graph_preview=None} state.resident_states in
         let retained=match Graph_drafts.find_opt (key graph_id generation) states with
           | Some retained -> retained
-          | None -> let fresh=replace_graph ~discard {initial_state with graph_drafts=state.graph_drafts} generation (Some graph_id) in
+          | None -> let fresh=replace_graph ~discard {root_startup_state with graph_drafts=state.graph_drafts} generation (Some graph_id) in
             {fresh with graph_state={fresh.graph_state with graph_id=Some graph_id}} in
         {retained with startup_presentation=state.startup_presentation;resident_states=states;calendar=state.calendar;environment=state.environment;
           manager=state.manager;account_user_id=state.account_user_id;
@@ -2171,44 +2186,498 @@ module Root_navigation = struct
   ;;
 
   let step state event =
-    with_cleanup (fun ~discard -> step_transition ~discard state event)
+    let reversed = ref [] in
+    let emit instruction = reversed := instruction :: !reversed in
+    let discard staged = emit (Cleanup (Discard_staged_file staged)) in
+    let record_feed_loaded (feed : Journal_graph_projection.feed) =
+      let entries = List.fold_left
+        (fun count (day : Journal_graph_projection.day_feed) -> count + List.length day.entries)
+        0 feed.days in
+      emit (Record_feed_loaded { days = List.length feed.days; entries })
+    in
+    let next = step_transition ~discard ~record_feed_loaded state event in
+    { next; effects = List.rev !reversed }
   ;;
 
   let destination state = Journal_routes.destination state.routes
   let capture_presented state = state.modal = Capture_sheet
   let capture state = state.direct_capture
   let favorites state = state.favorites
+
+  let show_input_event = function
+    | Select Journals -> "Select Journals"
+    | Select Favorites -> "Select Favorites"
+    | Capture_opened -> "Capture_opened"
+    | Capture_closed -> "Capture_closed"
+    | Capture_discarded -> "Capture_discarded"
+    | Capture_picker_requested _ -> "Capture_picker_requested"
+    | Capture_asset_picked _ -> "Capture_asset_picked"
+    | Capture_assets_picked _ -> "Capture_assets_picked"
+    | Capture_native_edit _ -> "Capture_native_edit"
+    | Capture_task_intent _ -> "Capture_task_intent"
+    | Capture_edited _ -> "Capture_edited"
+    | Capture_admitted _ -> "Capture_admitted"
+    | Initial_feed_started _ -> "Initial_feed_started"
+    | Completed { payload = Feed_loaded _ } -> "Completed Feed_loaded"
+    | Completed _ -> "Completed"
+    | Graph_focused _ -> "Graph_focused"
+    | Graph_replaced _ -> "Graph_replaced"
+    | Account_cleared -> "Account_cleared"
+    | Local_copy_deleted -> "Local_copy_deleted"
+
+  let show state =
+    let destination = match destination state with Journals -> "Journals" | Favorites -> "Favorites" in
+    let capture =
+      match Option.map Journal_capture.phase state.direct_capture with
+      | None -> "none"
+      | Some Editing -> "editing"
+      | Some Saving -> "saving"
+      | Some (Failed _) -> "failed"
+    in
+    Printf.sprintf "%s (graph generation %d, capture %s, picker armed %b)"
+      destination state.graph_state.generation capture state.capture_picker_armed
 end
 
+module Root_navigation = struct
+  include Root_navigation_machine
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition = struct
+    include Root_navigation_machine
+
+    let attachments capture =
+      Option.fold ~none:[] ~some:Journal_capture.pending_attachments capture
+    ;;
+
+    let owned_by_picker state = attachments (composer_capture state (picker_owner state))
+
+    let same_path left right =
+      String.equal (Journal_asset_import.staged_path left) (Journal_asset_import.staged_path right)
+    ;;
+
+    let same_identity left right =
+      same_path left right
+      || String.equal (Journal_asset_import.staged_token left) (Journal_asset_import.staged_token right)
+      || Option.exists
+           (fun source -> Journal_asset_import.staged_source_identity right = Some source)
+           (Journal_asset_import.staged_source_identity left)
+    ;;
+
+    let rec fresh_batch owned = function
+      | [] -> true
+      | item :: rest ->
+        not (List.exists (same_identity item) owned) && fresh_batch (item :: owned) rest
+    ;;
+
+    let pending_initial_feed state =
+      match Journal_timeline_state.pending_request state.timeline with
+      | Some (generation, Feed { cursor = None }) -> Some generation
+      | _ -> None
+    ;;
+
+    let precond state = function
+      | Select _ | Capture_opened | Capture_closed | Graph_replaced _
+      | Account_cleared | Local_copy_deleted -> true
+      | Capture_discarded -> Option.is_some state.direct_capture
+      | Capture_picker_requested _ ->
+        current_composer_owner state = Some Timeline_composer
+        && Option.exists Journal_capture.can_attach state.direct_capture
+      | Capture_assets_picked (_, id, _) when id <> Some state.capture_pick_request -> true
+      | Capture_assets_picked (items, _, _) ->
+        let owner = picker_owner state in
+        state.capture_picker_armed
+        && not (composer_saving state owner)
+        && Option.exists
+             (fun capture ->
+               Journal_capture.phase capture = Editing
+               && (Journal_capture.can_attach capture
+                   || List.length (Journal_capture.pending_attachments capture)
+                      = Journal_capture.attachment_limit))
+             (composer_capture state owner)
+        && fresh_batch (owned_by_picker state) items
+      | Initial_feed_started _ -> true
+      | Completed { payload = Feed_loaded _ } ->
+        state.feed_refresh = None
+        && (Journal_timeline_state.pending_request state.timeline = None
+            || Option.is_some (pending_initial_feed state))
+      | Capture_asset_picked _ | Capture_native_edit _ | Capture_task_intent _
+      | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _ -> false
+    ;;
+
+    let cleanup items = List.map (fun item -> Cleanup (Discard_staged_file item)) items
+
+    let cleanup_ends_with items effects =
+      List.take (List.length items) (List.rev effects) = List.rev (cleanup items)
+    ;;
+
+    let saved_draft state graph_id =
+      Graph_drafts.find_opt (Logseq_db_types.Graph_types.Uuid.to_string graph_id) state.graph_drafts
+    ;;
+
+    let saved_capture state graph_id =
+      Option.bind (saved_draft state graph_id) (fun draft -> draft.capture_draft)
+    ;;
+
+    let postcond state event { next; effects } =
+      match event with
+      | Select selected ->
+        destination next = selected && next.direct_capture == state.direct_capture && effects = []
+      | Capture_opened ->
+        capture_presented next && effects = []
+        && (match state.direct_capture, next.direct_capture with
+            | Some before, Some after -> before == after
+            | None, Some after ->
+              Journal_capture.source after = ""
+              && Journal_capture.phase after = Editing
+              && ID.Text_input.Session_id.to_int64 (Journal_capture.session_id after)
+                 = state.next_local_sequence
+            | _, None -> false)
+      | Capture_closed ->
+        next.modal = No_modal && next.direct_capture == state.direct_capture && effects = []
+      | Capture_discarded ->
+        (match state.direct_capture with
+         | Some capture when Journal_capture.phase capture = Editing ->
+           next.direct_capture = None && next.modal = No_modal
+           && not next.capture_picker_armed
+           && next.capture_pick_request <> state.capture_pick_request
+           && effects = cleanup (Journal_capture.pending_attachments capture)
+         | _ -> next == state && effects = [])
+      | Capture_picker_requested source ->
+        next.capture_picker_armed && next.capture_pick_source = source
+        && next.capture_pick_owner = Some Timeline_composer
+        && next.capture_pick_request = state.capture_pick_request + 1
+        && next.direct_capture == state.direct_capture && effects = []
+      | Capture_assets_picked (items, id, _) when id <> Some state.capture_pick_request ->
+        let owned = owned_by_picker state in
+        next == state && effects = cleanup (List.filter (fun item ->
+          not (List.exists (same_path item) owned)) items)
+      | Capture_assets_picked (items, _, _) ->
+        let owned = owned_by_picker state in
+        let room = Journal_capture.attachment_limit - List.length owned in
+        not next.capture_picker_armed && picker_owner next = picker_owner state
+        && owned_by_picker next = owned @ List.take room items
+        && effects = cleanup (List.drop room items)
+      | Graph_replaced { generation; graph_id } ->
+        let restored =
+          if graph_id = state.draft_graph && Option.is_some graph_id then state.direct_capture
+          else Option.bind graph_id (saved_capture state)
+        in
+        next.graph_state.generation = generation && next.graph_state.graph_id = graph_id
+        && next.draft_graph = graph_id && next.modal = No_modal
+        && Option.map Journal_capture.source next.direct_capture
+           = Option.map Journal_capture.source restored
+        && attachments next.direct_capture = attachments restored
+        && (match state.draft_graph with
+            | None -> cleanup_ends_with (attachments state.direct_capture) effects
+            | Some id ->
+              let previous_items = attachments state.direct_capture in
+              (Some id = graph_id || attachments (saved_capture next id) = previous_items)
+              && effects = cleanup (List.concat_map (fun batch -> batch.batch_items)
+                 state.failed_capture_imports))
+      | Account_cleared ->
+        next.direct_capture = None && next.draft_graph = None
+        && Graph_drafts.is_empty next.graph_drafts && Graph_drafts.is_empty next.resident_states
+        && next.account_user_id = None
+        && cleanup_ends_with (attachments state.direct_capture) effects
+      | Local_copy_deleted ->
+        next.direct_capture = None && next.draft_graph = None
+        && Option.for_all (fun id -> saved_draft next id = None) state.draft_graph
+        && cleanup_ends_with (attachments state.direct_capture) effects
+      | Initial_feed_started { request_generation; local_day } ->
+        not next.feed_loaded && next.feed_refresh = None && effects = []
+        && next.presented_feed_context = None
+        && (match local_day with
+            | None -> next.timeline == state.timeline
+            | Some day ->
+              Journal_timeline_state.today next.timeline = day
+              && pending_initial_feed next = Some request_generation
+              && next.next_request_generation = Int64.succ request_generation)
+      | Completed { payload = Feed_loaded { request_generation; feed; complete } } ->
+        let matches = pending_initial_feed state = Some request_generation in
+        let reports_first_feed = matches && complete && not state.feed_loaded in
+        let expected =
+          if reports_first_feed then
+            [ Record_feed_loaded
+                { days = List.length feed.days
+                ; entries = List.length (List.concat_map
+                    (fun (day : Journal_graph_projection.day_feed) -> day.entries) feed.days)
+                } ]
+          else []
+        in
+        effects = expected
+        && next.feed_loaded = (state.feed_loaded || (matches && complete))
+        && (if matches then
+              pending_initial_feed next = (if complete then None else Some request_generation)
+            else next.timeline == state.timeline
+                 && next.presented_feed_context = state.presented_feed_context)
+      | Capture_asset_picked _ | Capture_native_edit _ | Capture_task_intent _
+      | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _ -> false
+    ;;
+
+    let staged_fixtures = lazy (
+      List.init (Journal_capture.attachment_limit + 2) (fun index ->
+        let identity offset = Printf.sprintf "71000000-0000-4000-a000-%012d" (4 * index + offset) in
+        let payload =
+          Printf.sprintf
+            {|{"action":"picked","selection":{"operation":"%s","asset":"%s","localMutation":"%s","metadataMutation":"%s","path":"/pure-fixture/root-navigation/%d.png","title":"fixture","type":"png"}}|}
+            (identity 0) (identity 1) (identity 2) (identity 3) index
+        in
+        match Journal_asset_import.decode_event payload with
+        | Ok (Picked (staged, _)) -> staged
+        | _ -> assert false))
+    ;;
+
+    let graph_fixtures = lazy (
+      List.map
+        (fun text -> Some (Result.get_ok (Logseq_db_types.Graph_types.Uuid.of_string text)))
+        ["71000000-0000-4000-b000-000000000001"; "71000000-0000-4000-b000-000000000002"])
+    ;;
+
+    let arb_input_event state =
+      let generation = state.graph_state.generation in
+      let generation = if generation = max_int then generation else generation + 1 in
+      let replacements =
+        List.map (fun graph_id -> Graph_replaced { generation; graph_id })
+          (None :: Lazy.force graph_fixtures)
+      in
+      let fixtures = Lazy.force staged_fixtures in
+      let owned = owned_by_picker state in
+      let fresh = List.filter (fun item -> not (List.exists (same_identity item) owned)) fixtures in
+      let active_batches =
+        List.map (fun limit ->
+          Capture_assets_picked (List.take limit fresh, Some state.capture_pick_request, None))
+          [1; 3]
+      in
+      let stale_batches =
+        Capture_assets_picked (List.take 2 fixtures, None, None)
+        :: (if state.capture_pick_request > 1
+           then [Capture_assets_picked
+                   (List.take 2 owned @ List.take 2 fresh,
+                    Some (state.capture_pick_request - 1), None)]
+           else [])
+      in
+      let feed_events =
+        let feed : Journal_graph_projection.feed =
+          { days = []; slot_count = 0; continuation = None; prioritized_day = None }
+        in
+        let completed request_generation complete =
+          Completed { payload = Feed_loaded { request_generation; feed; complete } }
+        in
+        match pending_initial_feed state with
+        | Some generation ->
+          [ completed generation false; completed generation true
+          ; completed (Int64.pred generation) true ]
+        | None ->
+          [ Initial_feed_started
+              { request_generation = state.next_request_generation; local_day = Some 20260809 }
+          ; completed state.next_request_generation true
+          ]
+      in
+      [ Select Journals; Select Favorites; Capture_opened; Capture_closed; Capture_discarded
+      ; Capture_picker_requested Files; Account_cleared; Local_copy_deleted
+      ] @ replacements @ active_batches @ stale_batches @ feed_events
+      |> List.filter (precond state)
+      |> QCheck.oneof_list ~print:show_input_event
+    ;;
+  end
+end
+
+let initial_state =
+  match Root_navigation.initial Startup with
+  | Ok state -> state
+  | Error _ -> .
+;;
+
 module Account_pure_lifecycle = struct
-  type verification={ticket:Journal_startup.Presentation.ticket;user_id:string option}
-  type claim={serial:int64;verification:verification}
-  type instruction=Revoke of claim|Retire_previous|Install of claim
-  type t={serial:int64;latest:claim option;waiting:bool;pending:claim option;stopping:bool}
-  let initial={serial=0L;latest=None;waiting=false;pending=None;stopping=false}
-  let verification (claim:claim)=claim.verification
-  let waiting state=state.waiting
-  let current state (claim:claim)=Option.exists(fun(latest:claim)->
-    latest.serial=claim.serial && latest.verification=claim.verification)state.latest
-    && (not state.stopping || claim.verification.user_id=None)
-  let invalidate state={state with latest=None;pending=None}
-  let stop state={state with latest=None;pending=None;stopping=true}
-  let resume state={state with latest=None;pending=None;stopping=false}
-  let observe state ~needs_retirement verification =
-    if state.stopping && verification.user_id<>None then state,[] else
-    let verification=if state.serial=Int64.max_int then {verification with user_id=None}else verification in
-    let serial=if state.serial=Int64.max_int then state.serial else Int64.succ state.serial in
-    let claim={serial;verification} in
-    let waiting=state.waiting || needs_retirement in
-    let begin_retirement=if needs_retirement && not state.waiting then [Retire_previous]else[] in
-    let state={state with serial;latest=Some claim;waiting} in
-    match verification.user_id with
-    |None->{state with pending=None},Revoke claim::begin_retirement
-    |Some _ when waiting->{state with pending=Some claim},Revoke claim::begin_retirement
-    |Some _->{state with pending=None},[Install claim]
-  let retired state=if not state.waiting then state,[] else
-    {state with waiting=false;pending=None},
-    (if state.stopping then []else Option.to_list(Option.map(fun claim->Install claim)state.pending))
+  module Machine = struct
+    type verification =
+      { ticket : Journal_startup.Presentation.ticket
+      ; user_id : string option
+      }
+
+    type claim = { serial : int64; verification : verification }
+
+    type input_event =
+      | Verified of { verification : verification; needs_retirement : bool }
+      | Previous_retired
+      | Invalidate
+      | Stop
+      | Resume
+
+    type output_instruction = Revoke of claim | Retire_previous | Install of claim
+
+    type t =
+      { serial : int64
+      ; latest : claim option
+      ; waiting : bool
+      ; stopping : bool
+      }
+
+    type transition = { next : t; effects : output_instruction list }
+    type config = unit
+    type init_error = |
+
+    let initial () : (t, init_error) result =
+      Ok { serial = 0L; latest = None; waiting = false; stopping = false }
+    ;;
+
+    let verification (claim : claim) = claim.verification
+    let waiting state = state.waiting
+
+    let current state (claim : claim) =
+      state.latest = Some claim && (not state.stopping || claim.verification.user_id = None)
+    ;;
+
+    let step state = function
+      | Invalidate -> { next = { state with latest = None }; effects = [] }
+      | Stop -> { next = { state with latest = None; stopping = true }; effects = [] }
+      | Resume -> { next = { state with latest = None; stopping = false }; effects = [] }
+      | Previous_retired when state.waiting ->
+        let effects =
+          match state.latest with
+          | Some ({ verification = { user_id = Some _; _ }; _ } as claim)
+            when not state.stopping -> [ Install claim ]
+          | _ -> []
+        in
+        { next = { state with waiting = false }; effects }
+      | Previous_retired -> { next = state; effects = [] }
+      | Verified { verification = { user_id = Some _; _ }; _ } when state.stopping ->
+        { next = state; effects = [] }
+      | Verified { verification; needs_retirement } ->
+        let serial, verification =
+          if state.serial = Int64.max_int
+          then state.serial, { verification with user_id = None }
+          else Int64.succ state.serial, verification
+        in
+        let claim = { serial; verification } in
+        let waiting = state.waiting || needs_retirement in
+        let effects =
+          if Option.is_some verification.user_id && not waiting
+          then [ Install claim ]
+          else if needs_retirement && not state.waiting
+          then [ Revoke claim; Retire_previous ]
+          else [ Revoke claim ]
+        in
+        { next = { state with serial; latest = Some claim; waiting }; effects }
+    ;;
+
+    let show_input_event = function
+      | Verified { verification; needs_retirement } ->
+        Printf.sprintf "Verified (signed_in=%b, needs_retirement=%b)"
+          (Option.is_some verification.user_id) needs_retirement
+      | Previous_retired -> "Previous_retired"
+      | Invalidate -> "Invalidate"
+      | Stop -> "Stop"
+      | Resume -> "Resume"
+    ;;
+
+    let show state =
+      Printf.sprintf "Account_lifecycle (serial=%Ld, has_claim=%b, waiting=%b, stopping=%b)"
+        state.serial (Option.is_some state.latest) state.waiting state.stopping
+    ;;
+  end
+
+  include Machine
+
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error = struct
+    include Machine
+
+    let precond state = function
+      | Stop -> not state.stopping
+      | Resume -> state.stopping
+      | Previous_retired | Invalidate | Verified _ -> true
+    ;;
+
+    let postcond state event { next; effects } =
+      let clears_claim ~stopping =
+        next.serial = state.serial
+        && next.latest = None
+        && next.waiting = state.waiting
+        && next.stopping = stopping
+        && effects = []
+      in
+      match event with
+      | Invalidate -> clears_claim ~stopping:state.stopping
+      | Stop -> clears_claim ~stopping:true
+      | Resume -> clears_claim ~stopping:false
+      | Previous_retired ->
+        next.serial = state.serial
+        && next.latest = state.latest
+        && next.stopping = state.stopping
+        && not next.waiting
+        && (match state.latest with
+            | Some claim when state.waiting && not state.stopping
+                              && Option.is_some claim.verification.user_id ->
+              effects = [ Install claim ]
+            | _ -> effects = [])
+      | Verified { verification; needs_retirement } ->
+        if state.stopping && Option.is_some verification.user_id
+        then next = state && effects = []
+        else
+          let saturated = state.serial = Int64.max_int in
+          let was_signed_in = Option.is_some verification.user_id in
+          let deferred = state.waiting || needs_retirement in
+          next.stopping = state.stopping
+          && next.waiting = deferred
+          && (if saturated then next.serial = state.serial
+              else Int64.sub next.serial state.serial = 1L)
+          && (match next.latest with
+              | None -> false
+              | Some claim ->
+                claim.serial = next.serial
+                && claim.verification.ticket = verification.ticket
+                && (if saturated then claim.verification.user_id = None
+                    else claim.verification.user_id = verification.user_id)
+                && (match effects with
+                    | [ Install installed ] ->
+                      installed = claim && was_signed_in && not saturated && not deferred
+                    | [ Revoke revoked ] ->
+                      revoked = claim && (not was_signed_in || saturated || deferred)
+                      && (not needs_retirement || state.waiting)
+                    | [ Revoke revoked; Retire_previous ] ->
+                      revoked = claim && needs_retirement && not state.waiting
+                    | _ -> false))
+    ;;
+
+    let arb_input_event state =
+      let open QCheck.Gen in
+      let ticket =
+        Journal_startup.Presentation.(initial () |> Result.get_ok |> account_ticket)
+      in
+      let synthetic =
+        List.map (fun user_id -> { ticket; user_id }) [ None; Some "A"; Some "B" ]
+      in
+      let verifications =
+        match state.latest with
+        | Some claim -> claim.verification :: synthetic
+        | None -> synthetic
+      in
+      let verified =
+        map2
+          (fun verification needs_retirement -> Verified { verification; needs_retirement })
+          (oneof_list verifications)
+          bool
+      in
+      QCheck.make ~print:show_input_event
+        (oneof_weighted
+           [ 5, verified
+           ; (if state.waiting then 4 else 1), return Previous_retired
+           ; 1, return Invalidate
+           ; 1, return (if state.stopping then Resume else Stop)
+           ])
+    ;;
+  end
 end
 
 let application_theme () = Ui.Theme.create ~mode:System ()
@@ -2217,28 +2686,64 @@ let secondary_text value =
   V.text ~style:(Ui.Style.Text_style.create ~foreground:Secondary ()) value
 ;;
 
-(* App-only adapters interpret cleanup at the old transition boundary, before
-   Update publishes state_ref. Never suppress a plan when the state is unchanged. *)
-let step_root ?allow_discard state event = finish_cleanup ?allow_discard (Root_navigation.step state event)
-
-let worker_response_transition state response =
-  finish_cleanup (with_cleanup (fun ~discard -> apply_worker_response ~discard state response))
+(* Interpret instructions only after [process_transition] accepts and installs
+   the next state. Check staging ownership when the cleanup effect runs. *)
+let run_root_instruction ~allow_discard = function
+  | Root_navigation.Cleanup cleanup ->
+    run_cleanup_instruction ~allow_discard cleanup
+  | Record_feed_loaded { days; entries } ->
+    log_startup_stage ~stage:"app.feed_loaded"
+      ~extra:(Printf.sprintf ",\"days\":%d,\"entries\":%d" days entries) ()
 ;;
 
-let manager_state_transition ?allow_discard state (manager : Graph_service.state) =
-  let was_pending = unlock_pending state.unlock in
-  let state =
-    finish_cleanup ?allow_discard (with_cleanup (fun ~discard -> apply_manager_state ~discard state manager))
+let step_root_with_effects ~allow_discard state event =
+  let { Root_navigation.next; effects } = Root_navigation.step state event in
+  let after_install =
+    List.map
+      (fun instruction ->
+        Effect.of_thunk (fun () -> run_root_instruction ~allow_discard instruction))
+      effects
+  in
+  next, after_install
+;;
+
+let defer_root_cleanup ~allow_discard (next, cleanup) =
+  next, Effect.of_thunk (fun () ->
+    Rrbvec.iter
+      (fun instruction -> run_root_instruction ~allow_discard (Cleanup instruction))
+      cleanup)
+;;
+
+let step_root state event =
+  let { Root_navigation.next; effects } = Root_navigation.step state event in
+  assert (effects = []);
+  next
+;;
+
+let step_root_delivery ~allow_discard ~on_error state (delivery : Journal_graph_transport.delivery) =
+  let next, reversed =
+    List.fold_left (fun (state, reversed) response ->
+      let next, after_install = step_root_with_effects ~allow_discard state (Completed response) in
+      next, List.rev_append after_install reversed) (state, []) delivery.responses
+  in
+  let next = Option.fold ~none:next ~some:(on_error next) delivery.error in
+  next, Effect.many (List.rev reversed)
+;;
+
+let manager_state_transition state (manager : Graph_service.state) =
+  let was_pending = Unlock_presentation.pending state.unlock in
+  let state, cleanup =
+    with_cleanup (fun ~discard -> apply_manager_state ~discard state manager)
   in
   let snapshot = manager.snapshot in
-  if unlock_pending state.unlock <> was_pending then
+  if Unlock_presentation.pending state.unlock <> was_pending then
     unlock_log
       "phase=state pending=%b challenge_advertised=%b failure=%s account_generation=%d \
        graph_generation=%d"
-      (unlock_pending state.unlock) snapshot.startup.awaiting_e2ee_password
+      (Unlock_presentation.pending state.unlock) snapshot.startup.awaiting_e2ee_password
       (unlock_failure snapshot.startup.failure)
       snapshot.startup.account_generation snapshot.startup.graph_generation;
-  state
+  state, cleanup
 ;;
 
 let import_failure_transition ?allow_discard state batch =
@@ -2289,9 +2794,10 @@ type command =
   | Graph_picker_visible of int64 * int64
   | Request_graph_local_cache_reset of string
   | Sign_out
-  | Submit_e2ee_password
+  | Submit_e2ee_password of Graph_service.Unlock.unlock_challenge * ID.Text_input.session_id
   | Request_local_cache_reset
   | Detail_retry
+  | Detail_retry_child of int64
   | Asset_settings of string
   | Import_asset of string
   | Select_graph of string
@@ -2302,7 +2808,7 @@ type command =
   | Detail_visible_range of int64 * int64
   | Detail_more of string
   | Detail_task_intent of string
-  | Detail_submit of string
+  | Detail_submit of int64
   | Timeline_status of string
   | Status_catalog_retry
   | Status_catalog_page of int
@@ -2710,10 +3216,9 @@ let filters_page state dispatch filter_draft =
     | Preset Past_14_days -> Custom { count_text = "14"; unit_ = Days }
     | Preset Past_3_months -> Custom { count_text = "7"; unit_ = Days }
   in
-  let range = match validate_draft_time filter_draft, state.calendar with
+  let range = match validate_draft_time time, state.calendar with
     | Ok time, Some calendar ->
-      let draft = criteria ~tags:[] ~statuses:[] ~time in
-      (try Some (Journal_filter_date.resolve_days draft ~today:(Journal_calendar.local_day calendar))
+      (try Some (Journal_filter_date.resolve_days time ~today:(Journal_calendar.local_day calendar))
        with Invalid_argument _ -> None)
     | _ -> None
   in
@@ -2763,9 +3268,7 @@ let filters_page state dispatch filter_draft =
   let payload = Yojson.Safe.to_string (`Assoc
     [ "mode", `String "filter-overlay"; "enabled", `Bool enabled
     ; "sheetEpoch", `Int picker.sheet_epoch
-    ; "filterNames", `List (match Timeline_filter.entry state.filters with
-        | Configure_directly -> []
-        | Native_menu { names; _ } -> List.map (fun name -> `String name) names)
+    ; "filterNames", `List (List.map (fun name -> `String name) (entry state.filters).names)
     ; "choices", `Assoc [ "tags", `List selected; "statuses", `List options
                         ; "times", `List times; "results", `List results ]
     ; "filterError", Option.fold ~none:`Null ~some:(fun text -> `String text) state.filter_error
@@ -2811,10 +3314,10 @@ let timeline_empty_state ~filters ~active_name ~interactive ~capture_enabled
         | 1 -> Some ("1 " ^ label)
         | n -> Some (Printf.sprintf "%d %s" n plural)
       in
-      let time = match time_choice (time applied) with
-        | `Preset Past_14_days -> "Past 14 days"
-        | `Preset Past_3_months -> "Past 3 months"
-        | `Custom (n, unit_) ->
+      let time = match time applied with
+        | Preset_time Past_14_days -> "Past 14 days"
+        | Preset_time Past_3_months -> "Past 3 months"
+        | Custom_time (n, unit_) ->
           Printf.sprintf "Past %d %s" n
             (match unit_, n with Days, 1 -> "day" | Days, _ -> "days"
              | Weeks, 1 -> "week" | Weeks, _ -> "weeks")
@@ -2885,9 +3388,7 @@ let timeline_page
       ~on_account_action
   =
   let filter_count = Timeline_filter.active_count (Timeline_filter.applied filters) in
-  let filter_names, active_name = match Timeline_filter.entry filters with
-    | Timeline_filter.Configure_directly -> [], None
-    | Native_menu { names; active_name } -> names, active_name in
+  let { Timeline_filter.names = filter_names; active_name } = Timeline_filter.entry filters in
   let clear_filters = Submit_filters (graph_generation, Clear) in
   let timeline () =
     on_region "timeline";
@@ -3016,13 +3517,6 @@ let timeline_page
     ~capture_expanded
     ~body:content
 ;;
-
-let diagnostic_rows = Journal_diagnostics_view.diagnostic_rows
-let sync_phase_name = Journal_diagnostics_view.sync_phase_name
-let graph_phase_name = Journal_diagnostics_view.graph_phase_name
-let diagnostic_phase_rows = Journal_diagnostics_view.diagnostic_phase_rows
-let format_bytes = Journal_diagnostics_view.format_bytes
-let admission_rows = Journal_diagnostics_view.admission_rows
 
 let worker_error_detail_value = function
   | Logseq_db_worker.Error.Detail_string value -> value
@@ -3291,10 +3785,9 @@ let manager_props state dispatch : Journal_manager_view.props =
       { graphs = state.graph_catalog; selected_graph = snapshot.selected_graph
       ; live = manager_picker_live state } in
   let unlock error =
-    let error = match unlock_ui_error state.unlock with Some _ as error -> error | None -> error in
-    let pending = unlock_pending state.unlock in
-    let challenge_ready = Option.is_some
-      (Option.bind state.manager (fun manager -> Unlock.unlock_challenge manager.unlock)) in
+    let error = match Unlock_presentation.error state.unlock with Some _ as error -> error | None -> error in
+    let pending = Unlock_presentation.pending state.unlock in
+    let challenge_ready = Unlock_presentation.challenge_ready state.unlock in
     let graph_name =
       Option.bind state.manager (fun snapshot ->
         Option.bind snapshot.selected_graph (fun selected ->
@@ -3315,7 +3808,7 @@ let manager_props state dispatch : Journal_manager_view.props =
       | _ -> Journal_startup.derive ~snapshot ~graph:state.graph_state in
     (match startup.phase with
      | _ when state.graph_picker_open -> graph_picker snapshot
-     | _ when unlock_pending state.unlock -> unlock None
+     | _ when Unlock_presentation.pending state.unlock -> unlock None
      | Awaiting_selection -> graph_picker snapshot
      | Awaiting_e2ee_password -> unlock None
      | Failed when Option.fold ~none:false
@@ -3371,6 +3864,11 @@ let manager_props state dispatch : Journal_manager_view.props =
 
 let manager_page ?picker_signal state dispatch =
   let props = manager_props state dispatch in
+  let submit_password =
+    let editor = Journal_capture.session_id state.e2ee_password in
+    Option.map (fun challenge -> Submit_e2ee_password (challenge, editor))
+      (Unlock_presentation.advertised_challenge state.unlock)
+  in
   let on_action = function
     | Journal_manager_view.Startup_retry -> dispatch.send Startup_retry
     | Refresh_catalog -> dispatch.send Refresh_catalog
@@ -3385,7 +3883,7 @@ let manager_page ?picker_signal state dispatch =
     | Visible_range (first, last) -> dispatch.send (Graph_picker_visible (first, last))
     | Request_local_copy_reset id -> dispatch.send (Request_graph_local_cache_reset id)
     | Sign_out -> dispatch.send Sign_out
-    | Submit_password -> dispatch.send Submit_e2ee_password
+    | Submit_password -> Option.iter dispatch.send submit_password
     | Edit_password edit -> Ui.Event.Handler.Private.invoke dispatch.native (Ui.Event.Payload.Text_edit edit)
     | Diagnostics -> dispatch.send Open_diagnostics in
   match props, picker_signal with
@@ -3503,6 +4001,23 @@ type action =
   | Platform_response of int * (bytes, string) result
   | Environment_changed of Journal_environment.snapshot
 
+module Action_dispatch = Journal_action_dispatch.Make (struct
+    type t = action
+
+    let show = function
+      | Graph_update _ -> "Graph_update"
+      | Update _ -> "Update"
+      | Platform_response (tag, _) -> Printf.sprintf "Platform_response %d" tag
+      | Environment_changed _ -> "Environment_changed"
+    ;;
+
+    let gen =
+      QCheck.Gen.map
+        (fun tag -> Platform_response (tag, Error "native.platform.cancelled"))
+        (QCheck.Gen.int_bound 65535)
+    ;;
+  end)
+
 type app_context =
   { app : (state, action) Lui_app.reducer_app
   ; pump : Journal_pump.t
@@ -3583,7 +4098,9 @@ let prune_resident_models state =
     match timeline_scope saved with
     | Some owner when not(runtime_owner_is_live state owner) ->
       let capture_draft=Option.map(fun capture->match Journal_capture.phase capture with
-        | Saving -> Journal_capture.fail capture ~message:"Graph closed. Your original save is retained."
+        | Saving ->
+          let message = "Graph closed. Your original save is retained." in
+          (Journal_capture.step capture (Fail message)).next
         | Editing | Failed _ -> capture) saved.direct_capture in
       retained,Graph_drafts.add (Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id)
         {capture_draft;append_drafts=Journal_routes.retain_drafts ~interrupted:true saved.routes} drafts
@@ -3635,8 +4152,8 @@ let start
       (match Timeline_filter_preferences.decode text with
        | Error message -> invalid message
        | Ok preferences ->
-         let filters = restore preferences in
-         (try ignore (Journal_filter_date.resolve_days (applied filters) ~today:(Journal_calendar.local_day calendar)); filters
+         let filters = initialize_filters preferences in
+         (try ignore (Journal_filter_date.resolve_days (time (applied filters)) ~today:(Journal_calendar.local_day calendar)); filters
           with Invalid_argument reason -> invalid reason))
     | Some _ -> invalid "Expected a text record" in
   let restore_filters ~switched state =
@@ -3649,7 +4166,7 @@ let start
         then restored
         else
           { restored with feed_loaded = false; feed_refresh = None
-          ; timeline = Journal_timeline_state.empty ~today:(Journal_calendar.local_day calendar)
+          ; timeline = initial_timeline ~today:(Journal_calendar.local_day calendar)
           ; timeline_structure_revision = state.timeline_structure_revision + 1
           ; presented_feed_context = None } in
       let warning = match List.assoc_opt (graph_filter_key id) !filter_preferences with
@@ -3667,26 +4184,24 @@ let start
   (* ocaml-signal is single-threaded and [Signal.update] is not reentrant, so
      sends issued while an update is running (effects, edge callbacks,
      continuations) are queued and drained once the outer update finishes. *)
-  let pending_actions : action Queue.t = Queue.create () in
-  let in_update = ref false in
-  let rec send_action action =
-    match !app_cell with
-    | None -> ()
-    | Some app ->
-      if !in_update
-      then Queue.add action pending_actions
-      else (
-        in_update := true;
-        ignore (Lui_app.send app action : bool);
-        drain_pending_actions ())
-  and drain_pending_actions () =
-    match Queue.take_opt pending_actions with
-    | None -> in_update := false
-    | Some action ->
-      (match !app_cell with
-       | Some app -> ignore (Lui_app.send app action : bool)
-       | None -> ());
-      drain_pending_actions ()
+  let dispatch_state =
+    match Action_dispatch.initial () with
+    | Ok state -> ref state
+  in
+  let rec dispatch_action event =
+    let transition = Action_dispatch.step !dispatch_state event in
+    dispatch_state := transition.next;
+    match transition.effects with
+    | [] -> ()
+    | effects ->
+      List.iter
+        (fun (Action_dispatch.Deliver action) ->
+          Option.iter (fun app -> ignore (Lui_app.send app action : bool)) !app_cell)
+        effects;
+      dispatch_action Action_dispatch.Delivery_returned
+  in
+  let send_action action =
+    if Option.is_some !app_cell then dispatch_action (Action_dispatch.Submit action)
   in
   let state_ref = ref initial_state in
   let filter_sheet_epoch = ref 0 in
@@ -3774,7 +4289,7 @@ let start
   let module Coordination = Journal_worker_coordination.Worker_pure_coordinator in
   let module Coordination_host = Journal_worker_coordination_host in
   let module Copy = Journal_pure_copy in
-  let copy_state : Copy.t ref = ref Copy.initial in
+  let copy_state = ref (Result.get_ok (Copy.initial ())) in
   let copy_owner = ref None in
   let copy_sequence = ref 0L in
   let termination_in_flight = ref false in
@@ -3788,14 +4303,23 @@ let start
   let coordination_sdk_seen = ref false in
   let retired_coordination_hosts = ref Rrbvec.empty in
   let coordination_lifecycle_changed = ref(fun()->()) in
-  let account_lifecycle=ref Account_pure_lifecycle.initial in
+  let account_lifecycle =
+    match Account_pure_lifecycle.initial () with
+    | Ok initial -> ref initial
+    | Error _ -> .
+  in
+  let step_account_lifecycle event =
+    let transition = Account_pure_lifecycle.step !account_lifecycle event in
+    account_lifecycle := transition.next;
+    transition.effects
+  in
   let account_lifecycle_changed=ref(fun()->()) in
   let detail_observations_changed = ref(fun()->()) in
   let coordination_assets_changed=ref(fun (_:Wc.asset_notice Rrbvec.t)->()) in
   let coordinated_changefeed_notice=ref(fun (_:Wc.changefeed_notice)->()) in
   let mutation_acknowledgements_changed=ref(fun()->()) in
   let retained_insertions_changed=ref(fun()->())in
-  let detail_observations_cell=graph_ref(fun()->Detail_observation.empty) in
+  let detail_observations_cell=graph_ref(fun()->Result.get_ok (Detail_observation.initial ())) in
   let observation_wanted routes =
     Lui_navigation.Path.entries(Journal_routes.path routes) |> List.to_seq
     |> Seq.filter_map(fun (entry:Journal_routes.detail_route Lui_navigation.entry)->
@@ -3852,8 +4376,13 @@ let start
   let explicit_finish_cleanup=finish_cleanup in
   let run_cleanup cleanup=run_cleanup ~allow_discard:allow_import_source_discard cleanup in
   let finish_cleanup transition=finish_cleanup ~allow_discard:allow_import_source_discard transition in
-  let step_root state event=step_root ~allow_discard:allow_import_source_discard state event in
-  let manager_state_transition state manager=manager_state_transition ~allow_discard:allow_import_source_discard state manager in
+  let step_root_with_effects =
+    step_root_with_effects ~allow_discard:allow_import_source_discard in
+  let root_event event state =
+    let next, after_install = step_root_with_effects state event in
+    next, Effect.many after_install in
+  let defer_root_cleanup = defer_root_cleanup ~allow_discard:allow_import_source_discard in
+  let step_root_delivery = step_root_delivery ~allow_discard:allow_import_source_discard in
   let import_failure_transition state batch=import_failure_transition ~allow_discard:allow_import_source_discard state batch in
   let shutdown_coordination () =
     Rrbvec.iter(fun host->ignore(Coordination_host.shutdown host))(all_coordination_hosts()) in
@@ -4002,8 +4531,9 @@ let start
         else Hashtbl.remove pending_scope_refreshes (owner_key owner)))
   in
   let cancel_copy () =
-    let state,_=Copy.step !copy_state Copy.Cancel in
-    copy_state:=state;copy_owner:=None;copy_poll:=None;
+    let { Copy.next; _ } = Copy.step !copy_state Copy.Cancel in
+    copy_state := next;
+    copy_owner:=None;copy_poll:=None;
     Option.iter(fun cancel->cancel())!copy_cancel;copy_cancel:=None;
     set_state(fun state->{state with detail_copy_feedback=None})()
   in
@@ -4024,7 +4554,7 @@ let start
       else state)
   in
   let schedule_copy_read (type a) owner (query:a Wc.query)
-      (convert:a -> Copy.result) completed =
+      (convert:a -> Copy.read_result) completed =
     Effect.of_thunk(fun()->match ensure_coordination() with
       | Error message->completed(Error message)
       | Ok host->
@@ -4077,9 +4607,9 @@ let start
       cancel_copy ();
       Effect.ignore)
     else (
-      let state, actions = Copy.step !copy_state event in
-      copy_state := state;
-      Effect.many (List.map (copy_action owner) actions))
+      let { Copy.next; effects } = Copy.step !copy_state event in
+      copy_state := next;
+      Effect.many (List.map (copy_action owner) effects))
   and copy_action owner = function
     | Copy.Failed message -> copy_error owner message
     | Copied text ->
@@ -4471,15 +5001,13 @@ let start
   in
   let started_graph_generation = graph_ref (fun () -> None) in
   let unlock_request = graph_ref (fun () -> None) in
-  let unlock_owner state = Option.map (fun (snapshot : Graph_service.snapshot) ->
-    snapshot.startup.account_generation, snapshot.startup.graph_generation) state.manager in
-  let reject_unlock owner () =
-    set_state (fun state ->
-      if unlock_owner state <> owner then state
-      else
-        { state with
-          unlock = unlock_rejected state.unlock
-        }) () in
+  let unlock_owner state = Unlock_presentation.scope state.unlock in
+  let reject_unlock owner challenge () =
+    Option.iter (fun owner ->
+      set_state (fun state ->
+        let unlock =
+          (Unlock_presentation.step state.unlock (Submission_rejected (owner, challenge))).next in
+        if unlock == state.unlock then state else { state with unlock }) ()) owner in
   let pending_startup_commands = ref [] in
   (* Keep only the latest navigation intent; residency is recomputed after the
      coordinator's actual close ACK, so an old slot list cannot reopen peers. *)
@@ -4513,15 +5041,15 @@ let start
       let owner = unlock_owner !state_ref in
       let result = dispatch_worker (Graph_service.Client_command command) in
       match command with
-       | Graph_service.Submit_e2ee_password _ ->
+       | Graph_service.Submit_e2ee_password (challenge, _) ->
          (match result with
           | Worker.Accepted request_id ->
-            unlock_request := Some (request_id, owner);
+            unlock_request := Some (request_id, owner, challenge);
             unlock_log "phase=queue result=accepted request_id=%Ld"
               (Journal_worker_ids.Worker.Request_id.to_int64 request_id)
-          | Full -> unlock_log "phase=queue result=full"; reject_unlock owner ()
-          | Not_ready -> unlock_log "phase=queue result=not-ready"; reject_unlock owner ()
-          | Stopping -> unlock_log "phase=queue result=stopping"; reject_unlock owner ())
+          | Full -> unlock_log "phase=queue result=full"; reject_unlock owner challenge ()
+          | Not_ready -> unlock_log "phase=queue result=not-ready"; reject_unlock owner challenge ()
+          | Stopping -> unlock_log "phase=queue result=stopping"; reject_unlock owner challenge ())
        | (Graph_service.Restore_local_account _ | Local_account_unavailable _ | Reconcile_authenticated_user _ | Request_sign_in _
          | Cancel_online _ | Acknowledge_timeline_presented _ | Refresh_catalog _ | Begin_online_recovery _
          | Configure_resident_graphs _ | Focus_resident_graph _) ->
@@ -4617,11 +5145,11 @@ let start
       if not(owns_capture state command) then state else
       (match state.direct_capture with
        | None->state
-       | Some capture->let next=Journal_capture.retain_chain capture chain in
+       | Some capture->let next=(Journal_capture.step capture (Retain_capture_chain chain)).next in
          if next==capture then state else {state with direct_capture=Some next})
     | `Child(command,chain)->
       if not(Journal_routes.has_child_request state.routes command) then state else
-      let routes=Journal_routes.retain_child_chain state.routes ~command chain in
+      let routes=route_state state.routes (Retain_child_chain (command, chain)) in
       if routes==state.routes then state else {state with routes} in
   let retain_business_chains output =
     (* Capture immutable values now; queued updates never reread a reset Runtime. *)
@@ -4705,13 +5233,14 @@ let start
                     | Ok ticket->
                       let context:Detail_observation.context={entry_id;request_generation=generation;root=uuid;
                         owner;original=request;maximum_children} in
-                      let next,cleanup=Detail_observation.planned (!detail_observations_cell) context ticket in
-                      detail_observations_cell:=next;
-                      Rrbvec.iter(function
+                      let transition=Detail_observation.step !detail_observations_cell
+                        (Detail_observation.Planned(context,ticket)) in
+                      detail_observations_cell:=transition.next;
+                      List.iter(function
                         | Detail_observation.Cancel_initial ticket->Coordination_host.post host(Coordination.Cancel ticket)
                         | Forget_initial ticket->Coordination_host.post host(Coordination.Forget ticket)
                         | Release handle->Coordination_host.post host(Coordination.Observation_returned handle)
-                        | _->())cleanup;
+                        | _->())transition.effects;
                       !detail_observations_changed();
                       Some Journal_graph_transport.Accepted)
               | _->None)
@@ -5004,13 +5533,16 @@ let start
           | _->response in
         let completion = match response.Journal_graph_runtime.payload with
           | Admission_inspected { request; observation } ->
-            Some (request, Admission_refresh.Inspected observation)
+            Some (Admission_refresh.Inspection_completed (request, Inspected observation))
           | Admission_unavailable request ->
-            Some (request, Admission_refresh.Inspection_unavailable)
+            Some (Admission_refresh.Inspection_completed (request, Inspection_unavailable))
           | _ -> None in
         match completion with
         | None ->
-          let next = step_root state (Completed response) in
+          let next, after_install =
+            step_root_with_effects state (Completed response)
+          in
+          let effects = List.rev_append after_install effects in
           report_app_response state next response;
           let effects=match response.payload,!coordination_host with
             | Journal_graph_runtime.Capture_projection_ready{root;round;command;presentation;result;failure},Some _ ->
@@ -5043,28 +5575,22 @@ let start
               acknowledgement::effects
             | _->effects in
           next, effects
-        | Some (request, result) ->
-               let admission_refresh, directive =
-                 Admission_refresh.complete state.admission_refresh ~request ~result
-               in
-               ( { state with admission_refresh }
-               , run_admission_directive set_state_and_effect directive :: effects ))
+        | Some event ->
+          let transition = Admission_refresh.step state.admission_refresh event in
+          ( { state with admission_refresh = transition.next }
+          , run_admission_effects set_state_and_effect transition.effects :: effects ))
         (state, []) responses in
       state, Effect.many (List.rev effects))
-  and run_admission_directive set_state_and_effect = function
-    | Admission_refresh.No_request -> Effect.ignore
-    | Request request ->
+  and run_admission_effects set_state_and_effect effects =
+    effects
+    |> List.map (fun (Admission_refresh.Inspect_admission request) ->
       if request.graph_generation <> !state_ref.graph_state.generation
       then Effect.ignore
       else Effect.bind
         (Effect.of_thunk (fun () ->
            deliver_output (submit (Journal_graph_request.Inspect_admission request))))
-        ~f:(fun delivery -> apply_graph_responses set_state_and_effect delivery.responses)
-  and update_admission set_state_and_effect transition =
-    set_state_and_effect (fun state ->
-      let admission_refresh, directive = transition state in
-      ( { state with admission_refresh }
-      , run_admission_directive set_state_and_effect directive ))
+        ~f:(fun delivery -> apply_graph_responses set_state_and_effect delivery.responses))
+    |> Effect.many
   in
   let retry_media_change_application () =
     let generation= !state_ref.next_request_generation in
@@ -5082,29 +5608,23 @@ let start
   let trigger_admission set_state_and_effect ~graph_generation ~graph_open =
     match current_owner() with
     | Some owner when owner.graph_generation=graph_generation ->
-      update_admission set_state_and_effect (fun state ->
-        Admission_refresh.trigger state.admission_refresh ~graph_generation ~graph_open)
+      set_state_and_effect (fun state ->
+        let transition =
+          Admission_refresh.step state.admission_refresh
+            (Refresh_requested { graph_generation; graph_open })
+        in
+        ( { state with admission_refresh = transition.next }
+        , run_admission_effects set_state_and_effect transition.effects ))
     | _ -> Effect.ignore
   in
   let apply_delivery_responses state delivery =
-    let state =
-      List.fold_left
-        (fun state response -> worker_response_transition state response)
-        state
-        delivery.Journal_graph_transport.responses
-    in
-    match delivery.error with
-    | None -> state
-    | Some message -> fail_graph_transport state message
+    step_root_delivery ~on_error:fail_graph_transport state delivery
   in
   let send request =
     Effect.bind
       (Effect.of_thunk (fun () -> deliver_output (submit request)))
       ~f:(fun delivery ->
-        match !set_state_ref with
-        | None -> Effect.ignore
-        | Some set_state ->
-          set_state (fun state -> apply_delivery_responses state delivery))
+        set_state_and_effect (fun state -> apply_delivery_responses state delivery))
   in
   retained_insertions_changed:=(fun()->
     match current_owner(),!coordination_host with
@@ -5134,7 +5654,7 @@ let start
                Mutations.mem current.mutation_id candidates)in
              let state=match capture with None->state|Some(capture,_)->{state with direct_capture=Some capture}in
              let routes=Rrbvec.fold_left(fun routes((command:Journal_graph_projection.create_child),_)->
-               Journal_routes.await_child_confirmation routes ~block_id:command.Journal_graph_projection.block_id)state.routes children in
+               route_state routes (Await_child_confirmation command.Journal_graph_projection.block_id))state.routes children in
              let children_effect=Rrbvec.fold_left(fun accumulated(command,_)->
                Effect.bind accumulated ~f:(fun()->send(Journal_graph_request.Create_child command)))Effect.ignore children in
              {state with routes},Effect.many(children_effect::
@@ -5236,10 +5756,11 @@ let start
     run_owned owner(fun()->Effect.of_thunk(fun()->match !coordination_host with
       | None->()
       | Some(_,host)->
-        let current,cleanup=Detail_observation.retain (!detail_observations_cell)
-          (observation_wanted (!state_ref).routes) in
-        let next,updates=Detail_observation.inspect current(Coordination_host.view host) in
-        detail_observations_cell:=next;
+        let cleanup=Detail_observation.step !detail_observations_cell
+          (Detail_observation.Retain(observation_wanted (!state_ref).routes)) in
+        let updates=Detail_observation.step cleanup.next
+          (Detail_observation.Inspect(Coordination_host.view host)) in
+        detail_observations_cell:=updates.next;
         let live context=match Journal_routes.at_entry (!state_ref).routes ~entry_id:context.Detail_observation.entry_id with
           | Some route->Journal_routes.detail_request_generation route=context.request_generation
             && Journal_routes.detail_block_id route=Some(Wc.Uuid.to_string context.root)
@@ -5251,7 +5772,7 @@ let start
           !coordinated_read_finished context.Detail_observation.owner request None
             (Some(Wc.observation_session sample.Wc.observation,Wc.observation_budget sample.observation))
             (Ok(Journal_graph_runtime.Query_result(Wc.Outline_block{uuid=context.Detail_observation.root;revision=None},sample.value))) in
-        Rrbvec.iter(function
+        let interpret = function
           | Detail_observation.Cancel_initial ticket->Coordination_host.post host(Coordination.Cancel ticket)
           | Forget_initial ticket->Coordination_host.post host(Coordination.Forget ticket)
           | Release handle->Coordination_host.post host(Coordination.Observation_returned handle)
@@ -5272,8 +5793,8 @@ let start
                (match sample.value with
                 | Worker_pure_data.V2_missing_block _->
                   Effect.run(set_state_and_effect(fun state->
-                    {state with routes=Journal_routes.observation_missing state.routes
-                      ~entry_id:context.entry_id ~request_generation:context.request_generation ~block_id},
+                    {state with routes=route_state state.routes (Observed_missing
+                      { entry_id = context.entry_id; request_generation = context.request_generation; block_id })},
                     Effect.of_thunk(fun()->forward context sample
                       (Journal_graph_runtime.plan_observed_block (!graph_runtime_cell) ~root:context.root))))
                 | Worker_pure_data.V2_present_block _->
@@ -5282,8 +5803,8 @@ let start
                    | Journal_routes.Detail->forward context sample
                      (Journal_graph_runtime.plan_observed_block (!graph_runtime_cell) ~root:context.root)
                    | _->Effect.run(set_state_and_effect(fun state->
-                     let routes=Journal_routes.observation_recover state.routes ~entry_id:context.entry_id
-                       ~request_generation:context.request_generation ~block_id in
+                     let routes=route_state state.routes (Observed_present
+                       { entry_id = context.entry_id; request_generation = context.request_generation; block_id }) in
                      favorites_event {state with routes} Invalidate,Effect.of_thunk(fun()->forward context sample
                        (Journal_graph_runtime.plan_observed_detail (!graph_runtime_cell)
                          ~generation:context.request_generation ~limit:context.maximum_children ~root:context.root)))))))
@@ -5298,7 +5819,9 @@ let start
               | Wc.Db_error error->record_worker_error state ~operation:"observeBlock" ~phase:"observation" error
               | _->report_ui_error state ~operation:"observeBlock" ~phase:"observation"
                 ~message:(coordinated_error_message error)))
-          | _->())(Rrbvec.append cleanup updates))));
+          | _->() in
+        List.iter interpret cleanup.effects;
+        List.iter interpret updates.effects)));
   let observe_graph_state
         set_state
         set_state_and_effect
@@ -5307,7 +5830,7 @@ let start
     if Option.exists(fun owner->not(runtime_owner_is_live !state_ref owner))(current_owner())
     then Effect.ignore else
     let update =
-      set_state (fun state ->
+      set_state_and_effect (fun state ->
         let state =
           match graph_state.phase, graph_state.error with
           | Graph_failed, Some error
@@ -5336,25 +5859,26 @@ let start
           | Graph_open, _
           | Graph_closing, _ -> None
         in
-        let state =
+        let state, after_install =
           if
             state.graph_state.generation <> graph_state.generation
             || state.graph_state.graph_id <> graph_state.graph_id
           then
-            step_root
-              state
+            root_event
               (Graph_replaced
                  { generation = graph_state.generation; graph_id = graph_state.graph_id })
-          else state
+              state
+          else state, Effect.ignore
         in
-        { state with
+        ( { state with
           graph_state
         ; write_enabled =
             (if graph_state.phase = Graph_open then state.write_enabled else false)
         ; graph_ready =
             (if graph_state.phase = Graph_open then state.graph_ready else false)
         ; graph_error
-        })
+          }
+        , after_install ))
     in
     if
       graph_state.phase <> Graph_open
@@ -5393,7 +5917,7 @@ let start
             | Some calendar ->
               let criteria = Option.fold ~none:Timeline_filter.all
                   ~some:(fun id -> Timeline_filter.applied (saved_filters id calendar)) graph_state.graph_id in
-              let days = Journal_filter_date.resolve_days criteria ~today:(Journal_calendar.local_day calendar) in
+              let days = Journal_filter_date.resolve_days (Timeline_filter.time criteria) ~today:(Journal_calendar.local_day calendar) in
               Journal_graph_runtime.set_timeline_filter (!graph_runtime_cell)
                 ~tags:(Timeline_filter.tags criteria) ~statuses:(Timeline_filter.statuses criteria) ~days;
               submit
@@ -5414,31 +5938,15 @@ let start
               let state =
                 { state with
                   favorites =
-                    Journal_routes.Favorites.create
-                      ~graph_generation:graph_state.generation
+                    initial_favorites ~graph_generation:graph_state.generation
                 ; favorites_media_roots = Rrbvec.empty
                 ; favorites_requests = []
-                ; graph_ready = false
-                ; feed_loaded = false
-                ; presented_feed_context = None
-                ; feed_refresh = None
-                ; graph_error = None
                 }
               in
-              match state.calendar with
-              | None -> state
-              | Some calendar ->
-                let context = feed_projection_context calendar in
-                { state with
-                  timeline =
-                    (Journal_timeline_state.empty ~today:context.local_day
-                     |> fun timeline ->
-                     Journal_timeline_state.begin_request
-                       timeline
-                       ~generation:feed_generation
-                       (Feed { cursor = None }))
-                ; next_request_generation = Int64.succ feed_generation
-                })
+              step_root state (Initial_feed_started
+                { request_generation = feed_generation
+                ; local_day = Option.map Journal_calendar.local_day state.calendar
+                }))
           in
           Effect.bind prepare ~f:(fun () ->
             Effect.bind
@@ -5448,7 +5956,7 @@ let start
                    !state_ref.calendar;
                  deliver_output output))
               ~f:(fun delivery ->
-                set_state (fun state -> apply_delivery_responses state delivery))))
+                set_state_and_effect (fun state -> apply_delivery_responses state delivery))))
       | Graph_closed | Graph_opening | Graph_closing | Graph_failed ->
         retire_graph_scope ();
         started_graph_generation := None;
@@ -5730,7 +6238,7 @@ let start
     if (manager.startup.local_access=Graph_service.Local_pending && not manager.startup.restoring_local && not manager.startup.authenticated) || (owner_changed && not graph_already_current)
     then (if manager.resident_graphs=[] then (retire_graph_scope (); started_graph_generation := None));
     if not manager.startup.authenticated then cancel_copy ();
-    let update = set_state (fun state ->
+    let update = set_state_and_effect (fun state ->
       let state=match manager.selected_graph with
         | Some id when state.manager=None && state.graph_state.graph_id=Some id
             && state.graph_state.generation=manager.startup.graph_generation ->
@@ -5740,7 +6248,7 @@ let start
           let focused=step_root state (Graph_focused {generation=manager.startup.graph_generation;graph_id=id}) in
           {focused with manager=Some manager;graph_catalog=Rrbvec.of_list manager.catalog}
         | _ -> state in
-      manager_state_transition state manager_state) in
+      defer_root_cleanup (manager_state_transition state manager_state)) in
     let sign_out =
       if (not manager.Graph_service.startup.authenticated) && !sign_out_in_flight
       then (
@@ -5939,13 +6447,8 @@ let start
                 Effect.bind
                   (Effect.of_thunk (fun () -> deliver_output output))
                   ~f:(fun delivery ->
-                    set_state (fun state ->
-                      let state =
-                        List.fold_left worker_response_transition state delivery.responses
-                      in
-                      match delivery.error with
-                      | Some message -> fail_feed_transport state message
-                      | None -> state)))
+                    set_state_and_effect (fun state ->
+                      step_root_delivery ~on_error:fail_feed_transport state delivery)))
             ]))
   in
   let handle_worker_event event =
@@ -6004,11 +6507,11 @@ let start
         ])
     | Worker.Response {outcome=Completed(Asset_imported _);_}->Effect.ignore
     | Worker.Response { request_id; outcome = Failed _ | Cancelled | Shutdown; _ }
-      when Option.fold ~none:false ~some:(fun (owned, _) -> owned = request_id) !unlock_request ->
-      let _, owner = Option.get !unlock_request in
+      when Option.fold ~none:false ~some:(fun (owned, _, _) -> owned = request_id) !unlock_request ->
+      let _, owner, challenge = Option.get !unlock_request in
       unlock_request := None;
-      if owner = unlock_owner !state_ref && (unlock_pending !state_ref.unlock)
-      then Effect.of_thunk (reject_unlock owner)
+      if owner = unlock_owner !state_ref && Unlock_presentation.pending !state_ref.unlock
+      then Effect.of_thunk (reject_unlock owner challenge)
       else Effect.ignore
     | Worker.Response { outcome = Completed (Asset_file _); _ } -> Effect.ignore
     | Worker.Response { outcome = Completed (Local_copy_inspected _ | Local_copy_deleted _); _ } -> Effect.ignore
@@ -6068,10 +6571,8 @@ let start
         let worker_error = service_error ~operation:"terminal" error in
         record_worker_error state ~operation:"terminal" worker_error
         |> fun state ->
-        let state = if (unlock_pending state.unlock) then
-          { state with unlock = unlock_rejected state.unlock }
-          else state in
-        terminal_graph_state state (Worker_graph_error (latest_worker_error state)))
+        let unlock = (Unlock_presentation.step state.unlock Worker_terminated).next in
+        terminal_graph_state { state with unlock } (Worker_graph_error (latest_worker_error state)))
   in
   let install_calendar set_state calendar =
     Journal_graph_runtime.set_calendar (!graph_runtime_cell) calendar;
@@ -6101,12 +6602,12 @@ let start
       !flush_restart_drafts ();
       calendar_foreground := false;
       Effect.bind (set_state (fun state -> {state with startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Foreground false)}))
+        step_startup_presentation state.startup_presentation (Foreground false)}))
         ~f:(fun () -> send_manager (Graph_service.Set_foreground false))
     | Ok (Foreground_resumed _) ->
       calendar_foreground := true;
       Effect.bind (set_state (fun state -> {state with startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Foreground true)}))
+        step_startup_presentation state.startup_presentation (Foreground true)}))
       ~f:(fun () -> Effect.bind (sample_calendar ()) ~f:(function
         | Error error ->
           Effect.many
@@ -6127,7 +6628,7 @@ let start
         if not(Account_pure_lifecycle.current !account_lifecycle claim)then state else
         let ticket=Journal_startup.Presentation.account_ticket state.startup_presentation in
         {state with account_user_id=Option.bind user_id timeline_account_id;
-          startup_presentation=Journal_startup.Presentation.step state.startup_presentation
+          startup_presentation=step_startup_presentation state.startup_presentation
           (Account(ticket,if user_id=None then No_user else User))}))
         ~f:(fun()->if Account_pure_lifecycle.current !account_lifecycle claim
           then send_manager(Graph_service.Reconcile_authenticated_user{user_id})else Effect.ignore)))) in
@@ -6140,8 +6641,7 @@ let start
     if Account_pure_lifecycle.waiting !account_lifecycle && coordination_stopped()
       && Hashtbl.length runtime_owners=0 && Hashtbl.length worker_owners=0
       && Rrbvec.length !retired_runtime_io=0 then (
-      let next,instructions=Account_pure_lifecycle.retired !account_lifecycle in
-      account_lifecycle:=next;
+      let instructions = step_account_lifecycle Previous_retired in
       Journal_pump.enqueue pump(fun()->Effect.run(run_account_instructions instructions))));
   let apply_authenticated_user ?ticket payload =
     let key=Option.value ticket ~default:(Journal_startup.Presentation.account_ticket !state_ref.startup_presentation) in
@@ -6149,7 +6649,7 @@ let start
       || Journal_platform.decode_authenticated_scope payload<>Ok(startup_scope !state_ref) then Effect.ignore else
     match Journal_platform.decode_authenticated_user payload with
     |Error _->set_root_state(fun state->{state with startup_presentation=
-      Journal_startup.Presentation.step state.startup_presentation(Account_error key)})
+      step_startup_presentation state.startup_presentation(Account_error key)})
     |Ok user_id->
       coordination_sdk_seen:=true;
       let needs_retirement=Rrbvec.exists(fun host->
@@ -6157,9 +6657,9 @@ let start
         && (Coordination.shutdown_state(Coordination_host.view host)<>Coordination.Active
           || match !coordination_host with Some((_,previous,_),active)when active==host->user_id<>Some previous|_->true))
         (all_coordination_hosts()) in
-      let next,instructions=Account_pure_lifecycle.observe !account_lifecycle ~needs_retirement
-        {ticket=key;user_id} in
-      account_lifecycle:=next;
+      let instructions =
+        step_account_lifecycle (Verified { verification = { ticket = key; user_id }; needs_retirement })
+      in
       Effect.bind(run_account_instructions instructions) ~f:(fun()->Effect.of_thunk(fun()->
         Journal_pump.enqueue pump(fun()-> !account_lifecycle_changed())))
   in
@@ -6175,19 +6675,19 @@ let start
     let unavailable () =
       coordination_account := Some None;
       Effect.bind (set_state (fun state -> {state with account_user_id=None;startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Account(ticket,No_local))}))
+        step_startup_presentation state.startup_presentation (Account(ticket,No_local))}))
         ~f:(fun () -> send_manager (Graph_service.Local_account_unavailable (startup_scope !state_ref,No_local_account))) in
     match decoded with
     | Error _ ->
       set_state (fun state -> {state with startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Account_error ticket)})
+        step_startup_presentation state.startup_presentation (Account_error ticket)})
     | Ok None -> unavailable ()
     | Ok (Some binding) ->
       if String.equal binding.managed_sync_origin !managed_sync_origin
          && ticket = Journal_startup.Presentation.account_ticket !state_ref.startup_presentation
       then Effect.bind (set_state (fun state -> {state with
         account_user_id=timeline_account_id binding.user_id;startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation (Account(ticket,Local))}))
+        step_startup_presentation state.startup_presentation (Account(ticket,Local))}))
         ~f:(fun () -> cancel_copy();shutdown_coordination();
           coordination_account := Some (Some binding.user_id);
           send_manager (Graph_service.Restore_local_account {user_id=binding.user_id}))
@@ -6220,7 +6720,7 @@ let start
     then Effect.of_thunk(fun()->
       if not !termination_in_flight then (
         !flush_restart_drafts ();
-        account_lifecycle:=Account_pure_lifecycle.stop !account_lifecycle;
+        ignore (step_account_lifecycle Stop);
         let owner=ensure_coordination() in
         termination_in_flight:=true;termination_host_completed:=false;
         termination_requires_host:=Result.is_ok owner;
@@ -6229,7 +6729,7 @@ let start
           |Error _->shutdown_coordination();Effect.run(send_manager Graph_service.Return_to_graph_picker)
           |Ok host->Effect.run(begin_host_change ~host Wc.Connection_will_stop ~f:(function
             |Error error->termination_in_flight:=false;
-              account_lifecycle:=Account_pure_lifecycle.resume !account_lifecycle;
+              ignore (step_account_lifecycle Resume);
               set_root_state(fun state->{state with local_copy_message=Some (Error (coordinated_error_message error))})
             |Ok()->termination_host_completed:=true;shutdown_coordination();finish_termination())));
         Effect.run(finish_termination())))
@@ -6297,7 +6797,7 @@ let start
     | Some context ->
       let generation = snapshot.next_request_generation in
       let criteria = Timeline_filter.applied snapshot.filters in
-      let days = Journal_filter_date.resolve_days criteria ~today:context.local_day in
+      let days = Journal_filter_date.resolve_days (Timeline_filter.time criteria) ~today:context.local_day in
       Journal_graph_runtime.set_timeline_filter (!graph_runtime_cell)
         ~tags:(Timeline_filter.tags criteria) ~statuses:(Timeline_filter.statuses criteria) ~days;
       let output =
@@ -6331,9 +6831,8 @@ let start
           else
             { state with
               timeline =
-                (Journal_timeline_state.empty ~today:context.local_day
-                 |> fun timeline ->
-                 Journal_timeline_state.begin_request timeline ~generation request)
+                advance_timeline (initial_timeline ~today:context.local_day)
+                  (Begin_request { generation; request })
             ; feed_loaded = false
             ; presented_feed_context = None
             ; feed_refresh = None
@@ -6344,16 +6843,8 @@ let start
         Effect.bind
           (Effect.of_thunk (fun () -> deliver_output output))
           ~f:(fun delivery ->
-            set_state (fun state ->
-              let state =
-                List.fold_left
-                  (fun state response -> step_root state (Completed response))
-                  state
-                  delivery.responses
-              in
-              match delivery.error with
-              | Some message -> fail_feed_transport state message
-              | None -> state)))
+            set_state_and_effect (fun state ->
+              step_root_delivery ~on_error:fail_feed_transport state delivery)))
   in
   let timeline_presentation_key state =
     Option.map (fun m -> startup_scope state,m.Graph_service.startup.graph_generation,m.startup.network_phase) state.manager
@@ -6402,67 +6893,76 @@ let start
   let timeline_drain_callback = function
     | None -> Effect.ignore
     | Some (generation, request) ->
-      let output = submit (worker_request generation request) in
-      Effect.bind
-        (set_state (fun state ->
-           if
-             Int64.equal state.next_request_generation generation
-             && Journal_timeline_state.next_request state.timeline = Some request
-           then
-             { state with
-               timeline =
-                 Journal_timeline_state.begin_request state.timeline ~generation request
-             ; next_request_generation = Int64.succ generation
-             }
-           else state))
-        ~f:(fun () ->
-          Effect.bind
-            (Effect.of_thunk (fun () -> deliver_output output))
-            ~f:(fun delivery ->
-              set_state (fun state ->
-                let state = apply_delivery_responses state delivery in
-                match delivery.error, request with
-                | Some message, Journal_timeline_state.Day { day; _ } ->
-                  { state with
-                    timeline =
-                      Journal_timeline_state.fail_day_request
-                        state.timeline
-                        ~generation
-                        ~day
-                        ~stale_cursor:false
-                        ~message
-                  }
-                | _ -> state)))
+      set_state_and_effect (fun state ->
+        if timeline_drain_key state <> Some (generation, request)
+        then state, Effect.ignore
+        else
+          let timeline = advance_timeline state.timeline (Begin_request { generation; request }) in
+          ( { state with timeline; next_request_generation = Int64.succ generation }
+          , Effect.bind
+              (Effect.of_thunk (fun () ->
+                 deliver_output (submit (worker_request generation request))))
+              ~f:(fun delivery ->
+                set_state_and_effect (fun state ->
+                  let state, after_install = apply_delivery_responses state delivery in
+                  let state =
+                    match delivery.error, request with
+                    | Some message, Journal_timeline_state.Day { day; _ } ->
+                      { state with
+                        timeline =
+                          advance_timeline state.timeline
+                            (Fail_day_request { generation; day; stale_cursor = false; message })
+                      }
+                    | _ -> state
+                  in
+                  state, after_install)) ))
+  in
+  let send_route_requests effects =
+    Effect.many
+      (List.map
+         (function
+           | Journal_routes.Send_graph_request request -> send request
+           | Discard_staged_attachment _ -> assert false)
+         effects)
   in
   let detail_drain_key state =
     if not state.graph_ready
     then None
     else (
+      let scope = Detail_outline.scope state.routes in
       match Journal_routes.initial_load state.routes with
-      | Some key -> Some (`Initial key)
+      | Some key -> Some (`Initial (scope, key))
       | None ->
         Option.bind (Journal_routes.detail state.routes) (fun detail ->
           Option.map
-            (fun block_id -> `Visible (Journal_detail.session_id detail, block_id))
+            (fun block_id -> `Visible (scope, Journal_detail.session_id detail, block_id))
             (Journal_detail.next_automatic_load detail)))
   in
   let prev_detail_drain_key = graph_ref (fun () -> (detail_drain_key initial_state)) in
   let detail_drain_callback = function
     | None -> Effect.ignore
-    | Some (`Initial key) ->
+    | Some (`Initial (scope, key)) ->
       set_state_and_effect (fun state ->
-        if state.graph_ready && Journal_routes.initial_load state.routes = Some key
+        if state.graph_ready
+           && Detail_outline.scope state.routes = scope
+           && Journal_routes.initial_load state.routes = Some key
         then (
-          let routes, requests = Journal_routes.load_initial state.routes in
-          { state with routes }, Effect.many (List.map send requests))
+          let { Journal_routes.next = routes; effects } =
+            Journal_routes.step state.routes Load_initial
+          in
+          { state with routes }, send_route_requests effects)
         else state, Effect.ignore)
-    | Some (`Visible (session, block_id)) ->
+    | Some (`Visible (scope, session, block_id)) ->
       set_state_and_effect (fun state ->
         match Journal_routes.detail state.routes with
-        | Some detail when state.graph_ready && Journal_detail.session_id detail = session
+        | Some detail when state.graph_ready
+            && Detail_outline.scope state.routes = scope
+            && Journal_detail.session_id detail = session
             && Journal_detail.next_automatic_load detail = Some block_id ->
-          let detail, requests = Journal_detail.step detail Load_next in
-          ( { state with routes = Journal_routes.update_detail state.routes detail }
+          let { Journal_detail.next = detail; effects = requests } =
+            Journal_detail.step detail Load_next
+          in
+          ( { state with routes = update_route_detail state.routes detail }
           , Effect.many (List.map send requests) )
         | _ -> state, Effect.ignore)
   in
@@ -6573,7 +7073,7 @@ let start
     let started = Mtime_clock.counter () in
     schedule_after delay (fun () -> Effect.run (set_root_state (fun state ->
       let elapsed = Mtime.Span.to_float_ns (Mtime_clock.count started) *. 1e-9 in
-      let next = Journal_startup.Presentation.step state.startup_presentation (Elapsed(key,elapsed)) in
+      let next = step_startup_presentation state.startup_presentation (Elapsed(key,elapsed)) in
       if next == state.startup_presentation then state else {state with startup_presentation=next})))
   in
   let detail_loading_key state =
@@ -6587,8 +7087,8 @@ let start
         if state.graph_state.generation <> graph_generation then state
            else (
           let elapsed = Mtime.Span.to_float_ns (Mtime_clock.count started) *. 1e-9 in
-          let routes = Journal_routes.observe_loading_delay state.routes
-            ~entry_id ~request_generation ~elapsed in
+          let routes = route_state state.routes
+            (Observe_loading_delay { entry_id; request_generation; elapsed }) in
              if routes == state.routes then state else { state with routes }))))
   in
   let sync_error_timer_generation = graph_ref (fun () -> 0) in
@@ -6668,22 +7168,25 @@ let start
     let with_direct_request next request =
       set_state_and_effect(fun _ -> next,send request)
     in
-    let open_block block_id =
-      let generation = snapshot.next_request_generation in
-      let routes =
-        Journal_routes.open_detail
-          snapshot.routes
-          ~block_id
-          ~request_generation:generation
-      in
-      with_direct_request
-        { snapshot with
-          routes
-        ; timeline = Journal_timeline_state.cancel_scroll snapshot.timeline
-        ; next_request_generation = Int64.succ generation
-        }
-        (Journal_graph_request.Load_detail
-           { block_id; after = None; limit = 128; request_generation = generation })
+    let open_block ~cancel_scroll block_id =
+      let target = Journal_routes.prepare_open snapshot.routes ~block_id in
+      set_state_and_effect (fun state ->
+        let generation = state.next_request_generation in
+        let { Journal_routes.next = routes; effects } =
+          Journal_routes.step state.routes (Open_detail (target, generation))
+        in
+        if effects = []
+        then state, Effect.ignore
+        else
+          ( { state with
+              routes
+            ; timeline =
+                (if cancel_scroll
+                 then advance_timeline state.timeline Cancel_scroll
+                 else state.timeline)
+            ; next_request_generation = Int64.succ generation
+            }
+          , send_route_requests effects ))
     in
     let open_favorite membership_id =
       match
@@ -6693,35 +7196,43 @@ let start
              = membership_id)
           (Journal_routes.Favorites.items snapshot.favorites)
       with
-      | Some item ->
-        let routes, request =
-          Journal_routes.open_favorite
-            snapshot.routes
-            ~request_generation:snapshot.next_request_generation
-            item
-        in
-        (match request with
-         | None -> Effect.ignore
-         | Some request ->
-           with_direct_request
-             { snapshot with
-               routes
-             ; next_request_generation = Int64.succ snapshot.next_request_generation
-             }
-             request)
+      | Some item -> open_block ~cancel_scroll:false (Journal_routes.favorite_block_id item)
       | None -> Effect.ignore
     in
+    let detail_scope = Detail_outline.scope snapshot.routes in
+    let detail_owner = Option.map owner_key (timeline_scope snapshot) in
+    let is_current_detail state =
+      Detail_outline.scope state.routes = detail_scope
+      && Option.map owner_key (timeline_scope state) = detail_owner
+      && Option.map owner_key !visible_owner = detail_owner
+    in
     let detail_event event =
-      match Journal_routes.detail snapshot.routes with
-      | None -> Effect.ignore
-      | Some previous ->
-        let detail, requests = Journal_detail.step previous event in
-        if detail == previous && requests = []
-        then Effect.ignore
-        else Effect.bind
-          (update (fun state ->
-             { state with routes = Journal_routes.update_detail state.routes detail }))
-          ~f:(fun () -> Effect.many (List.map send requests))
+      (* A queued native action may run after navigation. Read the owner and
+         compute both the transition and its requests in the same update. *)
+      set_state_and_effect (fun state ->
+        match Journal_routes.active_entry_id state.routes, Journal_routes.detail state.routes with
+        | Some entry_id, Some previous when is_current_detail state ->
+          let { Journal_detail.next; effects } = Journal_detail.step previous event in
+          let state =
+            if next == previous
+            then state
+            else { state with routes = update_route_detail ~entry_id state.routes next }
+          in
+          state, Effect.many (List.map send effects)
+        | _ -> state, Effect.ignore)
+    in
+    let with_live_detail_save revision f =
+      set_state_and_effect (fun state ->
+        match Journal_routes.active_entry_id state.routes, Journal_routes.detail state.routes with
+        | Some entry_id, Some detail
+          when is_current_detail state
+               && state.modal = Append_sheet
+               && state.write_enabled
+               && state.pending_delete = None
+               && state.pending_status = None
+               && Journal_detail.composer_revision detail = revision ->
+          f state entry_id detail
+        | _ -> state, Effect.ignore)
     in
     let update_draft ~toggle source =
       if
@@ -6732,9 +7243,8 @@ let start
       else
         update (fun state ->
           match Journal_routes.detail state.routes with
-          | None -> state
-          | Some detail ->
-            let detail = Journal_detail.update_child_source detail source in
+          | Some detail when is_current_detail state ->
+            let detail = (Journal_detail.step detail (Edit_child_source source)).next in
             let selecting =
               toggle
               && Option.fold
@@ -6744,26 +7254,23 @@ let start
                    (Journal_detail.child_capture detail)
             in
             let detail =
-              if not toggle
-              then detail
-              else if selecting
-              then (
-                match state.task_catalog.default_status with
-                | Some uuid ->
-                  Journal_detail.set_child_task
-                    detail
-                    (Journal_model.Status
-                       (Logseq_db_types.Graph_types.Uuid.to_string uuid))
-                | None -> detail)
-              else Journal_detail.set_child_task detail Journal_model.No_status
+              match toggle, state.task_catalog.default_status with
+              | true, Some uuid ->
+                (Journal_detail.step detail
+                   (Toggle_child_task
+                      (Journal_model.Status (Logseq_db_types.Graph_types.Uuid.to_string uuid)))).next
+              | true, None when not selecting ->
+                (Journal_detail.step detail (Toggle_child_task Journal_model.Default_status)).next
+              | _ -> detail
             in
             { state with
-              routes = Journal_routes.update_detail state.routes detail
+              routes = update_route_detail state.routes detail
             ; modal =
                 (if selecting && state.task_catalog.default_status = None
                  then Status_sheet "append-draft"
                  else state.modal)
-            })
+            }
+          | _ -> state)
     in
     let admit_direct_capture source =
       match
@@ -6780,8 +7287,9 @@ let start
         let capture =
           match snapshot.direct_capture with
           | None ->
-            Journal_capture.create ~session_number:snapshot.next_local_sequence ~source
-          | Some capture -> Journal_capture.update_source capture ~source
+            Journal_capture.initial { session_number = snapshot.next_local_sequence; source }
+            |> Result.get_ok
+          | Some capture -> (Journal_capture.step capture (Replace_source source)).next
         in
         (match Journal_capture.phase capture with
          | Saving -> Effect.ignore
@@ -6851,9 +7359,9 @@ let start
     in
     match payload with
     | Startup_retry ->
-      account_lifecycle:=Account_pure_lifecycle.invalidate !account_lifecycle;
+      ignore (step_account_lifecycle Invalidate);
       Effect.bind (update (fun state -> {state with startup_presentation=
-        Journal_startup.Presentation.step state.startup_presentation Retry})) ~f:(fun () -> managed_startup)
+        step_startup_presentation state.startup_presentation Retry})) ~f:(fun () -> managed_startup)
     | Open_asset_settings ->
       update (fun state -> { state with asset_settings_open = true })
     | Open_feature_demos ->
@@ -6948,14 +7456,14 @@ let start
           (match Journal_routes.detail state.routes with
            | None -> state
            | Some detail ->
-             let next = Journal_detail.apply_child_edit detail edit in
+             let next = (Journal_detail.step detail (Edit_child edit)).next in
              if next == detail
              then state
-             else { state with routes = Journal_routes.update_detail state.routes next })
+             else { state with routes = update_route_detail state.routes next })
         | _, Some { startup = { awaiting_e2ee_password = true; _ }; _ }
         | _, Some { startup = { failure = Some During_e2ee; _ }; _ }
-          when not (unlock_pending state.unlock) ->
-          let e2ee_password = Journal_capture.apply_text_edit state.e2ee_password edit in
+          when not (Unlock_presentation.pending state.unlock) ->
+          let e2ee_password = (Journal_capture.step state.e2ee_password (Native_edit edit)).next in
           (* A mount-time echo produces an identical capture; rebuilding the
              record would republish the model and remount the field, which
              echoes again — an unbounded render loop. *)
@@ -6989,7 +7497,7 @@ let start
       when Journal_routes.destination snapshot.routes = Journal_routes.Favorites ->
       Effect.ignore
     | Native_payload (Ui.Event.Payload.Visible_range range) ->
-      let total = Int64.of_int (Journal_timeline_state.total_count snapshot.timeline) in
+      let total = Int64.of_int (Journal_timeline_state.retained_slot_count snapshot.timeline) in
       let bounded value = Int64.to_int (Int64.min total (Int64.max 0L value)) in
       let first = bounded range.first_index in
       let last = bounded range.last_exclusive in
@@ -7016,13 +7524,13 @@ let start
         (!media_runtime_cell)
         (collect first []);
       let observe timeline =
-        let total_count = Journal_timeline_state.total_count timeline in
+        let total_count = Journal_timeline_state.retained_slot_count timeline in
         let bounded value =
           value |> Int64.max 0L |> Int64.min (Int64.of_int total_count) |> Int64.to_int
         in
         let first_index = bounded range.first_index in
         let last_exclusive = bounded range.last_exclusive in
-        Journal_timeline_state.observe_visible_range timeline ~first_index ~last_exclusive
+        advance_timeline timeline (Observe_visible_range { first_index; last_exclusive })
       in
       (* Redelivery does not change the pure timeline. Avoid scheduling a
              no-op model update, which would recreate native menu bindings. *)
@@ -7039,11 +7547,11 @@ let start
         | Diagnostics ->
           { state with
             modal = No_modal
-          ; admission_refresh = Admission_refresh.close state.admission_refresh
+          ; admission_refresh = (Admission_refresh.step state.admission_refresh Closed).next
           }
         | No_modal | Feature_demos -> state
         | Capture_sheet -> step_root state Capture_closed
-        | Filters_sheet -> { state with modal = No_modal; filters = Timeline_filter.cancel state.filters }
+        | Filters_sheet -> cancel_filters state
         | Append_sheet | Status_sheet _ | Error_info | Cache_reset_confirmation _ ->
           { state with modal = No_modal })
     | Media_range (owner, first, last)
@@ -7226,7 +7734,7 @@ let start
                       |head::rest->head::insert(index-1)rest in
                     let ids=if List.mem graph_id kept then kept else insert index kept in
                     Effect.bind(set_root_state(fun state->{state with resident_replacement=None;
-                      startup_presentation=Journal_startup.Presentation.step state.startup_presentation Begin_operation;
+                      startup_presentation=step_startup_presentation state.startup_presentation Begin_operation;
                       graph_picker_open=false;local_copy_message=None})) ~f:(fun()->
                       Effect.bind(send_manager(Graph_service.Configure_resident_graphs ids))
                         ~f:(fun()->send_manager(Graph_service.Focus_resident_graph graph_id))))))
@@ -7246,13 +7754,13 @@ let start
              error.recovery=Some Journal_startup.Retry_graph_open)
              (Journal_startup.derive ~snapshot:m ~graph:snapshot.graph_state).error) snapshot.manager in
          if retry_local then
-           Effect.bind (update (fun state->{state with startup_presentation=Journal_startup.Presentation.step state.startup_presentation Begin_operation;
+           Effect.bind (update (fun state->{state with startup_presentation=step_startup_presentation state.startup_presentation Begin_operation;
            graph_picker_open=false;resident_replacement=None;
              local_copy_check=None;local_copy_message=None;modal=No_modal}))
              ~f:(fun ()->send_manager (Graph_service.Select_graph graph_id))
          else if not (List.mem graph_id ids) && List.length ids>=3 then
            update (fun state->{state with resident_replacement=Some value})
-         else Effect.bind (update (fun state->{state with startup_presentation=Journal_startup.Presentation.step state.startup_presentation Begin_operation;
+         else Effect.bind (update (fun state->{state with startup_presentation=step_startup_presentation state.startup_presentation Begin_operation;
            graph_picker_open=false;resident_replacement=None;
            local_copy_check=None;local_copy_message=None;modal=No_modal})) ~f:(fun ()->
              let configured=if List.mem graph_id ids then ids else ids @ [graph_id] in
@@ -7276,7 +7784,7 @@ let start
       update (fun state -> step_root state Capture_opened)
     | Close_composer -> update (fun state -> step_root state Capture_closed)
     | Discard_capture ->
-      update (fun state -> step_root state Capture_discarded)
+      set_state_and_effect (root_event Capture_discarded)
     | Capture_attach value ->
       update (fun state ->
         match current_composer_owner state with
@@ -7308,24 +7816,24 @@ let start
              (picker_owner state)
              (Some (Local_capture_failure message)))
        | Journal_asset_import.Removed token ->
-         update (fun state -> finish_cleanup (with_cleanup (fun ~discard ->
-           match current_composer_owner state with
-           | Some owner when not (composer_saving state owner) ->
-             map_composer_capture state owner ~f:(fun capture ->
-               if Journal_capture.retry_identity_locked capture then capture else (
-               List.iter
-                 (fun staged ->
-                    if String.equal (Journal_asset_import.staged_token staged) token
-                    then discard staged)
-                 (Journal_capture.pending_attachments capture);
-               Journal_capture.remove_attachment capture ~token))
-           | _ -> state)))
+         set_state_and_effect (fun state ->
+           with_cleanup (fun ~discard ->
+             match current_composer_owner state with
+             | Some owner when not (composer_saving state owner) ->
+               map_composer_capture state owner ~f:(fun capture ->
+                 if Journal_capture.retry_identity_locked capture then capture else (
+                   List.iter
+                     (fun staged ->
+                        if String.equal (Journal_asset_import.staged_token staged) token
+                        then discard staged)
+                     (Journal_capture.pending_attachments capture);
+                   (Journal_capture.step capture (Remove_attachment token)).next))
+             | _ -> state)
+           |> defer_root_cleanup)
        | Journal_asset_import.Picked_batch (items, request_id, error) ->
-         update (fun state ->
-           step_root state (Capture_assets_picked (items, request_id, error)))
+         set_state_and_effect (root_event (Capture_assets_picked (items, request_id, error)))
        | Journal_asset_import.Picked (staged, request_id) ->
-         update (fun state ->
-           step_root state (Capture_asset_picked (staged, request_id))))
+         set_state_and_effect (root_event (Capture_asset_picked (staged, request_id))))
     | (Capture_task_on | Capture_task_off) as action ->
       update (fun state ->
         step_root state (Capture_task_intent (action = Capture_task_on)))
@@ -7339,12 +7847,12 @@ let start
         | Some detail ->
           let detail =
             if Journal_detail.child_capture detail = None
-            then Journal_detail.update_child_source detail ""
+            then (Journal_detail.step detail (Edit_child_source "")).next
             else detail
           in
           { state with
             modal = Append_sheet
-          ; routes = Journal_routes.update_detail state.routes detail
+          ; routes = update_route_detail state.routes detail
           })
     | Close_status ->
       update (fun state ->
@@ -7358,7 +7866,8 @@ let start
       set_state_and_effect (fun state ->
         if state.modal <> No_modal || not state.graph_ready || Journal_routes.destination state.routes <> Journals
         then state, Effect.ignore else
-        let filters = Timeline_filter.open_sheet (Timeline_filter.cancel state.filters) in
+        let closed = (Timeline_filter.step state.filters Cancel).next in
+        let filters = (Timeline_filter.step closed Open_sheet).next in
         incr filter_sheet_epoch;
         let sheet_epoch = !filter_sheet_epoch in
         let selected = Timeline_filter.tags (Timeline_filter.applied filters) in
@@ -7369,7 +7878,9 @@ let start
                     ; resolve_filter_tag_labels ~owner ~sheet_epoch selected ])
     | Edit_filters edit ->
       update (fun state ->
-        if state.modal = Filters_sheet then { state with filters = Timeline_filter.edit state.filters edit; filter_error = None } else state)
+        if state.modal = Filters_sheet then
+          { state with filters = (Timeline_filter.step state.filters (Edit edit)).next; filter_error = None }
+        else state)
     | (Edit_filter_tag_text _ | More_filter_tags | Retry_filter_tags) as action ->
       let owner = current_owner () in
       set_state_and_effect (fun state ->
@@ -7392,12 +7903,12 @@ let start
           let picker = state.filter_tag_picker in
           let labels = (tag.uuid, tag.title) :: List.remove_assoc tag.uuid picker.labels in
           { state with filter_tag_picker = { picker with labels };
-            filters = Timeline_filter.edit state.filters (Toggle_tag tag.uuid) }
+            filters = (Timeline_filter.step state.filters (Edit (Toggle_tag tag.uuid))).next }
         | _ -> state)
     | Close_filters sheet_epoch ->
       update (fun state ->
         if state.modal = Filters_sheet && state.filter_tag_picker.sheet_epoch = sheet_epoch
-        then { state with modal = No_modal; filters = Timeline_filter.cancel state.filters }
+        then cancel_filters state
         else state)
     | Reset_filter_error epoch ->
       update (fun state ->
@@ -7415,10 +7926,10 @@ let start
           if state.modal = Filters_sheet then
             { state with filter_error = Some message }
           else show_sync_error state (Non_worker_sync_failure message) in
-        match state.graph_state.graph_id, state.calendar, submit state.filters command with
-        | Some graph_id, Some calendar, Ok { next = filters; replacement } ->
+        match state.graph_state.graph_id, state.calendar, step state.filters (Submit command) with
+        | Some graph_id, Some calendar, { next = filters; effects = [Submitted (Ok replacement)] } ->
           let today = Journal_calendar.local_day calendar in
-          (match Journal_filter_date.resolve_days (applied filters) ~today with
+          (match Journal_filter_date.resolve_days (time (applied filters)) ~today with
            | exception Invalid_argument reason -> report reason
            | _ ->
              if not (Option.fold ~none:true ~some:(save_filters graph_id) replacement)
@@ -7428,10 +7939,10 @@ let start
                let next = { state with modal; filters; filter_error = None } in
                if applied filters = applied state.filters then next else
                { next with feed_loaded = false; feed_refresh = None
-               ; timeline = Journal_timeline_state.empty ~today
+               ; timeline = initial_timeline ~today
                ; timeline_structure_revision = state.timeline_structure_revision + 1
                ; presented_feed_context = None })
-        | _, _, Error error ->
+        | _, _, { effects = [Submitted (Error error)]; _ } ->
           report (match error with
             | Invalid_time Invalid_count -> "Enter a valid positive count."
             | Invalid_preferences Empty_name -> "Enter a filter name."
@@ -7444,19 +7955,21 @@ let start
         | _ -> state)
     | Open_diagnostics ->
       set_state_and_effect (fun state ->
-        let admission_refresh, directive =
-          Admission_refresh.open_
+        let transition =
+          Admission_refresh.step
             state.admission_refresh
-            ~graph_generation:state.graph_state.generation
-            ~graph_open:(state.graph_state.phase = Graph_open)
+            (Opened
+               { graph_generation = state.graph_state.generation
+               ; graph_open = (state.graph_state.phase = Graph_open)
+               })
         in
-        ( { state with modal = Diagnostics; admission_refresh }
-        , run_admission_directive set_state_and_effect directive ))
+        ( { state with modal = Diagnostics; admission_refresh = transition.next }
+        , run_admission_effects set_state_and_effect transition.effects ))
     | Close_diagnostics ->
       update (fun state ->
         { state with
           modal = No_modal
-        ; admission_refresh = Admission_refresh.close state.admission_refresh
+        ; admission_refresh = (Admission_refresh.step state.admission_refresh Closed).next
         })
     | Open_error_info ->
       update (fun state ->
@@ -7522,7 +8035,7 @@ let start
         | _ -> state, Effect.ignore)
     | Sign_out ->
       pending_resident_selection:=None;
-      account_lifecycle:=Account_pure_lifecycle.invalidate !account_lifecycle;
+      ignore (step_account_lifecycle Invalidate);
       begin_host_change Wc.Account_will_change ~f:(function
         |Error error->set_root_state(fun state->{state with local_copy_message=Some (Error (coordinated_error_message error))})
         |Ok()->
@@ -7530,33 +8043,42 @@ let start
           pending_startup_commands:=[];Hashtbl.clear pending_scope_refreshes;
           cancel_copy();retire_graph_scope();started_graph_generation:=None;
           sign_out_in_flight:=true;
-          Effect.bind(set_root_state(fun state->let state=step_root state Account_cleared in
-            {state with startup_presentation=Journal_startup.Presentation.step state.startup_presentation Signed_out}))
+          Effect.bind(set_root_state_and_effect(fun state->
+            let state, after_install = root_event Account_cleared state in
+            {state with startup_presentation=step_startup_presentation state.startup_presentation Signed_out},
+            after_install))
             ~f:(fun()->Effect.bind(send_manager(Graph_service.Reconcile_authenticated_user{user_id=None}))
               ~f:(fun()->shutdown_coordination();Effect.ignore)))
-    | Submit_e2ee_password ->
-      let password = Journal_capture.source snapshot.e2ee_password in
-      let challenge = Option.bind snapshot.manager (fun manager -> Unlock.unlock_challenge manager.unlock) in
-      if
-        (unlock_pending snapshot.unlock)
-        || Option.is_none challenge
-        || String.equal (String.trim password) ""
-      then Effect.ignore
-      else (
-        unlock_log "phase=submit pending=true challenge_advertised=%b failure=%s"
-          (Option.fold ~none:false ~some:(fun manager -> manager.Graph_service.startup.awaiting_e2ee_password) snapshot.manager)
-          (unlock_failure (Option.bind snapshot.manager (fun manager -> manager.Graph_service.startup.failure)));
-        Effect.bind
-          (update (fun state ->
-             { state with
-               unlock = Unlock_queued (Option.get challenge)
-             ; e2ee_password =
-                 Journal_capture.create
-                   ~session_number:state.next_local_sequence
-                   ~source:""
-             ; next_local_sequence = Int64.succ state.next_local_sequence
-             }))
-          ~f:(fun () -> send_manager (Graph_service.Submit_e2ee_password (Option.get challenge, password))))
+    | Submit_e2ee_password (challenge, editor) ->
+      set_state_and_effect (fun state ->
+        if not (ID.Text_input.Session_id.equal editor (Journal_capture.session_id state.e2ee_password))
+        then state, Effect.ignore
+        else
+          let password = Journal_capture.source state.e2ee_password in
+          let submission =
+            Unlock_presentation.step state.unlock (Password_submitted (challenge, password)) in
+          let interpret = function
+            | Unlock_presentation.Send_password (challenge, password) ->
+              Effect.of_thunk (fun () ->
+                unlock_log "phase=submit pending=true challenge_advertised=%b failure=%s"
+                  (Option.exists
+                     (fun manager -> manager.Graph_service.startup.awaiting_e2ee_password)
+                     state.manager)
+                  (unlock_failure
+                     (Option.bind state.manager (fun manager -> manager.Graph_service.startup.failure)));
+                Effect.run (send_manager (Graph_service.Submit_e2ee_password (challenge, password))))
+          in
+          match submission.effects with
+          | [] -> state, Effect.ignore
+          | effects ->
+            ( { state with
+                unlock = submission.next
+              ; e2ee_password =
+                  Journal_capture.initial { session_number = state.next_local_sequence; source = "" }
+                  |> Result.get_ok
+              ; next_local_sequence = Int64.succ state.next_local_sequence
+              }
+            , Effect.many (List.map interpret effects) ))
     | Request_local_cache_reset ->
       update (fun state -> { state with graph_picker_open = true; modal = No_modal })
     | Timeline_retry value ->
@@ -7564,103 +8086,86 @@ let start
        | None -> Effect.ignore
        | Some day ->
          update (fun state ->
-           { state with timeline = Journal_timeline_state.retry_day state.timeline ~day }))
-    | Detail_open value -> open_block value
+           { state with timeline = advance_timeline state.timeline (Retry_day { day }) }))
+    | Detail_open value -> open_block ~cancel_scroll:true value
     | Detail_visible_range (first, last) ->
       detail_event (Observe_visible_range (first, last))
     | Detail_more value -> detail_event (Load_more value)
     | Detail_task_intent value -> update_draft ~toggle:true value
     | Detail_retry ->
-      (match Journal_routes.detail snapshot.routes with
-       | None ->
-         let generation = snapshot.next_request_generation in
-         let routes, request =
-           Journal_routes.retry_detail snapshot.routes ~request_generation:generation
-         in
-         (match request with
-          | None -> Effect.ignore
-          | Some request ->
-            with_direct_request
-              { snapshot with routes; next_request_generation = Int64.succ generation }
-              request)
-       | Some detail ->
-         let number = snapshot.next_local_sequence in
+      set_state_and_effect (fun state ->
+        if not (is_current_detail state) || Option.is_some (Journal_routes.detail state.routes)
+        then state, Effect.ignore
+        else
+          let entry_id = Journal_routes.active_entry_id state.routes in
+          let generation = state.next_request_generation in
+          let { Journal_routes.next = routes; effects } =
+            Journal_routes.step state.routes
+              (Retry_detail { entry_id; request_generation = generation })
+          in
+          if effects = []
+          then state, Effect.ignore
+          else
+            ( { state with routes; next_request_generation = Int64.succ generation }
+            , send_route_requests effects ))
+    | Detail_retry_child revision ->
+      with_live_detail_save revision (fun state entry_id detail ->
          let detail, request = Journal_detail.retry detail in
-         (match request with
-          | None -> Effect.ignore
-          | Some request ->
-            with_direct_request
-              { snapshot with
-                routes = Journal_routes.update_detail snapshot.routes detail
+         match request with
+         | None -> state, Effect.ignore
+         | Some request ->
+           ( { state with
+               routes = update_route_detail ~entry_id state.routes detail
+             ; next_local_sequence = Int64.succ state.next_local_sequence
+             }
+           , send request ))
+    | Detail_submit revision ->
+      with_live_detail_save revision (fun state entry_id detail ->
+        match state.calendar, Journal_detail.child_capture detail with
+        | Some _, Some capture ->
+          let owner = Detail_composer (entry_id, Journal_routes.detail_request_generation state.routes) in
+          let fail message =
+            set_composer_error state owner (Some (Local_capture_failure message)), Effect.ignore
+          in
+          let source = Journal_capture.source capture in
+          let detail = (Journal_detail.step detail (Edit_child_source source)).next in
+          let number = state.next_local_sequence in
+          let install detail =
+            { state with routes = update_route_detail ~entry_id state.routes detail }
+          in
+          let send_admitted state request =
+            ( { state with
+                capture_error = None
+              ; capture_error_owner = None
               ; next_local_sequence = Int64.succ number
               }
-              request))
-    | Detail_submit value
-      when snapshot.write_enabled
-           && snapshot.pending_delete = None
-           && snapshot.pending_status = None ->
-      (match Journal_routes.detail snapshot.routes, snapshot.calendar with
-       | Some detail, Some _ ->
-         let detail = Journal_detail.update_child_source detail value in
-         (match Journal_calendar.Sampler.sample calendar_sampler with
-          | Error error ->
-            update (fun state ->
-              set_composer_error
-                state
-                (Detail_composer
-                   ( Option.get (Journal_routes.active_entry_id state.routes)
-                   , Journal_routes.detail_request_generation state.routes ))
-                (Some (Local_capture_failure (Journal_calendar.error_message error))))
-          | Ok calendar ->
-            Journal_graph_runtime.set_calendar (!graph_runtime_cell) calendar;
-            let creation_time = Journal_time.of_calendar calendar |> Result.get_ok in
-            let number = snapshot.next_local_sequence in
-            let admission =
-              with_block_identity
-                ~creation_time
-                ~f:(fun block_id ->
-                  if
-                    match Journal_detail.mode detail with
-                    | Failed _ -> true
-                    | _ -> false
-                  then (match Journal_detail.retry detail with
-                    | _,Some _ as retry->retry
-                    | _,None->Journal_detail.admit_child detail
+            , send request )
+          in
+          (match Journal_detail.retry detail with
+           | detail, Some request -> send_admitted (install detail) request
+           | detail, None ->
+             (match Journal_calendar.Sampler.sample calendar_sampler with
+              | Error error -> fail (Journal_calendar.error_message error)
+              | Ok calendar ->
+                let creation_time = Journal_time.of_calendar calendar |> Result.get_ok in
+                let admission =
+                  with_block_identity
+                    ~creation_time
+                    ~f:(fun block_id ->
+                      Journal_detail.admit_child detail
                         ~mutation_id:(fresh_identity ())
                         ~calendar_generation:(Journal_calendar.generation calendar)
                         ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string block_id)
-                        ~sibling_order:(sibling_order number) ~creation_time)
-                  else
-                    Journal_detail.admit_child
-                      detail
-                      ~mutation_id:(fresh_identity ())
-                      ~calendar_generation:(Journal_calendar.generation calendar)
-                      ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string block_id)
-                      ~sibling_order:(sibling_order number)
-                      ~creation_time)
-                ()
-            in
-            (match admission with
-             | Error message ->
-               update (fun state ->
-                 set_composer_error
-                   state
-                   (Detail_composer
-                      ( Option.get (Journal_routes.active_entry_id state.routes)
-                      , Journal_routes.detail_request_generation state.routes ))
-                   (Some (Local_capture_failure message)))
-             | Ok (detail, None) -> update(fun state->{state with routes=Journal_routes.update_detail state.routes detail})
-             | Ok (detail, Some request) ->
-               with_direct_request
-                 { snapshot with
-                   calendar = Some calendar
-                 ; routes = Journal_routes.update_detail snapshot.routes detail
-                 ; capture_error = None
-                 ; capture_error_owner = None
-                 ; next_local_sequence = Int64.succ number
-                 }
-                 request))
-       | None, _ | _, None -> Effect.ignore)
+                        ~sibling_order:(sibling_order number)
+                        ~creation_time)
+                    ()
+                in
+                (match admission with
+                 | Error message -> fail message
+                 | Ok (detail, None) -> install detail, Effect.ignore
+                 | Ok (detail, Some request) ->
+                   send_admitted { (install detail) with calendar = Some calendar } request)))
+        | _ -> state, Effect.ignore)
     | Timeline_status value ->
       let block_id = value in
       (match
@@ -7696,21 +8201,19 @@ let start
              modal = Capture_sheet
            ; direct_capture =
                Option.map
-                 (fun capture -> Journal_capture.with_task_state capture task_state)
+                 (fun capture -> (Journal_capture.step capture (Set_task_state task_state)).next)
                  state.direct_capture
            })
        | Status_sheet "append-draft", true, None, None, Some task_state ->
          update (fun state ->
-           { state with
-             modal = Append_sheet
-           ; routes =
-               (match Journal_routes.detail state.routes with
-                | None -> state.routes
-                | Some detail ->
-                  Journal_routes.update_detail
-                    state.routes
-                    (Journal_detail.set_child_task detail task_state))
-           })
+           match state.modal, Journal_routes.detail state.routes with
+           | Status_sheet "append-draft", Some detail when is_current_detail state ->
+             { state with
+               modal = Append_sheet
+             ; routes = update_route_detail
+                 state.routes (Journal_detail.step detail (Set_child_task task_state)).next
+             }
+           | _ -> state)
        | Status_sheet block_id, true, None, None, Some task_state ->
          (match block_in_timeline snapshot.timeline block_id with
           | None -> update (fun state -> { state with modal = No_modal })
@@ -7803,7 +8306,7 @@ let start
           | Block id -> begin_copy id
           | Page _ -> Effect.ignore)
        | None -> Effect.ignore)
-    | Timeline_open_block value -> open_block value
+    | Timeline_open_block value -> open_block ~cancel_scroll:true value
     | Favorite_open_block value -> open_favorite value
     | _ -> Effect.ignore
   in
@@ -8047,7 +8550,7 @@ let start
       |Some recovered->
         {state with draft_graph=Some graph_id;
           direct_capture=(match state.direct_capture with Some _ as existing->existing|None->recovered.capture_draft);
-          routes=Journal_routes.restore_drafts state.routes recovered.append_drafts;
+          routes=route_state state.routes (Restore_drafts recovered.append_drafts);
           graph_drafts=Graph_drafts.remove key graph_drafts} in
   let draft_snapshot state =
     let add state saved = match state.graph_state.graph_id with
@@ -8221,6 +8724,8 @@ let start
             && left.last_error_attention = right.last_error_attention
       | _ -> false
     else if (not left.graph_ready) || not right.graph_ready
+         || Unlock_presentation.challenge_ready left.unlock
+         || Unlock_presentation.challenge_ready right.unlock
     then left == right
     else
       Journal_startup.Presentation.equal_presentation left.startup_presentation right.startup_presentation
@@ -8388,11 +8893,13 @@ let start
                ~on_save:
                  (bind_action
                     dispatch
-                    (Detail_action
+                   (Detail_action
                        ( Detail_outline.scope state.routes
-                       , match Journal_detail.mode detail with
-                         | Failed _ when snd(Journal_detail.retry detail)<>None -> Detail_retry
-                         | _ -> Detail_submit (Journal_capture.source capture) )))
+                       , let revision = Journal_detail.composer_revision detail in
+                         match Journal_detail.mode detail with
+                         | Failed _ when snd(Journal_detail.retry detail)<>None ->
+                           Detail_retry_child revision
+                         | _ -> Detail_submit revision )))
                ~error:
                  (match Journal_detail.mode detail with
                   | Failed message -> Some message
@@ -8619,7 +9126,7 @@ let start
                  if current.graph_state.generation <> state.graph_state.generation
                  then current
                  else (
-                   let routes = Journal_routes.accept_path current.routes path in
+                   let routes = route_state current.routes (Native_path_changed path) in
                    if routes == current.routes
                    then current
                    else { current with routes; modal = No_modal }))))
@@ -8677,7 +9184,7 @@ let start
                                      | Some detail ->
                                        { current with
                                          routes =
-                                           Journal_routes.update_detail_at
+                                           update_route_detail
                                              current.routes
                                              ~entry_id:entry.id
                                              (Journal_detail.complete_reveal
@@ -9012,7 +9519,10 @@ let start
       let scroll=Ui.Event.Handler.create(fun value->
         match V.Native_list.completion_of_payload value with
         | None->() | Some completion -> owned_update (fun state->
-          let timeline=Journal_timeline_state.complete_scroll state.timeline ~token:completion.token ~outcome:completion.outcome in
+          let timeline =
+            advance_timeline state.timeline
+              (Complete_scroll { token = completion.token; outcome = completion.outcome })
+          in
           if timeline==state.timeline then state else {state with timeline}) ()) in
       Hashtbl.replace refreshers key update;
       update (root ());
@@ -9424,7 +9934,6 @@ module For_testing = struct
       | Detail_action (_, Detail_delete id) -> on_action (Delete_block id)
       | Detail_action (_, Detail_more id) -> on_action (Load_more id)
       | Detail_action (_, Detail_retry) -> on_action Retry
-      | Detail_action (_, Detail_submit source) -> on_action (Submit source)
       | Detail_action (_, Detail_task_intent source) -> on_action (Task_intent source)
       | _ -> ()
     in
@@ -9435,31 +9944,13 @@ module For_testing = struct
       { send; native = Ui.Event.Handler.create (fun _ -> ()) }
   ;;
 
-  let diagnostics_page dispatch =
-    diagnostics_page
-      ~snapshot:None
-      ~graph:{ generation = 0; graph_id = None; phase = Graph_closed; error = None }
-      ~admission:Admission_refresh.Unavailable
-      (Some { groups = [] })
-      (ignore_dispatch dispatch)
-  ;;
-
   let read_block_entropy = read_block_entropy
   let with_block_identity = with_block_identity
 
   let favorites_page result =
-    let favorites, requests =
-      Journal_routes.Favorites.step
-        (Journal_routes.Favorites.create ~graph_generation:1)
-        (Select true)
-    in
-    let favorites, _ =
-      Journal_routes.Favorites.step
-        favorites
-        (Loaded
-           ( List.hd requests
-           , result ))
-    in
+    let module F = Journal_routes.Favorites in
+    let { F.next; effects } = F.step (initial_favorites ~graph_generation:1) (Select true) in
+    let { F.next = favorites; _ } = F.step next (F.loaded (List.hd effects) result) in
     let handler = Ui.Event.Handler.create ~name:"root-visual-fixture" (fun _ -> ()) in
     timeline_page
       ~status_name:(task_status_name initial_state)
@@ -9482,7 +9973,7 @@ module For_testing = struct
       ~on_select_destination:handler
       ~on_favorites_visible_range:handler
       ~on_favorites_retry:handler
-      ~timeline_state:(Journal_timeline_state.empty ~today:20260908)
+      ~timeline_state:(initial_timeline ~today:20260908)
       ~current_day:None
       ~loading:false
       ~graph_error:None

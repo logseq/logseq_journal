@@ -4,6 +4,9 @@ module Graph = Logseq_db_types.Graph_types
 module Production_runtime = Journal_graph_runtime
 module W = Journal_worker_coordination.Worker_api
 
+let initial_timeline today = Journal_timeline_state.initial { today } |> Result.get_ok
+let advance_timeline state event = (Journal_timeline_state.step state event).next
+
 let query_sample produce = function
   | S.Coordination_query r -> S.Coordination_queried
       {registration=r.registration;owner=r.owner;request_id=r.request_id;answer=produce r.read}
@@ -125,13 +128,13 @@ module Worker_producer = struct
   module C = Journal_worker_coordination.Worker_pure_coordinator
 
   let state =
-    C.step
+    C.Machine.step
       (C.initial
          ~client_id:
            (W.Uuid.of_string "98000000-0000-4000-8000-000000002800" |> Result.get_ok))
       (C.Worker_bound I.binding)
     |> fun step ->
-    (C.step step.next (C.Bootstrap_received (I.binding, W.Ready projection))).next
+    (C.Machine.step step.next (C.Bootstrap_received (I.binding, W.Ready projection))).next
   ;;
 
   let validate_session session =
@@ -3041,25 +3044,38 @@ let copy_read = function
   | _ -> Alcotest.fail "Copy must issue one bounded subtree read"
 ;;
 
-let copy_reply state effects packet =
+let copy_initial () = Result.get_ok (Copy.Test.initial ())
+
+let copy_step state event =
+  let describe () = Copy.Test.show state, Copy.Test.show_input_event event in
+  if not (Copy.Test.precond state event) then (
+    let state, event = describe () in
+    Alcotest.failf "Copy event %s is inadmissible in %s" event state);
+  let transition = Copy.Test.step state event in
+  if not (Copy.Test.postcond state event transition) then (
+    let state, event = describe () in
+    Alcotest.failf "Copy transition from %s on %s violates the contract" state event);
+  transition.next, transition.effects
+;;
+
+let copy_event effects packet =
   match effects with
-  | [Copy.Read(ticket,query,outcome)] ->
-    Copy.step state (match Copy_issuer.decode query packet with
-      | Ok value -> Copy.Completed(ticket,outcome value)
-      | Error message -> Copy.Read_failed(ticket,message))
+  | [ Copy.Read (ticket, query, outcome) ] ->
+    (match Copy_issuer.decode query packet with
+     | Ok value -> Copy.Completed (ticket, outcome value)
+     | Error message -> Copy.Read_failed (ticket, message))
   | effects -> Alcotest.failf "Copy must await one typed read (%s)"
     (String.concat "; " (List.map (function
-      | Copy.Failed message -> "failed: " ^ message
+      | Copy.Failed _ -> "failed"
       | Copied _ -> "copied" | Read _ -> "read") effects))
 ;;
 
-let copy_info_result () =
-  Copy_issuer.decode Copy_worker.Graph_info (graph_info_outcome ~journal_title_format:None)
-  |> Result.get_ok |> fun info -> Copy.Info_result info
+let copy_reply state effects packet =
+  copy_step state (copy_event effects packet)
 ;;
 
 let copy_start root =
-  let state, effects = Copy.step Copy.initial (Copy.Start root) in
+  let state, effects = copy_step (copy_initial ()) (Copy.Start root) in
   Alcotest.(check bool)
     "Copy begins with graph version"
     true
@@ -3173,26 +3189,19 @@ let test_copy_empty_and_root_whitespace () =
 ;;
 
 let test_copy_cancel_and_replacement () =
-  let state, effects = Copy.step Copy.initial (Copy.Start block_uuid) in
+  let state, effects = copy_step (copy_initial ()) (Copy.Start block_uuid) in
   let ticket, _ = copy_read effects in
-  let canceled, effects = Copy.step state Copy.Cancel in
+  let late = copy_event effects (graph_info_outcome ~journal_title_format:None) in
+  let canceled, effects = copy_step state Copy.Cancel in
   Alcotest.(check bool) "cancel emits no clipboard result" true (effects = []);
-  let _, effects =
-    Copy.step
-      canceled
-      (Copy.Completed (ticket, copy_info_result ()))
-  in
+  let _, effects = copy_step canceled late in
   Alcotest.(check bool) "late cancelled completion ignored" true (effects = []);
-  let replacement, effects = Copy.step state (Copy.Start unrelated_uuid) in
+  let replacement, effects = copy_step state (Copy.Start unrelated_uuid) in
   Alcotest.(check bool)
     "replacement uses a fresh ticket"
     true
     (fst (copy_read effects) <> ticket);
-  let _, effects =
-    Copy.step
-      replacement
-      (Copy.Completed (ticket, copy_info_result ()))
-  in
+  let _, effects = copy_step replacement late in
   Alcotest.(check bool) "late replaced completion ignored" true (effects = [])
 ;;
 
@@ -3218,7 +3227,7 @@ let test_copy_rejects_missing_failed_or_changed_graph () =
     effects
     ((failed_sample (Read.Stale_read ("Changed"))));
   let ticket, _ = copy_read effects in
-  let _, failed = Copy.step state (Copy.Read_failed (ticket, "Cancelled by Worker")) in
+  let _, failed = copy_step state (Copy.Read_failed (ticket, "Cancelled by Worker")) in
   Alcotest.(check bool)
     "worker failure never copies"
     true
@@ -3318,6 +3327,20 @@ let test_copy_result_fits_serialized_clipboard () =
     [maximum,'x'; maximum-11,'x'; maximum-10,'x'; maximum/2,'x';
      maximum/2,'"'; maximum/2,'\\'; maximum/2,'\n'; maximum/6,'\001';
      maximum/2+1,'\n'; maximum/2+2,'\n']
+;;
+
+let test_copy_generated_sequences () =
+  QCheck.Test.make ~name:"generated copy transitions" ~count:400 QCheck.int (fun seed ->
+    let random = Random.State.make [| seed |] in
+    let rec run state remaining =
+      if remaining = 0 then true
+      else
+        let input = QCheck.Gen.generate1 ~rand:random (Copy.Test.arb_input_event state).gen in
+        let next, _ = copy_step state input in
+        run next (remaining - 1)
+    in
+    run (copy_initial ()) 48)
+  |> QCheck.Test.check_exn ~rand:(Random.State.make [| 2840 |])
 ;;
 
 let seed_ordinary_detail runtime =
@@ -3498,6 +3521,8 @@ let seed_favorite_dependencies
       ?(negative = false)
       ?(before_target = fun () -> ())
       ?(target_title = fun _ -> block.title)
+      ?(membership_title = block.title)
+      ?(reference_pages = [])
       ?(on_output = fun (_ : Runtime.output) -> ())
       runtime
   =
@@ -3546,7 +3571,8 @@ let seed_favorite_dependencies
           (children_sample ~parent:(parent) ~scope_revision:("favorites-memberships-1") ~items:([ { value =
                       { record with
                         block =
-                          { block with uuid = membership_uuid; parent; page = parent }
+                          { block with uuid = membership_uuid; parent; page = parent
+                          ; title = membership_title }
                       }
                   ; revision = "membership-1"
                   }
@@ -3575,6 +3601,13 @@ let seed_favorite_dependencies
           (query_sample (fun (Read.Read_query(budget,query))->let module F=Read.For_worker in let value=Ok((Worker_pure_data.V2_present_block { value; revision = "dependency-1" })) in match query with |Read.Outline_block _->F.answer budget query value |_->failwith "Synthetic sample query family mismatch"))
         | Some(Runtime.Read{query=W.Page {uuid=id;_};_}) when Graph.Uuid.equal id page_uuid ->
           (query_sample (fun (Read.Read_query(budget,query))->let module F=Read.For_worker in let value=Ok((Worker_pure_data.V2_present_page { page; revision = "page-1" })) in match query with |Read.Page _->F.answer budget query value |_->failwith "Synthetic sample query family mismatch"))
+        | Some (Runtime.Read { query = W.Page { uuid; _ }; _ }) when List.mem uuid reference_pages ->
+          query_sample (fun (Read.Read_query (budget, query)) ->
+            match query with
+            | Read.Page _ ->
+              let page = { page with uuid; kind = Ordinary_page; title = "Referenced page" } in
+              Read.For_worker.answer budget query (Ok (V2_present_page { page; revision = "reference" }))
+            | _ -> Alcotest.fail "Expected the reference page lookup")
         | _ -> Alcotest.fail "favorite dependency used an unbounded discovery request"
       in
       let output = deliver_sample runtime (sample request outcome) in
@@ -3611,6 +3644,11 @@ let test_favorite_dependencies_are_read () =
 let test_favorite_pending_target_change_is_rechecked () =
   let runtime = Runtime.create () in
   let invalidated = ref false in
+  let obsolete_ref = uuid "a1000000-0000-4000-9000-000000000051" in
+  let member_ref = uuid "a1000000-0000-4000-9000-000000000052" in
+  let reference_pages = [ obsolete_ref; member_ref; target_uuid ] in
+  let link id = "[[" ^ Graph.Uuid.to_string id ^ "]]" in
+  let discovered = ref [] in
   let visited =
     seed_favorite_dependencies
       runtime
@@ -3620,15 +3658,26 @@ let test_favorite_pending_target_change_is_rechecked () =
           "held point query retains one slot"
           0
           (List.length (hydration_requests runtime output)))
-      ~target_title:(fun count -> if count = 1 then block.title else "Fresh favorite")
+      ~target_title:(fun count -> link (if count = 1 then obsolete_ref else target_uuid))
+      ~membership_title:(link member_ref)
+      ~reference_pages
       ~on_output:(fun output ->
-        invalidated := !invalidated || invalidates_favorites output)
+        invalidated := !invalidated || invalidates_favorites output;
+        List.iter (fun request ->
+          match Runtime.worker_read runtime request with
+          | Some (Runtime.Read { query = W.Page { uuid; _ }; _ }) when List.mem uuid reference_pages ->
+            discovered := Graph.Uuid.to_string uuid :: !discovered
+          | _ -> ()) output.requests)
   in
   Alcotest.(check int)
     "owned target change rechecks once after old completion"
     2
     (List.length (List.filter (String.equal (Graph.Uuid.to_string block_uuid)) visited));
-  Alcotest.(check bool) "fresh target title invalidates old Favorites" true !invalidated
+  Alcotest.(check bool) "fresh target title invalidates old Favorites" true !invalidated;
+  Alcotest.(check (list string))
+    "membership and fresh target discover references in completion order"
+    (List.map Graph.Uuid.to_string [ member_ref; target_uuid ])
+    (List.rev !discovered)
 ;;
 
 let test_negative_favorite_membership_intersects () =
@@ -4815,10 +4864,10 @@ let check_parent_visibility roots entries =
     }
   in
   let state =
-    Journal_timeline_state.empty ~today:20260902
+    initial_timeline 20260902
     |> fun s ->
-    Journal_timeline_state.begin_request s ~generation:1L (Feed { cursor = None })
-    |> fun s -> Journal_timeline_state.apply_feed s ~generation:1L feed
+    advance_timeline s (Begin_request { generation = 1L; request = Feed { cursor = None } })
+    |> fun s -> advance_timeline s (Apply_feed { generation = 1L; feed })
   in
   let shown =
     Journal_timeline_state.fold_slots
@@ -6102,9 +6151,10 @@ let test_reference_and_favorites_preserve_typed_origin () =
          (Yojson.Safe.to_string(E.to_yojson original))
          (Yojson.Safe.to_string(E.to_yojson failure.error))
      | _ -> assert false);
-    let state,_=A.step (A.create ~graph_generation:7) (Completed response) in
+    let state = Result.get_ok (A.Test.initial (Graph_generation 7)) in
+    let { A.next; _ } = A.Test.step state (Completed response) in
     Alcotest.(check (option string)) "visible diagnostic retains storage cause"
-      (Some "SQLITE_CORRUPT") (List.assoc_opt "Origin code" (A.diagnostic_rows state))
+      (Some "SQLITE_CORRUPT") (List.assoc_opt "Origin code" (A.diagnostic_rows next))
   in
   let reference_runtime=Runtime.create () in
   let request=reference_feed reference_runtime reference |> check_target_request reference_runtime in
@@ -7282,10 +7332,10 @@ let test_today_date_traversal_survives_recovery () =
               let first, _ = drive_roots runtime !fixtures (initial_roots runtime 601L) in
               let state =
                 ref
-                  (T.empty ~today:20260901
+                  (initial_timeline 20260901
                    |> fun state ->
-                   T.begin_request state ~generation:601L (Feed { cursor = None })
-                   |> fun state -> T.apply_feed state ~generation:601L first)
+                   advance_timeline state (Begin_request { generation = 601L; request = Feed { cursor = None } })
+                   |> fun state -> advance_timeline state (Apply_feed { generation = 601L; feed = first }))
               in
               let generation = ref 602L
               and day = ref 20260901 in
@@ -7298,17 +7348,15 @@ let test_today_date_traversal_survives_recovery () =
                 let new_today = normal_journal_fixture 28 today_count 0 in
                 fixtures := [ future; new_today; original_today; older ];
                 day := 20260902;
-                state := T.set_today !state ~today:!day;
+                state := advance_timeline !state (Set_today { today = !day });
                 let feed, _ =
                   drive_roots runtime !fixtures (initial_roots runtime !generation)
                 in
                 (state
-                 := T.begin_request
-                      !state
-                      ~generation:!generation
-                      (Feed { cursor = None })
+                 := advance_timeline !state
+                      (Begin_request { generation = !generation; request = Feed { cursor = None } })
                     |> fun state ->
-                    T.refresh_feed state ~generation:!generation ~complete:true feed);
+                    advance_timeline state (Refresh_feed { generation = !generation; complete = true; feed }));
                 generation := Int64.succ !generation);
               let current =
                 List.find
@@ -7378,11 +7426,11 @@ let test_today_date_traversal_survives_recovery () =
                     outputs
                   |> Option.get
                 in
-                state := T.replace_timeline_entry_page !state ~page value)
+                state := advance_timeline !state (Replace_timeline_entry_page { page; value }))
               else (
                 let count = T.retained_slot_count !state in
                 state
-                := T.observe_visible_range !state ~first_index:0 ~last_exclusive:count;
+                := advance_timeline !state (Observe_visible_range { first_index = 0; last_exclusive = count });
                 let request = T.next_request !state |> Option.get in
                 let command =
                   match request with
@@ -7391,7 +7439,7 @@ let test_today_date_traversal_survives_recovery () =
                       { day; after; limit = 30; request_generation = !generation }
                   | _ -> Alcotest.fail "Today continuation missing"
                 in
-                state := T.begin_request !state ~generation:!generation request;
+                state := advance_timeline !state (Begin_request { generation = !generation; request });
                 let root =
                   only "one continued root read" (Runtime.submit runtime command).requests
                 in
@@ -7407,15 +7455,12 @@ let test_today_date_traversal_survives_recovery () =
                      match r.payload with
                      | Day_blocks_failed { request_generation; day; stale_cursor; _ } ->
                        state
-                       := T.fail_day_request
-                            !state
-                            ~generation:request_generation
-                            ~day
-                            ~stale_cursor
-                            ~message:"Remote update"
+                       := advance_timeline !state
+                            (Fail_day_request
+                               { generation = request_generation; day; stale_cursor; message = "Remote update" })
                      | _ -> ())
                   failed.responses;
-                if mode = "retry" then state := T.retry_day !state ~day:!day;
+                if mode = "retry" then state := advance_timeline !state (Retry_day { day = !day });
                 (match T.next_request !state with
                  | Some (Day { after = None; _ }) -> ()
                  | _ ->
@@ -7428,7 +7473,7 @@ let test_today_date_traversal_survives_recovery () =
                 if !iterations > 15 then Alcotest.fail "recovery did not settle";
                 let size = T.retained_slot_count !state in
                 state
-                := T.observe_visible_range !state ~first_index:0 ~last_exclusive:size;
+                := advance_timeline !state (Observe_visible_range { first_index = 0; last_exclusive = size });
                 match T.next_request !state with
                 | None -> ()
                 | Some request ->
@@ -7445,12 +7490,12 @@ let test_today_date_traversal_survives_recovery () =
                         ; request_generation = !generation
                         }
                   in
-                  state := T.begin_request !state ~generation:!generation request;
+                  state := advance_timeline !state (Begin_request { generation = !generation; request });
                   let feed, _ =
                     drive_roots runtime !fixtures (Runtime.submit runtime command)
                   in
                   let anchor = T.retained_slot !state (T.first_visible_index !state) in
-                  state := T.apply_feed !state ~generation:!generation feed;
+                  state := advance_timeline !state (Apply_feed { generation = !generation; feed });
                   (match anchor with
                    | Some (T.Top_level old) ->
                      let fresh = T.retained_slot !state (T.first_visible_index !state) in
@@ -8697,10 +8742,9 @@ let probe_receipts runtime =
 ;;
 
 let retained_feed feed =
-  let module T = Journal_timeline_state in
-  T.empty ~today:20260901
-  |> fun state -> T.begin_request state ~generation:989L (T.Feed {cursor=None})
-  |> fun state -> T.apply_feed state ~generation:989L feed
+  initial_timeline 20260901
+  |> fun state -> advance_timeline state (Begin_request { generation = 989L; request = Feed { cursor = None } })
+  |> fun state -> advance_timeline state (Apply_feed { generation = 989L; feed })
 ;;
 
 let test_retirement_preserves_hidden_rows () =
@@ -8716,18 +8760,20 @@ let test_retirement_preserves_hidden_rows () =
   let hidden = Journal_graph_projection.block ~page:second_page.page ~revision:"hidden"
       ~child_count:0 ~time_context:{localtime=Unix.gmtime}
       {(List.hd second.roots).block with title=""} |> Result.get_ok in
-  let after = T.replace_block before hidden
-    |> fun state -> T.remove_block state ~block_id:(Graph.Uuid.to_string (List.hd first.roots).block.uuid) in
+  let after = advance_timeline before (Replace_block hidden)
+    |> fun state ->
+    let block_id = Graph.Uuid.to_string (List.hd first.roots).block.uuid in
+    advance_timeline state (Remove_block { block_id }) in
   ignore (Runtime.retire_timeline runtime ~before ~after);
   Alcotest.(check bool) "hidden placeholder remains addressable" true
     (Option.is_some (T.find_block after ~block_id:(Journal_model.id hidden)));
   Alcotest.(check int) "only the removed root preview is retired" 5 (probe_receipts runtime);
-  ignore (Runtime.retire_timeline runtime ~before:after ~after:(T.observe_visible_range after ~first_index:0 ~last_exclusive:1));
+  let observed = advance_timeline after (Observe_visible_range { first_index = 0; last_exclusive = 1 }) in
+  ignore (Runtime.retire_timeline runtime ~before:after ~after:observed);
   Alcotest.(check int) "scroll demand preserves retained proofs" 5 (probe_receipts runtime)
 ;;
 
 let test_retirement_removes_pages_and_late_installs () =
-  let module T = Journal_timeline_state in
   let runtime = Runtime.create ~localtime:Unix.gmtime () in
   set_calendar runtime;
   let first = root_fixture 0 1 0 and second = root_fixture 1 1 0 in
@@ -8735,7 +8781,7 @@ let test_retirement_removes_pages_and_late_installs () =
   let before = retained_feed feed in
   let old = pending_retained_assembly_check runtime first in
   let reply = Worker_producer.transport runtime old |> Result.get_ok |> check_sample in
-  let after = T.empty ~today:20260901 in
+  let after = initial_timeline 20260901 in
   ignore (Runtime.retire_timeline runtime ~before ~after);
   let probe = retirement_probe runtime in
   Alcotest.(check int) "all receipts retire with the absent window" 0 (receipt_count runtime probe);
@@ -8837,7 +8883,7 @@ let test_full_retirement_revokes_catalog kind () =
       only "reused prefix publication check" output.requests,check_sample
   in
   let reply = hold_retirement_reply runtime old produce in
-  ignore (Runtime.retire_timeline runtime ~before ~after:(Journal_timeline_state.empty ~today:20260901));
+  ignore (Runtime.retire_timeline runtime ~before ~after:(initial_timeline 20260901));
   Alcotest.(check bool) "full retirement releases the original request and payload" true
     (Runtime.worker_read runtime old=None);
   let late = Runtime.receive_worker_read runtime ~request_id:old reply in
@@ -8866,7 +8912,7 @@ let test_retirement_preserves_cross_page_observations () =
   let entry = List.find (fun (entry:Journal_graph_projection.timeline_entry) ->
     Journal_model.id entry.block=Graph.Uuid.to_string original.block.uuid)
     (List.concat_map (fun (day:Journal_graph_projection.day_feed)->day.entries) fresh.days) in
-  let after = T.replace_timeline_entry before entry in
+  let after = advance_timeline before (Replace_timeline_entry entry) in
   ignore (Runtime.retire_timeline runtime ~before ~after);
   Alcotest.(check bool) "moved root remains retained on B" true
     (Option.exists (fun block -> Journal_model.page_id block=Graph.Uuid.to_string second.owner.uuid)
@@ -8886,7 +8932,7 @@ let test_retirement_removes_preview_only_observations () =
   let entry = List.hd (List.hd feed.days).entries in
   let removed = List.hd entry.child_summaries in
   let replacement = {entry with child_summaries=List.tl entry.child_summaries} in
-  let after = T.replace_timeline_entry before replacement in
+  let after = advance_timeline before (Replace_timeline_entry replacement) in
   ignore (Runtime.retire_timeline runtime ~before ~after);
   Alcotest.(check int) "retained parent keeps current preview receipt coverage" 3 (probe_receipts runtime);
   Alcotest.(check bool) "preview replacement keeps the parent" true
@@ -8914,8 +8960,8 @@ let retirement_change_token root scopes =
   let batch = match Worker_producer.I.reply Worker_producer.session
     ~request_id:(C.ticket_id ticket) operation (produce source) with
     | Ok (W.Answered (Ok batch))->batch|_->Alcotest.fail "could not deliver the token's batch" in
-  let admitted = C.step planned.next (C.Admitted (ticket,Coordination_test_fixture.Id.Worker.Request_id.one)) in
-  let completed = C.step admitted.next (C.Completed (ticket,W.Answered (Ok batch))) in
+  let admitted = C.Machine.step planned.next (C.Admitted (ticket,Coordination_test_fixture.Id.Worker.Request_id.one)) in
+  let completed = C.Machine.step admitted.next (C.Completed (ticket,W.Answered (Ok batch))) in
   C.begin_change_application completed.next batch ~root |> Result.get_ok |> fst
 ;;
 
@@ -8944,7 +8990,7 @@ let test_retirement_releases_queued_consumers () =
   let roots = Rrbvec.filter (fun id -> match Runtime.worker_read runtime id with
     | Some (Runtime.Read {query=W.Timeline_read {query=W.Timeline.Roots _;_};_})->true|_->false) children in
   Alcotest.(check int) "four root reads are active before retirement" 4 (Rrbvec.length roots);
-  ignore (Runtime.retire_timeline runtime ~before:(retained_feed feed) ~after:(Journal_timeline_state.empty ~today:20260901));
+  ignore (Runtime.retire_timeline runtime ~before:(retained_feed feed) ~after:(initial_timeline 20260901));
   let retired = List.filter_map (function C.Change_consumer_retired (actual,id) when actual=token->Some id|_->None) !events in
   Alcotest.(check int) "all eight active and queued Feed consumers retire" 8 (List.length retired);
   Alcotest.(check bool) "active Feed payloads are released" true
@@ -8971,8 +9017,9 @@ let test_retirement_single_entry_allocation () =
       ({block;child_summaries=[]}:Journal_graph_projection.timeline_entry)) in
     let before = retained_feed {feed with days=[{day with entries}];slot_count=count+1} in
     let entry = List.hd entries in
-    let after = Journal_timeline_state.replace_timeline_entry before
-      {entry with block=Journal_model.with_tag_titles entry.block ~tag_titles:["Changed"]} in
+    let after = advance_timeline before
+      (Replace_timeline_entry
+         {entry with block=Journal_model.with_tag_titles entry.block ~tag_titles:["Changed"]}) in
     let start = Gc.allocated_bytes () in
     ignore (Journal_timeline_state.retired ~before ~after);
     Gc.allocated_bytes () -. start
@@ -9592,6 +9639,10 @@ let () =
         Alcotest.test_case "unbound child refusal remains known not admitted" `Quick test_unbound_child_refusal_is_not_admitted])
     ; ( "copy subtree"
       , [ Alcotest.test_case
+            "generated transition contract"
+            `Quick
+            test_copy_generated_sequences
+        ; Alcotest.test_case
             "serialized clipboard payload bound"
             `Quick
             test_copy_result_fits_serialized_clipboard

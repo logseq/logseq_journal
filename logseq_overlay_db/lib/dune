@@ -40,12 +40,15 @@
   sync_tx_codec
   transition)
  (libraries
+  stm_spec
+  qcheck-core
   rrbvec
   datascript-ocaml-native
   digestif
   eio
   logseq_db_storage
   logseq_db_types
+  logseq_overlay_db_mirror_deletion
   melange-transit-core
   melange-transit-native
   ppx_deriving_yojson.runtime

@@ -1,3 +1,14 @@
+(**
+    Coordinate bounded attachment scans, download demand and offline progress.
+    Instantiate {!Make} with the read owner's opaque cursor type. The pure
+    machine starts with [initial ()] and returns the next state and ordered
+    instructions from [step]. The caller owns I/O and sends read results and
+    demand notices back as events. Install the next state before executing
+    the instructions. *)
+
+(** Install [next] before interpreting effects in order. Queue completions for
+    later serialized turns. *)
+
 module Asset = Logseq_db_types.Asset_descriptor
 module Graph = Logseq_db_types.Graph_types
 module Transfer = Logseq_db_worker_lui.Logseq_db_worker_lui_service.Asset
@@ -27,6 +38,9 @@ type 'cursor query =
       ; cursor : 'cursor option
       }
 
+(** A [Read] owns its ticket while the scan awaits that exact response.
+    Tickets are local to the running policy and fenced by replacement and
+    shutdown. *)
 type 'cursor ticket = private
   { id : int
   ; graph_generation : int
@@ -49,7 +63,7 @@ type 'cursor event =
       { graph_generation : int
       ; today : int
       ; settings : settings
-      } (** Only an explicit resync invalidates every configured scan. *)
+      } (** Repeating an identical configuration preserves current work. *)
   | Resync
   | Roots_changed of Graph.Uuid.t list
   | Index_changed of reason
@@ -72,20 +86,7 @@ type 'cursor event =
   | Hidden of string
   | Shutdown
 
-type progress =
-  | Inactive
-  | Enumerating
-  | Paused
-  | Complete
-  | Failed
-
 type 'cursor t
-
-val empty : 'cursor t
-val progress : 'cursor t -> reason -> progress
-val step : 'cursor t -> 'cursor event -> 'cursor t * 'cursor instruction list
-val page_size : int
-val roots : 'cursor t -> reason -> Graph.Uuid.t Seq.t
 
 (** Pending causal read work, including pagination whose I/O is deferred until
     this exact demand is accepted. A final demand with no future read is absent. *)
@@ -94,11 +95,56 @@ type 'cursor read_dependency = private
   ; after_demand : string option
   }
 
+(** The cursor type is selected by the caller and supports structural
+    equality. The policy never decodes a cursor. *)
+module Make (Cursor : sig type t end) : sig
+  type nonrec t = Cursor.t t
+  type input_event = Cursor.t event
+  type output_instruction = Cursor.t instruction
+  type config = unit
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config := config
+     and type init_error := init_error
+
+  (** Generate external events for the current read, demand and graph scope.
+      Postconditions check ticket identity, effect order and ownership. *)
+  module Test : Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error
+
+  (**
+      A read completion for a retired ticket leaves the state unchanged.
+      Shut down to retire pending reads and release demands. A later refresh
+      starts a new scan while preserving ticket fencing. *)
+
+  (** Deferred read dependencies retired by this transition. *)
+  val completed_deferred_reads : t -> transition -> Cursor.t read_dependency list
+
+  (** Read dependencies to associate with this event. Pass its pre-state and
+      the result of [step] for that same event. *)
+  val planned_reads : t -> input_event -> transition -> Cursor.t read_dependency list
+end
+
+type progress =
+  | Inactive
+  | Enumerating
+  | Paused
+  | Complete
+  | Failed
+
+val progress : 'cursor t -> reason -> progress
+val page_size : int
+val roots : 'cursor t -> reason -> Graph.Uuid.t Seq.t
 val read_dependencies : 'cursor t -> 'cursor read_dependency list
-val completed_deferred_reads : 'cursor t -> 'cursor event -> 'cursor read_dependency list
-val affected_reasons : 'cursor t -> 'cursor event -> reason list
-val step_with_dependencies : 'cursor t -> 'cursor event
-  -> 'cursor t * 'cursor instruction list * 'cursor read_dependency list
 
 type offline =
   { enumeration : progress

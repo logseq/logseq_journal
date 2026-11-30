@@ -1,40 +1,13 @@
-(** {1 TLDR}
+(** The JSON codecs enforce wire size limits and encoders produce canonical JSON.
+    The client and server message decoders reject duplicate fields. Client messages
+    reject unknown fields and server messages allow extensions. Diagnostics omit
+    payloads and invalid values. *)
 
-    Define and encode the bounded application WebSocket protocol in both
-    directions, without network I/O or persistence. {!Client.message} travels
-    client to server; {!Server.message} travels server to client. Codecs return
-    typed {!codec_error}s and reject negative cursors and malformed fields.
-
-    Message variants depend on the payload types below. Primary signature excerpts:
-    {[
-      val encode_client_message : Client.message -> (string, codec_error) result
-      val decode_client_message : string -> (Client.message, codec_error) result
-      val encode_server_message : Server.message -> (string, codec_error) result
-      val decode_server_message : string -> (Server.message, codec_error) result
-    ]} *)
-
-(** A non-negative authoritative transaction cursor. Codec functions reject negative values. *)
 type cursor = Logseq_db_types.Server_cursor.t
 
 (** A 16-character hexadecimal entity checksum. *)
 type checksum = string
 
-(** {1 Minimal usage example}
-
-    A sender encodes a typed message; the receiving endpoint decodes that same
-    direction. Both failures remain structured rather than exposing raw payloads:
-    {[
-      match encode_client_message Client.Ping with
-      | Error error -> Error (error_to_string error)
-      | Ok wire ->
-        match decode_client_message wire with
-        | Ok message -> Ok message
-        | Error error -> Error (error_to_string error)
-    ]} *)
-
-(** {1 Capability details} *)
-
-(** A server transaction rejection category. *)
 type rejection_reason =
   | Stale
   | Db_transact_failed
@@ -55,7 +28,6 @@ type rejection =
   ; data : string option
   }
 
-(** One entry in the [online-users] server message. *)
 type user_presence =
   { user_id : string
   ; email : string option
@@ -63,7 +35,6 @@ type user_presence =
   ; name : string option
   }
 
-(** Messages sent from a sync client to the server. *)
 module Client : sig
   (** One Transit-encoded entry in a [tx/batch] message. *)
   type transaction =
@@ -72,9 +43,7 @@ module Client : sig
     ; outliner_op : string option
     }
 
-  (** The complete client message ADT.
-
-      Constructors correspond to the wire discriminators [hello], [presence],
+  (** Constructors correspond to the wire discriminators [hello], [presence],
       [pull], [tx/batch], and [ping]. *)
   type message =
     | Hello of { client : string }
@@ -88,7 +57,6 @@ module Client : sig
     | Ping
 end
 
-(** Messages sent from the sync server to a client. *)
 module Server : sig
   (** One Transit-encoded authoritative entry in a [pull/ok] message. *)
   type pull_transaction =
@@ -97,9 +65,7 @@ module Server : sig
     ; outliner_op : string option
     }
 
-  (** The complete server message ADT.
-
-      Constructors correspond to the wire discriminators [hello], [online-users],
+  (** Constructors correspond to the wire discriminators [hello], [online-users],
       [presence], [pull/ok], [tx/batch/ok], [changed], [tx/reject], [pong], and
       [error]. *)
   type message =
@@ -127,14 +93,10 @@ module Server : sig
     | Error of { message : string }
 end
 
-(** {1 Observation and helpers} *)
-
-(** The direction in which a rejected wire message travels. *)
 type direction =
   | Client
   | Server
 
-(** A stable codec failure category. Invalid field values are intentionally omitted. *)
 type error_kind =
   | Invalid_json
   | Expected_object
@@ -144,9 +106,7 @@ type error_kind =
   | Invalid_field of { expected : string }
   | Limit_exceeded of { maximum : int }
 
-(** Safe structured codec diagnostics.
-
-    [path] identifies the containing object for missing and unexpected fields and
+(** [path] identifies the containing object for missing and unexpected fields and
     the value itself for an invalid field. Array indexes are decimal path segments. *)
 type codec_error =
   { direction : direction
@@ -155,20 +115,15 @@ type codec_error =
   ; kind : error_kind
   }
 
-(** Encode a typed client message to its canonical JSON wire representation. *)
 val encode_client_message : Client.message -> (string, codec_error) result
 
-(** Strictly decode one bounded client JSON message. *)
 val decode_client_message : string -> (Client.message, codec_error) result
 
-(** Encode a typed server message to its canonical JSON wire representation. *)
 val encode_server_message : Server.message -> (string, codec_error) result
 
-(** Strictly decode one bounded server JSON message. *)
 val decode_server_message : string -> (Server.message, codec_error) result
 
 (** Decode the cursor of the HTTP snapshot baseline using the wire range rules. *)
 val decode_snapshot_baseline : string -> (cursor, codec_error) result
 
-(** Render safe diagnostic text without including raw payloads or invalid field values. *)
 val error_to_string : codec_error -> string

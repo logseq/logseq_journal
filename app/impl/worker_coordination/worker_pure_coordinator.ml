@@ -727,12 +727,12 @@ type instruction =
   | Publish of view
   | Schedule_drain
 
-type transition =
+type machine_transition =
   { next : t
-  ; instructions : instruction list
+  ; effects : instruction list
   }
 
-let unchanged next = { next; instructions = [] }
+let unchanged next = { next; effects = [] }
 
 let changed next instructions =
   let intents =
@@ -749,7 +749,7 @@ let changed next instructions =
       next.facts.intents
   in
   let next = { next with facts = { next.facts with intents } } in
-  { next; instructions = instructions @ [ Publish next.facts ] }
+  { next; effects = instructions @ [ Publish next.facts ] }
 ;;
 
 let affected session = function
@@ -1222,7 +1222,7 @@ let plan_lifecycle
   : type a. t -> a kind -> query_target -> a planned
     -> (Worker.presentation * Worker.receipt option) option
     -> (a ticket -> instruction)
-    -> (a ticket * transition,Worker.error) result
+    -> (a ticket * machine_transition,Worker.error) result
   = fun state kind target query acknowledgement instruction ->
   if state.next=Int64.max_int then Error(Worker.Invalid_input "Request counter exhausted") else
   let serial=Int64.succ state.next in
@@ -1327,11 +1327,11 @@ let progress_asset_cleanup ?(capacity=false) transition =
           | None->assert false in
         next:={planned.next with facts={planned.next.facts with entries;
           asset_cleanup=Observation_ids.add round {cleanup with attempt=Some ticket.id;wait_for_capacity=false}planned.next.facts.asset_cleanup}};
-        let commands=non_publications planned.instructions in
+        let commands=non_publications planned.effects in
         effects:=List.rev_append commands !effects)
     transition.next.facts.asset_cleanup;
   if !next==transition.next then transition else
-    changed !next(non_publications transition.instructions @ List.rev !effects)
+    changed !next(non_publications transition.effects @ List.rev !effects)
 ;;
 
 let restart_read (slot : 'a slot) =
@@ -2124,7 +2124,7 @@ let retire_asset_replacement : type a. view -> a ticket -> view =
   |_->facts
 ;;
 
-let finish : type a. t -> a ticket -> a Worker.reply -> bool -> transition =
+let finish : type a. t -> a ticket -> a Worker.reply -> bool -> machine_transition =
   fun state ticket result require_admission ->
   match Slots.find_opt ticket.serial state.facts.entries with
   | Some (Entry slot) ->
@@ -2296,7 +2296,7 @@ let cancel_observation : type a. view -> a ticket -> view =
   | _ -> facts
 ;;
 
-let forget_observation : type a. t -> a ticket -> transition =
+let forget_observation : type a. t -> a ticket -> machine_transition =
   fun state ticket ->
   match Slots.find_opt ticket.serial state.facts.entries with
   | Some (Entry slot) ->
@@ -2322,7 +2322,7 @@ let retain_registration
     -> a Worker.observed ticket
     -> a Worker.observation
     -> Worker.observation_epoch
-    -> transition
+    -> machine_transition
   =
   fun state ticket handle epoch ->
   let id = Worker.observation_id handle in
@@ -2426,7 +2426,7 @@ let release_observation_result state session id result =
 ;;
 
 
-let cancel : type a. t -> a ticket -> bool -> transition =
+let cancel : type a. t -> a ticket -> bool -> machine_transition =
   fun state ticket forget ->
   match Slots.find_opt ticket.serial state.facts.entries with
   | Some (Entry slot) ->
@@ -3310,7 +3310,7 @@ let progress_observations ~retry transition =
                     (function
                       | Publish _ -> false
                       | _ -> true)
-                    planned.instructions)
+                    planned.effects)
                  !instructions
           | Error _ -> ())
        | _ -> ())
@@ -3329,7 +3329,7 @@ let progress_observations ~retry transition =
          (function
            | Publish _ -> false
            | _ -> true)
-         transition.instructions
+         transition.effects
        @ List.rev !instructions
        @ if !count = 128 then [ Schedule_drain ] else [])
 ;;
@@ -3350,7 +3350,7 @@ let retire_completed_imports transition =
       Graphs.remove id active,Graphs.add id(Worker.import_source_proof imported)history
     |_->active,history)facts.imports(facts.imports,facts.import_history) in
   if imports==facts.imports then transition else
-  changed{transition.next with facts={facts with imports;import_history}}(non_publications transition.instructions)
+  changed{transition.next with facts={facts with imports;import_history}}(non_publications transition.effects)
 ;;
 
 let host_sessions state change =
@@ -3382,11 +3382,11 @@ let progress_host_handoff ?(capacity=false) transition =
     let fail change error=changed{state with active_handoff=None;host_plan=None;host_candidate=None;host_consume_waiting=false;
       host_consume_attempt=None;host_consume_admitted=None;host_consume_early=None;
       facts={state.facts with handoffs=(id,Worker.Handoff_failed(change,error))::
-        List.filter(fun(old,_)->not(Worker.equal_handoff_id old id))state.facts.handoffs}}(non_publications transition.instructions) in
+        List.filter(fun(old,_)->not(Worker.equal_handoff_id old id))state.facts.handoffs}}(non_publications transition.effects) in
     match state.host_confirmation with
     |Some confirmation when capacity && confirmation.confirm_waiting->
       let retry=plan_host_confirmation state confirmation.confirm_receipt in
-      {retry with instructions=non_publications transition.instructions @ retry.instructions}
+      {retry with effects=non_publications transition.effects @ retry.effects}
     |Some _->transition
     |None->
     match handoff state.facts id,state.host_plan,state.host_candidate with
@@ -3410,16 +3410,16 @@ let progress_host_handoff ?(capacity=false) transition =
               state.facts.retired_host_sessions(host_sessions state change) in
             let sent=not state.host_legacy_pending in
             changed{state with host_plan=Some plan;host_quiesce_sent=sent;facts={state.facts with retired_host_sessions}}
-              (non_publications transition.instructions @ if sent then [Quiesce plan] else [])
+              (non_publications transition.effects @ if sent then [Quiesce plan] else [])
           |Error error->changed{state with active_handoff=None;
              facts={state.facts with handoffs=(id,Worker.Handoff_failed(change,error))::
-               List.filter(fun(old,_)->not(Worker.equal_handoff_id old id))state.facts.handoffs}}(non_publications transition.instructions)))
+               List.filter(fun(old,_)->not(Worker.equal_handoff_id old id))state.facts.handoffs}}(non_publications transition.effects)))
     |Some(Worker.Quiescing change),Some plan,_ when not state.host_quiesce_sent && not state.host_legacy_pending->
       (match state.facts.current with None->transition|Some projection->
         match Worker.host_change_plan projection ~handoff_id:id ~change ~sessions:(Worker.handoff_plan_sessions plan) with
         |Error error->fail change error
         |Ok plan->changed{state with host_plan=Some plan;host_quiesce_sent=true}
-          (non_publications transition.instructions @ [Quiesce plan]))
+          (non_publications transition.effects @ [Quiesce plan]))
     |Some(Worker.Quiescing change),Some plan,Some receipt when Worker.valid_handoff_receipt plan receipt
        && Option.exists(Worker.valid_handoff_projection plan)state.facts.current->
       let pending=Observation_ids.exists(fun _ (Observing value)->not value.obs_release_done && affected value.obs_session change)state.facts.observations
@@ -3427,7 +3427,7 @@ let progress_host_handoff ?(capacity=false) transition =
         || Observation_ids.exists(fun _ cleanup->affected(resource_session cleanup.resource)change)state.facts.asset_cleanup in
       if pending then transition else changed{state with host_candidate=None;
         facts={state.facts with handoffs=(id,Worker.Safe_to_proceed receipt)::
-          List.filter(fun(old,_)->not(Worker.equal_handoff_id old id))state.facts.handoffs}}(non_publications transition.instructions)
+          List.filter(fun(old,_)->not(Worker.equal_handoff_id old id))state.facts.handoffs}}(non_publications transition.effects)
     |Some(Worker.Applying_host_change receipt),Some plan,_ when state.host_consume_waiting
       && (state.lifecycle<>Running || not(Option.exists(Worker.valid_handoff_projection plan)state.facts.current))->
       fail(Worker.handoff_change receipt)Worker.Revoked_session
@@ -3435,24 +3435,113 @@ let progress_host_handoff ?(capacity=false) transition =
        && state.lifecycle=Running && Worker.valid_handoff_receipt plan receipt
        && Option.exists(Worker.valid_handoff_projection plan)state.facts.current->
       (match plan_host_action_attempt state receipt with
-       |Ok(next,instruction)->changed next(non_publications transition.instructions @ [instruction])
+       |Ok(next,instruction)->changed next(non_publications transition.effects @ [instruction])
        |Error error->fail(Worker.handoff_change receipt)error)
     |_->transition
 ;;
 
-let step state event =
-  progress_host_handoff ~capacity:(event=Capacity_available)(retire_completed_imports(progress_asset_cleanup ~capacity:(event=Capacity_available)
-  (progress_observations
-    ~retry:
-      (match event with
-       | Capacity_available -> true
-       | _ -> false)
-    (step_base state event))))
-;;
+module Machine = struct
+  type nonrec t = t
+  type input_event = event
+  type output_instruction = instruction
+  type transition = machine_transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = Worker.Uuid.t
+  type init_error = |
+
+  let initial client = Ok (initial ~client_id:client)
+
+  let step state event =
+    let capacity = match event with Capacity_available -> true | _ -> false in
+    step_base state event
+    |> progress_observations ~retry:capacity
+    |> progress_asset_cleanup ~capacity
+    |> retire_completed_imports
+    |> progress_host_handoff ~capacity
+  ;;
+
+  let show_input_event = function
+    | Worker_bound _ -> "Worker_bound"
+    | Retry_bootstrap -> "Retry_bootstrap"
+    | Binding_invalidated _ -> "Binding_invalidated"
+    | Admitted _ -> "Admitted"
+    | Admission_refused _ -> "Admission_refused"
+    | Admission_failed _ -> "Admission_failed"
+    | Bootstrap_admitted _ -> "Bootstrap_admitted"
+    | Bootstrap_not_admitted _ -> "Bootstrap_not_admitted"
+    | Binding_release_completed _ -> "Binding_release_completed"
+    | Binding_release_not_admitted _ -> "Binding_release_not_admitted"
+    | Capacity_available -> "Capacity_available"
+    | Shutdown_requested -> "Shutdown_requested"
+    | Bootstrap_received _ -> "Bootstrap_received"
+    | Completed _ -> "Completed"
+    | Projection_received _ -> "Projection_received"
+    | Changefeed_notice _ -> "Changefeed_notice"
+    | Change_application_retired _ -> "Change_application_retired"
+    | Change_consumer_expanded _ -> "Change_consumer_expanded"
+    | Change_consumer_applied _ -> "Change_consumer_applied"
+    | Change_consumer_retired _ -> "Change_consumer_retired"
+    | Observation_registered _ -> "Observation_registered"
+    | Observation_release_completed _ -> "Observation_release_completed"
+    | Observation_release_not_admitted _ -> "Observation_release_not_admitted"
+    | Observation_notice _ -> "Observation_notice"
+    | Observation_notices_failed _ -> "Observation_notices_failed"
+    | Observation_received _ -> "Observation_received"
+    | Import_source_reconciled _ -> "Import_source_reconciled"
+    | Import_source_proof_returned _ -> "Import_source_proof_returned"
+    | Asset_received _ -> "Asset_received"
+    | Cancel _ -> "Cancel"
+    | Forget _ -> "Forget"
+    | Release _ -> "Release"
+    | Observation_returned _ -> "Observation_returned"
+    | File_lease_returned _ -> "File_lease_returned"
+    | Observation_finalize_completed _ -> "Observation_finalize_completed"
+    | Observation_finalize_not_admitted _ -> "Observation_finalize_not_admitted"
+    | Legacy_handoff_completed _ -> "Legacy_handoff_completed"
+    | Handoff_completed _ -> "Handoff_completed"
+    | Handoff_applied _ -> "Handoff_applied"
+    | Handoff_apply_admitted _ -> "Handoff_apply_admitted"
+    | Handoff_apply_rejected _ -> "Handoff_apply_rejected"
+    | Handoff_apply_not_admitted _ -> "Handoff_apply_not_admitted"
+    | Handoff_confirm_admitted _ -> "Handoff_confirm_admitted"
+    | Handoff_confirm_not_admitted _ -> "Handoff_confirm_not_admitted"
+    | Handoff_confirmed _ -> "Handoff_confirmed"
+    | Drain -> "Drain"
+  ;;
+
+  let show state =
+    let lifecycle =
+      match state.lifecycle with
+      | Running -> "running"
+      | Retrying -> "retrying"
+      | Stopping -> "stopping"
+      | Rebinding -> "rebinding"
+      | Finished -> "finished"
+    in
+    let bootstrap =
+      match state.facts.bootstrap_state with
+      | Worker.Awaiting_baseline -> "awaiting-baseline"
+      | Bootstrap_not_ready _ -> "not-ready"
+      | Bootstrap_failed _ -> "failed"
+      | Binding_revoked _ -> "revoked"
+      | Ready _ -> "ready"
+    in
+    Printf.sprintf
+      "Worker coordinator (%s, %s, bound=%b, release-pending=%b, requests=%d)"
+      lifecycle
+      bootstrap
+      (Option.is_some state.binding)
+      state.release_pending
+      (Slots.cardinal state.facts.entries)
+  ;;
+end
 
 let plan_mutation
   : type a. t -> Worker.session -> a Worker.request -> a kind -> string -> query_target
-    -> (a ticket * transition,Worker.error) result
+    -> (a ticket * machine_transition,Worker.error) result
   = fun state session operation result_kind key target ->
   let bytes = Intents.fold (fun key _ n -> n + String.length key) state.facts.intents 0 in
   let valid =
@@ -3548,7 +3637,7 @@ let plan_asset_command state session operation consumer assets =
     let entry={registration;assets;creation=Awaiting_admission;active=true;notices=[]} in
     let next={transition.next with facts={transition.next.facts with
       asset_consumers=Asset_consumers.add consumer entry transition.next.facts.asset_consumers}} in
-    progress_asset_cleanup(changed next(non_publications transition.instructions)) |> fun transition->ticket,transition)
+    progress_asset_cleanup(changed next(non_publications transition.effects)) |> fun transition->ticket,transition)
     (plan_intent_lifecycle {state with facts} session operation Demand(Direct session)None)
 ;;
 
@@ -3852,12 +3941,12 @@ let plan_change_ack state session batch =
     Ok (ticket, dispatch_waiting ~publish:true { state with next = serial; facts } []))
 ;;
 
-let request
+let request_plan
   : type a.
     t
     -> Worker.session
     -> a Worker.request
-    -> (a ticket * transition, Worker.error) result
+    -> (a ticket * machine_transition, Worker.error) result
   =
   fun state session operation ->
   match operation with
@@ -3870,7 +3959,7 @@ let request
       then Error (Worker.Invalid_input "Release completed query tickets before admission")
       else
         Result.bind (Worker.validate_request session operation) (fun () ->
-          let planned : (a ticket * transition, Worker.error) result =
+          let planned : (a ticket * machine_transition, Worker.error) result =
             match operation with
             | Worker.Observe (budget, query) ->
               plan_observation state session budget query
@@ -3984,11 +4073,11 @@ type mutation_reconciliation =
   | Submission_ticket of Worker.submission_outcome ticket
   | Confirmation_ticket of Worker.confirmation ticket
 
-let reconcile_mutation state ~presentation intent =
+let reconcile_mutation_plan state ~presentation intent =
   let session = Worker.presentation_session presentation in
-  let submit operation = request state session operation
+  let submit operation = request_plan state session operation
     |>Result.map(fun(ticket,transition)->Submission_ticket ticket,transition) in
-  let confirm receipt = request state session (Worker.Confirm(presentation,receipt))
+  let confirm receipt = request_plan state session (Worker.Confirm(presentation,receipt))
     |>Result.map(fun(ticket,transition)->Confirmation_ticket ticket,transition) in
   match Option.bind state.facts.current Worker.selected with
   | Some current when current = presentation ->
@@ -4004,20 +4093,20 @@ type mutation_settlement =
   | Acknowledgement of unit ticket
   | Reconciliation of mutation_reconciliation
 
-let settle_applied_mutation state ~presentation ~applied_presentation intent =
+let settle_applied_mutation_plan state ~presentation ~applied_presentation intent =
   let current=applied_presentation=presentation && current_presentation (view state) presentation in
   let acknowledged=match intent_progress (view state) intent with
     | Some(Worker.Rejected _)->current
     | Some(Worker.Confirmed value)->current && Worker.confirmation_presentation value=presentation
     | _->false in
   if acknowledged then
-    request state (Worker.presentation_session presentation)(Worker.Acknowledge_intent intent)
+    request_plan state (Worker.presentation_session presentation)(Worker.Acknowledge_intent intent)
     |> Result.map(fun(ticket,transition)->Acknowledgement ticket,transition)
-  else reconcile_mutation state ~presentation intent
+  else reconcile_mutation_plan state ~presentation intent
     |> Result.map(fun(ticket,transition)->Reconciliation ticket,transition)
 ;;
 
-let begin_change_application state batch ~root =
+let begin_change_application_plan state batch ~root =
   let session = Worker.change_batch_session batch in
   let graph = Worker.graph_id session in
   Result.bind (validate_session state session) (fun () ->
@@ -4117,7 +4206,7 @@ let plan_query_internal
     Ok (ticket, dispatch_waiting ~publish:true { state with next = serial; facts } []))
 ;;
 
-let prepare_host_change ?(legacy_pending=false) state change =
+let prepare_host_change_plan ?(legacy_pending=false) state change =
   match state.active_handoff with
   |Some id when (match handoff state.facts id,state.host_candidate with
      |Some(Worker.Handoff_failed(actual,_)),Some receipt->actual=change && account_host receipt
@@ -4172,7 +4261,7 @@ let prepare_host_change ?(legacy_pending=false) state change =
              cancels)))))
 ;;
 
-let authorize_host_change state receipt =
+let authorize_host_change_plan state receipt =
   let id=Worker.handoff_receipt_id receipt in
   match state.lifecycle,state.active_handoff,state.host_plan,handoff state.facts id,state.facts.current with
   |Running,Some active,Some plan,Some(Worker.Safe_to_proceed actual),Some projection
@@ -4185,22 +4274,259 @@ let authorize_host_change state receipt =
   |_->Error Worker.Revoked_session
 ;;
 
+type transition =
+  { next : t
+  ; instructions : instruction list
+  }
+
+let seal_plan ({ next; effects } : machine_transition) = { next; instructions = effects }
+let seal_with_result (value, plan) = value, seal_plan plan
+
+let request state session operation =
+  Result.map seal_with_result (request_plan state session operation)
+;;
+
+let reconcile_mutation state ~presentation intent =
+  Result.map seal_with_result (reconcile_mutation_plan state ~presentation intent)
+;;
+
+let settle_applied_mutation state ~presentation ~applied_presentation intent =
+  Result.map
+    seal_with_result
+    (settle_applied_mutation_plan state ~presentation ~applied_presentation intent)
+;;
+
+let begin_change_application state batch ~root =
+  Result.map seal_with_result (begin_change_application_plan state batch ~root)
+;;
+
+let prepare_host_change ?legacy_pending state change =
+  Result.map seal_with_result (prepare_host_change_plan ?legacy_pending state change)
+;;
+
+let authorize_host_change state receipt =
+  Result.map seal_plan (authorize_host_change_plan state receipt)
+;;
+
 let plan_query state ~owner ~maximum_items ~maximum_bytes query =
-  plan_query_internal
-    ~wait_for_capacity:false
-    state
-    ~owner
-    ~maximum_items
-    ~maximum_bytes
-    query
+  Result.map
+    seal_with_result
+    (plan_query_internal ~wait_for_capacity:false state ~owner ~maximum_items ~maximum_bytes query)
 ;;
 
 let plan_query_when_available state ~owner ~maximum_items ~maximum_bytes query =
-  plan_query_internal
-    ~wait_for_capacity:true
-    state
-    ~owner
-    ~maximum_items
-    ~maximum_bytes
-    query
+  Result.map
+    seal_with_result
+    (plan_query_internal ~wait_for_capacity:true state ~owner ~maximum_items ~maximum_bytes query)
 ;;
+
+module Test : Stm_spec.TEST
+  with type t = t
+   and type input_event = event
+   and type output_instruction = instruction
+   and type transition = Machine.transition
+   and type config = Machine.config
+   and type init_error = Machine.init_error = struct
+  include Machine
+
+  (* Use ordinary sealed reads to exercise callback ordering without manufacturing
+     typed values or depending on the special rules for recovered reads. *)
+  let is_graph_read : type a. a ticket -> bool =
+    fun ticket ->
+    match ticket.query, ticket.target with
+    | Read Worker.Graph_info, Sealed _ -> true
+    | _ -> false
+  ;;
+
+  let precond state = function
+    | Capacity_available | Drain | Shutdown_requested -> true
+    | Retry_bootstrap ->
+      Option.is_some state.binding && (state.lifecycle = Running || state.lifecycle = Retrying)
+    | Worker_bound binding ->
+      state.lifecycle = Running || (state.lifecycle = Rebinding && not (is_binding state binding))
+    | Binding_invalidated _ -> state.lifecycle = Running
+    | Bootstrap_admitted (binding, _)
+    | Bootstrap_not_admitted (binding, _)
+    | Bootstrap_received (binding, _) ->
+      not (is_binding state binding) || state.bootstrap_inflight
+    | Binding_release_completed (binding, _) | Binding_release_not_admitted (binding, _) ->
+      not (is_binding state binding) || state.release_pending
+    | Admitted (ticket, _) -> is_graph_read ticket
+    | Admission_refused (ticket, _) -> is_graph_read ticket
+    | Completed (ticket, Worker.Interrupted Worker.Cancelled) -> is_graph_read ticket
+    | Cancel ticket -> is_graph_read ticket
+    | Forget ticket -> is_graph_read ticket
+    | _ -> false
+  ;;
+
+  let slot_for : type a. t -> a ticket -> a slot option =
+    fun state ticket ->
+    match Slots.find_opt ticket.serial state.facts.entries with
+    | Some (Entry slot) ->
+      (match same_attempt ticket slot.ticket with
+       | Some Worker.Refl -> Some slot
+       | None -> None)
+    | None -> None
+  ;;
+
+  let rec publishes_last facts = function
+    | [] -> true
+    | [ Publish published ] -> published == facts
+    | Publish _ :: _ -> false
+    | _ :: remaining -> publishes_last facts remaining
+  ;;
+
+  let binding_release_for binding effects =
+    List.filter_map (function Release_binding released -> Some released | _ -> None) effects
+    |> function [ released ] -> Worker.equal_binding released binding | _ -> false
+  ;;
+
+  let entry_unchanged before next ticket =
+    match Slots.find_opt ticket.serial before.facts.entries,
+          Slots.find_opt ticket.serial next.facts.entries with
+    | Some old, Some current -> equal_entry old current
+    | None, None -> true
+    | _ -> false
+  ;;
+
+  let read_terminal state ticket result =
+    match ticket.target with
+    | Sealed (session, _) when state.lifecycle = Running && current_session (view state) session ->
+      result
+    | _ -> Worker.Answered (Error Worker.Revoked_session)
+  ;;
+
+  let postcond before event { next; effects } =
+    publishes_last (view next) effects
+    && (next.facts.shutdown <> Stopped
+        || (next.facts.current = None
+            && (next.binding = None || next.released)
+            && Observation_ids.is_empty next.facts.asset_cleanup
+            && not (outstanding next)))
+    &&
+    match event with
+    | Worker_bound binding when before.binding = None || before.lifecycle = Rebinding ->
+      is_binding next binding
+      && next.facts.bootstrap_state = Worker.Awaiting_baseline
+      && projection (view next) = None
+      && List.exists (function Bootstrap -> true | _ -> false) effects
+    | Worker_bound _ ->
+      next.binding = before.binding
+      && not (List.exists (function Bootstrap -> true | _ -> false) effects)
+    | Binding_invalidated binding when not (is_binding before binding) ->
+      next.binding = before.binding && projection (view next) = projection (view before)
+      && not (List.exists (function Release_binding found -> Worker.equal_binding found binding
+                                  | _ -> false) effects)
+    | Binding_invalidated binding ->
+      projection (view next) = None && binding_release_for binding effects
+    | Bootstrap_admitted (binding, _)
+    | Bootstrap_not_admitted (binding, _)
+    | Bootstrap_received (binding, _) when not (is_binding before binding) ->
+      next.binding = before.binding
+      && next.bootstrap_mailbox = before.bootstrap_mailbox
+      && bootstrap (view next) = bootstrap (view before)
+      && projection (view next) = projection (view before)
+    | Bootstrap_admitted (_, mailbox) ->
+      next.bootstrap_mailbox = Some (Option.value before.bootstrap_mailbox ~default:mailbox)
+      && projection (view next) = projection (view before)
+    | Bootstrap_received (binding, Ready ready)
+      when before.lifecycle = Running
+           && projection (view before) = None
+           && Worker.equal_binding binding (Worker.projection_binding ready) ->
+      projection (view next) = Some ready && not next.bootstrap_inflight
+    | Bootstrap_received (_, Bootstrap_not_ready _) when before.lifecycle = Running ->
+      projection (view next) = None && not next.bootstrap_inflight
+    | Binding_release_completed (binding, _) | Binding_release_not_admitted (binding, _)
+      when not (is_binding before binding) ->
+      next.released = before.released && next.release_pending = before.release_pending
+    | Binding_release_completed (_, Ok ()) ->
+      next.released && not next.release_pending
+    | Shutdown_requested ->
+      projection (view next) = None
+      && (before.binding = None || before.released || next.facts.shutdown <> Stopped)
+    | Retry_bootstrap when before.lifecycle = Running ->
+      projection (view next) = None
+      && Option.fold ~none:true
+           ~some:(fun binding -> binding_release_for binding effects) before.binding
+    | Admitted (ticket, mailbox) ->
+      (match slot_for before ticket with
+       | Some old when old.dispatched && old.admitted = None && old.result = None ->
+         (match slot_for next ticket with
+          | None -> old.forgotten && Option.is_some old.early
+          | Some current ->
+            current.admitted = Some mailbox && current.early = None
+            && current.result = Option.map (read_terminal before ticket) old.early)
+       | _ -> entry_unchanged before next ticket)
+    | Completed (ticket, Worker.Interrupted Worker.Cancelled) ->
+      (match slot_for before ticket with
+       | Some old when old.dispatched && old.result = None && old.early = None ->
+         if old.admitted = None
+         then
+           reply (view next) ticket = None
+           && Option.exists
+                (fun current -> current.early = Some (Worker.Interrupted Worker.Cancelled))
+                (slot_for next ticket)
+         else
+           reply (view next) ticket =
+           (if old.forgotten then None
+            else Some (read_terminal before ticket (Worker.Interrupted Worker.Cancelled)))
+       | _ -> entry_unchanged before next ticket)
+    | Admission_refused (ticket, reason) ->
+      (match slot_for before ticket with
+       | Some old when old.dispatched && old.admitted = None && old.result = None ->
+         reply (view next) ticket =
+         (if old.forgotten then None
+          else Some (read_terminal before ticket (Worker.Not_admitted reason)))
+       | _ -> entry_unchanged before next ticket)
+    | Cancel ticket ->
+      let cancels = List.filter (function
+        | Cancel_request actual -> Worker.equal_request_id ticket.id actual.id
+        | _ -> false) effects in
+      (match slot_for before ticket with
+       | Some old when old.result = None && old.admitted <> None && not old.cancelled ->
+         List.length cancels = 1 && reply (view next) ticket = None
+       | None -> cancels = [] && entry_unchanged before next ticket
+       | _ -> cancels = [])
+    | Forget ticket ->
+      reply (view next) ticket = None
+      && (Option.is_some (slot_for before ticket) || entry_unchanged before next ticket)
+    | _ -> true
+  ;;
+
+  let arb_input_event state =
+    let binding_events mailbox =
+      match state.binding with
+      | None -> []
+      | Some binding ->
+        [ Worker_bound binding; Binding_invalidated binding; Retry_bootstrap
+        ; Bootstrap_admitted (binding, mailbox)
+        ; Bootstrap_not_admitted (binding, Worker.Full)
+        ; Bootstrap_received (binding, Worker.Bootstrap_not_ready "Synthetic baseline")
+        ; Binding_release_completed (binding, Ok ())
+        ; Binding_release_not_admitted (binding, Worker.Full)
+        ]
+    in
+    let ticket_events mailbox =
+      Slots.fold
+        (fun _ (Entry slot) events ->
+           let ticket = slot.ticket in
+           if slot.dispatched && is_graph_read ticket then
+             Admitted (ticket, mailbox)
+             :: Admission_refused (ticket, Worker.Full)
+             :: Completed (ticket, Worker.Interrupted Worker.Cancelled)
+             :: Cancel ticket :: Forget ticket :: events
+           else events)
+        state.facts.entries
+        []
+    in
+    let generator =
+      let open QCheck.Gen in
+      let* n = int_range 1 1024 in
+      let mailbox = Id.Request_id.of_int64 (Int64.of_int n) in
+      [ Capacity_available; Drain; Shutdown_requested ] @ binding_events mailbox @ ticket_events mailbox
+      |> List.filter (precond state)
+      |> oneof_list
+    in
+    QCheck.make ~print:show_input_event generator
+  ;;
+end

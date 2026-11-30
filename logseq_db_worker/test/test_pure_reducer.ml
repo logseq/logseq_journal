@@ -1,4 +1,10 @@
-module Core = Logseq_db_worker_pure_reducer.Core
+module Core = struct
+  include Logseq_db_worker_pure_reducer.Core
+
+  let initial = Test.initial
+  let step = Test.step
+end
+
 module Sync = Logseq_sync_pure_reducer.Core
 module Config = Logseq_db_worker.Config
 
@@ -1460,146 +1466,76 @@ let test_observation_registry () =
   Alcotest.(check int) "binding cleanup retires bounded tombstones" 0 (O.retained scoped)
 ;;
 
-type observation_model =
-  | Fresh
-  | Opened of bool * int64
-  | Closing of bool
-  | Gone of bool
-
 let test_observation_registry_traces () =
   let module O = Core.Observation_registry in
+  let module T = O.Test in
   let _, scope = worker_open_graph () in
   let other = { scope with graph_generation = scope.graph_generation + 1 } in
   let focused =
     { scope with account = { scope.account with presentation_generation = 99 } }
   in
   let id = uuid "10000000-0000-4000-8000-000000007002" in
-  let check trace condition message =
-    if not condition
-    then
+  let key = 71L, id in
+  let reserve_event ((registration, _) as key) scope =
+    O.Reserve_requested
+      (key, scope, observation_read scope registration Read.Graph_info 16384)
+  in
+  let events : O.input_event list =
+    [ reserve_event key scope
+    ; reserve_event key other
+    ; Release_requested (key, scope)
+    ; Release_requested (key, other)
+    ; Advance_requested key
+    ; Physical_release_completed (key, scope)
+    ; Physical_release_completed (key, other)
+    ; Reserve_requested (key, scope, observation_read scope 71L Read.Admission 0)
+    ; reserve_event key focused
+    ; Registration_retired 70L
+    ]
+  in
+  let step trace state event =
+    let fail reason =
       Alcotest.failf
-        "minimal observation trace [%s]: %s"
-        (List.rev trace |> List.map string_of_int |> String.concat ",")
-        message
+        "%s from %s after [%s]"
+        reason
+        (T.show state)
+        (List.rev_map T.show_input_event (event :: trace) |> String.concat "; ")
+    in
+    if not (T.precond state event) then fail "observation input is inadmissible";
+    let transition = T.step state event in
+    if not (T.postcond state event transition)
+    then fail "observation transition violates contract";
+    transition.next
   in
-  let verify trace state model =
-    let active =
-      match model with
-      | Opened _ | Closing _ -> 1
-      | Fresh | Gone _ -> 0
-    in
-    let retained = if model = Fresh then 0 else 1 in
-    check
-      trace
-      (O.active state = active && O.retained state = retained)
-      "bounded ownership/ACK accounting";
-    let epoch =
-      match model with
-      | Opened (_, epoch) -> epoch
-      | _ -> 0L
-    in
-    check
-      trace
-      (O.current state ~registration:71L ~id ~epoch
-       =
-       match model with
-       | Opened _ -> true
-       | _ -> false)
-      "retirement or exact epoch publication fence"
-  in
-  let step trace state model op =
-    let chosen = op = 1 || op = 3 || op = 6 in
-    let owner = if chosen then other else if op = 8 then focused else scope in
-    let model_owner =
-      match model with
-      | Opened (owner, _) | Closing owner | Gone owner -> Some owner
-      | Fresh -> None
-    in
-    let matches = model_owner = Some chosen in
-    let next, next_model =
-      match op with
-      | 0 | 1 | 8 ->
-        let next, actual =
-          O.reserve
-            state
-            ~registration:71L
-            ~id
-            ~scope:owner
-            ~read:(observation_read owner 71L Read.Graph_info 16384)
-        in
-        let expected =
-          match model with
-          | Fresh -> O.Start
-          | Opened _ when matches -> Existing
-          | (Closing _ | Gone _) when matches -> Retired
-          | _ -> Mismatch
-        in
-        check trace (actual = expected) "registration ownership or duplicate identity";
-        next, if model = Fresh then Opened (chosen, 0L) else model
-      | 2 | 3 ->
-        let next, actual = O.release state ~registration:71L ~id ~scope:owner in
-        let expected =
-          match model with
-          | Fresh -> O.Unknown
-          | (Opened _ | Closing _) when matches -> Release
-          | Gone _ when matches -> Already_released
-          | _ -> Wrong_owner
-        in
-        check trace (actual = expected) "release ordering or wrong-owner cleanup";
-        ( next
-        , (match model with
-           | Fresh -> Gone chosen
-           | Opened (owner, _) when matches -> Closing owner
-           | _ -> model) )
-      | 4 ->
-        let next, epoch = O.advance state ~registration:71L ~id in
-        let expected =
-          match model with
-          | Opened (_, epoch) -> Some (Int64.succ epoch)
-          | _ -> None
-        in
-        check trace (epoch = expected) "epoch advance after cancel or stale scope";
-        ( next
-        , (match model with
-           | Opened (owner, epoch) -> Opened (owner, Int64.succ epoch)
-           | _ -> model) )
-      | 5 | 6 ->
-        ( O.released state ~registration:71L ~id ~scope:owner
-        , (match model with
-           | Closing owner when matches -> Gone owner
-           | _ -> model) )
-      | 7 ->
-        let next, decision =
-          O.reserve
-            state
-            ~registration:71L
-            ~id
-            ~scope:owner
-            ~read:(observation_read owner 71L Read.Admission 0)
-        in
-        check trace (decision = O.Invalid) "invalid request allocated a listener";
-        next, model
-      | _ -> O.retire_registration state ~registration:70L, model
-    in
-    verify trace state model;
-    verify trace next next_model;
-    next, next_model
-  in
-  (* An older registration may finish retirement while current 71 is live.
-     A future unregistered ID is not a lifecycle completion from the owner.
-     First failure in these breadth-first histories is a shortest trace. *)
+  let initial = T.initial () |> Result.get_ok in
+  (* Enumerate by length so any deterministic failure reports a shortest trace. *)
   for length = 0 to 5 do
-    let rec walk trace state model remaining =
-      verify trace state model;
+    let rec walk trace state remaining =
       if remaining > 0
       then
-        for op = 0 to 9 do
-          let trace = op :: trace in
-          let next, model = step trace state model op in
-          walk trace next model (remaining - 1)
-        done
+        List.iter
+          (fun event ->
+             let next = step trace state event in
+             walk (event :: trace) next (remaining - 1))
+          events
     in
-    walk [] O.empty Fresh length
+    walk [] initial length
+  done;
+  (* Use real typed read evidence to seed two bindings. Generation can then
+     select exact owners, foreign owners and ACKs from the current ledger. *)
+  let first = reserve_event key scope in
+  let second = reserve_event (72L, id) other in
+  let seeded = step [ first ] (step [] initial first) second in
+  for seed = 0 to 199 do
+    let rand = Random.State.make [| 0x0b5; seed |] in
+    let rec walk trace state remaining =
+      if remaining > 0
+      then (
+        let event = QCheck.Gen.generate1 ~rand (T.arb_input_event state).gen in
+        let next = step trace state event in
+        walk (event :: trace) next (remaining - 1))
+    in
+    walk [ second; first ] seeded 50
   done
 ;;
 
@@ -1612,72 +1548,78 @@ let test_single_graph_change_broadcast_keeps_scope () =
 ;;
 
 let test_changefeed_owner_properties () =
-  let module O=Core.Changefeed_owner in
-  let _,scope=worker_open_graph() in
-  let pull n=observation_read scope (Int64.of_int n) (Read.Changes{generation="g";after=None}) 16384 in
-  let response n=let Read.Read_query(budget,_)=pull n in
-    Read.For_worker.change_batch ~change_owner:(Read.For_worker.read_budget_owner budget) ~generation:"g"
-      ~from_exclusive:None ~through:"w1" ~next:None ~windows:[{Worker_pure_data.id="w1";
-        predecessor="p0";successor="p1";block_uuids=[];page_uuids=[];structure_interests=[]}] in
-  let run trace =
-    let state=ref O.empty and owner=ref 0 and pending=ref false and acked=ref false and resync=ref false in
-    let same n= !owner=n in
-    let verify ()=
-      if O.unclaimed !state<>(!owner=0) || O.needs_resync !state<> !resync then failwith "ownership/resync state mismatch";
-      List.iter(fun n->if O.may_ack !state ~registration:(Int64.of_int n) ~generation:"g" ~through:"w1"
-        <>(same n && (!pending || !acked)) then failwith "unknown or retired ACK was admitted") [71;72] in
-    List.iter(fun op->
-      let n=if op mod 2=0 then 71 else 72 in
-      let registration=Int64.of_int n in
-      (match op with
-       | 0|1 ->
-         let next,actual=O.claim !state ~registration in
-         let expected= !owner=0 || same n || (!owner<0 && n > - !owner) in
-         if actual<>expected then failwith "claim bypassed an active owner or reused a retired generation";
-         if expected && !owner<>n then (
-           if !owner<0 then (pending:=false;acked:=false;resync:=false);
-           owner:=n);
-         state:=next
-       | 2|3 ->
-         state:=O.retire !state ~registration;
-         if same n then(owner:= -n;pending:=false;acked:=false;resync:=false)
-       | 4|5 ->
-         let actual=O.remember !state ~registration ~read:(pull n) (response n) in
-         let expected=same n && not !pending in
-         if Result.is_ok actual<>expected then failwith "read allocation bypassed ownership or replaced unapplied data";
-         (match actual with Ok next->state:=next;pending:=true;resync:=false|_->())
-       | 6|7 ->
-         state:=O.acknowledged !state ~registration ~generation:"g" ~through:"w1";
-         if same n && (!pending || !acked) then(pending:=false;acked:=true)
-       | 8 -> state:=O.invalidate !state;pending:=false;acked:=false;resync:=true
-       | 9|10 ->
-         let n=if op=9 then 71 else 72 in
-         (match O.pull !state ~registration:(Int64.of_int n) ~read:(pull n) with
-          |O.Read when same n && not !pending->()
-          |Cached batch when same n && !pending && batch=response n->()
-          |Refused when not(same n)->()
-          |_->failwith "cached batch or original query identity changed")
-       | 11 -> if O.may_ack !state ~registration:71L ~generation:"g" ~through:"future" then failwith "future ACK invented proof"
-       | _ ->
-         let Read.Read_query(budget,_)=pull 72 in
-         let bad=Read.For_worker.change_batch ~change_owner:(Read.For_worker.read_budget_owner budget)
-           ~generation:"g" ~from_exclusive:None ~through:"w1" ~windows:[] ~next:None in
-         if Result.is_ok(O.remember !state ~registration:71L ~read:(pull 71) bad)
-         then failwith "foreign session became retained change evidence");verify()) trace in
-  let prefixes=[[0;4;9;6;6;2;1;5;10];[0;4;8;6;4;6];[1;5;2;0;3;0;4];[0;1;5;4;7;6;11;12]] in
-  for seed=0 to 199 do
-    let random=Random.State.make[|0xc4a6e;seed|] in
-    let trace=List.nth prefixes(seed mod List.length prefixes) @ List.init 100(fun _->Random.State.int random 13) in
-    let fails trace=try run trace;false with _->true in
-    if fails trace then (
-      let rec shrink trace size=if size=0 then trace else
-        let rec find start=if start>=List.length trace then shrink trace(size/2) else
-          let next=List.filteri(fun i _->i<start || i>=start+size)trace in
-          if fails next then shrink next size else find(start+1) in find 0 in
-      let reduced=shrink trace(max 1(List.length trace/2)) in
-      (try run reduced with error->Alcotest.failf "changefeed seed=%d minimal=[%s] %s" seed
-        (String.concat ","(List.map string_of_int reduced))(Printexc.to_string error)))
-  done
+  let module O = Core.Changefeed_owner in
+  let module C = O.Test in
+  let open O in
+  let initial = C.initial () |> Result.get_ok in
+  let checked state event =
+    if not (C.precond state event)
+    then QCheck.Test.fail_reportf "inadmissible %s from %s" (C.show_input_event event) (C.show state);
+    let transition = C.step state event in
+    if not (C.postcond state event transition)
+    then
+      QCheck.Test.fail_reportf "%s from %s reached %s"
+        (C.show_input_event event) (C.show state) (C.show transition.next);
+    transition.next
+  in
+  let _, scope = worker_open_graph () in
+  let delivery registration ~after ~through =
+    let read = observation_read scope registration (Read.Changes { generation = "g"; after }) 16384 in
+    let Read.Read_query (budget, _) = read in
+    let window : Worker_pure_data.change_window =
+      { id = through; predecessor = "p0"; successor = "p1"; block_uuids = []
+      ; page_uuids = []; structure_interests = []
+      }
+    in
+    let batch =
+      Read.For_worker.change_batch ~change_owner:(Read.For_worker.read_budget_owner budget)
+        ~generation:"g" ~from_exclusive:after ~through ~windows:[ window ] ~next:None
+    in
+    read, batch
+  in
+  let registration = 71L in
+  let read, batch = delivery registration ~after:None ~through:"w1" in
+  let retry, _ = delivery registration ~after:None ~through:"w1" in
+  let foreign_read, foreign = delivery 72L ~after:None ~through:"w1" in
+  let later, second = delivery registration ~after:(Some "w1") ~through:"w2" in
+  let first_ack = { registration; generation = "g"; through = "w1" } in
+  let next_ack = { first_ack with through = "w2" } in
+  let run events = ignore (List.fold_left checked initial events) in
+  run
+    [ Claim registration; Claim 72L; Pull { registration; read }
+    ; Remember { registration; read; batch = foreign }
+    ; Remember { registration; read = foreign_read; batch = foreign }
+    ; Remember { registration; read; batch }
+    ; Pull { registration; read = retry }; Pull { registration; read = later }
+    ; Check_ack first_ack; Retain_window 20; Retain_window 30
+    ; Release_windows { count = 1; encoded_bytes = 20 }; Acknowledged first_ack
+    ; Remember { registration; read = later; batch = second }; Acknowledged first_ack
+    ; Pull { registration; read = later }; Check_ack next_ack
+    ; Retire registration; Check_ack first_ack; Check_ack next_ack
+    ; Claim 70L; Claim registration; Claim 72L
+    ; Release_windows { count = 1; encoded_bytes = 30 }
+    ];
+  let capacity = Worker_pure_data.maximum_response_bytes in
+  run
+    [ Claim registration; Remember { registration; read; batch }
+    ; Retain_window capacity; Retain_window 1; Check_ack first_ack
+    ; Remember { registration; read; batch }; Acknowledged first_ack
+    ; Invalidate; Check_ack first_ack; Release_windows { count = 1; encoded_bytes = 0 }
+    ];
+  run (List.init 257 (fun _ -> Retain_window 1));
+  let traces = QCheck.(list_size (Gen.return 100) int) in
+  let property choices =
+    ignore
+      (List.fold_left
+         (fun state choice ->
+           let random = Random.State.make [| choice |] in
+           let event = QCheck.Gen.generate1 ~rand:random (C.arb_input_event state).gen in
+           checked state event)
+         initial choices);
+    true
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0xc4a6e |])
+    (QCheck.Test.make ~count:200 ~name:"changefeed ownership and retained ACK evidence" traces property)
 ;;
 
 let test_unallocated_observation_fence () =
@@ -1787,101 +1729,137 @@ let test_observation_registry_capacity () =
     (result = O.Release_full)
 ;;
 let test_orphan_cleanup_retains_failed_release () =
-  let module O=Core.Orphan_cleanup in
-  let _,scope=worker_open_graph() in
-  let resource:O.resource={scope;handle="actual-retained-lease"} in
-  let tracked=O.track O.empty resource in
-  Alcotest.(check int) "one successful retain transfers exactly one cleanup" 1(O.count tracked);
-  Alcotest.(check bool) "unsettled first release gates further acquisition" false(O.acquisition_open tracked);
-  let running,work=O.next tracked in
-  let work=Option.get work in
-  Alcotest.(check bool) "first release reports its failure once" true(O.first_attempt work);
-  Alcotest.(check (float 0.0001)) "first release is immediate" 0.(O.retry_delay work);
-  Alcotest.(check bool) "release preserves exact physical owner" true(O.resource work=resource);
-  let duplicate=O.track running resource in
-  Alcotest.(check int) "duplicate live obligation is not a second retain" 1(O.count duplicate);
-  let failed=O.completed duplicate work(Error "physical release failed") in
-  Alcotest.(check int) "failed release retains cleanup" 1(O.count failed);
-  Alcotest.(check bool) "failed cleanup gates acquisition" false(O.acquisition_open failed);
-  let retrying,retry=O.next failed in
-  let retry=Option.get retry in
-  Alcotest.(check bool) "automatic retry does not repeat diagnostics" false(O.first_attempt retry);
-  Alcotest.(check (float 0.0001)) "pure retry policy yields bounded delay" 0.05(O.retry_delay retry);
-  let stale=O.completed retrying work(Ok()) in
-  Alcotest.(check int) "old ACK cannot settle new attempt" 1(O.count stale);
-  let done_=O.completed stale retry(Ok()) in
-  Alcotest.(check int) "actual retry ACK settles cleanup" 0(O.count done_);
-  Alcotest.(check bool) "settled cleanup permits acquisition" true(O.acquisition_open done_);
-  Alcotest.(check int) "duplicate completion is inert" 0(O.count(O.completed done_ retry(Ok())));
-  Alcotest.(check int) "pure transitions preserve prior state" 1(O.count tracked);
-  let other:O.resource={scope={scope with graph_generation=scope.graph_generation+1};handle=resource.handle} in
-  let run actions=
-    let state=ref(O.track(O.track O.empty resource)other) and settled=ref [] and stale=ref None in
-    List.iter(fun action->
-      let old= !state in let snapshot=Marshal.to_string old [] in
-      let running,work=O.next old in
-      let repeated,repeated_work=O.next old in
-      Alcotest.(check bool) "deterministic pure cleanup selection" true(running=repeated && work=repeated_work);
-      Alcotest.(check string) "selection preserves input" snapshot(Marshal.to_string old []);
-      match work with
-      | None->state:=running
-      | Some work->
-        let physical=O.resource work in
-        Alcotest.(check bool) "settled lease cannot be released twice" false(List.mem physical !settled);
-        let running=match !stale with None->running|Some previous->
-          let late=O.completed running previous(Ok()) in
-          Alcotest.(check bool) "stale ACK is inert" true(late=running);late in
-        let success=action mod 4=0 in
-        state:=O.completed running work(if success then Ok() else Error "storage unavailable");
-        stale:=Some work;
-        if success then settled:=physical::!settled;
-        Alcotest.(check int) "no obligation disappears without its exact physical ACK"
-          (2-List.length !settled)(O.count !state))actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec remove prefix=function
-      | []->actions
-      | _::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      | item::rest->remove(item::prefix)rest in remove [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0xC1EA;seed|] in
-    let actions=List.init 80(fun _->Random.State.int random 32) in
-    if fails actions then Alcotest.failf "cleanup seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
+  let module O = Core.Orphan_cleanup in
+  let module Test = O.Test in
+  let empty = Result.get_ok (Test.initial ()) in
+  let check_transition location state event =
+    if not (Test.precond state event) then
+      Alcotest.failf "%s: inadmissible %s on %s" location (Test.show_input_event event) (Test.show state);
+    let transition = Test.step state event in
+    if not (Test.postcond state event transition) then
+      Alcotest.failf "%s: invalid %s on %s" location (Test.show_input_event event) (Test.show state);
+    transition
+  in
+  let step = check_transition "fixture" in
+  let request_release state =
+    let transition = step state O.Request_release in
+    match transition.effects with
+    | [ O.Release work ] -> transition.next, work
+    | _ -> Alcotest.fail "expected one physical release instruction"
+  in
+  let complete state (work : O.release) result =
+    (step state (Release_completed (work.resource, work.attempt, result))).next
+  in
+  let _, scope = worker_open_graph () in
+  let resource : O.resource = { scope; handle = "actual-retained-lease" } in
+  let other : O.resource =
+    { resource with scope = { scope with graph_generation = scope.graph_generation + 1 } }
+  in
+  let tracked = (step empty (Track resource)).next in
+  Alcotest.(check bool) "first release gates acquisition" false (O.acquisition_open tracked);
+  let running, first = request_release tracked in
+  let _, replay = request_release tracked in
+  Alcotest.(check bool) "repeating a pure request preserves its instruction" true (first = replay);
+  Alcotest.(check bool) "first release preserves its owner and reports once" true
+    (first.resource = resource && first.report_failure);
+  Alcotest.(check (float 0.0001)) "first release is immediate" 0. first.retry_delay;
+  let duplicate = (step running (Track resource)).next in
+  Alcotest.(check int) "duplicate live obligation is retained once" 1 (O.count duplicate);
+  let queued = (step duplicate (Track other)).next in
+  let failed = complete queued first (Error "physical release failed") in
+  Alcotest.(check int) "failure retains both physical owners" 2 (O.count failed);
+  Alcotest.(check bool) "failed cleanup gates acquisition" false (O.acquisition_open failed);
+  let other_running, other_work = request_release failed in
+  Alcotest.(check bool) "queued owner from a different graph generation precedes retry" true
+    (other_work.resource = other);
+  let other_settled = complete other_running other_work (Ok ()) in
+  let retrying, retry = request_release other_settled in
+  Alcotest.(check bool) "retry uses a fresh token without repeating diagnostics" true
+    (retry.resource = resource && retry.attempt <> first.attempt && not retry.report_failure);
+  Alcotest.(check (float 0.0001)) "first retry waits 50ms" 0.05 retry.retry_delay;
+  let stale = complete retrying first (Ok ()) in
+  Alcotest.(check int) "old ACK cannot settle new attempt" 1 (O.count stale);
+  let capped, final_retry =
+    List.fold_left
+      (fun (state, work) delay ->
+        let state, retry = request_release (complete state work (Error "physical release failed")) in
+        Alcotest.(check (float 0.0001)) "retry backoff caps at one second" delay retry.retry_delay;
+        state, retry)
+      (stale, retry)
+      [ 0.1; 0.2; 0.4; 0.8; 1.; 1. ]
+  in
+  let settled = complete capped final_retry (Ok ()) in
+  Alcotest.(check bool) "current successful ACK permits acquisition" true (O.acquisition_open settled);
+  Alcotest.(check int) "duplicate completion is inert" 0 (O.count (complete settled final_retry (Ok ())));
+  Alcotest.(check int) "pure transitions preserve prior state" 1 (O.count tracked);
+
+  for seed = 0 to 99 do
+    let rand = Random.State.make [| 0xC1EA; seed |] in
+    let rec run state turn =
+      if turn < 80 then (
+        let event = QCheck.Gen.generate1 ~rand (Test.arb_input_event state).gen in
+        let location = Printf.sprintf "seed %d turn %d" seed turn in
+        let transition = check_transition location state event in
+        run transition.next (turn + 1))
+    in
+    run empty 0
   done
+;;
+
+module Demand_test = Core.Demand_registry.Test
+
+let step_demand state event =
+  if not (Demand_test.precond state event) then
+    Alcotest.failf "Invalid demand input %s in %s"
+      (Demand_test.show_input_event event) (Demand_test.show state);
+  let transition = Demand_test.step state event in
+  if not (Demand_test.postcond state event transition) then
+    Alcotest.failf "Demand postcondition failed for %s in %s, next %s"
+      (Demand_test.show_input_event event) (Demand_test.show state) (Demand_test.show transition.next);
+  transition
 ;;
 
 let test_demand_registry_retirement_requires_physical_settlement () =
   let module R=Core.Demand_registry in
   let _,scope=worker_open_graph() in
   let owner:R.owner={registration=90L;scope;consumer="typed-synthetic-round"} in
+  let initial = Result.get_ok (Demand_test.initial ()) in
   let oversized=Logseq_db_types.Asset_descriptor.create ~uuid:scope.graph_id
     ~source:(External(String.make(Worker_pure_data.maximum_response_bytes+1)'x'))
     ~current_checksum:None ~size:None ~dimensions:None |> Result.get_ok in
-  let unchanged,invalid=R.reserve R.empty owner ~priority:Foreground ~assets:[oversized] in
+  let invalid = step_demand initial (Reserve (owner, (Foreground, [oversized]))) in
   Alcotest.(check bool) "unbounded descriptor rejected before registry allocation" true
-    (invalid=R.Invalid && unchanged=R.empty);
-  let reserved,result=R.reserve R.empty owner ~priority:Foreground ~assets:[] in
-  Alcotest.(check bool) "first demand allocation admitted" true(result=R.Start);
-  let retired,result=R.retire reserved owner in
-  Alcotest.(check bool) "retirement requires actual cleanup" true(result=R.Release);
-  Alcotest.(check int) "retirement is not a physical ACK" 1(Rrbvec.length(R.pending retired ~registration:90L));
-  let _,result=R.reserve retired owner ~priority:Foreground ~assets:[] in
-  Alcotest.(check bool) "retired round cannot reallocate" true(result=R.Retired);
+    (invalid.effects = [R.Reservation Invalid] && invalid.next = initial);
+  let reserve = R.Reserve (owner, (Foreground, [])) in
+  let reserved = step_demand initial reserve in
+  Alcotest.(check bool) "first demand allocation admitted" true (reserved.effects = [R.Reservation Start]);
+  let refocused =
+    { owner with scope = { scope with account = { scope.account with presentation_generation = 99 } } }
+  in
+  let retired = step_demand reserved.next (Retire refocused) in
+  Alcotest.(check bool) "retirement requests cleanup of the original owner" true
+    (retired.effects = [R.Retirement (Release owner)]);
+  Alcotest.(check int) "retirement is not a physical ACK" 1 (Rrbvec.length (R.pending retired.next ~registration:90L));
+  Alcotest.(check bool) "retired round cannot reallocate" true
+    ((step_demand retired.next reserve).effects = [R.Reservation Retired]);
   let wrong={owner with scope={scope with graph_generation=scope.graph_generation+1}} in
-  let unchanged,result=R.retire retired wrong in
-  Alcotest.(check bool) "cleanup cannot borrow a reopened owner" true(result=R.Mismatch && unchanged=retired);
-  let wrong_ack=R.settled retired wrong in
-  Alcotest.(check int) "wrong owner ACK retains original cleanup" 1(Rrbvec.length(R.pending wrong_ack ~registration:90L));
-  let completed=R.settled retired owner in
-  Alcotest.(check int) "actual exact settlement clears resource obligation" 0(Rrbvec.length(R.pending completed ~registration:90L));
-  let _,result=R.reserve completed owner ~priority:Foreground ~assets:[] in
-  Alcotest.(check bool) "settlement retains tombstone" true(result=R.Retired);
+  let rejected = step_demand retired.next (Retire wrong) in
+  Alcotest.(check bool) "cleanup cannot borrow a reopened owner" true
+    (rejected.effects = [R.Retirement Mismatch] && rejected.next = retired.next);
+  let wrong_ack = step_demand retired.next (Physical_settled wrong) in
+  Alcotest.(check int) "wrong owner ACK retains original cleanup" 1
+    (Rrbvec.length (R.pending wrong_ack.next ~registration:90L));
+  let completed = step_demand retired.next (Physical_settled owner) in
+  Alcotest.(check int) "actual exact settlement clears resource obligation" 0
+    (Rrbvec.length (R.pending completed.next ~registration:90L));
+  Alcotest.(check bool) "settlement retains tombstone" true
+    ((step_demand completed.next reserve).effects = [R.Reservation Retired]);
   let unknown={owner with consumer="not-allocated-round"} in
-  let cancelled,result=R.retire R.empty unknown in
-  Alcotest.(check bool) "Cancel before allocation has a distinct proof" true(result=R.Unknown);
-  let _,result=R.reserve cancelled unknown ~priority:Foreground ~assets:[] in
-  Alcotest.(check bool) "late allocation cannot follow no-allocation cleanup" true(result=R.Retired)
+  let cancelled = step_demand initial (Retire unknown) in
+  Alcotest.(check bool) "cancel before allocation has a distinct proof" true
+    (cancelled.effects = [R.Retirement Unknown]);
+  Alcotest.(check bool) "late allocation cannot follow no-allocation cleanup" true
+    ((step_demand cancelled.next (Reserve (unknown, (Foreground, [])))).effects = [R.Reservation Retired])
 ;;
 
 (* Legal creator/release completion orders through the real public registries.
@@ -1892,22 +1870,22 @@ let test_resource_registry_finalization () =
   let timeline:Logseq_sync_pure_reducer.Core.timeline_scope={
     startup={account_generation=scope.account.account_generation;presentation_generation=scope.account.presentation_generation};
     graph_id=scope.graph_id;graph_generation=scope.graph_generation} in
-  let observation=ref O.empty and demand=ref D.empty in
+  let observation=ref O.empty and demand=ref (Result.get_ok (Demand_test.initial ())) in
   for n=1 to 8200 do
     let id=uuid(Printf.sprintf "10000000-0000-4000-a000-%012d" n) in
     let owner:D.owner={registration=92L;scope;consumer=Printf.sprintf "actual-round-%d" n} in
     let next,decision=O.reserve !observation ~registration:92L ~id ~scope ~read:(observation_read scope 92L Read.Graph_info 16384) in
     Alcotest.(check bool) "ordinary Detail never consumes a lifetime quota" true(decision=O.Start);
     observation:=next;
-    let next,decision=D.reserve !demand owner ~priority:Foreground ~assets:[] in
-    Alcotest.(check bool) "ordinary media never consumes a lifetime quota" true(decision=D.Start);
-    demand:=next;
+    let reserved = step_demand !demand (Reserve (owner, (Foreground, []))) in
+    Alcotest.(check bool) "ordinary media never consumes a lifetime quota" true (reserved.effects = [D.Reservation Start]);
+    demand := reserved.next;
     let creator ()=observation:=O.creator_finished !observation ~registration:92L ~id;
-      demand:=D.creator_finished !demand ~registration:92L ~consumer:owner.consumer in
+      demand := (step_demand !demand (Creator_finished { registration = 92L; consumer = owner.consumer })).next in
     let release ()=let next,_=O.release !observation ~registration:92L ~id ~scope in observation:=next;
-      let next,_=D.retire !demand owner in demand:=next in
+      demand := (step_demand !demand (Retire owner)).next in
     let physical ()=observation:=O.released !observation ~registration:92L ~id ~scope;
-      demand:=D.settled !demand owner in
+      demand := (step_demand !demand (Physical_settled owner)).next in
     (match n mod 3 with
      |0->creator();release();physical()
      |1->release();creator();physical()
@@ -1916,13 +1894,15 @@ let test_resource_registry_finalization () =
     release();physical();
     let next,result=O.finalize !observation ~registration:92L ~id ~owner:timeline in
     Alcotest.(check bool) "observation finalization joins both facts" true(result=Ok());observation:=next;
-    let next,result=D.finalize !demand owner in
-    Alcotest.(check bool) "demand finalization joins both facts" true(result=Ok());demand:=next;
+    let finalized = step_demand !demand (Finalize owner) in
+    Alcotest.(check bool) "demand finalization joins both facts" true (finalized.effects = [D.Finalized (Ok ())]);
+    demand := finalized.next;
     Alcotest.(check int) "all old observation metadata retired" 0(O.retained !observation);
     let repeated,result=O.finalize !observation ~registration:92L ~id ~owner:timeline in
     Alcotest.(check bool) "finalization retry never allocates" true(result=Ok() && O.retained repeated=0);
-    let repeated,result=D.finalize !demand owner in
-    Alcotest.(check bool) "demand finalization retry is a no-op" true(result=Ok() && repeated= !demand)
+    let repeated = step_demand !demand (Finalize owner) in
+    Alcotest.(check bool) "demand finalization retry is a no-op" true
+      (repeated.effects = [D.Finalized (Ok ())] && repeated.next = !demand)
   done;
   (* Accepted cancellation before allocation still has a unique actual creator
      completion; cleanup can precede or follow it, but cannot forget it early. *)
@@ -1941,109 +1921,109 @@ let test_resource_registry_finalization () =
 ;;
 
 let test_demand_registry_properties () =
-  let module R=Core.Demand_registry in
-  let _,scope=worker_open_graph() in
-  let run actions=
-    let owners=Array.init 8(fun n->R.{registration=91L;scope;consumer="round-"^string_of_int n}) in
-    let states=Array.make 8 0 in (* 0 unallocated, 1 live, 2 retired, 3 physically settled *)
-    let registry=ref R.empty and closed=ref false in
-    List.iter(fun action->
-      let n=(action/6)mod 8 in let owner=owners.(n) in
-      let before= !registry in
-      let prior_count=Rrbvec.length(R.pending before ~registration:91L) in
-      (match action mod 6 with
-       | 0->let next,result=R.reserve before owner ~priority:Foreground ~assets:[] in
-         if !closed || states.(n)>=2 then Alcotest.(check bool) "retirement never reallocates" true(result=R.Retired)
-         else (Alcotest.(check bool) "valid exact round allocates once" true(result=(if states.(n)=0 then R.Start else R.Existing));states.(n)<-1);
-         registry:=next
-       | 1->let next,_=R.retire before owner in registry:=next;states.(n)<-(if states.(n)=0 then 3 else max 2 states.(n))
-       | 2->registry:=R.settled before owner;if states.(n)=2 then states.(n)<-3
-       | 3->let wrong={owner with scope={scope with graph_generation=scope.graph_generation+1}} in
-         registry:=R.settled before wrong;Alcotest.(check bool) "foreign ACK is inert" true(!registry=before)
-       | 4->registry:=R.forget_settled before ~registration:91L;closed:=true
-       | _->if states.(n)=1 then (let next,result=R.retire before {owner with scope={scope with graph_generation=scope.graph_generation+1}} in
-         Alcotest.(check bool) "foreign release is inert" true(result=R.Mismatch && next=before)));
-      let pending=R.pending !registry ~registration:91L in
-      Alcotest.(check int) "only exact physical settlement drops an allocated round"
-        (Array.fold_left(fun n state->n+(if state=1 || state=2 then 1 else 0))0 states)(Rrbvec.length pending);
-      Alcotest.(check int) "persistent prior registry unchanged" prior_count
-        (Rrbvec.length(R.pending before ~registration:91L)))actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec remove prefix=function []->actions
-      | _::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      | action::rest->remove(action::prefix)rest in remove [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0xD3AD;seed|] in
-    let actions=[0;1;3;4;2;0] @ List.init 80(fun _->Random.State.int random 48) in
-    if fails actions then Alcotest.failf "demand registry seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let initial = Result.get_ok (Demand_test.initial ()) in
+  let trace random =
+    let rec loop state remaining events =
+      if remaining = 0 then List.rev events
+      else
+        let event = QCheck.Gen.generate1 ~rand:random (Demand_test.arb_input_event state).gen in
+        let transition = Demand_test.step state event in
+        loop transition.next (remaining - 1) (event :: events)
+    in
+    loop initial 86 []
+  in
+  let traces =
+    QCheck.make ~print:(QCheck.Print.list Demand_test.show_input_event) ~shrink:QCheck.Shrink.list_spine trace
+  in
+  let check events =
+    ignore (List.fold_left (fun state event -> (step_demand state event).next) initial events : Demand_test.t);
+    true
+  in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0xD3AD |])
+    (QCheck.Test.make ~count:100 ~name:"demand registry contract" traces check)
 ;;
 
 let test_writer_fence_physical_completion () =
-  let module F=Core.Writer_fence in
-  let _,scope=worker_open_graph() in
-  let focus={scope with account={scope.account with presentation_generation=99;lifecycle_generation=99L}} in
-  let reopened={scope with graph_generation=scope.graph_generation+1} in
-  let state,first=F.admit F.empty scope in
-  let first=Result.get_ok first in
-  let state,second=F.admit state scope in
-  let second=Result.get_ok second in
-  let frozen,fence=F.freeze state scope in
-  let fence=Result.get_ok fence in
-  let frozen,cleanup=F.admit_cleanup frozen scope in
-  let cleanup=Result.get_ok cleanup in
-  Alcotest.(check bool) "freeze cannot assert physical completion" false(F.drained frozen fence);
-  let unchanged,denied=F.admit frozen focus in
+  let module F = Core.Writer_fence in
+  let step state event =
+    let transition = F.Test.step state event in
+    if not (F.Test.precond state event && F.Test.postcond state event transition) then
+      Alcotest.failf "%s: %s" (F.Test.show state) (F.Test.show_input_event event);
+    transition
+  in
+  let admit state admission scope =
+    match step state (F.Admit (admission, scope)) with
+    | { next; effects = [ F.Admission_result outcome ] } -> next, outcome
+    | _ -> Alcotest.fail "expected one admission result"
+  in
+  let freeze state scope =
+    match step state (F.Freeze scope) with
+    | { next; effects = [ F.Freeze_result (Ok fence) ] } -> next, fence
+    | _ -> Alcotest.fail "expected one successful freeze result"
+  in
+  let finish state operation = (step state (F.Finish operation)).next in
+  let _, scope = worker_open_graph () in
+  let focus =
+    { scope with
+      account = { scope.account with presentation_generation = 99; lifecycle_generation = 99L }
+    }
+  in
+  let reopened = { scope with graph_generation = scope.graph_generation + 1 } in
+  let initial = Result.get_ok (F.Test.initial ()) in
+  let state, first = admit initial F.Data scope in
+  let first = Result.get_ok first in
+  let state, second = admit state F.Data scope in
+  let second = Result.get_ok second in
+  let frozen, fence = freeze state scope in
+  let _, foreign_fence = freeze state focus in
+  let frozen, cleanup = admit frozen F.Cleanup scope in
+  let cleanup = Result.get_ok cleanup in
+  Alcotest.(check bool) "freeze cannot assert physical completion" false (F.drained frozen fence);
+  let unchanged, denied = admit frozen F.Data focus in
   Alcotest.(check bool) "focus/lifecycle change cannot bypass closed incarnation" true
-    (denied=Error F.Fenced && unchanged=frozen);
-  let elsewhere,accepted=F.admit frozen reopened in
-  Alcotest.(check bool) "new graph incarnation is independent" true(Result.is_ok accepted);
-  let partial=F.finish elsewhere first in
-  Alcotest.(check bool) "one completion does not settle another writer" false(F.drained partial fence);
-  Alcotest.(check bool) "duplicate completion is inert" true(F.finish partial first=partial);
-  let drained=F.finish (F.finish partial second) cleanup in
-  Alcotest.(check bool) "only actual captured writers must finish" true(F.drained drained fence);
-  Alcotest.(check bool) "previous immutable state still pending" false(F.drained frozen fence);
-  let _,same=F.freeze drained focus in
-  Alcotest.(check bool) "repeat fence keeps exact physical obligation" true(same=Ok fence)
+    (denied = Error F.Fenced && unchanged = frozen);
+  let elsewhere, accepted = admit frozen F.Data reopened in
+  Alcotest.(check bool) "new graph incarnation is independent" true (Result.is_ok accepted);
+  let _, foreign = admit initial F.Data focus in
+  let foreign = Result.get_ok foreign in
+  Alcotest.(check bool) "completion requires the exact token, even for an alias of its scope" true
+    (F.operation_id foreign = F.operation_id first && finish elsewhere foreign = elsewhere);
+  let partial = finish elsewhere first in
+  Alcotest.(check bool) "one completion does not settle another writer" false (F.drained partial fence);
+  Alcotest.(check bool) "duplicate completion is inert" true (finish partial first = partial);
+  let drained = finish (finish partial second) cleanup in
+  Alcotest.(check bool) "only writers of the frozen incarnation must finish" true (F.drained drained fence);
+  Alcotest.(check bool) "drain requires the exact fence token" false (F.drained drained foreign_fence);
+  Alcotest.(check bool) "previous immutable state still pending" false (F.drained frozen fence);
+  let _, same = freeze drained focus in
+  Alcotest.(check bool) "repeat fence keeps exact physical obligation" true (same = fence)
 ;;
 
 let test_writer_fence_properties () =
-  let module F=Core.Writer_fence in
-  let _,base=worker_open_graph() in
-  let run actions=
-    let scopes=Array.init 4(fun n->{base with graph_generation=base.graph_generation+n}) in
-    let blocked=Array.make 4 false and pending=Array.make 4 0 in
-    let operations=ref [] and fences=Array.make 4 None and state=ref F.empty in
-    List.iter(fun action->
-      let n=(action/5)mod 4 in
-      let scope=scopes.(n) and before= !state in
-      (match action mod 5 with
-       |0|1->let next,outcome=F.admit before scope in state:=next;
-         if blocked.(n) then Alcotest.(check bool) "fenced never admits" true(outcome=Error F.Fenced)
-         else (let token=Result.get_ok outcome in operations:=(token,n,false)::!operations;pending.(n)<-pending.(n)+1)
-       |2->let next,outcome=F.freeze before scope in state:=next;blocked.(n)<-true;fences.(n)<-Some(Result.get_ok outcome)
-       |_->(match List.find_opt(fun(_,owner,done_)->owner=n && (action mod 5=4 || not done_))!operations with
-         |None->()|Some(token,_,done_)->state:=F.finish before token;
-           if not done_ then pending.(n)<-pending.(n)-1;
-           operations:=List.map(fun(actual,owner,settled)->actual,owner,settled || actual=token)!operations));
-      Array.iteri(fun n _->Option.iter(fun fence->
-        Alcotest.(check bool) "matching completion set controls drain" (pending.(n)=0)(F.drained !state fence))fences.(n))scopes;
-      (* Retaining and rereading the prior persistent value must not mutate it. *)
-      let _=F.pending before scopes.(n) in ())actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec remove prefix=function []->actions
-      |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      |action::rest->remove(action::prefix)rest in remove [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0xF3AC;seed|] in
-    let actions=[0;0;2;3;4;3;0;5;7;8] @ List.init 80(fun _->Random.State.int random 20) in
-    if fails actions then Alcotest.failf "writer fence seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let module Test = Core.Writer_fence.Test in
+  let initial = Result.get_ok (Test.initial ()) in
+  let generate random =
+    let rec loop left state events =
+      if left = 0 then List.rev events
+      else
+        let event = (Test.arb_input_event state).gen random in
+        loop (left - 1) (Test.step state event).next (event :: events)
+    in
+    loop 90 initial []
+  in
+  let rec check state = function
+    | [] -> true
+    | event :: rest ->
+      Test.precond state event
+      && (let transition = Test.step state event in
+          Test.postcond state event transition && check transition.next rest)
+  in
+  let traces =
+    QCheck.make ~print:(QCheck.Print.list Test.show_input_event)
+      ~shrink:QCheck.Shrink.list_spine generate
+  in
+  let property = QCheck.Test.make ~count:100 ~name:"writer fence traces" traces (check initial) in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0xF3AC |]) property
 ;;
 
 let test_host_gate_keeps_other_graph_live () =
@@ -2129,224 +2109,257 @@ let test_account_host_gate_blocks_new_catalog_producer () =
 
 let test_host_handoff_single_use_and_reopen () =
   let module H=Core.Host_handoff in
+  let step=H.Test.step in
+  let prepare state facts request =
+    let {H.next; effects}=step state (H.Prepare_requested (facts,request)) in
+    match effects with [H.Admission decision]->next,decision |_->assert false in
+  let settle state facts attempt copy_generation =
+    step state (H.Preparation_finished (facts,attempt,copy_generation)) in
+  let observe state facts=(step state (H.Facts_observed facts)).next in
+  let consume state facts receipt =
+    let {H.next; effects}=step state (H.Consume_requested (facts,receipt)) in
+    match effects with [H.Consumption result]->next,result |_->assert false in
+  let complete state receipt=(step state (H.Action_completed receipt)).next in
   let _,scope=worker_open_graph() in
   let facts:H.facts={authenticated=true;version=1L;registration=Some 91L;account=Some scope.account;
     scopes=Rrbvec.singleton scope;catalog=Rrbvec.singleton scope.graph_id} in
   let request:H.request={version=1L;id=uuid "10000000-0000-4000-8000-000000080001";registration=91L;
     owner=scope.account;change=H.Close_graph scope.graph_id;expected=Rrbvec.singleton scope;captured=Rrbvec.singleton scope} in
-  let initial=H.empty ~lifetime:(uuid "10000000-0000-4000-8000-000000080000") in
-  let _,stale=H.prepare initial {facts with version=2L;scopes=Rrbvec.empty} request in
+  let initial=H.Test.initial (uuid "10000000-0000-4000-8000-000000080000") |> Result.get_ok in
+  let _,stale=prepare initial {facts with version=2L;scopes=Rrbvec.empty} request in
   Alcotest.(check bool) "delayed prepare cannot cross a changed authoritative baseline" true(stale=H.Refused H.Baseline_changed);
-  let pending,outcome=H.prepare initial facts request in
+  let pending,outcome=prepare initial facts request in
   let attempt=match outcome with H.Start attempt->attempt|_->Alcotest.fail "host prepare refused valid frame" in
   Alcotest.(check bool) "prepare cannot manufacture Ready" true(H.phase pending request.id=Some H.Preparing);
-  let ready=H.settled pending attempt ~copy_generation:None in
-  let receipt=match H.phase ready request.id with Some(H.Safe receipt)->receipt|_->Alcotest.fail "actual settlement did not create receipt" in
+  let {H.next=ready; effects} = settle pending facts attempt None in
+  let receipt=match effects with [H.Settlement (Ok receipt)]->receipt|_->Alcotest.fail "actual settlement did not create receipt" in
   let focus={facts with account=Some{scope.account with presentation_generation=99}} in
-  let consumed,result=H.consume ready focus receipt in
+  let consumed,result=consume ready focus receipt in
   Alcotest.(check bool) "focus alone does not invalidate execution permission" true(result=Ok request.change);
   Alcotest.(check bool) "late failed preparation cannot erase actual consumption" true
-    (H.phase(H.failed consumed attempt)request.id=Some(H.Consumed receipt));
-  Alcotest.(check bool) "same receipt cannot consume twice" true(Result.is_error(snd(H.consume consumed facts receipt)));
+    (H.phase (step consumed (H.Preparation_failed (facts,attempt))).next request.id=Some(H.Consumed receipt));
+  Alcotest.(check bool) "same receipt cannot consume twice" true(Result.is_error(snd(consume consumed facts receipt)));
   List.iter(fun change->
     let account_request={request with change} in
-    let preparing,decision=H.prepare initial facts account_request in
+    let preparing,decision=prepare initial facts account_request in
     let attempt=match decision with H.Start value->value|_->assert false in
-    let safe=H.settled preparing attempt ~copy_generation:None in
+    let safe=(settle preparing facts attempt None).next in
     let receipt=match H.phase safe request.id with Some(H.Safe receipt)->receipt|_->assert false in
     Alcotest.(check bool) "issued but unused original permission is absent" true(H.consumed safe receipt=Ok false);
-    let consumed,_=H.consume safe facts receipt in
+    let consumed,_=consume safe facts receipt in
     Alcotest.(check bool) "same owner confirms actual consumption" true(H.consumed consumed receipt=Ok true);
-    Alcotest.(check bool) "actual owner completion retains original consumption evidence" true(H.consumed(H.completed consumed receipt)receipt=Ok true);
+    Alcotest.(check bool) "actual owner completion retains original consumption evidence" true(H.consumed(complete consumed receipt)receipt=Ok true);
     Alcotest.(check bool) "late failure cannot turn consumed readback into false" true
-      (H.consumed(H.failed consumed attempt)receipt=Ok true);
+      (H.consumed (step consumed (H.Preparation_failed (facts,attempt))).next receipt=Ok true);
     Alcotest.(check bool) "readback does not mutate prior safe state" true(H.consumed safe receipt=Ok false);
-    let failed=H.failed safe attempt in
+    let failed=(step safe (H.Preparation_failed (facts,attempt))).next in
     Alcotest.(check bool) "known original never consumed can be confirmed false" true(H.consumed failed receipt=Ok false);
-    let released,_=H.released_registration safe request.registration in
+    let released=(step safe (H.Registration_released request.registration)).next in
     Alcotest.(check bool) "retired or missing capability is not evidence of absence" true(Result.is_error(H.consumed released receipt));
     Alcotest.(check bool) "foreign lifetime cannot confirm consumption" true
-      (Result.is_error(H.consumed(H.empty ~lifetime:(uuid "10000000-0000-4000-8000-000000080099"))receipt)))
+      (Result.is_error(H.consumed (H.Test.initial (uuid "10000000-0000-4000-8000-000000080099") |> Result.get_ok) receipt)))
     [H.Replace_account;H.Stop_connection];
   let next_request={request with id=uuid "10000000-0000-4000-8000-000000080003"} in
   Alcotest.(check bool) "consumption keeps physical action exclusive until completed" true
-    (snd(H.prepare consumed facts next_request)=H.Refused H.Busy);
-  let completed=H.completed consumed receipt in
-  Alcotest.(check bool) "physical action completion permits a new round" true
-    (match snd(H.prepare completed facts next_request)with H.Start _->true|_->false);
+    (snd(prepare consumed facts next_request)=H.Refused H.Busy);
+  let completed=complete consumed receipt in
+  let retry,decision=prepare completed facts next_request in
+  let next_attempt=match decision with H.Start attempt->attempt |_->Alcotest.fail "physical completion did not admit a new round" in
+  let retry_ready=(settle retry facts next_attempt None).next in
+  Alcotest.(check bool) "old settlement cannot acknowledge a newer safe round" true
+    ((settle retry_ready facts attempt None).effects=[]);
+  Alcotest.(check bool) "old completion cannot request another fence release" true
+    ((step retry_ready (H.Action_completed receipt)).effects=[]);
   let reopened={facts with scopes=Rrbvec.singleton{scope with graph_generation=scope.graph_generation+1}} in
-  let invalid=H.observe ready reopened in
-  let closed_again=H.observe invalid {facts with scopes=Rrbvec.empty} in
-  Alcotest.(check bool) "reopen then close cannot revive safe receipt" true(Result.is_error(snd(H.consume closed_again facts receipt)));
+  let invalid=observe ready reopened in
+  let closed_again=observe invalid {facts with scopes=Rrbvec.empty} in
+  Alcotest.(check bool) "reopen then close cannot revive safe receipt" true(Result.is_error(snd(consume closed_again facts receipt)));
   Alcotest.(check bool) "late physical result cannot revive invalid frame" true
-    (H.phase(H.settled closed_again attempt ~copy_generation:None)request.id=H.phase closed_again request.id);
-  let failed_while_running=H.observe pending reopened in
+    (H.phase (settle closed_again facts attempt None).next request.id=H.phase closed_again request.id);
+  let failed_while_running=observe pending reopened in
   Alcotest.(check bool) "invalidated preparation still owns its actual in-flight settlement" true
-    (snd(H.prepare failed_while_running facts next_request)=H.Refused H.Busy);
-  let failed_but_finished=H.settled failed_while_running attempt ~copy_generation:None in
+    (snd(prepare failed_while_running facts next_request)=H.Refused H.Busy);
+  let failed_but_finished=(settle failed_while_running facts attempt None).next in
   Alcotest.(check bool) "actual end permits a retry without reviving old receipt" true
-    (match snd(H.prepare failed_but_finished facts next_request)with H.Start _->true|_->false);
-  let foreign=H.empty ~lifetime:(uuid "10000000-0000-4000-8000-000000080099") in
-  Alcotest.(check bool) "foreign Worker lifetime cannot consume receipt" true(Result.is_error(snd(H.consume foreign facts receipt)));
+    (match snd(prepare failed_but_finished facts next_request)with H.Start _->true|_->false);
+  let foreign=H.Test.initial (uuid "10000000-0000-4000-8000-000000080099") |> Result.get_ok in
+  Alcotest.(check bool) "foreign Worker lifetime cannot consume receipt" true(Result.is_error(snd(consume foreign facts receipt)));
   let remove={request with id=uuid "10000000-0000-4000-8000-000000080002";change=H.Remove_graph(scope.graph_id,H.Force)} in
-  let pending,outcome=H.prepare initial facts remove in
+  let pending,outcome=prepare initial facts remove in
   let attempt=match outcome with H.Start attempt->attempt|_->assert false in
-  let invalid=H.settled pending attempt ~copy_generation:None in
+  let invalid=(settle pending facts attempt None).next in
   Alcotest.(check bool) "remove needs actual exclusive local-copy witness" true
     (match H.phase invalid remove.id with Some(H.Failed _)->true|_->false);
   (* This is only a pure external physical-ACK input; storage tests establish
      actual release. Removing a consumed permission must never rerun its action. *)
   let generation=Logseq_overlay_db.Types.Mirror_generation.of_string "mirror-generation:v1:pure-held-copy" |> Result.get_ok in
-  let safe=H.settled pending attempt ~copy_generation:(Some generation) in
+  let safe=(settle pending facts attempt (Some generation)).next in
   let receipt=match H.phase safe remove.id with Some(H.Safe value)->value|_->assert false in
-  let consumed,_=H.consume safe facts receipt in
-  let released,retired=H.released_registration consumed request.registration in
-  Alcotest.(check bool) "checked unregister can retire consumed removal cleanup" true(retired=Some remove.id);
-  Alcotest.(check bool) "released consumed removal is never an action retry" true(Result.is_error(snd(H.consume released facts receipt)))
+  let consumed,_=consume safe facts receipt in
+  let {H.next=released; effects}=step consumed (H.Registration_released request.registration) in
+  Alcotest.(check bool) "checked unregister can retire consumed removal cleanup" true
+    (match effects with [H.Release_fence id]->id=remove.id |_->false);
+  Alcotest.(check bool) "released consumed removal is never an action retry" true(Result.is_error(snd(consume released facts receipt)))
 ;;
 
 let test_host_handoff_properties () =
   let module H=Core.Host_handoff in
-  let _,scope=worker_open_graph() in
-  let run actions=
-    let facts=ref H.{authenticated=true;version=1L;registration=Some 92L;account=Some scope.account;
-      scopes=Rrbvec.singleton scope;catalog=Rrbvec.singleton scope.graph_id} in
-    let state=ref(H.empty ~lifetime:(uuid "10000000-0000-4000-8000-000000081000")) in
-    let attempts=ref [] and receipts=ref [] and serial=ref 0 and active=ref None and registration=ref 92L in
-    List.iter(fun action->
-      let before= !state in
-      let before_active= !active in
-      let before_phase=Option.bind before_active(H.phase before) in
-      (match action mod 8 with
-       |0|1->incr serial;
-         let request:H.request={version=(!facts).version;id=uuid(Printf.sprintf "10000000-0000-4000-8000-%012d" (81000+ !serial));registration=Option.value (!facts).registration ~default:!registration;
-           owner=Option.value (!facts).account ~default:scope.account;change=(match action/8 mod 3 with 0->H.Close_graph scope.graph_id|1->H.Replace_account|_->H.Stop_connection);expected=(!facts).scopes;
-           captured=(!facts).scopes} in
-         let next,outcome=H.prepare before !facts request in state:=next;
-         (match outcome with H.Start ticket->attempts:=ticket::!attempts;active:=Some request.id|_->())
-       |2->(match !attempts with []->()|ticket::_->state:=H.settled before ticket ~copy_generation:None)
-       |3->(match Option.bind !active(H.phase before)with Some(H.Safe receipt)->receipts:=receipt::!receipts;
-         let next,outcome=H.consume before !facts receipt in state:=next;
-         if Result.is_ok outcome then (
-           (match H.receipt_request receipt with {change=(H.Replace_account|Stop_connection);_}->
-             Alcotest.(check bool) "generated consumed fact survives delayed failed settlement" true
-               (H.consumed(H.failed next(List.hd !attempts))receipt=Ok true)
-            |_->());
-           Alcotest.(check bool) "successful consume is permanently single-use" true
-             (Result.is_error(snd(H.consume next !facts receipt)));state:=H.completed next receipt;active:=None)
-         |_->())
-       |4->let next={scope with graph_generation=scope.graph_generation+1+action} in
-         facts:={!facts with scopes=Rrbvec.singleton next};state:=H.observe before !facts
-       |5->facts:={!facts with scopes=Rrbvec.empty};state:=H.observe before !facts
-       |6->
-         registration:=Int64.succ !registration;
-         facts:={!facts with registration=(if action mod 2=0 then None else Some !registration)};
-         state:=H.observe before !facts;
-         (match H.current !state with
-          |Some(request,_)->let next,retired=H.released_registration !state request.registration in
-            state:=next;if retired<>None then active:=None
-          |_->())
-       |_->(match !receipts with []->()|receipt::_->
-         let next,result=H.consume before !facts receipt in
-         Alcotest.(check bool) "retained old receipt never consumes another round" true(Result.is_error result);state:=next));
-      Alcotest.(check bool) "previous immutable host state unchanged" true
-        (Option.bind before_active(H.phase before)=before_phase);
-      (match before_phase,Option.bind !active(H.phase !state)with
-       |Some(H.Failed _),Some(H.Safe _)->Alcotest.fail "stale I/O revived failed handoff"|_->()))actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec remove prefix=function []->actions
-      |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      |action::rest->remove(action::prefix)rest in remove [] actions in
+  let module T=H.Test in
+  let initial=T.initial (uuid "10000000-0000-4000-8000-000000081000") |> Result.get_ok in
   for seed=0 to 99 do
-    let random=Random.State.make[|0x4A6D;seed|] in
-    let actions=[0;2;4;5;2;3;0;2;3;7] @ List.init 80(fun _->Random.State.int random 64) in
-    if fails actions then Alcotest.failf "host handoff seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
+    let random=Random.State.make [|0x4A6D; seed|] in
+    let state=ref initial in
+    for turn=0 to 99 do
+      let before= !state in
+      let before_view=H.current before in
+      let input=QCheck.Gen.generate1 ~rand:random (T.arb_input_event before).gen in
+      let context=Printf.sprintf "seed=%d turn=%d %s / %s" seed turn (T.show before) (T.show_input_event input) in
+      Alcotest.(check bool) ("generated input satisfies precondition: " ^ context) true (T.precond before input);
+      let transition=T.step before input in
+      Alcotest.(check bool) ("transition satisfies postcondition: " ^ context) true (T.postcond before input transition);
+      Alcotest.(check bool) ("previous state remains immutable: " ^ context) true (H.current before=before_view);
+      state:=transition.next
+    done
   done
 ;;
 
 let test_registration_retirement_keeps_original_authority () =
-  let module R=Core.Registration_retirement in
-  let _,scope=worker_open_graph() in
-  let replacement={scope with graph_generation=scope.graph_generation+1} in
-  let foreign={scope with account={scope.account with user_id="other";account_generation=scope.account.account_generation+1}} in
-  let initial=R.bind R.empty ~registration:91L ~account:None |> Result.get_ok in
-  let owned=R.observe initial ~registration:(Some 91L) ~account:(Some scope.account) in
-  let changed=R.observe owned ~registration:(Some 91L) ~account:(Some foreign.account) in
-  let pending,plan=R.begin_release changed ~registration:91L ~active_account:(Some foreign.account)
-    ~active_scopes:(Rrbvec.singleton foreign) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in
-  Alcotest.(check bool) "retirement keeps its first authoritative account" true(plan.owner=Some scope.account);
+  let module R = Core.Registration_retirement in
+  let module T = R.Test in
+  let _, scope = worker_open_graph () in
+  let replacement = { scope with graph_generation = scope.graph_generation + 1 } in
+  let foreign =
+    { scope with account = { scope.account with user_id = "other";
+      account_generation = scope.account.account_generation + 1 } }
+  in
+  let check state event =
+    Alcotest.(check bool) (T.show_input_event event ^ " precondition") true (T.precond state event);
+    let transition = T.step state event in
+    Alcotest.(check bool) (T.show_input_event event ^ " postcondition") true
+      (T.postcond state event transition);
+    transition
+  in
+  let begin_release state ~active_account ~active_scopes ~physical_scopes =
+    let transition = check state (Begin_release
+      { registration = 91L; active_account
+      ; active_scopes = Rrbvec.of_list active_scopes
+      ; physical_scopes = Rrbvec.of_list physical_scopes
+      })
+    in
+    match transition.effects with
+    | [R.Retirement_planned plan] -> transition.next, plan
+    | _ -> Alcotest.fail "Expected a retirement plan"
+  in
+  let empty = T.initial () |> Result.get_ok in
+  let initial = (check empty (Bind (91L, None))).next in
+  let owned = (check initial (Observe (Some 91L, Some scope.account))).next in
+  let changed = (check owned (Observe (Some 91L, Some foreign.account))).next in
+  let pending, plan = begin_release changed ~active_account:(Some foreign.account)
+    ~active_scopes:[foreign] ~physical_scopes:[scope; replacement; foreign; scope] in
+  Alcotest.(check bool) "retirement keeps its first authoritative account" true (plan.owner = Some scope.account);
   Alcotest.(check bool) "revocation joins old actual account IO" true plan.join_account;
-  Alcotest.(check int) "physical roster is exact, deduplicated and excludes other account" 2(Rrbvec.length plan.scopes);
-  let _,warm=R.begin_release owned ~registration:91L ~active_account:(Some scope.account)
-    ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign]) in
+  Alcotest.(check bool) "physical roster is exact, deduplicated and excludes other account" true
+    (Rrbvec.to_list plan.scopes = [scope; replacement]);
+  let _, warm = begin_release owned ~active_account:(Some scope.account)
+    ~active_scopes:[replacement] ~physical_scopes:[scope; replacement; foreign] in
   Alcotest.(check bool) "warm binding retirement does not join active account producers" false warm.join_account;
   Alcotest.(check bool) "warm binding does not close current graph incarnation" true
-    (Rrbvec.length warm.scopes=1 && Core.Writer_fence.same_incarnation(Rrbvec.nth warm.scopes 0)scope);
-  let reopened={scope.account with account_generation=scope.account.account_generation+1} in
-  let _,blocked=R.begin_release owned ~registration:91L ~active_account:(Some reopened)
-    ~active_scopes:Rrbvec.empty ~physical_scopes:(Rrbvec.singleton scope) in
+    (Rrbvec.to_list warm.scopes = [scope]);
+  let reopened = { scope.account with account_generation = scope.account.account_generation + 1 } in
+  let _, blocked = begin_release owned ~active_account:(Some reopened)
+    ~active_scopes:[] ~physical_scopes:[scope] in
   Alcotest.(check bool) "old cleanup cannot purge a newer live logical account" true blocked.blocked;
-  Alcotest.(check int) "conflicted old cleanup performs no physical close" 0(Rrbvec.length blocked.scopes);
-  let pending=R.observe pending ~registration:(Some 91L) ~account:(Some foreign.account) in
-  let _,retry=R.begin_release pending ~registration:91L ~active_account:None
-    ~active_scopes:Rrbvec.empty ~physical_scopes:(Rrbvec.singleton scope) in
-  Alcotest.(check bool) "unacknowledged cleanup retains original retirement owner" true(retry.owner=Some scope.account);
-  let settled=R.released pending ~registration:91L in
+  Alcotest.(check int) "conflicted old cleanup performs no physical close" 0 (Rrbvec.length blocked.scopes);
+  let pending = (check pending (Observe (Some 91L, Some foreign.account))).next in
+  let _, retry = begin_release pending ~active_account:None ~active_scopes:[] ~physical_scopes:[scope] in
+  Alcotest.(check bool) "unacknowledged cleanup retains original retirement owner" true (retry.owner = Some scope.account);
+  let settled = (check pending (Release_acknowledged 91L)).next in
+  let rejected = check settled (Bind (91L, Some foreign.account)) in
   Alcotest.(check bool) "released registration cannot bind another owner" true
-    (Result.is_error(R.bind settled ~registration:91L ~account:(Some foreign.account)));
-  let _,duplicate=R.begin_release settled ~registration:91L ~active_account:None
-    ~active_scopes:Rrbvec.empty ~physical_scopes:(Rrbvec.singleton foreign) in
+    (rejected.effects = [R.Binding_result (Error R.Already_released)]);
+  let _, duplicate = begin_release settled ~active_account:None ~active_scopes:[] ~physical_scopes:[foreign] in
   Alcotest.(check bool) "duplicate unregister cannot adopt later physical ownership" true
-    (duplicate.owner=None && Rrbvec.length duplicate.scopes=0)
+    (duplicate.owner = None && Rrbvec.length duplicate.scopes = 0)
 ;;
 
 let test_registration_retirement_properties () =
-  let module R=Core.Registration_retirement in
-  let _,scope=worker_open_graph() in
-  let replacement={scope with graph_generation=scope.graph_generation+1} in
-  let foreign={scope with account={scope.account with user_id="foreign";account_generation=scope.account.account_generation+1}} in
-  let reopened={scope.account with account_generation=scope.account.account_generation+1} in
-  let run actions=
-    let state=ref(R.bind R.empty ~registration:91L ~account:None |> Result.get_ok
-      |> fun state->R.observe state ~registration:(Some 91L) ~account:(Some scope.account)) in
-    let acknowledged=ref false in
-    List.iter(fun action->
-      let active=match action mod 4 with 0->Some scope.account|1->Some reopened|2->Some foreign.account|_->None in
-      let before= !state in
-      let _,original=R.begin_release before ~registration:91L ~active_account:active
-        ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in
-      (match action mod 8 with
-       |0->state:=R.observe before ~registration:(Some 91L) ~account:(Some foreign.account)
-       |1->state:=R.observe before ~registration:(Some 91L) ~account:None
-       |2|5|6->let next,_=R.begin_release before ~registration:91L ~active_account:active
-         ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in state:=next
-       |3->state:=R.released before ~registration:91L;acknowledged:=true
-       |4->state:=R.observe before ~registration:(Some 92L) ~account:(Some foreign.account)
-       |_->if !acknowledged then Alcotest.(check bool) "stale bind rejected" true
-         (Result.is_error(R.bind before ~registration:91L ~account:(Some foreign.account))));
-      let _,plan=R.begin_release !state ~registration:91L ~active_account:active
-        ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in
-      Alcotest.(check bool) "original owner never retargets" true
-        (if !acknowledged then plan.owner=None else plan.owner=Some scope.account);
-      Alcotest.(check bool) "active replacement and foreign namespace never close" true
-        (Rrbvec.fold_left(fun valid actual->valid && Core.Writer_fence.same_incarnation actual scope)true plan.scopes);
-      if plan.blocked then Alcotest.(check int) "blocked retirement emits no physical close" 0(Rrbvec.length plan.scopes);
-      let _,unchanged=R.begin_release before ~registration:91L ~active_account:active
-        ~active_scopes:(Rrbvec.singleton replacement) ~physical_scopes:(Rrbvec.of_list[scope;replacement;foreign;scope]) in
-      Alcotest.(check bool) "prior pure state remains immutable" true(original=unchanged))actions in
-  let fails actions=try run actions;false with _->true in
-  let rec shrink actions=
-    let rec drop prefix=function []->actions
-      |_::rest when fails(List.rev_append prefix rest)->shrink(List.rev_append prefix rest)
-      |head::rest->drop(head::prefix)rest in drop [] actions in
-  for seed=0 to 99 do
-    let random=Random.State.make[|0x524547;seed|] in
-    let actions=[2;0;2;1;5;2;4;3;0;2;7;2] @ List.init 80(fun _->Random.State.int random 128) in
-    if fails actions then Alcotest.failf "registration retirement seed=%d minimized=[%s]" seed
-      (String.concat ";"(List.map string_of_int(shrink actions)))
-  done
+  let module T = Core.Registration_retirement.Test in
+  let initial = T.initial () |> Result.get_ok in
+  let generate random =
+    let rec events state remaining reversed =
+      if remaining = 0 then List.rev reversed
+      else
+        let event = QCheck.Gen.generate1 ~rand:random (T.arb_input_event state).gen in
+        if not (T.precond state event) then
+          Alcotest.failf "Generator produced %s in %s" (T.show_input_event event) (T.show state);
+        let transition = T.step state event in
+        events transition.next (remaining - 1) (event :: reversed)
+    in
+    events initial 92 []
+  in
+  let rec check_trace state = function
+    | [] -> true
+    | event :: rest ->
+      QCheck.assume (T.precond state event);
+      let transition = T.step state event in
+      if not (T.postcond state event transition) then
+        QCheck.Test.fail_reportf "%s failed in %s" (T.show_input_event event) (T.show state);
+      check_trace transition.next rest
+  in
+  let traces =
+    QCheck.make ~print:(QCheck.Print.list T.show_input_event) ~shrink:QCheck.Shrink.list_spine generate
+  in
+  QCheck.Test.make ~name:"registration retirement owner and ACK traces" ~count:100 traces (check_trace initial)
+  |> QCheck.Test.check_exn ~rand:(Random.State.make [|0x524547|])
+;;
+
+let test_worker_core_properties () =
+  let module T = Core.Test in
+  let admit state (scope : Sync.graph_scope) id =
+    let read = observation_read scope 71L Read.Graph_info 16384 in
+    (T.step state (Graph_request_for_scope { scope; id = Core.request_id_of_int64 id; read })).next
+  in
+  let single, scope = worker_open_graph () in
+  let resident, first_scope, second_id = resident_worker_fixture () in
+  let second_scope =
+    List.find (fun (scope : Sync.graph_scope) -> scope.graph_id = second_id) (Core.graph_scopes resident)
+  in
+  let resident = admit resident first_scope 102L in
+  let focused = (T.step resident (Sync_event (Sync.Visible_graph_changed second_id))).next in
+  let starts =
+    [ "closed", raw_initial ()
+    ; "open", admit single scope 101L
+    ; "two residents, one hidden", admit focused second_scope 103L
+    ]
+  in
+  let run label start seeds =
+    let checked_step state event =
+      if not (T.precond state event)
+      then QCheck.Test.fail_reportf "%s: inadmissible %s in %s"
+             label (T.show_input_event event) (T.show state);
+      let transition = T.step state event in
+      if not (T.postcond state event transition)
+      then QCheck.Test.fail_reportf "%s: %s in %s returned %s (%s)"
+             label (T.show_input_event event) (T.show state) (T.show transition.next)
+             (String.concat ", " (List.map Core.instruction_diagnostic transition.effects));
+      transition.next
+    in
+    ignore (List.fold_left
+      (fun state seed ->
+         let random = Random.State.make [| seed |] in
+         let event = QCheck.Gen.generate1 ~rand:random (T.arb_input_event state).gen in
+         let next = checked_step state event in
+         match event with
+         | Core.Runner_completed (Core.Execute_request_completed _) -> checked_step next event
+         | _ -> next)
+      start seeds)
+  in
+  let seeds = QCheck.(list_size Gen.(int_range 8 16) int) in
+  QCheck.Test.check_exn ~rand:(Random.State.make [| 0x574f524b |])
+    (QCheck.Test.make ~name:"Core reads settle once and shutdown closes each database" ~count:100 seeds
+       (fun seeds ->
+          List.iter (fun (label, start) -> run label start seeds) starts;
+          true))
 ;;
 
 let () =
@@ -2354,6 +2367,7 @@ let () =
     "logseq db worker pure reducer"
     [ ("registration retirement",[Alcotest.test_case "original account and physical roster" `Quick test_registration_retirement_keeps_original_authority;
         Alcotest.test_case "100 shrinking owner and ACK traces" `Quick test_registration_retirement_properties]);
+      ("worker Core contract", [ Alcotest.test_case "generated read and shutdown traces" `Quick test_worker_core_properties ]);
       ( "resident graphs", [
         Alcotest.test_case "single graph broadcast identity" `Quick test_single_graph_change_broadcast_keeps_scope;
         Alcotest.test_case "generated changefeed owner/ACK traces" `Quick test_changefeed_owner_properties;

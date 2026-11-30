@@ -58,7 +58,15 @@ type t =
   ; reveal_outcome : Ui.View.Native_list.outcome option
   }
 
-type event =
+type child_admission =
+  { mutation_id : string
+  ; calendar_generation : int64
+  ; block_id : string
+  ; sibling_order : string
+  ; creation_time : Journal_time.t
+  }
+
+type input_event =
   | Observe_visible_range of int64 * int64
   | Load_next
   | Load_initial_next
@@ -66,6 +74,27 @@ type event =
   | Loaded of int64 * Journal_graph_projection.detail
   | Load_failed of int64 * bool * string
   | Append_failed of string * string
+  | Admit_child of child_admission
+  | Retry_child
+  | Edit_child_source of string
+  | Edit_child of Ui.Event.Payload.text_edit
+  | Set_child_task of Journal_model.task_state
+  | Toggle_child_task of Journal_model.task_state
+  | Child_created of { child : Journal_model.t; parent : Journal_model.t }
+
+type output_instruction = Journal_graph_request.t
+
+type config =
+  { session_number : int64
+  ; projection : Journal_graph_projection.detail
+  }
+
+type init_error = |
+
+type transition =
+  { next : t
+  ; effects : output_instruction list
+  }
 
 type retained_composer =
   { draft_parent : string
@@ -139,7 +168,7 @@ let complete_retained_composer draft ~child ~parent =
 let lock_retained_attempt draft ~message =
   match draft.draft_pending with
   | Some (Journal_graph_request.Create_child _) ->
-    { draft with draft_capture = Journal_capture.fail draft.draft_capture ~message }
+    { draft with draft_capture = (Journal_capture.step draft.draft_capture (Fail message)).next }
   | _ -> draft
 ;;
 
@@ -178,8 +207,9 @@ let add_blocks blocks values =
     values
 ;;
 
-let create ~session_number (detail : Journal_graph_projection.detail) =
+let initial { session_number; projection = detail } : (t, init_error) result =
   let root_id = Journal_model.id detail.root in
+  Ok
   { root_id
   ; blocks = add_blocks Blocks.empty (detail.root :: detail.children.blocks)
   ; branches =
@@ -300,7 +330,6 @@ let map_retained_capture draft ~f =
 ;;
 
 let continuation (t : t) ~parent_id = (branch t parent_id).continuation
-let request_back _ = `Close
 
 (* Root is level one; typography independently caps at three levels. *)
 let maximum_depth = 9
@@ -311,67 +340,75 @@ let maximum_materialized_blocks = 384
 (* Zero descendant count is unknown until a branch returns its own page. *)
 let needs_children current = not current.loaded
 
-(* The snapshot belongs to this outline owner. Structural transitions allocate
-   a fresh cell; draft/range/budget changes share the existing pure snapshot. *)
-let snapshot (t : t) =
+let build_snapshot (t : t) =
+  let reading =
+    Blocks.exists (fun _ (branch : branch) -> branch.pending <> None) t.branches
+  in
+  let rec visit ancestors depth id rows =
+    if depth > maximum_depth || List.mem id ancestors
+    then rows
+    else (
+      match Blocks.find_opt id t.blocks with
+      | None -> rows
+      | Some block ->
+        let current = branch t id in
+        let rows = Block { block; depth } :: rows in
+        if depth = maximum_depth
+        then rows
+        else (
+          let rows =
+            List.fold_left
+              (fun rows child -> visit (id :: ancestors) (depth + 1) child rows)
+              rows
+              current.children
+          in
+          if needs_children current || current.error <> None || current.continuation <> None
+          then
+            More
+              { parent_id = id
+              ; depth = depth + 1
+              ; loading = current.pending <> None
+              ; enabled = not reading
+              ; error = current.error
+              }
+              :: rows
+          else rows))
+  in
+  let values = List.rev (visit [] 0 t.root_id []) in
+  { snapshot_blocks = t.blocks
+  ; snapshot_branches = t.branches
+  ; snapshot_session = t.session_number
+  ; values
+  ; indexed = Array.of_list values
+  ; reading
+  }
+;;
+
+let cached_snapshot (t : t) =
   match !(t.row_snapshot) with
   | Some cached
     when cached.snapshot_blocks == t.blocks
          && cached.snapshot_branches == t.branches
-         && cached.snapshot_session = t.session_number -> cached
-  | _ ->
-    let reading =
-      Blocks.exists (fun _ (branch : branch) -> branch.pending <> None) t.branches
-    in
-    let rec visit ancestors depth id rows =
-      if depth > maximum_depth || List.mem id ancestors
-      then rows
-      else (
-        match Blocks.find_opt id t.blocks with
-        | None -> rows
-        | Some block ->
-          let current = branch t id in
-          let rows = Block { block; depth } :: rows in
-          if depth = maximum_depth
-          then rows
-          else (
-            let rows =
-              List.fold_left
-                (fun rows child -> visit (id :: ancestors) (depth + 1) child rows)
-                rows
-                current.children
-            in
-            if
-              needs_children current
-              || current.error <> None
-              || current.continuation <> None
-            then
-              More
-                { parent_id = id
-                ; depth = depth + 1
-                ; loading = current.pending <> None
-                ; enabled = not reading
-                ; error = current.error
-                }
-              :: rows
-            else rows))
-    in
-    let values = List.rev (visit [] 0 t.root_id []) in
-    let cached =
-      { snapshot_blocks = t.blocks
-      ; snapshot_branches = t.branches
-      ; snapshot_session = t.session_number
-      ; values
-      ; indexed = Array.of_list values
-      ; reading
-      }
-    in
-    t.row_snapshot := Some cached;
-    cached
+         && cached.snapshot_session = t.session_number -> Some cached
+  | _ -> None
 ;;
 
-let rows (t : t) = (snapshot t).values
-let read_pending (t : t) = (snapshot t).reading
+(* Transitions and staging may reuse existing presentation rows without mutating
+   the previous state's memo. Only rows installs a newly built snapshot. *)
+let read_snapshot t =
+  match cached_snapshot t with
+  | Some cached -> cached
+  | None -> build_snapshot t
+;;
+
+let rows (t : t) =
+  match cached_snapshot t with
+  | Some cached -> cached.values
+  | None ->
+    let snapshot = build_snapshot t in
+    t.row_snapshot := Some snapshot;
+    snapshot.values
+;;
 
 let automatic_budget_available (t : t) =
   t.automatic_reads < maximum_automatic_reads
@@ -397,7 +434,7 @@ let next_unloaded_in t current_rows first last =
 ;;
 
 let initial_staging (t : t) =
-  let current_rows = snapshot t in
+  let current_rows = read_snapshot t in
   if current_rows.reading
   then `Waiting
   else if not (automatic_budget_available t)
@@ -415,7 +452,7 @@ let next_automatic_load (t : t) =
     match t.visible_range with
     | None -> None
     | Some (first, last) ->
-      let current_rows = snapshot t in
+      let current_rows = read_snapshot t in
       if current_rows.reading
       then None
       else (
@@ -426,42 +463,47 @@ let next_automatic_load (t : t) =
         next_unloaded_in t current_rows (bounded first) (bounded last)))
 ;;
 
-let load ?(automatic = false) (t : t) id =
-  if
-    read_pending t
-    || ((not automatic)
-        && not
-             (List.exists
-                (function
-                  | More { parent_id; _ } -> parent_id = id
-                  | Block _ -> false)
-                (rows t)))
-  then t, []
-  else (
-    let current = branch t id in
-    let generation = t.next_request in
-    let request =
-      Journal_graph_request.Load_detail
-        { block_id = id
-        ; after = current.continuation
-        ; limit = page_limit
-        ; request_generation = generation
-        }
-    in
-    ( invalidate_rows
-        { t with
-          next_request = Int64.succ generation
-        ; branches =
-            Blocks.add
-              id
-              { current with
-                pending = Some (generation, current.continuation)
-              ; pending_blocks = Some t.blocks
-              ; error = None
-              }
-              t.branches
-        }
-    , [ request ] ))
+let no_effect next = { next; effects = [] }
+
+let explicit_load_available t id =
+  let current_rows = read_snapshot t in
+  not current_rows.reading
+  && List.exists
+       (function
+         | More { parent_id; _ } -> parent_id = id
+         | Block _ -> false)
+       current_rows.values
+;;
+
+let start_load ~automatic (t : t) id =
+  let current = branch t id in
+  let generation = t.next_request in
+  let request =
+    Journal_graph_request.Load_detail
+      { block_id = id
+      ; after = current.continuation
+      ; limit = page_limit
+      ; request_generation = generation
+      }
+  in
+  let next =
+    invalidate_rows
+      { t with
+        next_request = Int64.succ generation
+      ; automatic_reads = (if automatic then t.automatic_reads + 1 else 0)
+      ; materialized_blocks = (if automatic then t.materialized_blocks else 0)
+      ; branches =
+          Blocks.add
+            id
+            { current with
+              pending = Some (generation, current.continuation)
+            ; pending_blocks = Some t.blocks
+            ; error = None
+            }
+            t.branches
+      }
+  in
+  { next; effects = [request] }
 ;;
 
 let fail_child_attempt (t : t) message =
@@ -473,34 +515,170 @@ let fail_child_attempt (t : t) message =
   { t with
     mode = Failed message
   ; child_capture =
-      (if lock then Option.map(fun capture->Journal_capture.fail capture ~message)t.child_capture
+      (if lock then Option.map(fun capture->(Journal_capture.step capture (Fail message)).next)t.child_capture
        else t.child_capture)
   }
+;;
+
+let start_child
+      (t : t)
+      { mutation_id; calendar_generation; block_id; sibling_order; creation_time }
+  =
+  match t.mode, t.child_capture with
+  | Reading, Some capture when Journal_capture.can_save capture ->
+    let task_state = Journal_capture.task_state capture in
+    let request =
+      Journal_graph_request.Create_child
+        { mutation_id
+        ; calendar_generation
+        ; block_id
+        ; sibling_order
+        ; creation_time
+        ; parent_block_id = t.root_id
+        ; status_intent_revision = 0L
+        ; expected_parent_revision = Journal_model.revision (root t)
+        ; source = Journal_capture.submission_source capture
+        ; status_confirmation = task_state <> Journal_model.No_status
+        ; task_state
+        }
+    in
+    { next =
+        { t with
+          mode = Saving_child
+        ; pending = Some request
+        ; child_error = None
+        ; child_capture = Some (Journal_capture.step capture Begin_submission).next
+        }
+    ; effects = [request]
+    }
+  | _ -> no_effect t
+;;
+
+let replace_child_source (t : t) source =
+  let capture =
+    match t.child_capture with
+    | None ->
+      Result.get_ok (Journal_capture.initial { session_number = t.session_number; source })
+    | Some capture -> (Journal_capture.step capture (Replace_source source)).next
+  in
+  if t.pending <> None
+  then { t with child_capture = Some capture }
+  else { t with child_capture = Some capture; mode = Reading; child_error = None }
+;;
+
+let accept_child_edit t edit =
+  let initial =
+    match t.child_capture with
+    | Some capture -> capture
+    | None ->
+      Result.get_ok (Journal_capture.initial { session_number = t.session_number; source = "" })
+  in
+  let capture = (Journal_capture.step initial (Native_edit edit)).next in
+  if capture == initial
+  then t
+  else if t.pending <> None
+  then { t with child_capture = Some capture }
+  else { t with child_capture = Some capture; mode = Reading; child_error = None }
+;;
+
+let choose_child_task (t : t) task_state =
+  if t.mode = Saving_child
+  then t
+  else (
+    let t = if t.child_capture = None then replace_child_source t "" else t in
+    let child_capture =
+      Option.map
+        (fun capture -> (Journal_capture.step capture (Set_task_state task_state)).next)
+        t.child_capture
+    in
+    if Option.fold ~none:false ~some:Journal_capture.retry_identity_locked child_capture
+    then (
+      let pending = pending_with_child_status t.pending task_state in
+      { t with child_capture; pending })
+    else { t with child_capture; mode = Reading; pending = None; child_error = None })
+;;
+
+let toggle_task (t : t) selected =
+  let current =
+    Option.map Journal_capture.task_state t.child_capture
+    |> Option.value ~default:Journal_model.No_status
+  in
+  choose_child_task
+    t
+    (match current with
+     | Journal_model.No_status -> selected
+     | Status _ | Default_status | Invalid_status _ -> No_status)
+;;
+
+let complete_child (t : t) ~child ~parent =
+  if matching_child t.pending ~root_id:t.root_id ~child ~parent
+  then (
+    let current = branch t t.root_id in
+    let id = Journal_model.id child in
+    invalidate_rows
+      { t with
+        blocks = add_blocks t.blocks [ child; parent ]
+      ; branches =
+          Blocks.add
+            t.root_id
+            { appended = id :: List.filter (( <> ) id) current.appended
+            ; children = List.filter (( <> ) id) current.children @ [ id ]
+            ; loaded =
+                current.loaded && current.continuation = None && current.pending = None
+            ; continuation = None
+            ; pending = None
+            ; pending_blocks = None
+            ; error = None
+            }
+            t.branches
+      ; mode = Reading
+      ; pending = None
+      ; automatic_reads = 0
+      ; materialized_blocks = 0
+      ; session_number =
+          Int64.succ
+            (Option.fold
+               ~none:t.session_number
+               ~some:(fun capture ->
+                 ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
+               t.child_capture)
+      ; child_capture = Option.bind t.child_capture Journal_capture.finish_submission
+      ; child_error = None
+      ; composer_revision = Int64.succ t.composer_revision
+      ; reveal_id = Some id
+      ; reveal_outcome = None
+      })
+  else t
 ;;
 
 let step (t : t) = function
   | Observe_visible_range (first, last) ->
     let first = Int64.max 0L first in
     let range = Some (first, Int64.max first last) in
-    (if range = t.visible_range then t else { t with visible_range = range }), []
+    no_effect (if range = t.visible_range then t else { t with visible_range = range })
   | Append_failed (block_id, message) ->
-    (if pending_child t.pending block_id then fail_child_attempt t message else t), []
+    no_effect (if pending_child t.pending block_id then fail_child_attempt t message else t)
+  | Edit_child_source source -> no_effect (replace_child_source t source)
+  | Edit_child edit -> no_effect (accept_child_edit t edit)
+  | Set_child_task task_state -> no_effect (choose_child_task t task_state)
+  | Toggle_child_task selected -> no_effect (toggle_task t selected)
+  | Child_created { child; parent } -> no_effect (complete_child t ~child ~parent)
+  | Admit_child admission -> start_child t admission
+  | Retry_child ->
+    (match t.mode, t.pending with
+     | Failed _, Some request ->
+       { next = { t with mode = Saving_child; child_error = None }; effects = [request] }
+     | _ -> no_effect t)
   | Load_next ->
     (match next_automatic_load t with
-     | None -> t, []
-     | Some id ->
-       load ~automatic:true { t with automatic_reads = t.automatic_reads + 1 } id)
+     | None -> no_effect t
+     | Some id -> start_load ~automatic:true t id)
   | Load_initial_next ->
     (match initial_staging t with
-     | `Waiting | `Ready -> t, []
-     | `Load id ->
-       load ~automatic:true { t with automatic_reads = t.automatic_reads + 1 } id)
+     | `Waiting | `Ready -> no_effect t
+     | `Load id -> start_load ~automatic:true t id)
   | Load_more id ->
-    let next, requests = load t id in
-    ( (if requests = []
-       then next
-       else { next with automatic_reads = 0; materialized_blocks = 0 })
-    , requests )
+    if explicit_load_available t id then start_load ~automatic:false t id else no_effect t
   | Loaded (generation, detail) ->
     let id = Journal_model.id detail.Journal_graph_projection.root in
     let current = branch t id in
@@ -553,15 +731,15 @@ let step (t : t) = function
              (max (List.length children) (Journal_model.child_count page_root))
          |> Result.get_ok
        in
-       ( invalidate_rows
+       no_effect
+         (invalidate_rows
            { t with
              materialized_blocks =
                t.materialized_blocks + List.length detail.children.blocks
            ; blocks = Blocks.add id root blocks
            ; branches = Blocks.add id next t.branches
-           }
-       , [] )
-     | _ -> t, [])
+           })
+     | _ -> no_effect t)
   | Load_failed (generation, stale_cursor, message) ->
     let matches =
       Blocks.exists
@@ -572,7 +750,7 @@ let step (t : t) = function
         t.branches
     in
     if not matches
-    then t, []
+    then no_effect t
     else (
       let branches =
         Blocks.map
@@ -589,58 +767,12 @@ let step (t : t) = function
              | _ -> current)
           t.branches
       in
-      invalidate_rows { t with branches }, [])
+      no_effect (invalidate_rows { t with branches }))
 ;;
 
 let row_key = function
   | Block { block; _ } -> "block:" ^ Journal_model.id block
   | More { parent_id; _ } -> "more:" ^ parent_id
-;;
-
-let update_child_source (t : t) source =
-  let capture=match t.child_capture with
-    |None->Journal_capture.create ~session_number:t.session_number ~source
-    |Some capture->Journal_capture.update_source capture ~source in
-  if t.pending<>None then {t with child_capture=Some capture}
-  else {t with child_capture=Some capture;mode=Reading;child_error=None}
-;;
-
-let apply_child_edit t edit =
-  let initial=Option.value t.child_capture
-    ~default:(Journal_capture.create ~session_number:t.session_number ~source:"")in
-  let capture=Journal_capture.apply_text_edit initial edit in
-  if capture==initial then t
-  else if t.pending<>None then {t with child_capture=Some capture}
-  else {t with child_capture=Some capture;mode=Reading;child_error=None}
-;;
-
-let set_child_task (t : t) task_state =
-  if t.mode = Saving_child
-  then t
-  else (
-    let t = if t.child_capture = None then update_child_source t "" else t in
-    let child_capture =
-      Option.map
-        (fun capture -> Journal_capture.with_task_state capture task_state)
-        t.child_capture
-    in
-    if Option.fold ~none:false ~some:Journal_capture.retry_identity_locked child_capture
-    then (
-      let pending = pending_with_child_status t.pending task_state in
-      { t with child_capture; pending })
-    else { t with child_capture; mode = Reading; pending = None;child_error=None })
-;;
-
-let toggle_child_task (t : t) =
-  let current =
-    Option.map Journal_capture.task_state t.child_capture
-    |> Option.value ~default:Journal_model.No_status
-  in
-  set_child_task
-    t
-    (match current with
-     | Journal_model.No_status -> Journal_model.Default_status
-     | Status _ | Default_status | Invalid_status _ -> No_status)
 ;;
 
 let admit_child
@@ -651,45 +783,26 @@ let admit_child
       ~sibling_order
       ~creation_time
   =
-  match t.mode, t.child_capture with
-  | Reading, Some capture when Journal_capture.can_save capture ->
-    let request =
-      Journal_graph_request.Create_child
-        { mutation_id
-        ; calendar_generation
-        ; block_id
-        ; sibling_order
-        ; creation_time
-        ; parent_block_id = t.root_id
-        ; status_intent_revision = 0L
-        ; expected_parent_revision = Journal_model.revision (root t)
-        ; source = Journal_capture.submission_source capture
-        ; status_confirmation =
-            Journal_capture.task_state capture <> Journal_model.No_status
-        ; task_state = Journal_capture.task_state capture
-        }
-    in
-    { t with mode = Saving_child; pending = Some request;child_error=None;
-      child_capture=Some(Journal_capture.begin_submission capture) }, Some request
-  | _ -> t, None
+  let { next; effects } =
+    step t (Admit_child { mutation_id; calendar_generation; block_id; sibling_order; creation_time })
+  in
+  next, List.nth_opt effects 0
 ;;
 
-let fail (t : t) ~message = if t.pending = None then t else fail_child_attempt t message
 let await_child_confirmation (t:t) ~block_id =
   if not(pending_child t.pending block_id)then t else
     {t with mode=Saving_child;child_error=None;
-      child_capture=Option.map Journal_capture.await_confirmation t.child_capture}
+      child_capture=Option.map (fun state -> (Journal_capture.step state Await_confirmation).next) t.child_capture}
 ;;
 let await_retained_confirmation draft ~block_id =
   if not(pending_child draft.draft_pending block_id)then draft else
     {draft with draft_mode=Saving_child;draft_error=None;
-      draft_capture=Journal_capture.await_confirmation draft.draft_capture}
+      draft_capture=(Journal_capture.step draft.draft_capture Await_confirmation).next}
 ;;
 
 let retry (t : t) =
-  match t.mode, t.pending with
-  | Failed _, Some request -> { t with mode = Saving_child;child_error=None }, Some request
-  | _ -> t, None
+  let { next; effects } = step t Retry_child in
+  next, List.nth_opt effects 0
 ;;
 
 let apply_block (t : t) block =
@@ -784,52 +897,11 @@ let account_initial_update ~(previous : t) (t : t) =
   else t
 ;;
 
-let apply_child_created (t : t) ~child ~parent =
-  if matching_child t.pending ~root_id:t.root_id ~child ~parent
-  then (
-    let current = branch t t.root_id in
-    let id = Journal_model.id child in
-    invalidate_rows
-      { t with
-        blocks = add_blocks t.blocks [ child; parent ]
-      ; branches =
-          Blocks.add
-            t.root_id
-            { appended = id :: List.filter ((<>)id) current.appended
-            ; children = List.filter (( <> ) id) current.children @ [ id ]
-            ; loaded =
-                current.loaded && current.continuation = None && current.pending = None
-            ; continuation = None
-            ; pending = None
-            ; pending_blocks = None
-            ; error = None
-            }
-            t.branches
-      ; mode = Reading
-      ; pending = None
-      ; automatic_reads = 0
-      ; materialized_blocks = 0
-      ; session_number =
-          Int64.succ
-            (Option.fold
-               ~none:t.session_number
-               ~some:(fun capture ->
-                 ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
-               t.child_capture)
-      ; child_capture = Option.bind t.child_capture Journal_capture.finish_submission
-      ; child_error = None
-      ; composer_revision = Int64.succ t.composer_revision
-      ; reveal_id = Some id
-      ; reveal_outcome = None
-      })
-  else t
-;;
-
 let preview_child_created (t:t) ~command ~child ~parent ~error =
   if not(has_child_request t command) || not(matching_child t.pending ~root_id:t.root_id ~child ~parent)
   then t
   else
-    let next=apply_child_created t ~child ~parent in
+    let next = (step t (Child_created { child; parent })).next in
     {next with mode=Saving_child;pending=t.pending;child_capture=t.child_capture;
       child_error=error;session_number=t.session_number;composer_revision=t.composer_revision;
       automatic_reads=t.automatic_reads;materialized_blocks=t.materialized_blocks;
@@ -860,11 +932,11 @@ let child_failure_applied (t:t) ~command ~message = has_child_request t command 
 let retained_failure_applied draft ~command ~message = retained_has_child_request draft command && draft.draft_error=Some message
 let release_rejected_child (t:t) ~command ~message =
   if has_child_request t command then {t with pending=None;mode=Failed message;child_error=Some message;
-    child_capture=Option.map Journal_capture.release_rejected_attempt t.child_capture} else t
+    child_capture=Option.map (fun state -> (Journal_capture.step state Release_rejected_attempt).next) t.child_capture} else t
 ;;
 let release_rejected_retained draft ~command ~message =
   if retained_has_child_request draft command then {draft with draft_pending=None;draft_mode=Failed message;
-    draft_error=Some message;draft_capture=Journal_capture.release_rejected_attempt draft.draft_capture} else draft
+    draft_error=Some message;draft_capture=(Journal_capture.step draft.draft_capture Release_rejected_attempt).next} else draft
 ;;
 
 let restore_composer (t : t) draft =
@@ -872,7 +944,7 @@ let restore_composer (t : t) draft =
   then t
   else (
     let capture =
-      Journal_capture.rebind draft.draft_capture ~session_number:t.session_number
+      (Journal_capture.step draft.draft_capture (Rebind t.session_number)).next
     in
     let restored=invalidate_rows
       { t with
@@ -956,15 +1028,509 @@ let retained_child_chain draft ~command =
 let retain_child_chain (t:t) ~command chain =
   if not(has_child_request t command) then t else match t.child_capture with
   | None->t
-  | Some capture->let next=Journal_capture.retain_child_chain capture ~command chain in
+  | Some capture->let next=(Journal_capture.step capture (Retain_child_chain (command, chain))).next in
     if next==capture then t else {t with child_capture=Some next}
 let retain_retained_child_chain draft ~command chain =
   if not(retained_has_child_request draft command) then draft else
-  let next=Journal_capture.retain_child_chain draft.draft_capture ~command chain in
+  let next=(Journal_capture.step draft.draft_capture (Retain_child_chain (command, chain))).next in
   if next==draft.draft_capture then draft else {draft with draft_capture=next}
 ;;
 
-module Pure_observation = struct
+let show_input_event = function
+  | Observe_visible_range _ -> "Observe_visible_range"
+  | Load_next -> "Load_next"
+  | Load_initial_next -> "Load_initial_next"
+  | Load_more _ -> "Load_more"
+  | Loaded (generation, _) -> Printf.sprintf "Loaded(%Ld)" generation
+  | Load_failed (generation, stale, _) ->
+    Printf.sprintf "Load_failed(%Ld, stale_cursor=%b)" generation stale
+  | Append_failed _ -> "Append_failed"
+  | Admit_child _ -> "Admit_child"
+  | Retry_child -> "Retry_child"
+  | Edit_child_source _ -> "Edit_child_source"
+  | Edit_child _ -> "Edit_child"
+  | Set_child_task _ -> "Set_child_task"
+  | Toggle_child_task _ -> "Toggle_child_task"
+  | Child_created _ -> "Child_created"
+;;
+
+let show (t : t) =
+  let mode = match t.mode with Reading -> "reading" | Saving_child -> "saving" | Failed _ -> "failed" in
+  Printf.sprintf
+    "Detail(%s, next_read=%Ld, automatic_reads=%d, materialized=%d)"
+    mode t.next_request t.automatic_reads t.materialized_blocks
+;;
+
+module Test :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type config = config
+     and type init_error = init_error
+     and type transition = transition =
+struct
+  type nonrec t = t
+  type nonrec input_event = input_event
+  type nonrec output_instruction = output_instruction
+  type nonrec config = config
+  type nonrec init_error = init_error
+  type nonrec transition = transition = { next : t; effects : output_instruction list }
+
+  let initial = initial
+  let step = step
+  let show_input_event = show_input_event
+  let show = show
+
+  let can_admit t =
+    t.mode = Reading && Option.exists Journal_capture.can_save t.child_capture
+
+  let can_retry t =
+    match t.mode with Failed _ -> Option.is_some t.pending | Reading | Saving_child -> false
+
+  let precond t = function
+    | Load_next -> Option.is_some (next_automatic_load t)
+    | Load_initial_next -> (match initial_staging t with `Load _ -> true | _ -> false)
+    | Load_more id -> explicit_load_available t id
+    | Loaded (_, detail) -> List.length detail.children.blocks <= page_limit
+    | Admit_child _ -> can_admit t
+    | Retry_child -> can_retry t
+    | Observe_visible_range _ | Load_failed _ | Append_failed _
+    | Edit_child_source _ | Edit_child _ | Set_child_task _ | Toggle_child_task _
+    | Child_created _ -> true
+
+  let pending_page t =
+    Blocks.fold
+      (fun id (current : branch) found ->
+         match current.pending with
+         | Some (generation, _) -> Some (id, generation)
+         | None -> found)
+      t.branches None
+
+  let same_composer before next =
+    before.mode = next.mode
+    && before.pending = next.pending
+    && before.child_capture == next.child_capture
+    && before.child_error = next.child_error
+    && before.composer_revision = next.composer_revision
+    && before.reveal_id = next.reveal_id
+    && before.reveal_outcome = next.reveal_outcome
+
+  let same_outline before next =
+    before.blocks == next.blocks
+    && before.branches == next.branches
+    && before.next_request = next.next_request
+    && before.automatic_reads = next.automatic_reads
+    && before.materialized_blocks = next.materialized_blocks
+
+  let other_branches_unchanged before next id =
+    Blocks.equal ( = ) (Blocks.remove id before.branches) (Blocks.remove id next.branches)
+
+  let check_load t next effects ~automatic id =
+    let prior = branch t id in
+    let current = branch next id in
+    (match effects with
+     | [Journal_graph_request.Load_detail request] ->
+       request.block_id = id
+       && request.after = prior.continuation
+       && request.limit = page_limit
+       && request.request_generation = t.next_request
+       && current.pending = Some (request.request_generation, request.after)
+     | _ -> false)
+    && current.children = prior.children
+    && current.appended = prior.appended
+    && current.loaded = prior.loaded
+    && current.continuation = prior.continuation
+    && current.pending_blocks = Some t.blocks
+    && current.error = None
+    && next.next_request = Int64.succ t.next_request
+    && next.automatic_reads = (if automatic then t.automatic_reads + 1 else 0)
+    && next.materialized_blocks = (if automatic then t.materialized_blocks else 0)
+    && t.blocks == next.blocks
+    && other_branches_unchanged t next id
+    && same_composer t next
+
+  let check_page t next id ~after (page : Journal_graph_projection.detail) =
+    let prior = branch t id in
+    let current = branch next id in
+    let prior_members = if after = None then prior.appended else prior.children in
+    let page_members = List.map Journal_model.id page.children.blocks in
+    let members = children_of next ~parent_id:id in
+    let order = List.map (fun block -> Journal_model.sibling_order block, Journal_model.id block) members in
+    let preserves_point_update value =
+      let block_id = Journal_model.id value in
+      let at_dispatch = Option.bind prior.pending_blocks (Blocks.find_opt block_id) in
+      match find_block t ~block_id with
+      | Some before when Some before <> at_dispatch ->
+        (match find_block next ~block_id with
+         | Some after when block_id = id ->
+           Journal_model.with_child_count before ~child_count:(Journal_model.child_count after)
+           = Ok after
+         | after -> after = Some before)
+      | _ -> true
+    in
+    current.loaded
+    && current.pending = None
+    && current.pending_blocks = None
+    && current.error = None
+    && current.continuation = page.children.continuation
+    && List.sort String.compare current.children
+       = List.sort_uniq String.compare (prior_members @ page_members)
+    && List.map Journal_model.id members = current.children
+    && order = List.sort compare order
+    && List.for_all preserves_point_update (page.root :: page.children.blocks)
+    && Option.exists (fun block -> Journal_model.child_count block >= List.length members)
+         (find_block next ~block_id:id)
+    && next.next_request = t.next_request
+    && next.automatic_reads = t.automatic_reads
+    && next.materialized_blocks = t.materialized_blocks + List.length page_members
+    && other_branches_unchanged t next id
+    && same_composer t next
+
+  let check_admit t next effects admission capture =
+    (match effects with
+     | [Journal_graph_request.Create_child command as request] ->
+       command.parent_block_id = t.root_id
+       && command.expected_parent_revision = Journal_model.revision (root t)
+       && command.mutation_id = admission.mutation_id
+       && command.block_id = admission.block_id
+       && command.calendar_generation = admission.calendar_generation
+       && command.sibling_order = admission.sibling_order
+       && Journal_time.equal command.creation_time admission.creation_time
+       && command.source = Journal_capture.submission_source capture
+       && command.task_state = Journal_capture.task_state capture
+       && command.status_confirmation = (command.task_state <> Journal_model.No_status)
+       && command.status_intent_revision = 0L
+       && next.pending = Some request
+     | _ -> false)
+    && next.mode = Saving_child
+    && next.child_error = None
+    && Option.exists
+         (fun frozen ->
+            Journal_capture.retry_identity_locked frozen
+            && Journal_capture.source frozen = Journal_capture.source capture)
+         next.child_capture
+    && same_outline t next
+
+  let draft_source t = Option.map Journal_capture.source t.child_capture
+
+  let draft_task t =
+    Option.fold ~none:Journal_model.No_status ~some:Journal_capture.task_state t.child_capture
+  ;;
+
+  let capture_edit_window t =
+    Option.fold t.child_capture
+      ~none:(session_id t, ID.Text_input.Local_revision.zero, ID.Text_input.Document_revision.zero)
+      ~some:(fun capture ->
+        ( Journal_capture.session_id capture
+        , Journal_capture.accepted_local_revision capture
+        , Journal_capture.document_revision capture ))
+  ;;
+
+  let check_edit t next =
+    t.pending = next.pending
+    && (t.pending = None || (next.mode = t.mode && next.child_error = t.child_error))
+    && draft_task t = draft_task next
+    && t.composer_revision = next.composer_revision
+    && same_outline t next
+  ;;
+
+  let can_change_text t =
+    t.pending <> None
+    || Option.fold ~none:true
+         ~some:(fun capture ->
+           Journal_capture.phase capture <> Saving
+           && not (Journal_capture.retry_identity_locked capture))
+         t.child_capture
+  ;;
+
+  let check_native_edit t next (edit : Ui.Event.Payload.text_edit) =
+    let session, last_local, document = capture_edit_window t in
+    let valid =
+      ID.Text_input.Session_id.equal edit.session_id session
+      && ID.Text_input.Local_revision.compare edit.local_revision last_local > 0
+      && ID.Text_input.Document_revision.compare edit.base_document_revision document <= 0
+    in
+    if not (valid && can_change_text t)
+    then next == t
+    else if next == t
+    then edit.text = Option.value ~default:"" (draft_source t)
+    else
+      Option.exists
+        (fun capture ->
+           Journal_capture.source capture = edit.text
+           && Journal_capture.accepted_local_revision capture = edit.local_revision)
+        next.child_capture
+      && check_edit t next
+  ;;
+
+  let check_task t next desired =
+    if t.mode = Saving_child
+    then next == t
+    else
+      draft_task next = desired
+      && draft_source next = Some (Option.value ~default:"" (draft_source t))
+      && (match t.pending with
+          | Some (Journal_graph_request.Create_child command) when command.task_state <> desired ->
+            let expected =
+              { command with
+                task_state = desired
+              ; status_confirmation = true
+              ; status_intent_revision = Int64.succ command.status_intent_revision
+              }
+            in
+            next.pending = Some (Journal_graph_request.Create_child expected)
+          | _ -> next.pending = t.pending)
+      && same_outline t next
+  ;;
+
+  let check_settled_draft t next =
+    let retained =
+      Option.fold next.child_capture ~none:true ~some:(fun capture ->
+        Some (Journal_capture.source capture) = draft_source t
+        && Journal_capture.phase capture = Editing
+        && not (Journal_capture.retry_identity_locked capture))
+    in
+    retained
+    && (match t.child_capture, t.pending with
+        | Some capture, Some (Journal_graph_request.Create_child command)
+          when Journal_capture.pending_attachments capture = [] ->
+          (next.child_capture <> None) = (Journal_capture.source capture <> command.source)
+        | _ -> true)
+  ;;
+
+  let check_completion t next ~child ~parent =
+    if not (matching_child t.pending ~root_id:t.root_id ~child ~parent)
+    then next == t
+    else
+      let child_id = Journal_model.id child in
+      let current = branch next t.root_id in
+      t.next_request = next.next_request
+      && next.mode = Reading
+      && next.pending = None
+      && current.pending = None
+      && current.continuation = None
+      && next.child_error = None
+      && next.reveal_id = Some child_id
+      && next.composer_revision = Int64.succ t.composer_revision
+      && next.session_number =
+         Int64.succ
+           (Option.fold ~none:t.session_number
+              ~some:(fun capture -> ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
+              t.child_capture)
+      && find_block next ~block_id:child_id = Some child
+      && root next = parent
+      && List.filter (( = ) child_id) current.children = [ child_id ]
+      && other_branches_unchanged t next t.root_id
+      && check_settled_draft t next
+  ;;
+
+  let postcond t event { next; effects } =
+    let unchanged = next == t && effects = [] in
+    t.root_id = next.root_id
+    && (match event with Child_created _ -> true | _ -> t.session_number = next.session_number)
+    && (match event with Observe_visible_range _ -> true | _ -> t.visible_range = next.visible_range)
+    && (match event with
+        | Observe_visible_range (first, last) ->
+          let first = max 0L first in
+          effects = []
+          && next.visible_range = Some (first, max first last)
+          && same_outline t next
+          && same_composer t next
+        | Load_next ->
+          (match next_automatic_load t with
+           | Some id -> check_load t next effects ~automatic:true id
+           | None -> unchanged)
+        | Load_initial_next ->
+          (match initial_staging t with
+           | `Load id -> check_load t next effects ~automatic:true id
+           | `Waiting | `Ready -> unchanged)
+        | Load_more id ->
+          if explicit_load_available t id then check_load t next effects ~automatic:false id
+          else unchanged
+        | Loaded (generation, page) ->
+          let id = Journal_model.id page.root in
+          (match (branch t id).pending with
+           | Some (expected, after) when generation = expected ->
+             effects = [] && check_page t next id ~after page
+           | _ -> unchanged)
+        | Load_failed (generation, stale_cursor, message) ->
+          (match pending_page t with
+           | Some (id, expected) when generation = expected ->
+             let prior = branch t id in
+             let current = branch next id in
+             effects = []
+             && current.pending = None
+             && current.pending_blocks = None
+             && current.error = Some message
+             && current.children = prior.children
+             && current.continuation = (if stale_cursor then None else prior.continuation)
+             && current.loaded = (prior.loaded && not stale_cursor)
+             && t.blocks == next.blocks
+             && next.next_request = t.next_request
+             && next.automatic_reads = t.automatic_reads
+             && next.materialized_blocks = t.materialized_blocks
+             && other_branches_unchanged t next id
+             && same_composer t next
+           | _ -> unchanged)
+        | Append_failed (id, message) ->
+          if pending_child t.pending id
+          then
+            effects = []
+            && next.mode = Failed message
+            && next.pending = t.pending
+            && Option.map Journal_capture.source next.child_capture
+               = Option.map Journal_capture.source t.child_capture
+            && same_outline t next
+          else unchanged
+        | Admit_child admission ->
+          (match t.child_capture with
+           | Some capture when can_admit t -> check_admit t next effects admission capture
+           | _ -> unchanged)
+        | Retry_child ->
+          (match t.pending with
+           | Some request when can_retry t ->
+             effects = [request] && next.pending = t.pending
+             && next.mode = Saving_child && next.child_error = None
+             && next.child_capture == t.child_capture && same_outline t next
+           | _ -> unchanged)
+        | Edit_child_source source ->
+          effects = []
+          && (if can_change_text t
+              then draft_source next = Some source
+              else draft_source next = draft_source t)
+          && check_edit t next
+        | Edit_child edit -> effects = [] && check_native_edit t next edit
+        | Set_child_task desired -> effects = [] && check_task t next desired
+        | Toggle_child_task selected ->
+          let desired = if draft_task t = No_status then selected else No_status in
+          effects = [] && check_task t next desired
+        | Child_created { child; parent } -> effects = [] && check_completion t next ~child ~parent)
+
+  let generated_id serial = Printf.sprintf "65e15000-0000-4000-a000-%012d" serial
+
+  let projected_page parent ~after serial with_continuation : Journal_graph_projection.detail =
+    let parent_id = Journal_model.id parent in
+    let page_id = Journal_model.page_id parent in
+    let parent_id = if parent_id = page_id then None else Some parent_id in
+    let id = generated_id serial in
+    let sibling_order =
+      let prefix =
+        Option.fold ~none:"" ~some:(fun cursor -> cursor.Journal_graph_projection.after_sibling_order ^ ".")
+          after
+      in
+      Printf.sprintf "%s%06d" prefix serial
+    in
+    let block =
+      Journal_model.create_on_page
+        ~id ~page_id ~journal_day:(Journal_model.journal_day_opt parent)
+        ~parent_id ~sibling_order ~source:"Generated row" ~task_state:No_status
+        ~child_count:0 ~creation_time:(Journal_model.creation_time parent)
+        ~revision:"generated" ~last_mutation_id:id
+    in
+    let blocks = Result.to_option block |> Option.to_list in
+    let continuation =
+      if with_continuation && blocks <> []
+      then Some { Journal_graph_projection.after_sibling_order = sibling_order
+                ; after_block_id = id; protocol_cursor = None }
+      else None
+    in
+    { root = parent; children = { blocks; continuation } }
+
+  let generated_edit t serial =
+    let session_id, last_local, base_document_revision = capture_edit_window t in
+    let text = Printf.sprintf "Generated draft %d" serial in
+    let length = String.length text in
+    Edit_child
+      { session_id
+      ; local_revision = ID.Text_input.Local_revision.succ last_local
+      ; base_document_revision
+      ; text
+      ; selection = { start_utf16 = length; end_utf16 = length }
+      ; composing = None
+      }
+  ;;
+
+  let generated_completion t (command : Journal_graph_projection.create_child) =
+    let parent = root t in
+    let page_id = Journal_model.page_id parent in
+    let parent_id = if t.root_id = page_id then None else Some t.root_id in
+    Journal_model.create_on_page
+      ~id:command.block_id ~page_id ~journal_day:(Journal_model.journal_day_opt parent)
+      ~parent_id ~sibling_order:command.sibling_order ~source:command.source
+      ~task_state:command.task_state ~child_count:0 ~creation_time:command.creation_time
+      ~revision:"generated" ~last_mutation_id:command.mutation_id
+    |> Result.to_option
+    |> Option.map (fun child -> Child_created { child; parent })
+  ;;
+
+  let arb_input_event t =
+    let open QCheck.Gen in
+    let fixed = List.map return in
+    let window =
+      map (fun first -> Observe_visible_range (Int64.of_int first, Int64.of_int (first + 10)))
+        (int_bound 15)
+    in
+    let current_rows = read_snapshot t in
+    let reads =
+      if current_rows.reading then []
+      else
+        let explicit = List.filter_map
+            (function More { parent_id; _ } -> Some (Load_more parent_id) | Block _ -> None)
+            current_rows.values
+        in
+        List.filter (precond t) [Load_next; Load_initial_next] @ explicit
+    in
+    let completions =
+      match pending_page t with
+      | None -> []
+      | Some (id, generation) ->
+        let parent = Blocks.find id t.blocks in
+        let after = (branch t id).continuation in
+        let empty : Journal_graph_projection.detail =
+          { root = parent; children = { blocks = []; continuation = None } }
+        in
+        [ return (Loaded (generation, empty))
+        ; map2 (fun serial more -> Loaded (generation, projected_page parent ~after serial more))
+            (int_bound 999_999) bool
+        ; map (fun stale -> Load_failed (generation, stale, "Generated read failure")) bool
+        ; return (Loaded (Int64.pred generation, empty))
+        ; return (Load_failed (Int64.pred generation, false, "Generated superseded failure"))
+        ]
+    in
+    let composer =
+      match t.mode, t.pending with
+      | Saving_child, Some (Journal_graph_request.Create_child command) ->
+        [ return (Append_failed (command.block_id, "Generated append failure"))
+        ; return (Append_failed (generated_id 1_000_000, "Generated late append failure"))
+        ]
+        @ fixed (Option.to_list (generated_completion t command))
+      | Failed _, Some _ -> [return Retry_child]
+      | _ when can_admit t ->
+        [map
+           (fun serial ->
+              Admit_child
+                { mutation_id = generated_id (serial + 1_000_001)
+                ; calendar_generation = 1L
+                ; block_id = generated_id serial
+                ; sibling_order = "z"
+                ; creation_time = Journal_model.creation_time (root t)
+                })
+           (int_bound 999_999)]
+      | _ -> []
+    in
+    let inputs =
+      [ window
+      ; map (generated_edit t) (int_bound 999_999)
+      ; return (Edit_child_source "Generated replacement")
+      ; return (Set_child_task Default_status)
+      ; return (Toggle_child_task Default_status)
+      ]
+    in
+    QCheck.make ~print:show_input_event (oneof (inputs @ fixed reads @ completions @ composer))
+end
+
+module Pure_observation_machine = struct
   module Worker = Journal_worker_coordination.Worker_api
   module Core = Journal_worker_coordination.Worker_pure_coordinator
   module Entries = Map.Make (String)
@@ -980,7 +1546,12 @@ module Pure_observation = struct
 
   type ticket = Worker_pure_data.block_lookup Worker.observed Core.ticket
 
-  type instruction =
+  type input_event =
+    | Planned of context * ticket
+    | Retain of (string * int64 * Worker.Uuid.t) Rrbvec.t
+    | Inspect of Core.view
+
+  type output_instruction =
     | Cancel_initial of ticket
     | Forget_initial of ticket
     | Release of Worker_pure_data.block_lookup Worker.observation
@@ -1000,44 +1571,70 @@ module Pure_observation = struct
     }
 
   type t = entry Entries.t
+  type config = unit
+  type init_error = |
 
-  let empty = Entries.empty
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  let initial () = Ok Entries.empty
   let context_count = Entries.cardinal
 
   let retire entry =
     let cleanup = match entry.handle with
-      | Some handle -> Rrbvec.singleton (Release handle)
-      | None -> Rrbvec.singleton (Cancel_initial entry.ticket)
+      | Some handle -> Release handle
+      | None -> Cancel_initial entry.ticket
     in
-    if entry.forgotten then cleanup
-    else Rrbvec.push_back cleanup (Forget_initial entry.ticket)
+    if entry.forgotten then [ cleanup ] else [ cleanup; Forget_initial entry.ticket ]
   ;;
 
-  let planned t context ticket =
-    let claimed=Entries.exists(fun _ old->old.ticket=ticket && old.context<>context)t in
-    if claimed then t,Rrbvec.singleton(Rejected(context,Worker.Invalid_input
-      "This observation ticket already belongs to another Detail context.")) else
-    if context.maximum_children>0 && context.maximum_children<=Worker_pure_data.maximum_page_size then
-      (match Entries.find_opt context.entry_id t with
-       | Some old when old.context = context && Core.ticket_id old.ticket = Core.ticket_id ticket ->
-         t, Rrbvec.empty
-       | previous ->
-         let effects = Option.fold ~none:Rrbvec.empty ~some:retire previous in
-         let entry = { context; ticket; handle=None; forwarded_epoch=None;
-           reported=false; forgotten=false; error=None } in
-         Entries.add context.entry_id entry t, effects)
-    else t, Rrbvec.of_list [Cancel_initial ticket; Forget_initial ticket;
-        Rejected (context, Worker.Invalid_input "Detail observation has an invalid child budget.")]
+  let plan t context ticket =
+    let claimed =
+      Entries.exists (fun _ old -> old.ticket = ticket && old.context <> context) t
+    in
+    if claimed then
+      { next = t
+      ; effects = [ Rejected (context, Worker.Invalid_input
+          "This observation ticket already belongs to another Detail context.") ]
+      }
+    else if context.maximum_children <= 0
+         || context.maximum_children > Worker_pure_data.maximum_page_size then
+      { next = t
+      ; effects = [ Cancel_initial ticket; Forget_initial ticket
+                  ; Rejected (context, Worker.Invalid_input
+                      "Detail observation has an invalid child budget.") ]
+      }
+    else
+      match Entries.find_opt context.entry_id t with
+      | Some old when old.context = context && Core.ticket_id old.ticket = Core.ticket_id ticket ->
+        { next = t; effects = [] }
+      | previous ->
+        let entry =
+          { context; ticket; handle = None; forwarded_epoch = None
+          ; reported = false; forgotten = false; error = None
+          }
+        in
+        { next = Entries.add context.entry_id entry t
+        ; effects = Option.fold ~none:[] ~some:retire previous
+        }
   ;;
 
   let retain t wanted =
-    let wanted=Rrbvec.fold_left(fun wanted(id,generation,root)->Entries.add id(generation,root)wanted)
-      Entries.empty wanted in
-    let retained, effects = Entries.fold (fun id entry (retained,effects) ->
-      let current=Entries.find_opt id wanted=Some(entry.context.request_generation,entry.context.root) in
-      if current then retained,effects
-      else Entries.remove id retained,Rrbvec.append effects (retire entry)) t (t,Rrbvec.empty) in
-    retained,effects
+    let wanted =
+      Rrbvec.fold_left
+        (fun routes (id, generation, root) -> Entries.add id (generation, root) routes)
+        Entries.empty wanted
+    in
+    let next, reversed =
+      Entries.fold (fun id entry (next, reversed) ->
+        if Entries.find_opt id wanted = Some (entry.context.request_generation, entry.context.root)
+        then next, reversed
+        else Entries.remove id next, List.rev_append (retire entry) reversed)
+        t (t, [])
+    in
+    { next; effects = List.rev reversed }
   ;;
 
   let admission_error = function
@@ -1053,14 +1650,15 @@ module Pure_observation = struct
   ;;
 
   let inspect_entry view entry =
+    let registered = Core.observation_handle view entry.ticket in
     let handle = match entry.handle with
       | Some _ as handle -> handle
-      | None -> Core.observation_handle view entry.ticket
+      | None -> registered
     in
     let reply = Core.reply view entry.ticket in
     let forgotten,effects =
-      if entry.forgotten || (handle=None && reply=None) then entry.forgotten,Rrbvec.empty
-      else true,Rrbvec.singleton (Forget_initial entry.ticket)
+      if entry.forgotten || (handle=None && reply=None) then entry.forgotten,[]
+      else true,[Forget_initial entry.ticket]
     in
     let entry = {entry with handle;forgotten} in
     let result = Option.map (fun handle ->
@@ -1068,13 +1666,12 @@ module Pure_observation = struct
       let Worker.Outline_block {uuid;_}=Worker.observation_query handle in
       let query_matches=uuid=entry.context.root in
       if not query_matches then Error (Worker.Protocol_mismatch "Detail observation root changed.")
-      else if Core.observation_handle view entry.ticket=None
+      else if registered=None
            || not(Worker.matches_scope session entry.context.owner) then Error Worker.Revoked_session
       else Ok handle) handle in
     match result with
     | Some (Error error) ->
-      None,Rrbvec.append effects
-        (Rrbvec.push_back (retire entry) (Failed(entry.context,error)))
+      None, effects @ retire entry @ [Failed (entry.context, error)]
     | None | Some (Ok _) ->
       let sample = Option.bind handle (Core.observed view) in
       let error = match handle with
@@ -1089,26 +1686,208 @@ module Pure_observation = struct
          else
            let delivery = if entry.reported then Updated(entry.context,sample) else Initial(entry.context,sample) in
            Some {entry with forwarded_epoch=Some sample.epoch;reported=true;error=None},
-             Rrbvec.push_back effects delivery
+             effects @ [delivery]
        | _,Some error when entry.error<>Some error ->
-         Some {entry with reported=true;error=Some error},Rrbvec.push_back effects (Failed(entry.context,error))
+         Some {entry with reported=true;error=Some error}, effects @ [Failed (entry.context, error)]
        | _ -> Some entry,effects)
   ;;
 
   let inspect t view =
-    Entries.fold (fun id entry (next,effects) ->
-      let updated,produced = inspect_entry view entry in
-      let next = match updated with
-        | None -> Entries.remove id next
-        | Some updated when updated=entry -> next
-        | Some updated -> Entries.add id updated next
-      in
-      next,Rrbvec.append effects produced) t (t,Rrbvec.empty)
+    let next, reversed =
+      Entries.fold (fun id entry (next, reversed) ->
+        let updated, produced = inspect_entry view entry in
+        let next = match updated with
+          | None -> Entries.remove id next
+          | Some updated when updated = entry -> next
+          | Some updated -> Entries.add id updated next
+        in
+        next, List.rev_append produced reversed)
+        t (t, [])
+    in
+    { next; effects = List.rev reversed }
+  ;;
+
+  let step t = function
+    | Planned (context, ticket) -> plan t context ticket
+    | Retain wanted -> retain t wanted
+    | Inspect view -> inspect t view
+  ;;
+
+  let show t = Printf.sprintf "Detail_observation(contexts=%d)" (context_count t)
+
+  let show_input_event = function
+    | Planned _ -> "Planned"
+    | Retain _ -> "Retain"
+    | Inspect _ -> "Inspect"
   ;;
   let handle t ~entry_id ~request_generation ~root =
     Option.bind(Entries.find_opt entry_id t)(fun entry->
       if entry.context.request_generation=request_generation && entry.context.root=root then entry.handle else None)
 
+end
+
+module Pure_observation = struct
+  include Pure_observation_machine
+
+  module Test = struct
+    include Pure_observation_machine
+
+    let precond _state = function
+      | Planned _ | Inspect _ -> true
+      | Retain wanted ->
+        let entries = Rrbvec.fold_left
+          (fun ids (id, _, _) -> Entries.add id () ids) Entries.empty wanted in
+        Entries.cardinal entries = Rrbvec.length wanted
+    ;;
+
+    let take instruction = function
+      | actual :: rest when actual = instruction -> Some rest
+      | _ -> None
+    ;;
+
+    let take_retirement entry effects =
+      let stop = match entry.handle with
+        | None -> Cancel_initial entry.ticket
+        | Some handle -> Release handle
+      in
+      Option.bind (take stop effects) (fun rest ->
+        if entry.forgotten then Some rest else take (Forget_initial entry.ticket) rest)
+    ;;
+
+    let plan_postcond before context ticket { next; effects } =
+      let same_state = Entries.equal ( = ) before next in
+      let previous = Entries.find_opt context.entry_id before in
+      let foreign = Entries.exists
+        (fun _ old -> old.ticket = ticket && old.context <> context) before in
+      let valid_budget = 0 < context.maximum_children
+        && context.maximum_children <= Worker_pure_data.maximum_page_size in
+      match foreign, valid_budget, previous, effects with
+      | true, _, _, [Rejected (owner, Worker.Invalid_input _)] ->
+        same_state && owner = context
+      | false, false, _, [Cancel_initial cancelled; Forget_initial forgotten;
+                           Rejected (owner, Worker.Invalid_input _)] ->
+        same_state && cancelled = ticket && forgotten = ticket && owner = context
+      | true, _, _, _ | false, false, _, _ -> false
+      | false, true, Some old, _
+        when old.context = context && Core.ticket_id old.ticket = Core.ticket_id ticket ->
+        same_state && effects = []
+      | false, true, _, _ ->
+        let without_target = Entries.remove context.entry_id in
+        Entries.equal ( = ) (without_target before) (without_target next)
+        && (match Entries.find_opt context.entry_id next with
+            | Some replacement ->
+              replacement.context = context && replacement.ticket = ticket
+              && replacement.handle = None && replacement.forwarded_epoch = None
+              && not replacement.reported && not replacement.forgotten && replacement.error = None
+            | None -> false)
+        && Option.fold ~none:(effects = []) ~some:(fun old ->
+             take_retirement old effects = Some []) previous
+    ;;
+
+    (* Each pre-step entry consumes its own contiguous effects in path-map order.
+       This also rejects extra effects and any newly invented owner. *)
+    let check_entries before { next; effects } check =
+      Entries.for_all (fun id _ -> Entries.mem id before) next
+      && Entries.fold (fun id old remaining ->
+           Option.bind remaining (check id old (Entries.find_opt id next))) before
+           (Some effects) = Some []
+    ;;
+
+    let retain_postcond before wanted transition =
+      check_entries before transition (fun id old current effects ->
+        let still_wanted = Rrbvec.exists (fun (requested, generation, root) ->
+          id = requested && generation = old.context.request_generation
+          && root = old.context.root) wanted in
+        match still_wanted, current with
+        | true, Some actual when actual = old -> Some effects
+        | false, None -> take_retirement old effects
+        | _ -> None)
+    ;;
+
+    let check_report old current sample error effects =
+      match sample, error with
+      | _, Some error when old.error <> Some error ->
+        if current.reported && current.error = Some error
+           && current.forwarded_epoch = old.forwarded_epoch
+        then take (Failed (old.context, error)) effects
+        else None
+      | Some sample, None when Option.fold ~none:true
+          ~some:(fun epoch -> Worker.compare_observation_epoch sample.Worker.epoch epoch > 0)
+          old.forwarded_epoch ->
+        if current.reported && current.error = None && current.forwarded_epoch = Some sample.epoch
+        then take (if old.reported then Updated (old.context, sample) else Initial (old.context, sample)) effects
+        else None
+      | _ ->
+        if current.reported = old.reported && current.error = old.error
+           && current.forwarded_epoch = old.forwarded_epoch
+        then Some effects
+        else None
+    ;;
+
+    let inspect_postcond before view transition =
+      check_entries before transition (fun _ old current effects ->
+        let registered = Core.observation_handle view old.ticket in
+        let handle = match old.handle with Some _ -> old.handle | None -> registered in
+        let reply = Core.reply view old.ticket in
+        let forgotten = old.forgotten || Option.is_some handle || Option.is_some reply in
+        let after_forget =
+          if forgotten && not old.forgotten then take (Forget_initial old.ticket) effects
+          else Some effects
+        in
+        let may_forward handle =
+          let Worker.Outline_block { uuid; _ } = Worker.observation_query handle in
+          uuid = old.context.root && Option.is_some registered
+          && Worker.matches_scope (Worker.observation_session handle) old.context.owner
+        in
+        Option.bind after_forget (fun effects ->
+          match current, handle with
+          | None, Some handle when not (may_forward handle) ->
+            (match effects with
+             | Release actual :: Failed (context, error) :: rest
+               when actual = handle && context = old.context ->
+               let Worker.Outline_block { uuid; _ } = Worker.observation_query handle in
+               (match error with
+                | Worker.Revoked_session when uuid = old.context.root -> Some rest
+                | Worker.Protocol_mismatch _ when uuid <> old.context.root -> Some rest
+                | _ -> None)
+             | _ -> None)
+          | Some current, _ when current.context = old.context && current.ticket = old.ticket
+                              && current.forgotten = forgotten && current.handle = handle
+                              && Option.fold ~none:true ~some:may_forward handle ->
+            let sample, error = match handle with
+              | Some handle -> Core.observed view handle, Core.observation_error view handle
+              | None -> None, Option.bind reply admission_error
+            in
+            check_report old current sample error effects
+          | _ -> None))
+    ;;
+
+    let postcond before event transition =
+      precond before event &&
+      match event with
+      | Planned (context, ticket) -> plan_postcond before context ticket transition
+      | Retain wanted -> retain_postcond before wanted transition
+      | Inspect view -> inspect_postcond before view transition
+    ;;
+
+    let arb_input_event state =
+      let routes, events = Entries.fold (fun id entry (routes, events) ->
+        let context = entry.context in
+        let route = id, context.request_generation, context.root in
+        let superseded = id, Int64.lognot context.request_generation, context.root in
+        let competing = { context with entry_id = id ^ ":competing" } in
+        Rrbvec.push_back routes route,
+        (Planned (context, entry.ticket)
+         :: Planned (competing, entry.ticket)
+         :: Retain (Rrbvec.singleton superseded)
+         :: events))
+        state (Rrbvec.empty, [])
+      in
+      let events = if Entries.is_empty state then [Retain routes]
+        else Retain routes :: Retain Rrbvec.empty :: events in
+      QCheck.oneof_list ~print:show_input_event events
+    ;;
+  end
 end
 
 let failed_child_submission pending capture mode = match pending,capture,mode with

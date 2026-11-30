@@ -93,7 +93,7 @@ let test_package_metadata root =
     ; "(modules server_cursor types database)"
     ; "(virtual_modules server_cursor types database)"
     ; "(default_implementation logseq_overlay_db_impl)"
-    ; "(libraries eio logseq_db_types rrbvec)"
+    ; "(libraries eio logseq_db_types rrbvec stm_spec)"
     ];
   require_text
     root

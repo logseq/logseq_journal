@@ -9,6 +9,14 @@ open Types
 open Authoritative_store
 open Overlay_effect
 module Uuid_map = Map.Make (String)
+module Mirror_deletion = Logseq_overlay_db_mirror_deletion.Mirror_deletion.Make (struct
+    type generation = Types.mirror_generation
+    type receipt = Types.mirror_delete
+    type error = Types.mirror_delete_error
+
+    let equal_generation = Types.Mirror_generation.equal
+    let stale = Types.Mirror_delete_stale
+  end)
 
 type effect_footprint = footprint
 
@@ -34,14 +42,336 @@ let retirement_id_to_string = Graph.Retirement_id.to_string
 
 type prepared_mirror_deletion =
   { deletion_location : durable_mirror_location
-  ; deletion_generation : Types.mirror_generation
   ; deletion_ancestors : (string * Unix.stats) list
   ; deletion_retirement : retirement_id
   ; mutable deletion_ownership : Ownership.t option
-  ; mutable deletion_committed : Types.mirror_delete option
-  ; mutable deletion_cancelled : bool
-  ; mutable deletion_durable : bool
+  ; mutable deletion_state : Mirror_deletion.t
   }
+
+module Snapshot_activation_machine = struct
+  type crypto_generation = Crypto_generation of int
+
+  type crypto_cursor =
+    { generation : crypto_generation
+    ; next_item : int
+    }
+
+  type persistence_receipt =
+    { graph_id : Graph.Uuid.t
+    ; checksum : Types.checksum option
+    }
+
+  type plaintext_failure =
+    | Invalid_result of Types.crypto_result_error
+    | Staging_failed of string
+
+  type t =
+    | Reading_batches of crypto_cursor
+    | Scanning_batch of crypto_cursor
+    | Awaiting_plaintexts of crypto_cursor * int
+    | Staging_plaintexts of crypto_cursor * int
+    | Ready_to_persist
+    | Persisting
+    | Persisted of persistence_receipt
+    | Publishing of persistence_receipt
+    | Committed
+    | Canceled
+
+  type input_event =
+    | Request_batch
+    | Scan_finished of (int, Types.snapshot_activation_error) result
+    | Supply_plaintexts of crypto_generation option
+    | Plaintexts_finished of (unit, plaintext_failure) result
+    | Commit
+    | Persistence_finished of (persistence_receipt, Types.snapshot_activation_error) result
+    | Publication_finished of (unit, Types.snapshot_activation_error) result
+    | Effect_interrupted
+    | Cancel
+
+  type output_instruction =
+    | Scan_batch of crypto_cursor
+    | Stage_plaintexts
+    | Persist_mirror
+    | Publish_mirror of persistence_receipt
+    | Discard_staging
+    | Reject of Types.snapshot_activation_error
+
+  type transition = { next : t; effects : output_instruction list }
+  type config = unit
+  type init_error = |
+
+  let initial () =
+    Ok (Reading_batches { generation = Crypto_generation 0; next_item = 0 })
+  ;;
+
+  let show_input_event = function
+    | Request_batch -> "Request_batch"
+    | Scan_finished (Ok count) -> Printf.sprintf "Scan_finished (%d items)" count
+    | Scan_finished (Error _) -> "Scan_finished (error)"
+    | Supply_plaintexts None -> "Supply_plaintexts (foreign)"
+    | Supply_plaintexts (Some (Crypto_generation generation)) ->
+      Printf.sprintf "Supply_plaintexts (generation %d)" generation
+    | Plaintexts_finished (Ok ()) -> "Plaintexts_finished (staged)"
+    | Plaintexts_finished (Error (Invalid_result _)) -> "Plaintexts_finished (invalid)"
+    | Plaintexts_finished (Error (Staging_failed _)) -> "Plaintexts_finished (failed)"
+    | Commit -> "Commit"
+    | Persistence_finished (Ok _) -> "Persistence_finished (persisted)"
+    | Persistence_finished (Error _) -> "Persistence_finished (error)"
+    | Publication_finished (Ok ()) -> "Publication_finished (published)"
+    | Publication_finished (Error _) -> "Publication_finished (error)"
+    | Effect_interrupted -> "Effect_interrupted"
+    | Cancel -> "Cancel"
+  ;;
+
+  let show = function
+    | Reading_batches { generation = Crypto_generation generation; next_item } ->
+      Printf.sprintf "Reading_batches (generation %d, item %d)" generation next_item
+    | Scanning_batch _ -> "Scanning_batch"
+    | Awaiting_plaintexts ({ generation = Crypto_generation generation; next_item }, count) ->
+      Printf.sprintf "Awaiting_plaintexts (generation %d, items %d..%d)"
+        generation next_item (next_item + count - 1)
+    | Staging_plaintexts _ -> "Staging_plaintexts"
+    | Ready_to_persist -> "Ready_to_persist"
+    | Persisting -> "Persisting"
+    | Persisted _ -> "Persisted"
+    | Publishing _ -> "Publishing"
+    | Committed -> "Committed"
+    | Canceled -> "Canceled"
+  ;;
+
+  let accepts_receipt state generation =
+    match state with
+    | Awaiting_plaintexts (cursor, _) -> cursor.generation = generation
+    | Reading_batches _ | Scanning_batch _ | Staging_plaintexts _ | Ready_to_persist
+    | Persisting | Persisted _ | Publishing _ | Committed | Canceled -> false
+  ;;
+
+  let step state event =
+    let stay instruction = { next = state; effects = [ instruction ] } in
+    let reject error = stay (Reject error) in
+    let reject_state reason = reject (Snapshot_state_error reason) in
+    let unchanged = { next = state; effects = [] } in
+    match state, event with
+    | Canceled, (Request_batch | Supply_plaintexts _ | Commit) ->
+      reject Snapshot_preparation_canceled
+    | (Persisted _ | Committed), Request_batch ->
+      reject_state Snapshot_next_after_persist_or_commit
+    | Awaiting_plaintexts _, Request_batch ->
+      reject_state Snapshot_crypto_batch_pending
+    | Ready_to_persist, Request_batch -> unchanged
+    | Reading_batches cursor, Request_batch ->
+      { next = Scanning_batch cursor; effects = [ Scan_batch cursor ] }
+    | Scanning_batch cursor, Scan_finished (Error error) ->
+      { next = Reading_batches cursor; effects = [ Reject error ] }
+    | Scanning_batch _, Scan_finished (Ok 0) -> { next = Ready_to_persist; effects = [] }
+    | Scanning_batch cursor, Scan_finished (Ok count) when count > 0 ->
+      { next = Awaiting_plaintexts (cursor, count); effects = [] }
+    | (Persisted _ | Committed), Supply_plaintexts _ ->
+      reject_state Snapshot_supply_after_persist_or_commit
+    | Awaiting_plaintexts (cursor, count), Supply_plaintexts (Some generation)
+      when accepts_receipt state generation ->
+      { next = Staging_plaintexts (cursor, count); effects = [ Stage_plaintexts ] }
+    | (Reading_batches _ | Awaiting_plaintexts _ | Ready_to_persist), Supply_plaintexts _ ->
+      reject (Snapshot_crypto_result_error Crypto_result_stale)
+    | Staging_plaintexts ({ generation = Crypto_generation generation; next_item }, count),
+      Plaintexts_finished (Ok ()) ->
+      { next =
+          Reading_batches
+            { generation = Crypto_generation (generation + 1); next_item = next_item + count }
+      ; effects = []
+      }
+    | Staging_plaintexts (cursor, count), Plaintexts_finished (Error (Invalid_result error)) ->
+      { next = Awaiting_plaintexts (cursor, count)
+      ; effects = [ Reject (Snapshot_crypto_result_error error) ]
+      }
+    | Staging_plaintexts _, Plaintexts_finished (Error (Staging_failed message)) ->
+      { next = Canceled; effects = [ Discard_staging; Reject (Snapshot_crypto_error message) ] }
+    | Committed, Commit -> reject Snapshot_commit_consumed
+    | Reading_batches _, Commit -> reject (Snapshot_crypto_error "snapshot crypto input is incomplete")
+    | Awaiting_plaintexts _, Commit -> reject_state Snapshot_persist_awaiting_crypto
+    | Ready_to_persist, Commit -> { next = Persisting; effects = [ Persist_mirror ] }
+    | Persisted receipt, Commit ->
+      { next = Publishing receipt; effects = [ Publish_mirror receipt ] }
+    | Persisting, Persistence_finished (Error error) ->
+      { next = Ready_to_persist; effects = [ Reject error ] }
+    | Persisting, Persistence_finished (Ok receipt) ->
+      { next = Publishing receipt; effects = [ Publish_mirror receipt ] }
+    | Publishing receipt, Publication_finished (Error error) ->
+      { next = Persisted receipt; effects = [ Reject error ] }
+    | Publishing _, Publication_finished (Ok ()) -> { next = Committed; effects = [] }
+    | Scanning_batch cursor, Effect_interrupted ->
+      { next = Reading_batches cursor; effects = [] }
+    | Staging_plaintexts (cursor, count), Effect_interrupted ->
+      { next = Awaiting_plaintexts (cursor, count); effects = [] }
+    | Persisting, Effect_interrupted -> { next = Ready_to_persist; effects = [] }
+    | Publishing receipt, Effect_interrupted -> { next = Persisted receipt; effects = [] }
+    | (Committed | Canceled), Cancel -> unchanged
+    | (Reading_batches _ | Awaiting_plaintexts _ | Ready_to_persist | Persisted _), Cancel ->
+      { next = Canceled; effects = [ Discard_staging ] }
+    | _, _ ->
+      unchanged
+  ;;
+end
+
+module Snapshot_activation = struct
+  include Snapshot_activation_machine
+
+  module Test = struct
+    include Snapshot_activation_machine
+
+    let precond state event =
+      match state with
+      | Scanning_batch _ ->
+        (match event with
+         | Scan_finished (Ok n) -> n >= 0
+         | Scan_finished (Error _) | Effect_interrupted -> true
+         | _ -> false)
+      | Staging_plaintexts _ ->
+        (match event with Plaintexts_finished _ | Effect_interrupted -> true | _ -> false)
+      | Persisting ->
+        (match event with Persistence_finished _ | Effect_interrupted -> true | _ -> false)
+      | Publishing _ ->
+        (match event with Publication_finished _ | Effect_interrupted -> true | _ -> false)
+      | Reading_batches _ | Awaiting_plaintexts _ | Ready_to_persist | Persisted _
+      | Committed | Canceled ->
+        (match event with Request_batch | Supply_plaintexts _ | Commit | Cancel -> true | _ -> false)
+    ;;
+
+    let postcond state event { next; effects } =
+      let stays expected = next = state && effects = expected in
+      let rejects error = stays [ Reject error ] in
+      match event, state with
+      | _ when not (precond state event) -> stays []
+      | Cancel, (Canceled | Committed) -> stays []
+      | Cancel, _ -> next = Canceled && effects = [ Discard_staging ]
+      | _, Canceled -> rejects Snapshot_preparation_canceled
+      | Request_batch, Reading_batches cursor ->
+        next = Scanning_batch cursor && effects = [ Scan_batch cursor ]
+      | Request_batch, Ready_to_persist -> stays []
+      | Request_batch, Awaiting_plaintexts _ ->
+        rejects (Snapshot_state_error Snapshot_crypto_batch_pending)
+      | Request_batch, (Persisted _ | Committed) ->
+        rejects (Snapshot_state_error Snapshot_next_after_persist_or_commit)
+      | Scan_finished result, Scanning_batch cursor ->
+        (match result with
+         | Ok count ->
+           effects = []
+           &&
+           (match next with
+            | Ready_to_persist -> count = 0
+            | Awaiting_plaintexts (retained, pending) -> count > 0 && retained = cursor && pending = count
+            | _ -> false)
+         | Error error -> next = Reading_batches cursor && effects = [ Reject error ])
+      | Supply_plaintexts _, (Persisted _ | Committed) ->
+        rejects (Snapshot_state_error Snapshot_supply_after_persist_or_commit)
+      | Supply_plaintexts receipt, Awaiting_plaintexts (cursor, count)
+        when receipt = Some cursor.generation ->
+        next = Staging_plaintexts (cursor, count) && effects = [ Stage_plaintexts ]
+      | Supply_plaintexts _, _ -> rejects (Snapshot_crypto_result_error Crypto_result_stale)
+      | Plaintexts_finished result, Staging_plaintexts (cursor, count) ->
+        (match result with
+         | Ok () ->
+           effects = []
+           &&
+           (match next with
+            | Reading_batches advanced ->
+              let (Crypto_generation before) = cursor.generation in
+              let (Crypto_generation after) = advanced.generation in
+              after - before = 1 && advanced.next_item - cursor.next_item = count
+            | _ -> false)
+         | Error (Invalid_result reason) ->
+           next = Awaiting_plaintexts (cursor, count)
+           && effects = [ Reject (Snapshot_crypto_result_error reason) ]
+         | Error (Staging_failed reason) ->
+           next = Canceled && effects = [ Discard_staging; Reject (Snapshot_crypto_error reason) ])
+      | Commit, Reading_batches _ ->
+        rejects (Snapshot_crypto_error "snapshot crypto input is incomplete")
+      | Commit, Awaiting_plaintexts _ ->
+        rejects (Snapshot_state_error Snapshot_persist_awaiting_crypto)
+      | Commit, Ready_to_persist -> next = Persisting && effects = [ Persist_mirror ]
+      | Commit, Persisted receipt ->
+        next = Publishing receipt && effects = [ Publish_mirror receipt ]
+      | Commit, Committed -> rejects Snapshot_commit_consumed
+      | Persistence_finished (Error error), Persisting ->
+        next = Ready_to_persist && effects = [ Reject error ]
+      | Persistence_finished (Ok receipt), Persisting ->
+        next = Publishing receipt && effects = [ Publish_mirror receipt ]
+      | Publication_finished (Error error), Publishing receipt ->
+        next = Persisted receipt && effects = [ Reject error ]
+      | Publication_finished (Ok ()), Publishing _ -> next = Committed && effects = []
+      | Effect_interrupted, _ ->
+        effects = []
+        &&
+        (match state, next with
+         | Scanning_batch cursor, Reading_batches retained -> cursor = retained
+         | Staging_plaintexts (cursor, count), Awaiting_plaintexts (retained, pending) ->
+           cursor = retained && count = pending
+         | Persisting, Ready_to_persist -> true
+         | Publishing receipt, Persisted retained -> receipt = retained
+         | _ -> false)
+      | _ -> false
+    ;;
+
+    let arb_input_event state =
+      let open QCheck.Gen in
+      let choose events = oneof (List.map return events) in
+      let commands = [ Request_batch; Supply_plaintexts None; Commit; Cancel ] in
+      let generator =
+        match state with
+        | Scanning_batch _ ->
+          oneof
+            [ return (Scan_finished (Error Snapshot_limit_exceeded))
+            ; return (Scan_finished (Ok 0))
+            ; map (fun count -> Scan_finished (Ok count)) (int_range 1 32)
+            ; return Effect_interrupted
+            ]
+        | Awaiting_plaintexts (cursor, _) ->
+          let (Crypto_generation generation) = cursor.generation in
+          let current = Supply_plaintexts (Some cursor.generation) :: commands in
+          if generation = 0
+          then choose current
+          else choose (Supply_plaintexts (Some (Crypto_generation (generation - 1))) :: current)
+        | Staging_plaintexts _ ->
+          choose
+            [ Plaintexts_finished (Ok ())
+            ; Plaintexts_finished (Error (Invalid_result Crypto_result_reordered))
+            ; Plaintexts_finished (Error (Staging_failed "staging failed"))
+            ; Effect_interrupted
+            ]
+        | Persisting ->
+          let graph_id =
+            Graph.Uuid.of_string "00000000-0000-4000-8000-000000000001" |> Result.get_ok
+          in
+          let success =
+            map
+              (fun digest ->
+                 let checksum =
+                   Types.Checksum.of_string (Printf.sprintf "checksum:v1:%016x" digest)
+                   |> Result.get_ok
+                 in
+                 Persistence_finished (Ok { graph_id; checksum = Some checksum }))
+              (int_range 0 255)
+          in
+          oneof
+            [ success
+            ; return (Persistence_finished (Error (Snapshot_parse_error "invalid snapshot")))
+            ; return (Persistence_finished (Error (Snapshot_commit_persistence_failed "write failed")))
+            ; return Effect_interrupted
+            ]
+        | Publishing _ ->
+          choose
+            [ Publication_finished (Ok ())
+            ; Publication_finished (Error Snapshot_commit_stale)
+            ; Publication_finished (Error (Snapshot_commit_persistence_failed "publish failed"))
+            ; Effect_interrupted
+            ]
+        | Reading_batches _ | Ready_to_persist | Persisted _ | Committed | Canceled ->
+          choose commands
+      in
+      QCheck.make ~print:show_input_event generator
+    ;;
+  end
+end
 
 type prepared_snapshot_activation =
   { snapshot_dependencies : dependencies
@@ -50,14 +380,7 @@ type prepared_snapshot_activation =
   ; snapshot_staging : Mirror.staged
   ; mutable snapshot_remaining_protected_datoms : Datascript.datom Seq.t
   ; mutable snapshot_current_protected_datoms : Datascript.datom list
-  ; mutable snapshot_next_crypto_index : int
-  ; mutable snapshot_crypto_revision : int
-  ; mutable snapshot_awaiting_crypto : bool
-  ; mutable snapshot_crypto_complete : bool
-  ; mutable snapshot_persisted :
-      (Logseq_db_types.Sync_checkpoint.t * Types.checksum option) option
-  ; mutable snapshot_committed : bool
-  ; mutable snapshot_canceled : bool
+  ; mutable snapshot_activation : Snapshot_activation.t
   }
 
 type write_precondition = Mutation_pure_intent.precondition =
@@ -100,9 +423,270 @@ type outbox_record = Persistence_outbox_v16.t =
   ; mutable stale_conflicts : Types.delete_conflict_kind list
   }
 
-type lifecycle =
-  | Active
-  | Unlistened
+module Snapshot_lease = struct
+  type t =
+    | Open of int
+    | Released of int
+
+  type input_event =
+    | Begin_read of { owner_closed : bool }
+    | Finish_read
+    | Release
+    | Close_owner
+
+  type output_instruction =
+    | Capture_roots
+    | Reject_read of Types.read_error
+    | Unregister
+    | Clear_roots
+    | Register_drain
+    | Resolve_drains
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = unit
+  type init_error = |
+
+  let initial () : (t, init_error) result = Ok (Open 0)
+
+  let step state event =
+    let release_roots = function
+      | 0 -> Clear_roots
+      | _ -> Register_drain
+    in
+    match state, event with
+    | _, Begin_read { owner_closed = true } ->
+      { next = state; effects = [ Reject_read Types.Database_closed ] }
+    | Released _, Begin_read { owner_closed = false } ->
+      { next = state; effects = [ Reject_read Types.Snapshot_released ] }
+    | Open reads, Begin_read { owner_closed = false } ->
+      { next = Open (reads + 1); effects = [ Capture_roots ] }
+    | Open reads, Release ->
+      { next = Released reads; effects = [ Unregister; release_roots reads ] }
+    | (Open reads | Released reads), Close_owner ->
+      { next = Released reads; effects = [ release_roots reads ] }
+    | Open reads, Finish_read when reads > 0 ->
+      { next = Open (reads - 1); effects = [] }
+    | Released 1, Finish_read ->
+      { next = Released 0; effects = [ Clear_roots; Resolve_drains ] }
+    | Released reads, Finish_read when reads > 1 ->
+      { next = Released (reads - 1); effects = [] }
+    | Released _, Release | _, Finish_read -> { next = state; effects = [] }
+  ;;
+
+  let show_input_event = function
+    | Begin_read { owner_closed } -> Printf.sprintf "Begin_read(closed=%b)" owner_closed
+    | Finish_read -> "Finish_read"
+    | Release -> "Release"
+    | Close_owner -> "Close_owner"
+  ;;
+
+  let show = function
+    | Open reads -> Printf.sprintf "Open(%d)" reads
+    | Released reads -> Printf.sprintf "Released(%d)" reads
+  ;;
+end
+
+module Live_subscription = struct
+  type t =
+    | Paused
+    | Listening
+    | Calling
+    | Stopped
+    | Draining_callback
+
+  type input_event =
+    | Activate of { owner_closed : bool }
+    | Admit_callback
+    | Finish_callback
+    | Unlisten of { from_callback : bool }
+    | Close_owner of { from_callback : bool }
+
+  type output_instruction =
+    | Start_delivery
+    | Reject_activation of Types.listen_error
+    | Invoke_callback
+    | Clear_notify
+    | Register_callback_drain
+    | Resolve_callback_drains
+    | Stop_delivery
+
+  type transition =
+    { next : t
+    ; effects : output_instruction list
+    }
+
+  type config = unit
+  type init_error = |
+
+  let initial () : (t, init_error) result = Ok Paused
+
+  let is_live = function
+    | Paused | Listening | Calling -> true
+    | Stopped | Draining_callback -> false
+  ;;
+
+  let step state event =
+    let stop ~from_callback ~close_owner =
+      let callback_running = state = Calling || state = Draining_callback in
+      let next = if callback_running then Draining_callback else Stopped in
+      let drain =
+        if callback_running && not from_callback then [ Register_callback_drain ] else []
+      in
+      let stop_delivery =
+        if close_owner || is_live state then [ Stop_delivery ] else []
+      in
+      { next; effects = Clear_notify :: (drain @ stop_delivery) }
+    in
+    match state, event with
+    | _, Activate { owner_closed = true } ->
+      { next = state; effects = [ Reject_activation Types.Listen_database_closed ] }
+    | Paused, Activate { owner_closed = false } ->
+      { next = Listening; effects = [ Start_delivery ] }
+    | (Listening | Calling), Activate { owner_closed = false } ->
+      { next = state; effects = [ Reject_activation Types.Subscription_already_active ] }
+    | (Stopped | Draining_callback), Activate { owner_closed = false } ->
+      { next = state; effects = [ Reject_activation Types.Subscription_inactive ] }
+    | Listening, Admit_callback -> { next = Calling; effects = [ Invoke_callback ] }
+    | Calling, Finish_callback ->
+      { next = Listening; effects = [ Resolve_callback_drains ] }
+    | Draining_callback, Finish_callback ->
+      { next = Stopped; effects = [ Resolve_callback_drains ] }
+    | _, (Admit_callback | Finish_callback) -> { next = state; effects = [] }
+    | _, Unlisten { from_callback } -> stop ~from_callback ~close_owner:false
+    | _, Close_owner { from_callback } -> stop ~from_callback ~close_owner:true
+  ;;
+
+  let show_input_event = function
+    | Activate { owner_closed } -> Printf.sprintf "Activate(closed=%b)" owner_closed
+    | Admit_callback -> "Admit_callback"
+    | Finish_callback -> "Finish_callback"
+    | Unlisten { from_callback } ->
+      Printf.sprintf "Unlisten(from_callback=%b)" from_callback
+    | Close_owner { from_callback } ->
+      Printf.sprintf "Close_owner(from_callback=%b)" from_callback
+  ;;
+
+  let show = function
+    | Paused -> "Paused"
+    | Listening -> "Listening"
+    | Calling -> "Calling"
+    | Stopped -> "Stopped"
+    | Draining_callback -> "Draining_callback"
+  ;;
+end
+
+module Test = struct
+  module Snapshot_lease = struct
+    include Snapshot_lease
+
+    let counts = function
+      | Open reads -> false, reads
+      | Released reads -> true, reads
+    ;;
+
+    let precond state event =
+      let released, reads = counts state in
+      match event with
+      | Finish_read -> reads > 0
+      | Close_owner -> not released
+      | Begin_read _ | Release -> true
+    ;;
+
+    let postcond state event { next; effects } =
+      let released, reads = counts state in
+      let next_released, next_reads = counts next in
+      match event with
+      | Begin_read { owner_closed } ->
+        if owner_closed
+        then next = state && effects = [ Reject_read Types.Database_closed ]
+        else if released
+        then next = state && effects = [ Reject_read Types.Snapshot_released ]
+        else next = Open (reads + 1) && effects = [ Capture_roots ]
+      | Release when released -> next = state && effects = []
+      | Release | Close_owner ->
+        let prefix = if event = Release then [ Unregister ] else [] in
+        next_released
+        && next_reads = reads
+        && effects = prefix @ [ (if reads = 0 then Clear_roots else Register_drain) ]
+      | Finish_read ->
+        next_released = released
+        && next_reads = max 0 (reads - 1)
+        && effects = (if released && reads = 1 then [ Clear_roots; Resolve_drains ] else [])
+    ;;
+
+    let arb_input_event state =
+      [ Begin_read { owner_closed = false }; Begin_read { owner_closed = true }
+      ; Finish_read; Release; Close_owner
+      ]
+      |> List.filter (precond state)
+      |> QCheck.Gen.oneof_list
+      |> QCheck.make ~print:show_input_event
+    ;;
+  end
+
+  module Live_subscription = struct
+    include Live_subscription
+
+    let callback_in_flight = function
+      | Calling | Draining_callback -> true
+      | Paused | Listening | Stopped -> false
+    ;;
+
+    let precond state = function
+      | Finish_callback | Unlisten { from_callback = true } | Close_owner { from_callback = true } ->
+        callback_in_flight state
+      | Activate _ | Admit_callback | Unlisten _ | Close_owner _ -> true
+    ;;
+
+    let postcond state event { next; effects } =
+      let denied error = next = state && effects = [ Reject_activation error ] in
+      match event with
+      | Activate { owner_closed = true } -> denied Types.Listen_database_closed
+      | Activate { owner_closed = false } ->
+        (match state with
+         | Paused -> next = Listening && effects = [ Start_delivery ]
+         | Listening | Calling -> denied Types.Subscription_already_active
+         | Stopped | Draining_callback -> denied Types.Subscription_inactive)
+      | Admit_callback ->
+        if state = Listening
+        then next = Calling && effects = [ Invoke_callback ]
+        else next = state && effects = []
+      | Finish_callback ->
+        if callback_in_flight state
+        then
+          next = (if state = Calling then Listening else Stopped)
+          && effects = [ Resolve_callback_drains ]
+        else next = state && effects = []
+      | Unlisten { from_callback } | Close_owner { from_callback } ->
+        let in_flight = callback_in_flight state in
+        let status = if in_flight then Draining_callback else Stopped in
+        let stop_stream = is_live state || event = Close_owner { from_callback } in
+        let expected =
+          match in_flight && not from_callback, stop_stream with
+          | true, true -> [ Clear_notify; Register_callback_drain; Stop_delivery ]
+          | true, false -> [ Clear_notify; Register_callback_drain ]
+          | false, true -> [ Clear_notify; Stop_delivery ]
+          | false, false -> [ Clear_notify ]
+        in
+        next = status && effects = expected
+    ;;
+
+    let arb_input_event state =
+      [ Activate { owner_closed = false }; Activate { owner_closed = true }
+      ; Admit_callback; Finish_callback
+      ; Unlisten { from_callback = false }; Unlisten { from_callback = true }
+      ; Close_owner { from_callback = false }; Close_owner { from_callback = true }
+      ]
+      |> List.filter (precond state)
+      |> QCheck.Gen.oneof_list
+      |> QCheck.make ~print:show_input_event
+    ;;
+  end
+end
 
 type receipt_entry = Persistence_receipt_v1.entry =
   | Commit_receipt of Types.local_commit
@@ -222,17 +806,15 @@ and snapshot =
   ; mutable block_effects : outbox_record Rrbvec.t Uuid_map.t option
   ; mutable page_effects : outbox_record Rrbvec.t Uuid_map.t option
   ; mutable children_effects : outbox_record list Uuid_map.t option
-  ; mutable released : bool
-  ; mutable active_reads : int
+  ; mutable read_lease : Snapshot_lease.t
   ; mutable drain_waiters : unit Eio.Promise.u list
   }
 
 and subscription =
   { owner : t
   ; events : Types.projection_change option Eio.Stream.t
-  ; mutable lifecycle : lifecycle
+  ; mutable subscription_state : Live_subscription.t
   ; mutable notify : (Types.projection_change -> unit) option
-  ; mutable callback_running : bool
   ; mutable callback_waiters : unit Eio.Promise.u list
   }
 
@@ -245,7 +827,8 @@ type protection_request =
 
 type unprotection_owner =
   | Authoritative_unprotection of t * int
-  | Snapshot_unprotection of prepared_snapshot_activation * int
+  | Snapshot_unprotection of
+      prepared_snapshot_activation * Snapshot_activation.crypto_generation
 
 type unprotection_request =
   { unprotection_owner : unprotection_owner
@@ -257,8 +840,19 @@ type unprotection_request =
 type outbox_plan =
   | Submit_plan of outbox_record list
   | Retry_plan of Types.submission_batch_id * outbox_record list
-  | Accept_plan of Types.submission_batch_id * Types.acceptance_barrier
-  | Reject_plan of Types.submission_batch_id * Types.rejection_resolution
+  | Accept_plan of
+      Types.submission_batch_id * Types.acceptance_barrier * Transition.acceptance_position
+  | Reject_stale_plan of
+      { batch_id : Types.submission_batch_id
+      ; through : Types.server_cursor
+      ; covered : bool
+      }
+  | Reject_definitive_plan of
+      { batch_id : Types.submission_batch_id
+      ; accepted : outbox_record list
+      ; blocked : outbox_record list
+      ; resend : outbox_record list
+      }
   | Duplicate_plan
 
 type prepared_outbox_transition =
@@ -267,7 +861,7 @@ type prepared_outbox_transition =
   ; transition : Types.outbox_transition
   ; plan : outbox_plan
   ; protection_request : protection_request option
-  ; mutable transition_consumed : bool
+  ; mutable transition_state : Transition.state
   }
 
 type authoritative_preparation =
@@ -460,17 +1054,7 @@ let checksum_value checksum =
   | _ -> value
 ;;
 
-(* Submission ordinals are small local offsets, not server cursors. Keep the
-   checked interval arithmetic here; authoritative progress never narrows to int. *)
-let advance_cursor cursor count =
-  let value = Types.Server_cursor.to_int64 cursor in
-  let count = Int64.of_int count in
-  if count < 0L || value > Int64.sub Int64.max_int count
-  then Error "server cursor interval overflows int64"
-  else
-    Types.Server_cursor.of_int64 (Int64.add value count)
-    |> Result.map_error (fun `Negative_cursor -> "negative server cursor interval")
-;;
+let advance_cursor = Transition.advance_cursor
 
 let protected_snapshot_datoms database =
   if not (Authoritative_checksum.graph_e2ee database)
@@ -542,234 +1126,237 @@ let prepare_snapshot_activation
                 ; snapshot_staging = staging
                 ; snapshot_remaining_protected_datoms = protected_snapshot_datoms database
                 ; snapshot_current_protected_datoms = []
-                ; snapshot_next_crypto_index = 0
-                ; snapshot_crypto_revision = 0
-                ; snapshot_awaiting_crypto = false
-                ; snapshot_crypto_complete = false
-                ; snapshot_persisted = None
-                ; snapshot_committed = false
-                ; snapshot_canceled = false
+                ; snapshot_activation = Snapshot_activation.initial () |> Result.get_ok
                 })))
 ;;
 
-let snapshot_crypto_id preparation index =
+let dispatch_snapshot_activation preparation event =
+  let transition = Snapshot_activation.step preparation.snapshot_activation event in
+  preparation.snapshot_activation <- transition.next;
+  transition.effects
+;;
+
+(* Effects run synchronously. If one raises before producing its completion,
+   restore the phase from which the caller could retry. *)
+let run_snapshot_effect preparation f =
+  match f () with
+  | result -> result
+  | exception exn ->
+    let backtrace = Printexc.get_raw_backtrace () in
+    ignore (dispatch_snapshot_activation preparation Snapshot_activation.Effect_interrupted);
+    Printexc.raise_with_backtrace exn backtrace
+;;
+
+let snapshot_crypto_id (Snapshot_activation.Crypto_generation generation) index =
   token
     Types.Crypto_item_id.of_string
-    (Printf.sprintf
-       "crypto-item:v1:snapshot:%d:%d"
-       preparation.snapshot_crypto_revision
-       index)
+    (Printf.sprintf "crypto-item:v1:snapshot:%d:%d" generation index)
+;;
+
+let scan_snapshot_batch ~maximum sequence =
+  let rec take bytes reversed sequence =
+    match sequence () with
+    | Seq.Nil -> Ok (List.rev reversed, Seq.empty)
+    | Seq.Cons (datom, rest) ->
+      let value =
+        match datom.Datascript.v with
+        | Datascript.String value -> value
+        | _ -> assert false
+      in
+      let next = bytes + String.length value in
+      if next > maximum
+      then
+        if reversed = []
+        then Error Types.Snapshot_limit_exceeded
+        else Ok (List.rev reversed, fun () -> Seq.Cons (datom, rest))
+      else take next (datom :: reversed) rest
+  in
+  take 0 [] sequence
 ;;
 
 let next_snapshot_unprotection_batch preparation =
-  if preparation.snapshot_canceled
-  then Error Types.Snapshot_preparation_canceled
-  else if preparation.snapshot_committed || Option.is_some preparation.snapshot_persisted
-  then Error (Types.Snapshot_state_error Types.Snapshot_next_after_persist_or_commit)
-  else if preparation.snapshot_awaiting_crypto
-  then Error (Types.Snapshot_state_error Types.Snapshot_crypto_batch_pending)
-  else (
+  let open Snapshot_activation in
+  match dispatch_snapshot_activation preparation Request_batch with
+  | [] -> Ok None
+  | [ Reject error ] -> Error error
+  | [ Scan_batch cursor ] ->
     let maximum = preparation.snapshot_dependencies.limits.wire_batch_max_bytes in
-    let rec take bytes reversed sequence =
-      match sequence () with
-      | Seq.Nil -> Ok (List.rev reversed, Seq.empty)
-      | Seq.Cons (datom, rest) ->
-        let value =
-          match datom.Datascript.v with
-          | Datascript.String value -> value
-          | _ -> assert false
-        in
-        let next = bytes + String.length value in
-        if next > maximum
-        then
-          if reversed = []
-          then Error Types.Snapshot_limit_exceeded
-          else Ok (List.rev reversed, fun () -> Seq.Cons (datom, rest))
-        else take next (datom :: reversed) rest
-    in
-    Result.bind
-      (take 0 [] preparation.snapshot_remaining_protected_datoms)
-      (fun (datoms, remaining) ->
-         preparation.snapshot_remaining_protected_datoms <- remaining;
-         match datoms with
-         | [] ->
-           preparation.snapshot_crypto_complete <- true;
-           Ok None
-         | _ ->
-           let items =
-             List.mapi
-               (fun offset datom ->
-                  let value =
-                    match datom.Datascript.v with
-                    | Datascript.String value -> value
-                    | _ -> assert false
-                  in
-                  let index = preparation.snapshot_next_crypto_index + offset in
-                  snapshot_crypto_id preparation index, value)
-               datoms
-           in
-           preparation.snapshot_current_protected_datoms <- datoms;
-           preparation.snapshot_awaiting_crypto <- true;
-           Ok
-             (Some
-                { unprotection_owner =
-                    Snapshot_unprotection
-                      (preparation, preparation.snapshot_crypto_revision)
+    let scanned =
+      run_snapshot_effect preparation (fun () ->
+        scan_snapshot_batch ~maximum preparation.snapshot_remaining_protected_datoms
+        |> Result.map (fun (datoms, remaining) ->
+          let request =
+            match datoms with
+            | [] -> None
+            | _ ->
+              let items =
+                List.mapi
+                  (fun offset datom ->
+                     let value =
+                       match datom.Datascript.v with
+                       | Datascript.String value -> value
+                       | _ -> assert false
+                     in
+                     snapshot_crypto_id cursor.generation (cursor.next_item + offset), value)
+                  datoms
+              in
+              Some
+                { unprotection_owner = Snapshot_unprotection (preparation, cursor.generation)
                 ; unprotection_limit_bytes = maximum
                 ; unprotection_items = items
                 ; unprotection_consumed = false
-                })))
+                }
+          in
+          datoms, remaining, request))
+    in
+    let completion = Result.map (fun (datoms, _, _) -> List.length datoms) scanned in
+    (match dispatch_snapshot_activation preparation (Scan_finished completion), scanned with
+     | [ Reject error ], Error _ -> Error error
+     | [], Ok (datoms, remaining, request) ->
+       preparation.snapshot_remaining_protected_datoms <- remaining;
+       preparation.snapshot_current_protected_datoms <- datoms;
+       Ok request
+     | _ -> assert false)
+  | _ -> assert false
+;;
+
+let discard_snapshot_staging preparation =
+  preparation.snapshot_current_protected_datoms <- [];
+  preparation.snapshot_remaining_protected_datoms <- Seq.empty;
+  Mirror.cancel preparation.snapshot_staging
 ;;
 
 let supply_snapshot_unprotection_batch preparation ~request ~plaintexts =
-  if preparation.snapshot_canceled
-  then Error Types.Snapshot_preparation_canceled
-  else if preparation.snapshot_committed || Option.is_some preparation.snapshot_persisted
-  then Error (Types.Snapshot_state_error Types.Snapshot_supply_after_persist_or_commit)
-  else (
+  let open Snapshot_activation in
+  let generation =
     match request.unprotection_owner with
-    | Snapshot_unprotection (owner, revision)
-      when owner == preparation
-           && revision = preparation.snapshot_crypto_revision
-           && preparation.snapshot_awaiting_crypto
-           && not request.unprotection_consumed ->
-      (match
-         Crypto_bridge.validate_results
-           ~maximum_value_bytes:request.unprotection_limit_bytes
-           ~expected:request.unprotection_items
-           ~actual:plaintexts
-       with
-       | Error error -> Error (Types.Snapshot_crypto_result_error error)
-       | Ok () ->
-         let replacements =
-           List.combine
-             preparation.snapshot_current_protected_datoms
-             (List.map snd plaintexts)
-         in
-         (match Mirror.stage_plaintexts preparation.snapshot_staging replacements with
-          | Error message ->
-            request.unprotection_consumed <- true;
-            preparation.snapshot_current_protected_datoms <- [];
-            preparation.snapshot_remaining_protected_datoms <- Seq.empty;
-            preparation.snapshot_awaiting_crypto <- false;
-            preparation.snapshot_canceled <- true;
-            Mirror.cancel preparation.snapshot_staging;
-            Error (Types.Snapshot_crypto_error message)
-          | Ok () ->
-            request.unprotection_consumed <- true;
-            preparation.snapshot_next_crypto_index
-            <- preparation.snapshot_next_crypto_index + List.length plaintexts;
-            preparation.snapshot_crypto_revision
-            <- preparation.snapshot_crypto_revision + 1;
-            preparation.snapshot_current_protected_datoms <- [];
-            preparation.snapshot_awaiting_crypto <- false;
-            Ok ()))
-    | Authoritative_unprotection _ | Snapshot_unprotection _ ->
-      Error (Types.Snapshot_crypto_result_error Types.Crypto_result_stale))
+    | Snapshot_unprotection (owner, generation) when owner == preparation -> Some generation
+    | Snapshot_unprotection _ | Authoritative_unprotection _ -> None
+  in
+  match dispatch_snapshot_activation preparation (Supply_plaintexts generation) with
+  | [ Reject error ] -> Error error
+  | [ Stage_plaintexts ] ->
+    let result =
+      run_snapshot_effect preparation (fun () ->
+        match
+          Crypto_bridge.validate_results
+            ~maximum_value_bytes:request.unprotection_limit_bytes
+            ~expected:request.unprotection_items
+            ~actual:plaintexts
+        with
+        | Error error -> Error (Invalid_result error)
+        | Ok () ->
+          let replacements =
+            List.combine preparation.snapshot_current_protected_datoms (List.map snd plaintexts)
+          in
+          Mirror.stage_plaintexts preparation.snapshot_staging replacements
+          |> Result.map_error (fun message -> Staging_failed message))
+    in
+    (match dispatch_snapshot_activation preparation (Plaintexts_finished result) with
+     | [] ->
+       preparation.snapshot_current_protected_datoms <- [];
+       Ok ()
+     | [ Reject error ] -> Error error
+     | [ Discard_staging; Reject error ] ->
+       discard_snapshot_staging preparation;
+       Error error
+     | _ -> assert false)
+  | _ -> assert false
 ;;
 
 let persist_snapshot_activation preparation =
-  if preparation.snapshot_canceled
-  then Error Types.Snapshot_preparation_canceled
-  else if preparation.snapshot_committed
-  then Error Types.Snapshot_commit_consumed
-  else (
-    match preparation.snapshot_persisted with
-    | Some persisted -> Ok persisted
-    | None ->
-      if preparation.snapshot_awaiting_crypto
-      then Error (Types.Snapshot_state_error Types.Snapshot_persist_awaiting_crypto)
-      else if not preparation.snapshot_crypto_complete
-      then Error (Types.Snapshot_crypto_error "snapshot crypto input is incomplete")
-      else (
+  try
+    let staged_database = Mirror.database preparation.snapshot_staging in
+    let database =
+      (if Authoritative_checksum.graph_e2ee staged_database
+       then Mirror.apply_staged_plaintexts preparation.snapshot_staging
+       else Ok staged_database)
+      |> Result.map_error (fun message -> Types.Snapshot_parse_error message)
+    in
+    Result.bind database (fun database ->
+      let digest =
+        Authoritative_checksum.recompute
+          ~e2ee:(Authoritative_checksum.graph_e2ee database)
+          database
+      in
+      let metadata =
+        Logseq_db_types.Sync_checkpoint.create
+          ~graph_id:preparation.snapshot_inspection.location.graph_id
+          ~schema:(Mirror.schema preparation.snapshot_staging)
+          ~applied_server_t:preparation.snapshot_cursor
+          ~checksum:digest
+        |> Result.map_error (fun message ->
+          let reason = match message with
+            | "sync schema version must be non-negative" -> `Schema_negative
+            | "sync checksum must be 16 lowercase hexadecimal characters" -> `Checksum_invalid
+            | _ -> `Unknown in
+          Types.Snapshot_state_error (Types.Snapshot_checkpoint_invalid reason))
+      in
+      Result.bind metadata (fun metadata ->
+        match Mirror.persist preparation.snapshot_staging database metadata with
+        | Error message -> Error (Types.Snapshot_commit_persistence_failed message)
+        | Ok () ->
+          Ok
+            { Snapshot_activation.graph_id = metadata.graph_id
+            ; checksum = Types.Checksum.of_string ("checksum:v1:" ^ digest) |> Result.to_option
+            }))
+  with
+  | exn -> Error (Types.Snapshot_parse_error (Printexc.to_string exn))
+;;
+
+let publish_snapshot_activation preparation (receipt : Snapshot_activation.persistence_receipt) =
+  let open Snapshot_activation in
+  let location = preparation.snapshot_inspection.location in
+  let active = Filename.dirname location.database_path in
+  let publication =
+    run_snapshot_effect preparation (fun () ->
+      if Sys.file_exists active
+      then Error Types.Snapshot_commit_stale
+      else
         try
-          let staged_database = Mirror.database preparation.snapshot_staging in
-          let database =
-            (if Authoritative_checksum.graph_e2ee staged_database
-             then Mirror.apply_staged_plaintexts preparation.snapshot_staging
-             else Ok staged_database)
-            |> Result.map_error (fun message -> Types.Snapshot_parse_error message)
-          in
-          Result.bind database (fun database ->
-            let digest =
-              Authoritative_checksum.recompute
-                ~e2ee:(Authoritative_checksum.graph_e2ee database)
-                database
-            in
-            let metadata =
-              Logseq_db_types.Sync_checkpoint.create
-                ~graph_id:preparation.snapshot_inspection.location.graph_id
-                ~schema:(Mirror.schema preparation.snapshot_staging)
-                ~applied_server_t:preparation.snapshot_cursor
-                ~checksum:digest
-              |> Result.map_error (fun message ->
-                let reason = match message with
-                  | "sync schema version must be non-negative" -> `Schema_negative
-                  | "sync checksum must be 16 lowercase hexadecimal characters" -> `Checksum_invalid
-                  | _ -> `Unknown in
-                Types.Snapshot_state_error (Types.Snapshot_checkpoint_invalid reason))
-            in
-            Result.bind metadata (fun metadata ->
-              match Mirror.persist preparation.snapshot_staging database metadata with
-              | Error message -> Error (Types.Snapshot_commit_persistence_failed message)
-              | Ok () ->
-                let persisted =
-                  ( metadata
-                  , Types.Checksum.of_string ("checksum:v1:" ^ digest) |> Result.to_option
-                  )
-                in
-                preparation.snapshot_persisted <- Some persisted;
-                Ok persisted))
+          Mirror.activate preparation.snapshot_staging ~active_directory:active
+          |> Result.map_error (fun message -> Types.Snapshot_commit_persistence_failed message)
         with
-        | exn -> Error (Types.Snapshot_parse_error (Printexc.to_string exn))))
+        | exn -> Error (Types.Snapshot_commit_persistence_failed (Printexc.to_string exn)))
+  in
+  match dispatch_snapshot_activation preparation (Publication_finished publication) with
+  | [ Reject error ] -> Error error
+  | [] ->
+    (try
+       let generation = mirror_generation_for_path location.database_path in
+       Ok
+         { location
+         ; presence =
+             Types.Available
+               { generation
+               ; graph_uuid = receipt.graph_id
+               ; checkpoint = preparation.snapshot_cursor
+               ; checksum = receipt.checksum
+               }
+         }
+     with
+     | exn -> Error (Types.Snapshot_commit_persistence_failed (Printexc.to_string exn)))
+  | _ -> assert false
 ;;
 
 let commit_snapshot_activation preparation =
-  if preparation.snapshot_canceled
-  then Error Types.Snapshot_preparation_canceled
-  else if preparation.snapshot_committed
-  then Error Types.Snapshot_commit_consumed
-  else
-    Result.bind (persist_snapshot_activation preparation) (fun (metadata, checksum) ->
-      let active =
-        Filename.dirname preparation.snapshot_inspection.location.database_path
-      in
-      if Sys.file_exists active
-      then Error Types.Snapshot_commit_stale
-      else (
-        try
-          match Mirror.activate preparation.snapshot_staging ~active_directory:active with
-          | Error message -> Error (Types.Snapshot_commit_persistence_failed message)
-          | Ok () ->
-            preparation.snapshot_committed <- true;
-            let generation =
-              mirror_generation_for_path
-                preparation.snapshot_inspection.location.database_path
-            in
-            let inspection =
-              { location = preparation.snapshot_inspection.location
-              ; presence =
-                  Types.Available
-                    { generation
-                    ; graph_uuid = metadata.graph_id
-                    ; checkpoint = preparation.snapshot_cursor
-                    ; checksum
-                    }
-              }
-            in
-            Ok inspection
-        with
-        | exn -> Error (Types.Snapshot_commit_persistence_failed (Printexc.to_string exn))))
+  let open Snapshot_activation in
+  let rec interpret = function
+    | [ Reject error ] -> Error error
+    | [ Publish_mirror receipt ] -> publish_snapshot_activation preparation receipt
+    | [ Persist_mirror ] ->
+      let persisted = persist_snapshot_activation preparation in
+      interpret (dispatch_snapshot_activation preparation (Persistence_finished persisted))
+    | _ -> assert false
+  in
+  interpret (dispatch_snapshot_activation preparation Commit)
 ;;
 
 let cancel_snapshot_activation preparation =
-  if (not preparation.snapshot_committed) && not preparation.snapshot_canceled
-  then (
-    preparation.snapshot_canceled <- true;
-    preparation.snapshot_current_protected_datoms <- [];
-    preparation.snapshot_remaining_protected_datoms <- Seq.empty;
-    preparation.snapshot_awaiting_crypto <- false;
-    Mirror.cancel preparation.snapshot_staging)
+  match dispatch_snapshot_activation preparation Snapshot_activation.Cancel with
+  | [] -> ()
+  | [ Discard_staging ] -> discard_snapshot_staging preparation
+  | _ -> assert false
 ;;
 
 let rec remove_mirror_tree path =
@@ -896,6 +1483,12 @@ let read_deletion_receipt (location : durable_mirror_location) receipt_path =
    json |> member "committed" |> to_bool, version)
 ;;
 
+let confirm_deletion_receipt ~graph_directory ~data ~receipt result =
+  sync_deletion_directory (Filename.dirname data);
+  sync_deletion_directory (Filename.dirname graph_directory);
+  write_deletion_receipt receipt result true
+;;
+
 let collect_retired_mirrors (location : durable_mirror_location) =
   ignore (deletion_ancestors location);
   validate_retirement_directories location;
@@ -935,23 +1528,20 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
       | exception Unix.Unix_error (Unix.ENOENT, _, _) -> false in
     let read_existing () = if exists receipt then Some (read_deletion_receipt location receipt) else None in
     let existing = read_existing () in
-    let preparation ?ownership ?committed ~durable generation =
+    let preparation ?ownership config generation =
       ( { deletion_location = location
-        ; deletion_generation = generation
         ; deletion_ancestors = ancestors
-      ; deletion_retirement = retirement; deletion_ownership = ownership; deletion_committed = committed
-        ; deletion_cancelled = false
-        ; deletion_durable = durable
+        ; deletion_retirement = retirement
+        ; deletion_ownership = ownership
+        ; deletion_state = Mirror_deletion.initial config |> Result.get_ok
         }
       , generation )
     in
     match existing with
     | Some (result, committed, version) when committed || exists data ->
       let persist_commit () =
-        sync_deletion_directory (Filename.dirname data);
-        sync_deletion_directory (Filename.dirname graph_directory);
-        write_deletion_receipt receipt result true;
-        Ok (preparation ~committed:result ~durable:true result.previous_generation) in
+        confirm_deletion_receipt ~graph_directory ~data ~receipt result;
+        Ok (preparation (Recovered result) result.previous_generation) in
       if committed then persist_commit () else (
         let observed = directory_stat data in
         validate_deletion_lease data;
@@ -976,9 +1566,7 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
       validate_deletion_ancestors ancestors;
       if exists data || read_existing () <> existing
       then Error Types.Mirror_delete_stale
-      else (
-      let canceled, _ = preparation ~durable:false old.previous_generation in
-        Ok ({ canceled with deletion_cancelled = true }, old.previous_generation))
+      else Ok (preparation (Legacy_cancelled Released) old.previous_generation)
     | _ ->
       let observed = directory_stat graph_directory in
       validate_deletion_lease graph_directory;
@@ -1007,15 +1595,14 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
             | Some (old, false, 1) ->
               (* A pre-rename V1 preparation can only be canceled after acquiring
                  the live lease. Never grant it a fresh rename capability. *)
-              let canceled, _ = preparation ~ownership:owner ~durable:false generation in
-              Ok ({ canceled with deletion_cancelled = true }, old.previous_generation)
+              Ok (preparation ~ownership:owner (Legacy_cancelled Held) old.previous_generation)
             | Some (old, _, _) when not (Types.Mirror_generation.equal old.previous_generation generation) ->
               fail Types.Mirror_delete_stale
             | _ ->
               ensure_retirement_directory (Filename.dirname receipt);
               ensure_retirement_directory (Filename.dirname data);
               write_deletion_receipt receipt result false;
-              Ok (preparation ~ownership:owner ~durable:false generation))
+              Ok (preparation ~ownership:owner (Canonical generation) generation))
           with
           | exn -> fail (Types.Mirror_delete_failed (Printexc.to_string exn))))
   with
@@ -1023,86 +1610,115 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
   | exn -> Error (Types.Mirror_delete_failed (Printexc.to_string exn))
 ;;
 
-let mirror_deletion_committed preparation = preparation.deletion_durable
+let mirror_deletion_committed preparation = Mirror_deletion.is_durable preparation.deletion_state
 
-let cancel_mirror_deletion_checked preparation =
-  let released=match preparation.deletion_ownership with None->Ok()|Some owner->Ownership.release owner in
-  Result.map(fun()->
-    preparation.deletion_ownership<-None;
-    if preparation.deletion_committed=None then preparation.deletion_cancelled<-true)released
+let validate_mirror_deletion_paths preparation =
+  validate_deletion_ancestors preparation.deletion_ancestors;
+  validate_retirement_directories preparation.deletion_location
 ;;
 
-let cancel_mirror_deletion preparation = ignore(cancel_mirror_deletion_checked preparation)
-;;
-
-let commit_mirror_deletion preparation =
+let read_committed_mirror_deletion preparation =
   let location = preparation.deletion_location in
-  let _root, receipt, data = mirror_deletion_paths location preparation.deletion_retirement in
-  let durable =
-    try
-      validate_deletion_ancestors preparation.deletion_ancestors;
-      validate_retirement_directories location;
-      let result, committed, _ = read_deletion_receipt location receipt in
-      if committed then Some result else None
-    with
-    | _ -> None
+  let _, receipt, _ = mirror_deletion_paths location preparation.deletion_retirement in
+  try
+    validate_mirror_deletion_paths preparation;
+    let result, committed, _ = read_deletion_receipt location receipt in
+    if committed then Some result else None
+  with
+  | _ -> None
+;;
+
+let warn_mirror_confirmation_pending () =
+  report_warning "journal: phase=retirement operation=confirmMirrorRetirement code=confirmationPending\n"
+;;
+
+(* Drive one operation to its reply without yielding between the reducer turn
+   and directory rename or checked lease release. The worker serializes calls
+   on each prepared handle. *)
+let rec run_mirror_deletion preparation event =
+  let { Mirror_deletion.next; effects } = Mirror_deletion.step preparation.deletion_state event in
+  preparation.deletion_state <- next;
+  let continue event = run_mirror_deletion preparation event in
+  let location = preparation.deletion_location in
+  let graph_directory = Filename.dirname location.database_path in
+  let retirement_paths () = mirror_deletion_paths location preparation.deletion_retirement in
+  let release () =
+    match preparation.deletion_ownership with
+    | None -> Ok ()
+    | Some owner -> Ownership.release owner
   in
-  match preparation.deletion_committed, durable with
-  | Some result, _ | _, Some result ->
-    preparation.deletion_committed <- Some result;
-    (try
-       validate_deletion_ancestors preparation.deletion_ancestors;
-       validate_retirement_directories location;
-       sync_deletion_directory (Filename.dirname data);
-       sync_deletion_directory (Filename.dirname (Filename.dirname location.database_path));
-       write_deletion_receipt receipt result true;
-       preparation.deletion_durable <- true;
-       collect_retired_mirrors location
-     with _ -> report_warning "journal: phase=retirement operation=confirmMirrorRetirement code=confirmationPending\n");
-    Ok result
-  | None, None when preparation.deletion_cancelled || preparation.deletion_ownership = None -> Error Types.Mirror_delete_stale
-  | None, None ->
-    let graph_directory = Filename.dirname location.database_path in
-    let unchanged = try
-      validate_deletion_ancestors preparation.deletion_ancestors;
-      validate_retirement_directories location;
-      validate_deletion_lease graph_directory;
-      Types.Mirror_generation.equal preparation.deletion_generation
-        (directory_generation_as ~identity_path:graph_directory graph_directory)
-      with
-      | _ -> false
-    in
-    if not unchanged
-    then Error Types.Mirror_delete_stale
-    else (
-    let renamed =
-      try
-        if Sys.file_exists data then failwith "retirement destination is occupied";
-        let result, _, _ = read_deletion_receipt location receipt in
-        Unix.rename graph_directory data;
-        Ok result
+  List.find_map (function
+    | Mirror_deletion.Check_canonical ->
+      let observed =
+        try
+          validate_mirror_deletion_paths preparation;
+          validate_deletion_lease graph_directory;
+          Some (directory_generation_as ~identity_path:graph_directory graph_directory)
+        with
+        | _ -> None
+      in
+      continue (Canonical_checked observed)
+    | Rename_canonical ->
+      let _, receipt, data = retirement_paths () in
+      let renamed =
+        try
+          if Sys.file_exists data then failwith "retirement destination is occupied";
+          let result, _, _ = read_deletion_receipt location receipt in
+          Unix.rename graph_directory data;
+          Ok result
         with
         | exn -> Error (Types.Mirror_delete_failed (Printexc.to_string exn))
       in
-      match renamed with
-     | Error _ as error -> error
-     | Ok result ->
-       preparation.deletion_committed <- Some result;
-        (try
-           Option.iter
-             (fun owner -> ignore (Ownership.release owner))
-             preparation.deletion_ownership
-         with
-         | _ -> ());
-       preparation.deletion_ownership <- None;
-       (try
-          sync_deletion_directory (Filename.dirname data);
-          sync_deletion_directory (Filename.dirname graph_directory);
-          write_deletion_receipt receipt result true;
-          preparation.deletion_durable <- true;
-          collect_retired_mirrors location
-        with _ -> report_warning "journal: phase=retirement operation=confirmMirrorRetirement code=confirmationPending\n");
-       Ok result)
+      continue (Rename_finished renamed)
+    | Confirm (result, origin) ->
+      let _, receipt, data = retirement_paths () in
+      let confirmed =
+        try
+          if origin = `Replay then validate_mirror_deletion_paths preparation;
+          confirm_deletion_receipt ~graph_directory ~data ~receipt result;
+          true
+        with
+        | _ -> false
+      in
+      continue (Confirmation_finished confirmed)
+    | Release_lease `Checked ->
+      let released =
+        match release () with
+        | result -> result
+        | exception exn ->
+          ignore (continue (Release_finished (Error (Printexc.to_string exn))));
+          raise exn
+      in
+      if Result.is_ok released then preparation.deletion_ownership <- None;
+      continue (Release_finished released)
+    | Release_lease `Best_effort ->
+      (try ignore (release ()) with _ -> ());
+      preparation.deletion_ownership <- None;
+      None
+    | Collect_retired ->
+      (try collect_retired_mirrors location with _ -> warn_mirror_confirmation_pending ());
+      None
+    | Warn_confirmation_pending ->
+      warn_mirror_confirmation_pending ();
+      None
+    | (Commit_result _ | Cancel_result _) as reply -> Some reply)
+    effects
+;;
+
+let cancel_mirror_deletion_checked preparation =
+  match run_mirror_deletion preparation Cancel_requested with
+  | Some (Cancel_result result) -> result
+  | _ -> failwith "mirror deletion did not return a cancellation result"
+;;
+
+let cancel_mirror_deletion preparation = ignore (cancel_mirror_deletion_checked preparation)
+;;
+
+let commit_mirror_deletion preparation =
+  let committed = read_committed_mirror_deletion preparation in
+  match run_mirror_deletion preparation (Commit_requested committed) with
+  | Some (Commit_result result) -> result
+  | _ -> failwith "mirror deletion did not return a commit result"
 ;;
 
 let validate_receipts sqlite =
@@ -2148,96 +2764,152 @@ let clear_snapshot_roots (snapshot : snapshot) =
   snapshot.children_effects <- None
 ;;
 
+let initial_snapshot_lease () =
+  match Snapshot_lease.initial () with
+  | Ok state -> state
+  | Error _ -> .
+;;
+
+let step_snapshot_lease_locked (snapshot : snapshot) event =
+  let transition = Snapshot_lease.step snapshot.read_lease event in
+  snapshot.read_lease <- transition.next;
+  transition.effects
+;;
+
+let run_snapshot_drain_locked (snapshot : snapshot) event =
+  List.fold_left
+    (fun waiter -> function
+       | Snapshot_lease.Unregister ->
+         snapshot.owner.snapshots
+         <- List.filter (fun candidate -> candidate != snapshot) snapshot.owner.snapshots;
+         waiter
+       | Clear_roots ->
+         clear_snapshot_roots snapshot;
+         waiter
+       | Register_drain ->
+         let promise, resolver = Eio.Promise.create () in
+         snapshot.drain_waiters <- resolver :: snapshot.drain_waiters;
+         Some promise
+       | Resolve_drains ->
+         let waiters = snapshot.drain_waiters in
+         snapshot.drain_waiters <- [];
+         List.iter (fun resolver -> Eio.Promise.resolve resolver ()) waiters;
+         waiter
+       | Capture_roots | Reject_read _ -> assert false)
+    None
+    (step_snapshot_lease_locked snapshot event)
+;;
+
+let initial_subscription_state () =
+  match Live_subscription.initial () with
+  | Ok state -> state
+  | Error _ -> .
+;;
+
+let step_subscription_locked (subscription : subscription) event =
+  let transition = Live_subscription.step subscription.subscription_state event in
+  subscription.subscription_state <- transition.next;
+  transition.effects
+;;
+
+(* Stream changes happen outside the lock. Install the waiter and clear the
+   callback here, then return the remaining work to the caller. *)
+let stop_subscription_locked subscription event =
+  List.fold_left
+    (fun (signal, waiter) -> function
+       | Live_subscription.Clear_notify ->
+         subscription.notify <- None;
+         signal, waiter
+       | Register_callback_drain ->
+         let promise, resolver = Eio.Promise.create () in
+         subscription.callback_waiters <- resolver :: subscription.callback_waiters;
+         signal, Some promise
+       | Stop_delivery -> true, waiter
+       | Start_delivery | Reject_activation _ | Invoke_callback | Resolve_callback_drains ->
+         assert false)
+    (false, None)
+    (step_subscription_locked subscription event)
+;;
+
+let signal_subscription_stop subscription =
+  while Option.is_some (Eio.Stream.take_nonblocking subscription.events) do
+    ()
+  done;
+  Eio.Stream.add subscription.events None
+;;
+
 let close database =
   let current_callback = Eio.Fiber.get current_callback_subscription in
-  let stopped, stopped_subscriptions, snapshot_waiters, callback_waiters =
+  let shutdown =
     Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
       if database.closed
-      then false, [], [], []
+      then None
       else (
         database.closed <- true;
         database.timeline_versions <- empty_timeline_history ();
         database.release_slot := None;
-        let callback_waiters =
-          List.filter_map
-            (fun (subscription : subscription) ->
-               subscription.lifecycle <- Unlistened;
-               subscription.notify <- None;
-               if
-                 subscription.callback_running
-                 && not
-                      (match current_callback with
-                       | Some current -> current == subscription
-                       | None -> false)
-               then (
-                 let waiter, resolver = Eio.Promise.create () in
-                 subscription.callback_waiters
-                 <- resolver :: subscription.callback_waiters;
-                 Some waiter)
-               else None)
+        let stopped_subscriptions =
+          List.map
+            (fun subscription ->
+               let from_callback =
+                 Option.exists (fun current -> current == subscription) current_callback
+               in
+               subscription, stop_subscription_locked subscription (Close_owner { from_callback }))
             database.subscriptions
         in
         let snapshot_waiters =
           List.filter_map
-            (fun (snapshot : snapshot) ->
-               snapshot.released <- true;
-               if snapshot.active_reads = 0
-               then (
-                 clear_snapshot_roots snapshot;
-                 None)
-               else (
-                 let waiter, resolver = Eio.Promise.create () in
-                 snapshot.drain_waiters <- resolver :: snapshot.drain_waiters;
-                 Some waiter))
+            (fun snapshot -> run_snapshot_drain_locked snapshot Close_owner)
             database.snapshots
         in
         database.snapshots <- [];
         Datascript.unlisten
           database.authoritative_connection
           database.authoritative_listener;
-        true, database.subscriptions, snapshot_waiters, callback_waiters))
+        Some (stopped_subscriptions, snapshot_waiters)))
   in
-  List.iter
-    (fun (subscription : subscription) ->
-       while Option.is_some (Eio.Stream.take_nonblocking subscription.events) do
-         ()
-       done;
-       Eio.Stream.add subscription.events None)
-    stopped_subscriptions;
-  if stopped
-  then (
-    while
-      Eio.Stream.length database.dispatch_stream
-      >= database.dependencies.limits.dispatcher_capacity
-    do
-      match Eio.Stream.take_nonblocking database.dispatch_stream with
-      | Some (Dispatch_change (_, queued)) ->
-        Eio.Semaphore.release database.dispatch_slots;
-        Eio.Promise.resolve queued ()
-      | Some Stop_dispatch | None -> ()
-    done;
-    Eio.Stream.add database.dispatch_stream Stop_dispatch);
-  List.iter Eio.Promise.await snapshot_waiters;
-  List.iter Eio.Promise.await callback_waiters;
-  if stopped
-  then (
-    let storage_result =
-      Logseq_db_storage.Storage_session.close database.storage_session
-    in
-    let ownership_result = Ownership.release database.ownership in
-    match storage_result, ownership_result with
-    | Ok (), Ok () -> Ok ()
-    | Error error, _ ->
-      let reason,source=match error with
-        | Logseq_db_storage.Storage_session.Closed -> "databaseClosed",None
-        | Fatal s -> "fatalState",Some s | Stage_failed s -> "storageWriteFailed",Some s
-        | Persistence_failed s -> "closeFailed",Some s | Already_consumed -> "preparationConsumed",None in
-      let module D=Logseq_db_types.Failure_diagnostic in
-      let diagnostic=match source with None->D.create ~operation:"closeDatabase" ~reason ()
-        | Some source->D.of_source ~operation:"closeDatabase" ~reason source in
-      Error (Types.Close_failed(D.encode diagnostic))
-    | Ok (), Error message -> Error (Types.Close_failed message))
-  else Ok ()
+  match shutdown with
+  | None -> Ok ()
+  | Some (stopped_subscriptions, snapshot_waiters) ->
+    (* Once shutdown has been claimed, the first caller owns the drains and
+       cleanup even if cancelled. Reentrant closes return above so callbacks
+       can finish while the first caller is waiting for them. *)
+    Eio.Cancel.protect (fun () ->
+      List.iter
+        (fun (subscription, (signal, _)) ->
+           if signal then signal_subscription_stop subscription)
+        stopped_subscriptions;
+      while
+        Eio.Stream.length database.dispatch_stream
+        >= database.dependencies.limits.dispatcher_capacity
+      do
+        match Eio.Stream.take_nonblocking database.dispatch_stream with
+        | Some (Dispatch_change (_, queued)) ->
+          Eio.Semaphore.release database.dispatch_slots;
+          Eio.Promise.resolve queued ()
+        | Some Stop_dispatch | None -> ()
+      done;
+      Eio.Stream.add database.dispatch_stream Stop_dispatch;
+      List.iter Eio.Promise.await snapshot_waiters;
+      List.iter
+        (fun (_, (_, waiter)) -> Option.iter Eio.Promise.await waiter)
+        stopped_subscriptions;
+      let storage_result =
+        Logseq_db_storage.Storage_session.close database.storage_session
+      in
+      let ownership_result = Ownership.release database.ownership in
+      match storage_result, ownership_result with
+      | Ok (), Ok () -> Ok ()
+      | Error error, _ ->
+        let reason,source=match error with
+          | Logseq_db_storage.Storage_session.Closed -> "databaseClosed",None
+          | Fatal s -> "fatalState",Some s | Stage_failed s -> "storageWriteFailed",Some s
+          | Persistence_failed s -> "closeFailed",Some s | Already_consumed -> "preparationConsumed",None in
+        let module D=Logseq_db_types.Failure_diagnostic in
+        let diagnostic=match source with None->D.create ~operation:"closeDatabase" ~reason ()
+          | Some source->D.of_source ~operation:"closeDatabase" ~reason source in
+        Error (Types.Close_failed(D.encode diagnostic))
+      | Ok (), Error message -> Error (Types.Close_failed message))
 ;;
 
 let index_effects select records =
@@ -2325,8 +2997,7 @@ let snapshot_of_database database =
   ; block_effects = Some database.queryable_block_effects
   ; page_effects = Some database.queryable_page_effects
   ; children_effects = Some database.queryable_children_effects
-  ; released = false
-  ; active_reads = 0
+  ; read_lease = initial_snapshot_lease ()
   ; drain_waiters = []
   }
 ;;
@@ -2347,8 +3018,7 @@ let snapshot_for_sources database authoritative_database outbox =
   ; block_effects = Some block_effects
   ; page_effects = Some page_effects
   ; children_effects = Some children_effects
-  ; released = false
-  ; active_reads = 0
+  ; read_lease = initial_snapshot_lease ()
   ; drain_waiters = []
   }
 ;;
@@ -2365,46 +3035,23 @@ let current_snapshot database =
 
 let snapshot_version snapshot = snapshot.version
 
-let release_snapshot snapshot =
+let release_snapshot (snapshot : snapshot) =
   let waiter =
     Eio.Mutex.use_rw ~protect:true snapshot.owner.lock (fun () ->
-      if not snapshot.released
-      then (
-        snapshot.released <- true;
-        snapshot.owner.snapshots
-        <- List.filter (fun candidate -> candidate != snapshot) snapshot.owner.snapshots;
-        if snapshot.active_reads = 0
-        then (
-          clear_snapshot_roots snapshot;
-          None)
-        else (
-          let waiter, resolver = Eio.Promise.create () in
-          snapshot.drain_waiters <- resolver :: snapshot.drain_waiters;
-          Some waiter))
-      else None)
+      run_snapshot_drain_locked snapshot Release)
   in
   Option.iter Eio.Promise.await waiter
 ;;
 
-let with_snapshot_read snapshot read =
+let with_snapshot_read (snapshot : snapshot) read =
   let captured =
     Eio.Mutex.use_rw ~protect:true snapshot.owner.lock (fun () ->
-      if snapshot.owner.closed
-      then Error Types.Database_closed
-      else if snapshot.released
-      then Error Types.Snapshot_released
-      else (
-        snapshot.active_reads <- snapshot.active_reads + 1;
-        Ok
-          { snapshot with
-            authoritative_database = snapshot.authoritative_database
-          ; outbox = snapshot.outbox
-          ; block_effects = snapshot.block_effects
-          ; page_effects = snapshot.page_effects
-          ; children_effects = snapshot.children_effects
-          ; active_reads = 0
-          ; drain_waiters = []
-          }))
+      let event = Snapshot_lease.Begin_read { owner_closed = snapshot.owner.closed } in
+      match step_snapshot_lease_locked snapshot event with
+      | [ Reject_read error ] -> Error error
+      | [ Capture_roots ] ->
+        Ok { snapshot with read_lease = initial_snapshot_lease (); drain_waiters = [] }
+      | _ -> assert false)
   in
   match captured with
   | Error _ as error -> error
@@ -2412,14 +3059,7 @@ let with_snapshot_read snapshot read =
     Fun.protect
       ~finally:(fun () ->
         Eio.Mutex.use_rw ~protect:true snapshot.owner.lock (fun () ->
-          snapshot.active_reads <- snapshot.active_reads - 1;
-          if snapshot.active_reads = 0 && snapshot.drain_waiters <> []
-          then (
-            if snapshot.released || snapshot.owner.closed
-            then clear_snapshot_roots snapshot;
-            let waiters = snapshot.drain_waiters in
-            snapshot.drain_waiters <- [];
-            List.iter (fun resolver -> Eio.Promise.resolve resolver ()) waiters)))
+          ignore (run_snapshot_drain_locked snapshot Finish_read)))
       (fun () -> read captured)
 ;;
 
@@ -5133,9 +5773,8 @@ let listen database =
       let subscription =
         { owner = database
         ; events = Eio.Stream.create database.dependencies.limits.dispatcher_capacity
-        ; lifecycle = Active
+        ; subscription_state = initial_subscription_state ()
         ; notify = None
-        ; callback_running = false
         ; callback_waiters = []
         }
       in
@@ -5145,83 +5784,66 @@ let listen database =
       Ok (subscription, snapshot)))
 ;;
 
+let finish_subscription_callback (subscription : subscription) =
+  let waiters =
+    Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
+      match step_subscription_locked subscription Finish_callback with
+      | [ Resolve_callback_drains ] ->
+        let waiters = subscription.callback_waiters in
+        subscription.callback_waiters <- [];
+        waiters
+      | _ -> assert false)
+  in
+  List.iter (fun resolver -> Eio.Promise.resolve resolver ()) waiters
+;;
+
+let rec deliver_subscription subscription =
+  match Eio.Stream.take subscription.events with
+  | None -> ()
+  | Some change ->
+    let callback =
+      Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
+        match step_subscription_locked subscription Admit_callback with
+        | [ Invoke_callback ] -> Some (Option.get subscription.notify)
+        | [] -> None
+        | _ -> assert false)
+    in
+    Option.iter
+      (fun callback ->
+         Fun.protect ~finally:(fun () -> finish_subscription_callback subscription) (fun () ->
+           Eio.Fiber.with_binding current_callback_subscription subscription (fun () ->
+             try callback change with
+             | _ -> ())))
+      callback;
+    if Live_subscription.is_live subscription.subscription_state
+    then deliver_subscription subscription
+;;
+
 let activate_subscription (subscription : subscription) ~notify =
   Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
-    if subscription.owner.closed
-    then Error Types.Listen_database_closed
-    else (
-      match subscription.lifecycle, subscription.notify with
-      | Unlistened, _ -> Error Types.Subscription_inactive
-      | Active, Some _ -> Error Types.Subscription_already_active
-      | Active, None ->
-        subscription.notify <- Some notify;
-        Eio.Fiber.fork_daemon ~sw:subscription.owner.sw (fun () ->
-          let rec deliver () =
-            match Eio.Stream.take subscription.events with
-            | None -> ()
-            | Some change ->
-              let callback =
-                Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
-                  match subscription.lifecycle, subscription.notify with
-                  | Active, Some callback ->
-                    subscription.callback_running <- true;
-                    Some callback
-                  | Active, None | Unlistened, _ -> None)
-              in
-              Option.iter
-                (fun callback ->
-                   let finish_callback () =
-                     let waiters =
-                       Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
-                         subscription.callback_running <- false;
-                         let waiters = subscription.callback_waiters in
-                         subscription.callback_waiters <- [];
-                         waiters)
-                     in
-                     List.iter (fun resolve -> Eio.Promise.resolve resolve ()) waiters
-                   in
-                   Fun.protect ~finally:finish_callback (fun () ->
-                     Eio.Fiber.with_binding
-                       current_callback_subscription
-                       subscription
-                       (fun () ->
-                          try callback change with
-                          | _ -> ())))
-                callback;
-              if subscription.lifecycle = Active then deliver ()
-          in
-          deliver ();
-          `Stop_daemon);
-        Ok ()))
+    let event = Live_subscription.Activate { owner_closed = subscription.owner.closed } in
+    match step_subscription_locked subscription event with
+    | [ Reject_activation error ] -> Error error
+    | [ Start_delivery ] ->
+      subscription.notify <- Some notify;
+      Eio.Fiber.fork_daemon ~sw:subscription.owner.sw (fun () ->
+        deliver_subscription subscription;
+        `Stop_daemon);
+      Ok ()
+    | _ -> assert false)
 ;;
 
 let unlisten (subscription : subscription) =
-  let self_unlisten =
-    match Eio.Fiber.get current_callback_subscription with
-    | Some current -> current == subscription
-    | None -> false
+  let from_callback =
+    Option.exists
+      (fun current -> current == subscription)
+      (Eio.Fiber.get current_callback_subscription)
   in
-  let stopped, waiter =
+  let signal, waiter =
     Eio.Mutex.use_rw ~protect:true subscription.owner.lock (fun () ->
-      let stopped = subscription.lifecycle = Active in
-      subscription.lifecycle <- Unlistened;
-      subscription.notify <- None;
-      let waiter =
-        if subscription.callback_running && not self_unlisten
-        then (
-          let waiter, resolver = Eio.Promise.create () in
-          subscription.callback_waiters <- resolver :: subscription.callback_waiters;
-          Some waiter)
-        else None
-      in
-      stopped, waiter)
+      stop_subscription_locked subscription (Unlisten { from_callback }))
   in
-  if stopped
-  then (
-    while Option.is_some (Eio.Stream.take_nonblocking subscription.events) do
-      ()
-    done;
-    Eio.Stream.add subscription.events None);
+  if signal then signal_subscription_stop subscription;
   Option.iter Eio.Promise.await waiter
 ;;
 
@@ -6834,7 +7456,7 @@ let open_owned ~sw dependencies inspection ~graph_name ownership =
                            Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
                              List.filter
                                (fun (subscription : subscription) ->
-                                  subscription.lifecycle = Active)
+                                  Live_subscription.is_live subscription.subscription_state)
                                database.subscriptions)
                          in
                          let after_revision =
@@ -6960,7 +7582,7 @@ let inspect_intent_locked database (intent : local_intent) =
         |> Result.map_error (fun message -> Types.Local_commit_persistence_failed message))
 ;;
 
-let persist_outbox ?(terminal_batches = []) ?intent_commit database =
+let write_outbox ?(terminal_batches = []) ?intent_commit ~committed database =
   let delta, durable_outbox =
     outbox_write_set database ~revision:database.sync_revision database.outbox
   in
@@ -6973,7 +7595,11 @@ let persist_outbox ?(terminal_batches = []) ?intent_commit database =
   let sqlite = Sqlite3.db_open ~mode:`NO_CREATE database.database_path in
   Fun.protect
     ~finally:(fun () ->
-      if not (Sqlite3.db_close sqlite)
+      let closed =
+        try Sqlite3.db_close sqlite with
+        | Sqlite3.SqliteError _ -> false
+      in
+      if not closed
       then
         report_warning
           "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle \
@@ -7025,10 +7651,18 @@ let persist_outbox ?(terminal_batches = []) ?intent_commit database =
                      | Ok () ->
                        (match rc_result (Sqlite3.exec sqlite "COMMIT") with
                         | Ok () ->
+                          committed := true;
                           database.durable_outbox <- durable_outbox;
                           database.durable_sync_revision <- database.sync_revision;
                           Ok ()
                         | Error message -> rollback message))))))
+;;
+
+let persist_outbox ?terminal_batches ?intent_commit ?(committed = ref false) database =
+  try write_outbox ?terminal_batches ?intent_commit ~committed database with
+  | Sqlite3.Error message
+  | Sqlite3.SqliteError message
+  | Sqlite3.InternalError message when not !committed -> Error message
 ;;
 
 let serialize_commit database operation =
@@ -7569,10 +8203,23 @@ let inspect_sync database =
            ~submissions:(List.map descriptor database.outbox)))
 ;;
 
-let find_outbox database id =
-  List.find_opt
-    (fun (record : outbox_record) -> Graph.Uuid.equal record.mutation_id id)
-    database.outbox
+let submission_records database ids =
+  let by_id = Hashtbl.create (List.length ids) in
+  let key = Graph.Uuid.to_string in
+  List.iter (fun id -> Hashtbl.add by_id (key id) None) ids;
+  let rec collect remaining = function
+    | [] -> ()
+    | _ when remaining = 0 -> ()
+    | (record : outbox_record) :: rest ->
+      let id = key record.mutation_id in
+      (match Hashtbl.find_opt by_id id with
+       | Some None ->
+         Hashtbl.replace by_id id (Some record);
+         collect (remaining - 1) rest
+       | _ -> collect remaining rest)
+  in
+  collect (Hashtbl.length by_id) database.outbox;
+  List.filter_map (fun id -> Hashtbl.find by_id (key id)) ids
 ;;
 
 let batch_records database id =
@@ -7585,12 +8232,6 @@ let batch_records database id =
          Types.Submission_batch_id.equal candidate id
        | Queued | Blocked -> false)
     database.outbox
-;;
-
-let validate_rejection_partition records (partition : Types.rejection_member_partition) =
-  Transition.validate_rejection_partition
-    ~expected:(List.map (fun (record : outbox_record) -> record.mutation_id) records)
-    partition
 ;;
 
 let records_for_ids records ids =
@@ -7617,90 +8258,52 @@ let mutation_required_uuids (record:outbox_record) = match record.mutation with
   | Create_journal_page _ -> []
 ;;
 
-let submission_records_are_in_sequence_order records =
-  let rec loop previous = function
-    | [] -> true
-    | (record : outbox_record) :: rest ->
-      record.sequence > previous && loop record.sequence rest
-  in
-  loop 0 records
-;;
 
-let ineligible_submission_dependency database selected =
+let first_submission_dependency_conflict database selected =
+  let selected_ids = Hashtbl.create (List.length selected) in
+  let key = Graph.Uuid.to_string in
+  List.iter
+    (fun (record : outbox_record) -> Hashtbl.add selected_ids (key record.mutation_id) ())
+    selected;
+  let owners = Hashtbl.create 16 in
+  (* The outbox is in increasing sequence order. Extend the index only through
+     the prefix earlier than the selected record under consideration. *)
+  let rec index_before sequence = function
+    | (record : outbox_record) :: rest when record.sequence < sequence ->
+      if record.transport_state = Types.Queued
+      then
+        List.iter
+          (fun introduced ->
+             let uuid = key introduced in
+             if not (Hashtbl.mem owners uuid)
+             then Hashtbl.add owners uuid record.mutation_id)
+          (mutation_introduced_uuids record);
+      index_before sequence rest
+    | rest -> rest
+  in
+  let remaining = ref database.outbox in
   List.find_map
     (fun (record : outbox_record) ->
-       let has_unselected_queued_owner required =
-         database.outbox
-         |> List.find_opt (fun (candidate : outbox_record) ->
-           candidate.sequence < record.sequence
-           && candidate.transport_state = Types.Queued
-           && List.exists
-                (Graph.Uuid.equal required)
-                (mutation_introduced_uuids candidate))
-         |> function
-         | None -> false
-         | Some owner ->
-           not
-             (List.exists
-                (fun (candidate : outbox_record) -> candidate == owner)
-                selected)
-       in
-       if
-         List.exists has_unselected_queued_owner (mutation_required_uuids record)
-       then Some record.mutation_id
-       else None)
+       match mutation_required_uuids record with
+       | [] -> None
+       | required ->
+         remaining := index_before record.sequence !remaining;
+         if
+           List.exists
+             (fun uuid ->
+                Hashtbl.find_opt owners (key uuid)
+                |> Option.exists (fun id -> not (Hashtbl.mem selected_ids (key id))))
+             required
+         then Some record.mutation_id
+         else None)
     selected
 ;;
 
-let rejection_suffix_records records (partition : Types.rejection_member_partition) =
-  let failed = records_for_ids records (Option.to_list partition.failed_member) in
-  let unavailable =
-    ref
-      (partition.missing_uuids
-       @ List.concat_map
-           (fun (record : outbox_record) -> mutation_introduced_uuids record)
-           failed)
-  in
-  records_for_ids records partition.unexecuted_suffix
-  |> List.fold_left
-       (fun (dependent, independent) (record : outbox_record) ->
-          let is_dependent =
-            mutation_required_uuids record
-            |> List.exists (fun required ->
-              List.exists (Graph.Uuid.equal required) !unavailable)
-          in
-          if is_dependent
-          then (
-            unavailable := mutation_introduced_uuids record @ !unavailable;
-            record :: dependent, independent)
-          else dependent, record :: independent)
-       ([], [])
-  |> fun (dependent, independent) -> List.rev dependent, List.rev independent
-;;
-
 let expected_origin_cursor (record : outbox_record) =
-  match
-    record.submission_t_before, record.submission_ordinal, record.submission_count
-  with
-  | Some t_before, Some ordinal, Some count when ordinal >= 0 && ordinal < count ->
-    advance_cursor t_before (ordinal + 1)
-  | _ -> Error "own transaction omitted its frozen submission interval"
-;;
-
-let strip_versioned_prefix prefix value =
-  let prefix = prefix ^ ":v1:" in
-  if
-    String.length value >= String.length prefix
-    && String.sub value 0 (String.length prefix) = prefix
-  then String.sub value (String.length prefix) (String.length value - String.length prefix)
-  else value
-;;
-
-let acceptance_barrier_is_current database (barrier : Types.acceptance_barrier) =
-  Types.Server_cursor.equal barrier.through database.checkpoint
-  && String.equal
-       (strip_versioned_prefix "checksum" (Types.Checksum.to_string barrier.checksum))
-       (strip_versioned_prefix "checksum" database.checkpoint_metadata.checksum)
+  Transition.expected_origin_cursor
+    ~baseline:record.submission_t_before
+    ~ordinal:record.submission_ordinal
+    ~count:record.submission_count
 ;;
 
 let rec authoritative_tree_is_present database ~parent (tree : Types.block_tree) =
@@ -7875,13 +8478,92 @@ let accepted_record_satisfied database records (record : outbox_record) =
     | _ -> authoritative_satisfies_record database record)
 ;;
 
+let outbox_transition_member ~include_dependencies (record : outbox_record) =
+  { Transition.id = record.mutation_id
+  ; sequence = record.sequence
+  ; transport = record.transport_state
+  ; operation = operation_of_mutation record.mutation
+  ; plaintext_bytes = String.length record.normalized_transaction
+  ; has_protected_wire = Option.is_some record.protected_transaction
+  ; baseline = record.submission_t_before
+  ; ordinal = record.submission_ordinal
+  ; count = record.submission_count
+  ; observed_origin = record.observed_origin_cursor
+  ; requires = (if include_dependencies then mutation_required_uuids record else [])
+  ; introduces = (if include_dependencies then mutation_introduced_uuids record else [])
+  }
+;;
+
+let outbox_terminal_observation database id =
+  read_terminal_batch database id
+  |> Result.map
+       (Option.map (fun { terminal_outcome; _ } ->
+          match terminal_outcome with
+          | Terminal_stale { through; executed_through } ->
+            Transition.Terminal_stale { through; executed_through }
+          | Terminal_accepted barrier -> Transition.Terminal_accepted barrier
+          | Terminal_proven_unexecuted _ -> Transition.Terminal_proven_unexecuted))
+;;
+
+let outbox_transition_evidence database (transition : Types.outbox_transition) =
+  match transition with
+  | Submit_group ids ->
+    let records = submission_records database ids in
+    ( records
+    , Transition.Submission
+        (List.map (outbox_transition_member ~include_dependencies:false) records) )
+  | Retry_group id | Accept_group { batch_id = id; _ } | Reject_group { batch_id = id; _ }
+    ->
+    let records = batch_records database id in
+    let include_dependencies, terminal =
+      match transition with
+      | Retry_group _ -> false, Ok None
+      | Reject_group { resolution = Definitive _; _ } ->
+        true, outbox_terminal_observation database id
+      | Accept_group _ | Reject_group { resolution = Stale _; _ } ->
+        false, outbox_terminal_observation database id
+      | Submit_group _ -> assert false
+    in
+    ( records
+    , Transition.Existing_batch
+        { id
+        ; members = List.map (outbox_transition_member ~include_dependencies) records
+        ; terminal
+        } )
+;;
+
 let begin_outbox_transition database ~expected transition =
   Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
-    if database.closed
-    then Error Types.Outbox_database_closed
-    else if not (Types.sync_token_equal expected (sync_token database.sync_revision))
-    then Error Types.Outbox_sync_token_conflict
-    else (
+    let state =
+      Transition.Machine.initial
+        { checkpoint = database.checkpoint
+        ; checkpoint_checksum = database.checkpoint_metadata.checksum
+        ; maximum_wire_bytes = database.dependencies.limits.wire_batch_max_bytes
+        ; revision = database.sync_revision
+        }
+      |> Result.get_ok
+    in
+    let admission =
+      Transition.Machine.step state
+        (Begin
+           { request = transition
+           ; database_closed = database.closed
+           ; token_matches =
+               Types.sync_token_equal expected (sync_token database.sync_revision)
+           })
+    in
+    match admission.effects with
+    | [ Deny error ] -> Error error
+    | [ Capture_evidence ] ->
+      let records, target = outbox_transition_evidence database transition in
+      let captured = Transition.Machine.step admission.next (Captured target) in
+      let planned =
+        match captured.effects with
+        | [ Check_dependencies ] ->
+          let conflict = first_submission_dependency_conflict database records in
+          Transition.Machine.step captured.next (Dependencies_observed conflict)
+        | _ -> captured
+      in
       let make plan protection_request =
         Ok
           ( { transition_owner = database
@@ -7889,210 +8571,48 @@ let begin_outbox_transition database ~expected transition =
             ; transition
             ; plan
             ; protection_request
-            ; transition_consumed = false
+            ; transition_state = planned.next
             }
           , protection_request )
       in
-      match transition with
-      | Types.Submit_group [] ->
-        Error (Types.Outbox_transition_invalid "empty submit group")
-      | Submit_group ids ->
-        let duplicate = duplicate_by Graph.Uuid.equal ids in
-        if Option.is_some duplicate
-        then Error (Types.Outbox_transition_invalid "duplicate submit member")
-        else (
-          let records = List.map (find_outbox database) ids in
-          if List.exists Option.is_none records
-          then Error (Types.Outbox_transition_invalid "submit member is missing")
-          else (
-            let records = List.map Option.get records in
-            let ineligible_dependency =
-              ineligible_submission_dependency database records
-            in
-            if
-              List.exists
-                (fun (record : outbox_record) -> record.transport_state <> Types.Queued)
-                records
-            then Error (Types.Outbox_transition_invalid "submit member is not queued")
-            else if
-              Result.is_error (advance_cursor database.checkpoint (List.length records))
-            then
-              Error
-                (Types.Outbox_transition_invalid "server cursor interval overflows int64")
-            else if not (submission_records_are_in_sequence_order records)
-            then Error (Types.Outbox_transition_invalid "submit members are reordered")
-            else if Option.is_some ineligible_dependency
-            then
-              Error
-                (Types.Outbox_dependency_ineligible (Option.get ineligible_dependency))
-            else if
-              List.length records > 1
-              && List.exists
-                   (fun (record : outbox_record) ->
-                      operation_of_mutation record.mutation
-                      = Types.Delete_blocks_operation)
-                   records
-            then Error Types.Outbox_delete_requires_singleton
-            else (
-              let total_bytes =
-                List.fold_left
-                  (fun total (record : outbox_record) ->
-                     total + String.length record.normalized_transaction)
-                  0
-                  records
-              in
-              if total_bytes > database.dependencies.limits.wire_batch_max_bytes
-              then Error Types.Outbox_limit_exceeded
-              else (
-                let items =
-                  records
-                  |> List.concat_map (fun (record : outbox_record) ->
-                    record_operations record
-                    |> Sync_tx_codec.protected_plaintexts
-                    |> Result.get_ok
-                    |> List.map (fun value -> record.mutation_id, value))
-                  |> List.mapi (fun index (mutation_id, value) ->
-                    crypto_item_id database.sync_revision index mutation_id, value)
-                in
-                let request =
-                  { protection_owner = database
-                  ; protection_revision = database.sync_revision
-                  ; protection_items = items
-                  ; protection_consumed = false
-                  }
-                in
-                make (Submit_plan records) (Some request)))))
-      | Retry_group id ->
-        let records = batch_records database id in
-        if records = []
-        then Error (Types.Outbox_transition_invalid "retry batch is missing")
-        else if
-          List.exists
-            (fun (record : outbox_record) ->
-               match record.transport_state with
-               | Submitted _ -> false
-               | _ -> true)
-            records
-        then
-          Error (Types.Outbox_transition_invalid "retry batch is not transport-uncertain")
-        else if
-          List.exists
-            (fun (record : outbox_record) -> Option.is_none record.protected_transaction)
-            records
-        then Error (Types.Outbox_transition_invalid "retry batch has no protected bytes")
-        else make (Retry_plan (id, records)) None
-      | Accept_group { batch_id = id; barrier } ->
-        (match read_terminal_batch database id with
-         | Error message -> Error (Types.Outbox_transition_invalid message)
-         | Ok
-             (Some { terminal_outcome = Terminal_stale { through; executed_through }; _ })
-           ->
-           (match executed_through with
-            | Some executed
-              when Types.Server_cursor.compare executed barrier.through <= 0
-                   && Types.Server_cursor.compare barrier.through through <= 0 ->
-              make Duplicate_plan None
-            | _ ->
-              Error
-                (Types.Outbox_transition_invalid
-                   "acceptance contradicts settled Stale evidence"))
-         | Ok (Some { terminal_outcome = Terminal_accepted accepted; _ })
-           when Transition.acceptance_barriers_equal accepted barrier ->
-           make Duplicate_plan None
-         | Ok (Some { terminal_outcome = Terminal_accepted _; _ }) ->
-           Error (Types.Outbox_transition_invalid "terminal acceptance mismatch")
-         | Ok (Some { terminal_outcome = Terminal_proven_unexecuted _; _ }) ->
-           Error
-             (Types.Outbox_transition_invalid
-                "acceptance contradicts proven conditional non-execution")
-         | Ok None when batch_records database id = [] ->
-           Error (Types.Outbox_transition_invalid "accept batch is missing")
-         | Ok None ->
-           let records = batch_records database id in
-           let through = barrier.through in
-           let validate result (record : outbox_record) =
-             Result.bind result (fun () ->
-               Result.bind (expected_origin_cursor record) (fun expected ->
-                 if Types.Server_cursor.compare expected through > 0
-                 then Error "acceptance barrier precedes its own submission interval"
-                 else if Types.Server_cursor.compare through database.checkpoint <= 0
-                 then (
-                   match record.observed_origin_cursor with
-                   | Some cursor when Types.Server_cursor.equal cursor expected -> Ok ()
-                   | None | Some _ ->
-                     Error "covered acceptance has no durable origin evidence")
-                 else Ok ()))
-           in
-           (match List.fold_left validate (Ok ()) records with
-            | Error message -> Error (Types.Outbox_transition_invalid message)
-            | Ok () ->
-              if
-                Types.Server_cursor.equal through database.checkpoint
-                && not (acceptance_barrier_is_current database barrier)
-              then Error (Types.Outbox_transition_invalid "acceptance checksum mismatch")
-              else make (Accept_plan (id, barrier)) None))
-      | Reject_group { batch_id = id; resolution } ->
-        (match read_terminal_batch database id with
-         | Error message -> Error (Types.Outbox_transition_invalid message)
-         | Ok (Some { terminal_outcome = Terminal_stale { through; _ }; _ }) ->
-           (match resolution with
-            | Types.Stale current when Types.Server_cursor.equal through current.through
-              -> make Duplicate_plan None
-            | _ ->
-              Error (Types.Outbox_transition_invalid "terminal Stale rejection mismatch"))
-         | Ok (Some { terminal_outcome = Terminal_accepted _; _ }) ->
-           Error (Types.Outbox_transition_invalid "batch already accepted")
-         | Ok (Some { terminal_outcome = Terminal_proven_unexecuted _; _ }) ->
-           make Duplicate_plan None
-         | Ok None ->
-           let records = batch_records database id in
-           if records = []
-           then Error (Types.Outbox_transition_invalid "reject batch is missing")
-           else (
-             match resolution with
-             | Types.Stale { through } ->
-               if
-                 List.exists
-                   (fun (record : outbox_record) ->
-                      match record.submission_t_before with
-                      | Some baseline -> Types.Server_cursor.compare through baseline <= 0
-                      | None -> true)
-                   records
-               then
-                 Error
-                   (Types.Outbox_transition_invalid
-                      "Stale barrier does not advance the submitted baseline")
-               else if
-                 List.exists
-                   (fun (record : outbox_record) ->
-                      match record.transport_state with
-                      | Accepted_pending_authoritative _ -> true
-                      | _ -> false)
-                   records
-               then
-                 Error
-                   (Types.Outbox_transition_invalid
-                      "Stale rejection contradicts acceptance")
-               else (
-                 match
-                   List.find_map
-                     (fun (record : outbox_record) ->
-                        match record.transport_state with
-                        | Stale_rejected_pending_authoritative { through; _ } ->
-                          Some through
-                        | _ -> None)
-                     records
-                 with
-                 | Some previous when Types.Server_cursor.equal previous through ->
-                   make Duplicate_plan None
-                 | Some _ ->
-                   Error
-                     (Types.Outbox_transition_invalid "pending Stale rejection mismatch")
-                 | None -> make (Reject_plan (id, resolution)) None)
-             | Definitive { partition; _ } ->
-               (match validate_rejection_partition records partition with
-                | Error message -> Error (Types.Outbox_transition_invalid message)
-                | Ok () -> make (Reject_plan (id, resolution)) None)))))
+      (match planned.effects with
+      | [ Deny error ] -> Error error
+      | [ Apply (Submit _) ] ->
+        let items =
+          records
+          |> List.concat_map (fun (record : outbox_record) ->
+            record_operations record
+            |> Sync_tx_codec.protected_plaintexts
+            |> Result.get_ok
+            |> List.map (fun value -> record.mutation_id, value))
+          |> List.mapi (fun index (mutation_id, value) ->
+            crypto_item_id database.sync_revision index mutation_id, value)
+        in
+        let request =
+          { protection_owner = database
+          ; protection_revision = database.sync_revision
+          ; protection_items = items
+          ; protection_consumed = false
+          }
+        in
+        make (Submit_plan records) (Some request)
+      | [ Apply (Retry id) ] -> make (Retry_plan (id, records)) None
+      | [ Apply (Accept (id, barrier, position)) ] ->
+        make (Accept_plan (id, barrier, position)) None
+      | [ Apply (Reject_stale { batch_id; through; covered }) ] ->
+        make (Reject_stale_plan { batch_id; through; covered }) None
+      | [ Apply (Reject_definitive { batch_id; accepted; blocked; resend }) ] ->
+        make
+          (Reject_definitive_plan
+             { batch_id
+             ; accepted = records_for_ids records accepted
+             ; blocked = records_for_ids records blocked
+             ; resend = records_for_ids records resend
+             })
+          None
+      | [ Apply Duplicate ] -> make Duplicate_plan None
+      | _ -> assert false)
+    | _ -> assert false)
 ;;
 
 let protection_plaintexts request = request.protection_items
@@ -8118,12 +8638,8 @@ let validate_decrypted_values ~request ~plaintexts =
   else if
     match request.unprotection_owner with
     | Authoritative_unprotection (owner, revision) -> owner.sync_revision <> revision
-    | Snapshot_unprotection (owner, revision) ->
-      owner.snapshot_canceled
-      || owner.snapshot_committed
-      || Option.is_some owner.snapshot_persisted
-      || owner.snapshot_crypto_revision <> revision
-      || not owner.snapshot_awaiting_crypto
+    | Snapshot_unprotection (owner, generation) ->
+      not (Snapshot_activation.accepts_receipt owner.snapshot_activation generation)
   then Error Types.Crypto_result_stale
   else
     Crypto_bridge.validate_results
@@ -8145,11 +8661,8 @@ let make_batch preparation encrypted =
     match preparation.plan with
     | Submit_plan records -> records, batch_id (List.hd records)
     | Retry_plan (id, records) -> records, id
-    | Reject_plan (id, Definitive { partition; _ }) ->
-      let records = batch_records preparation.transition_owner id in
-      let _dependent, independent = rejection_suffix_records records partition in
-      independent, batch_id (List.hd independent)
-    | Accept_plan _ | Reject_plan (_, Stale _) | Duplicate_plan ->
+    | Reject_definitive_plan { resend; _ } -> resend, batch_id (List.hd resend)
+    | Accept_plan _ | Reject_stale_plan _ | Duplicate_plan ->
       invalid_arg "transition has no submission batch"
   in
   let protected_transactions =
@@ -8205,7 +8718,8 @@ let make_batch preparation encrypted =
       (match preparation.plan with
        | Retry_plan (_, record :: _) -> Option.get record.submission_t_before
        | Retry_plan (_, []) -> invalid_arg "retry batch is empty"
-       | Submit_plan _ | Reject_plan _ | Accept_plan _ | Duplicate_plan ->
+       | Submit_plan _ | Reject_definitive_plan _ | Reject_stale_plan _
+       | Accept_plan _ | Duplicate_plan ->
          preparation.transition_owner.checkpoint)
     ~wires
   |> Result.get_ok
@@ -8223,7 +8737,8 @@ let outbox_fits_submission preparation records batch =
   let capture_dependency_shadows =
     match preparation.plan with
     | Submit_plan _ -> true
-    | Retry_plan _ | Accept_plan _ | Reject_plan _ | Duplicate_plan -> false
+    | Retry_plan _ | Accept_plan _ | Reject_definitive_plan _ | Reject_stale_plan _
+    | Duplicate_plan -> false
   in
   let replacements =
     List.combine records protected_transactions
@@ -8267,12 +8782,10 @@ let outbox_submission_batch preparation ~encrypted =
     | Retry_plan (_, (record :: _ as records)) ->
       advance_cursor (Option.get record.submission_t_before) (List.length records)
       |> Result.map (fun _ -> ())
-    | Reject_plan (id, Definitive { partition; _ }) ->
-      let records = batch_records preparation.transition_owner id in
-      let _, independent = rejection_suffix_records records partition in
-      advance_cursor preparation.transition_owner.checkpoint (List.length independent)
+    | Reject_definitive_plan { resend; _ } ->
+      advance_cursor preparation.transition_owner.checkpoint (List.length resend)
       |> Result.map (fun _ -> ())
-    | Retry_plan (_, []) | Accept_plan _ | Reject_plan (_, Stale _) | Duplicate_plan ->
+    | Retry_plan (_, []) | Accept_plan _ | Reject_stale_plan _ | Duplicate_plan ->
       Ok ()
   in
   match interval with
@@ -8305,20 +8818,14 @@ let outbox_submission_batch preparation ~encrypted =
        if not (outbox_fits_submission preparation records batch)
        then Error Types.Outbox_limit_exceeded
        else Ok (Some batch)
-     | Reject_plan (_, Definitive { partition; _ }), None, None ->
-       let id =
-         match preparation.plan with
-         | Reject_plan (id, _) -> id
-         | _ -> assert false
-       in
-       let records = batch_records preparation.transition_owner id in
-       let _dependent, independent = rejection_suffix_records records partition in
+     | Reject_definitive_plan { resend; _ }, None, None ->
        Ok
-         (match independent with
+         (match resend with
           | [] -> None
           | _ -> Some (make_batch preparation None))
-     | (Accept_plan _ | Reject_plan _ | Duplicate_plan), None, None -> Ok None
-     | (Retry_plan _ | Accept_plan _ | Reject_plan _ | Duplicate_plan), _, Some _ ->
+     | (Accept_plan _ | Reject_stale_plan _ | Duplicate_plan), None, None -> Ok None
+     | (Retry_plan _ | Accept_plan _ | Reject_definitive_plan _ | Reject_stale_plan _
+       | Duplicate_plan), _, Some _ ->
        Error Types.Outbox_crypto_unexpected
      | _ ->
        Error (Types.Outbox_transition_invalid "preparation crypto state is inconsistent"))
@@ -9849,8 +10356,7 @@ let replan_queued_ordinary database authoritative_database records =
            ; children_effects = Some children_effects
            ; timeline_versions = database.timeline_versions
            ; timeline_proof_available = database.timeline_proof_available
-           ; released = false
-           ; active_reads = 0
+           ; read_lease = initial_snapshot_lease ()
            ; drain_waiters = []
            }
          in
@@ -10120,27 +10626,38 @@ let add_commit_receipts database ~status records receipts =
 ;;
 
 let apply_outbox_transition database preparation ~encrypted =
-  serialize_commit database (fun () ->
+  let persistence_exception = ref None in
+  let operation () =
     let change, outcome =
       Eio.Mutex.use_rw ~protect:true database.lock (fun () ->
-        if preparation.transition_owner != database
-        then None, Error Types.Outbox_commit_generation_invalidated
-        else if database.closed
-        then None, Error Types.Outbox_commit_database_closed
-        else if preparation.transition_consumed
-        then None, Error Types.Outbox_preparation_consumed
-        else (
-          match outbox_submission_batch preparation ~encrypted with
-          | Error error -> None, Error error
-          | Ok _ when database.sync_revision <> preparation.transition_revision ->
-            None, Error Types.Outbox_commit_token_conflict
-          | Ok submission_batch ->
-            preparation.transition_consumed <- true;
+        let admission =
+          Transition.Machine.step preparation.transition_state
+            (Commit_requested
+               { owner_matches = preparation.transition_owner == database
+               ; database_closed = database.closed
+               })
+        in
+        match admission.effects with
+        | [ Deny error ] -> None, Error error
+        | [ Validate_commit ] ->
+          let validated = outbox_submission_batch preparation ~encrypted in
+          let checked =
+            Transition.Machine.step admission.next
+              (Commit_checked
+                 { revision = database.sync_revision
+                 ; validation = Result.map (fun _ -> ()) validated
+                 })
+          in
+          preparation.transition_state <- checked.next;
+          let consume_protection () =
             Option.iter
               (fun request -> request.protection_consumed <- true)
-              preparation.protection_request;
-            if preparation.plan = Duplicate_plan
-            then (
+              preparation.protection_request
+          in
+          (match checked.effects with
+          | [ Deny error ] -> None, Error error
+          | [ Complete_duplicate ] ->
+              consume_protection ();
               let revision = projection_revision database.projection in
               ( None
               , Ok
@@ -10152,21 +10669,19 @@ let apply_outbox_transition database preparation ~encrypted =
                   ; activity = Logically_inactive
                   ; logical_change_summary = No_logical_change
                   ; submission_batch = None
-                  } ))
-            else (
+                  } )
+          | [ Write ] ->
+              consume_protection ();
+              let submission_batch = Result.get_ok validated in
               let previous_sync_revision = database.sync_revision in
               let previous_projection = database.projection in
               let logical_before =
                 match preparation.plan with
-                | Accept_plan (_, barrier)
-                  when Types.Server_cursor.compare barrier.through database.checkpoint
-                       <= 0 -> Some (snapshot_of_database database)
-                | Reject_plan (_, Definitive _) -> Some (snapshot_of_database database)
-                | Reject_plan (_, Stale { through })
-                  when Types.Server_cursor.compare through database.checkpoint <= 0 ->
+                | Accept_plan (_, _, Covered _) | Reject_definitive_plan _
+                | Reject_stale_plan { covered = true; _ } ->
                   Some (snapshot_of_database database)
                 | Submit_plan _ | Retry_plan _ | Accept_plan _
-                | Reject_plan (_, Stale _)
+                | Reject_stale_plan _
                 | Duplicate_plan -> None
               in
               let previous_outbox = database.outbox in
@@ -10210,21 +10725,16 @@ let apply_outbox_transition database preparation ~encrypted =
                        record.attempt_count <- record.attempt_count + 1)
                     records;
                   Types.Logically_active, []
-                | Accept_plan (id, barrier)
-                  when Types.Server_cursor.compare barrier.through database.checkpoint > 0
-                  ->
+                | Accept_plan (id, barrier, Awaiting_authoritative) ->
                   List.iter
                     (fun (record : outbox_record) ->
                        record.transport_state <- Types.Accepted_pending_authoritative id;
                        record.acceptance_barrier <- Some barrier)
                     (batch_records database id);
                   Types.Logically_active, []
-                | Accept_plan (id, barrier) ->
+                | Accept_plan (id, _, Covered { superseded }) ->
                   let records = batch_records database id in
                   let current_root = authoritative_database database in
-                  let barrier_is_behind =
-                    Types.Server_cursor.compare barrier.through database.checkpoint < 0
-                  in
                   let incorporated, mismatched =
                     List.partition
                       (fun (record : outbox_record) ->
@@ -10235,7 +10745,7 @@ let apply_outbox_transition database preparation ~encrypted =
                          | Create_journal_page _
                          | Set_task_status _
                          | Clear_task_status _
-                           when barrier_is_behind -> true
+                           when superseded -> true
                          | _ -> accepted_record_satisfied current_root records record)
                       records
                   in
@@ -10277,30 +10787,22 @@ let apply_outbox_transition database preparation ~encrypted =
                                incorporated))
                        database.outbox;
                   Types.Logically_inactive, records
-                | Reject_plan (id, Types.Stale { through }) ->
-                  let records = batch_records database id in
+                | Reject_stale_plan { batch_id; through; _ } ->
+                  let records = batch_records database batch_id in
                   List.iter
                     (fun (record : outbox_record) ->
                        record.transport_state
                        <- Types.Stale_rejected_pending_authoritative
-                            { batch_id = id; through };
+                            { batch_id; through };
                        record.acceptance_barrier <- None;
                        record.stale_earliest_conflict_cursor <- None;
                        record.stale_conflicts <- [])
                     records;
                   Types.Logically_active, []
-                | Reject_plan (id, Definitive { partition; _ }) ->
-                  let records = batch_records database id in
-                  let accepted = records_for_ids records partition.accepted_prefix in
-                  let failed =
-                    records_for_ids records (Option.to_list partition.failed_member)
-                  in
-                  let dependent, independent =
-                    rejection_suffix_records records partition
-                  in
+                | Reject_definitive_plan { batch_id; accepted; blocked; resend } ->
                   List.iter
                     (fun (record : outbox_record) ->
-                       record.transport_state <- Types.Accepted_pending_authoritative id)
+                       record.transport_state <- Types.Accepted_pending_authoritative batch_id)
                     accepted;
                   List.iter
                     (fun (record : outbox_record) ->
@@ -10310,24 +10812,24 @@ let apply_outbox_transition database preparation ~encrypted =
                        record.acceptance_barrier <- None;
                        record.dependency_shadows <- empty_dependency_shadows;
                        record.transport_state <- Types.Blocked)
-                    (failed @ dependent);
+                    blocked;
                   Option.iter
                     (fun batch ->
                        update_submitted
                          database
                          ~capture_dependency_shadows:false
-                         independent
+                         resend
                          batch)
                     submission_batch;
-                  ( (if accepted = [] && independent = []
+                  ( (if accepted = [] && resend = []
                      then Types.Logically_inactive
                      else Logically_active)
-                  , failed @ dependent )
+                  , blocked )
                 | Duplicate_plan -> assert false
               in
               let stale_batches, affected_records =
                 match preparation.plan with
-                | Reject_plan (_, Stale _) ->
+                | Reject_stale_plan _ ->
                   let candidate, executed, batches =
                     settle_stale_records
                       ~checkpoint:database.checkpoint
@@ -10376,16 +10878,32 @@ let apply_outbox_transition database preparation ~encrypted =
                 stale_batches
                 @
                 match preparation.plan with
-                | Accept_plan (terminal_batch_id, terminal_acceptance_barrier) ->
+                | Accept_plan (terminal_batch_id, terminal_acceptance_barrier, _) ->
                   [ { terminal_batch_id
                     ; terminal_outcome = Terminal_accepted terminal_acceptance_barrier
                     }
                   ]
-                | Submit_plan _ | Retry_plan _ | Reject_plan _ | Duplicate_plan -> []
+                | Submit_plan _ | Retry_plan _ | Reject_definitive_plan _
+                | Reject_stale_plan _ | Duplicate_plan -> []
               in
               database.sync_revision <- database.sync_revision + 1;
-              match persist_outbox ~terminal_batches database with
-              | Error message ->
+              let committed = ref false in
+              let persisted =
+                match persist_outbox ~terminal_batches ~committed database with
+                | result -> result
+                | exception exn ->
+                  let backtrace = Printexc.get_raw_backtrace () in
+                  persistence_exception := Some (exn, backtrace);
+                  (* Finish publishing even if handle cleanup failed after COMMIT. *)
+                  if !committed then Ok () else Error (Printexc.to_string exn)
+              in
+              let completed =
+                Transition.Machine.step preparation.transition_state
+                  (Persistence_finished persisted)
+              in
+              preparation.transition_state <- completed.next;
+              (match completed.effects with
+              | [ Roll_back error ] ->
                 database.sync_revision <- previous_sync_revision;
                 database.projection <- previous_projection;
                 database.outbox <- previous_outbox;
@@ -10422,8 +10940,8 @@ let apply_outbox_transition database preparation ~encrypted =
                      <- stale_earliest_conflict_cursor;
                      record.stale_conflicts <- stale_conflicts)
                   previous_records;
-                None, Error (Types.Outbox_commit_persistence_failed message)
-              | Ok () ->
+                None, Error error
+              | [ Publish_commit ] ->
                 refresh_queryable_outbox database;
                 database.receipts <- [];
                 let before_projection_revision =
@@ -10447,9 +10965,17 @@ let apply_outbox_transition database preparation ~encrypted =
                     ; activity
                     ; logical_change_summary
                     ; submission_batch
-                    } ))))
+                    } )
+              | _ -> assert false)
+          | _ -> assert false)
+        | _ -> assert false)
     in
-    change, outcome)
+    change, outcome
+  in
+  let outcome = serialize_commit database operation in
+  match !persistence_exception with
+  | None -> outcome
+  | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
 ;;
 
 let changed_entity_uuids before after transaction_data =
@@ -11383,7 +11909,7 @@ let commit_authoritative_candidate database prepared =
             let checksum =
               Types.authoritative_batch_checksum preparation.authoritative_batch
               |> Option.map Types.Checksum.to_string
-              |> Option.map (strip_versioned_prefix "checksum")
+              |> Option.map Transition.checksum_payload
               |> Option.value ~default:database.checkpoint_metadata.checksum
             in
             let metadata =

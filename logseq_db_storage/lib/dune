@@ -9,7 +9,9 @@
   melange-transit-core
   melange-transit-native
   persistent_sorted_set_ocaml
+  qcheck-core
   sqlite3
+  stm_spec
   unix
   ppx_deriving_yojson.runtime
   yojson)

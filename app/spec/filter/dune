@@ -2,4 +2,4 @@
  (name journal_timeline_filter)
  (modules timeline_filter)
  (virtual_modules timeline_filter)
- (libraries logseq_db_types))
+ (libraries logseq_db_types stm_spec))

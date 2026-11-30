@@ -1,18 +1,7 @@
-(** {1 TLDR}
-
-    Coordinate one explicit durable import independently of download demand.
-    The caller owns {!t}; {!step} is pure and returns next state plus ordered
-    {!instruction}s. The worker interpreter owns persistence, upload and staging
-    release. {!checkpoint} exposes the last durable intent for recovery;
-    cancellation requests cleanup and does not prove upload rollback.
-
-    The dependent variants are defined below. Actual entry-point excerpts:
-    {[
-      val create : scope:Scope.graph_scope -> available:bool -> t
-      val step : t -> event -> t * instruction list
-      val checkpoint : t -> Intent.t option
-      val status : t -> status option
-    ]} *)
+(** Explicit durable import runs independently of download demand. The
+    interpreter owns persistence, upload and staging release. Use {!checkpoint}
+    for durable recovery. Cancellation requests cleanup and does not prove
+    rollback. *)
 
 module Intent = Logseq_db_types.Asset_upload_intent
 
@@ -20,25 +9,21 @@ module Scope = Logseq_sync_pure_reducer.Core
 
 type t
 
-(** [available] admits PUT work only when foreground networking and the graph key
-    are available. Local durability and cancellation remain active while paused. *)
-val create : scope:Scope.graph_scope -> available:bool -> t
+type config =
+  { scope : Scope.graph_scope
+  ; available : bool
+  }
 
-(** {1 Minimal usage example}
+type init_error = |
 
-    The caller supplies the current [scope], network/key [available] flag, an
-    already validated upload [intent] and the worker's [interpret]:
-    {[
-      let state = ref (create ~scope ~available) in
-      let next, instructions = step !state (Start intent) in
-      state := next;
-      List.iter interpret instructions
-    ]}
-    [interpret] queues exact [Completed (ticket, completion)] events for later
-    serialized turns. After restart, use [Restore intent] with stored durable
-    evidence instead of creating a new operation identity. *)
+(** Install [next] before interpreting effects in order. Queue completions with
+    their exact ticket. Restore the stored intent to retain its operation ID. *)
 
-(** {1 Capability details} *)
+(**
+    Set [available] only when foreground networking
+    and the graph key are available. Local durability and cancellation remain
+    active while paused. [Start] and [Restore] admit only a matching graph,
+    account and sync origin. *)
 
 type failure =
   | Network
@@ -59,13 +44,15 @@ type status =
   | Cancelled
   | Failed_upload of failure
 
-(** {1 Lifecycle and recovery}
-
+(**
     The reducer issues each ticket for an exact graph scope and import operation.
     The runner holds it until completion; {!ticket_current} rejects retired or
-    superseded work. Tickets are process-local; the durable intent is the recovery
-    identity. [Retry] resumes retained work, and [Shutdown] cancels pending work
-    and stops the reducer without certifying physical cleanup or deleting intent. *)
+    superseded work. Tickets are process-local. [Retry] resumes retained work,
+    and [Shutdown] cancels pending work
+    and stops the reducer without certifying physical cleanup or deleting intent.
+    A retired ticket or a completion of the wrong kind cannot advance a live
+    upload. Cancellation during a write waits for its completion before issuing
+    a replacement write. *)
 
 type ticket = private
   { id : int
@@ -107,10 +94,29 @@ type event =
   | Retry
   | Availability_changed of bool
   | Shutdown
-(** {1 Observation and helpers} *)
+
+(** Diagnostics describe the
+    protocol stage and omit account, asset and failure payloads. *)
+include Stm_spec.S
+  with type t := t
+   and type input_event = event
+   and type output_instruction = instruction
+   and type config := config
+   and type init_error := init_error
 
 val checkpoint : t -> Intent.t option
 val failure : t -> failure option
-val step : t -> event -> t * instruction list
 val ticket_current : t -> ticket -> bool
 val status : t -> status option
+
+(** The contract generates lifecycle inputs, compatible completion events and
+    retired-ticket replays. It checks durable checkpoints and effect authority
+    against the observed transition. *)
+module Test :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = event
+     and type output_instruction = instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error

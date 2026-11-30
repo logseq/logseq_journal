@@ -6,7 +6,7 @@
 (test
  (name timeline_filter_contract_test)
  (modules timeline_filter_contract_test)
- (libraries journal_timeline_filter_impl))
+ (libraries journal_timeline_filter_impl qcheck-core))
 
 (library
  (name coordination_test_fixture)
@@ -27,6 +27,7 @@
   logseq_db_worker
   logseq_db_worker.lui
   logseq_sync.pure_reducer
+  qcheck-core
   logseq_db_worker.typed_data))
 
 (test
@@ -123,6 +124,7 @@
   logseq_db_worker.contract
   logseq_db_worker.lui
   logseq_journal.worker_coordination
+  qcheck-core
   rrbvec
   unix
   yojson
@@ -130,10 +132,21 @@
   journal_app_business
   worker_effect_authority))
 
+(library
+ (name unlock_test_fixture)
+ (modules unlock_test_fixture)
+ (libraries logseq_db_types logseq_sync.pure_reducer uri))
+
+(test
+ (name journal_unlock_presentation_test)
+ (modules journal_unlock_presentation_test)
+ (libraries app logseq_db_types logseq_overlay_db logseq_sync.pure_reducer
+  qcheck-core unlock_test_fixture))
+
 (test
  (name application_view_test)
  (modules application_view_test)
- (libraries datascript-ocaml-native logseq_db_worker.typed_read logseq_db_worker.identity coordination_test_fixture alcotest app
+ (libraries datascript-ocaml-native logseq_db_worker.typed_read logseq_db_worker.identity coordination_test_fixture unlock_test_fixture alcotest app
   logseq_journal.worker_coordination worker_effect_authority
   eio
   logseq_db_types
@@ -146,6 +159,7 @@
   logseq_sync.pure_reducer
   lui
   mtime.clock
+  qcheck-core
   rrbvec
   threads
   unix
@@ -175,6 +189,7 @@
  (modules journal_timeline_state_test)
  (libraries app datascript-ocaml-native unix
   logseq_db_types
+  qcheck-core
   journal_app_business))
 
 (test
@@ -196,6 +211,7 @@
  (name journal_routes_test)
  (modules journal_routes_test)
  (libraries datascript-ocaml-native logseq_db_worker.typed_read logseq_db_worker.identity app coordination_test_fixture
+  qcheck-core
   logseq_db_types
   logseq_db_worker
   logseq_db_worker.contract
@@ -237,6 +253,7 @@
   logseq_db_types
   logseq_db_worker
   logseq_db_worker.lui
+  qcheck-core
   uri
   logseq_db_worker.typed_data))
 
@@ -245,7 +262,45 @@
  (modules journal_media_test)
  (libraries app uri coordination_test_fixture logseq_journal.worker_coordination
   logseq_db_types
-  logseq_db_worker.lui))
+  logseq_db_worker.lui
+  qcheck-core))
+
+(test
+ (name journal_graph_favorites_plan_test)
+ (modules journal_graph_favorites_plan_test)
+ (libraries app coordination_test_fixture journal_app_business
+  logseq_db_worker.typed_data logseq_journal.worker_coordination qcheck-core))
+
+(test
+ (name journal_task_catalog_test)
+ (modules journal_task_catalog_test)
+ (libraries app alcotest coordination_test_fixture logseq_db_worker logseq_db_worker.typed_read
+  qcheck-core rrbvec))
+
+(test
+ (name journal_graph_feed_plan_test)
+ (modules journal_graph_feed_plan_test)
+ (libraries app alcotest qcheck-core coordination_test_fixture
+  logseq_db_worker.typed_read logseq_db_worker.typed_data rrbvec unix))
+
+(test
+ (name journal_graph_reference_plan_test)
+ (modules journal_graph_reference_plan_test)
+ (libraries app alcotest qcheck-core coordination_test_fixture
+  journal_app_business logseq_db_types logseq_db_worker.typed_data
+  logseq_db_worker.typed_read logseq_journal.worker_coordination rrbvec))
+
+(test
+ (name journal_graph_mutation_confirmation_test)
+ (modules journal_graph_mutation_confirmation_test)
+ (libraries app alcotest qcheck-core coordination_test_fixture
+  journal_app_business logseq_db_types logseq_db_worker.typed_data
+  logseq_db_worker.typed_read logseq_journal.worker_coordination rrbvec))
+
+(test
+ (name journal_action_dispatch_test)
+ (modules journal_action_dispatch_test)
+ (libraries app qcheck-core))
 
 (test
  (name journal_media_runtime_test)
@@ -290,6 +345,8 @@
    python3 -B %{dep:worker_coordination_contract_test.py}
    --ocamlc %{ocamlc}
    --cmi %{cmi:../app/impl/worker_coordination/worker_effect_authority}
+   --cmi %{lib:stm_spec:stm_spec.cmi}
+   --cmi %{lib:qcheck-core:qCheck.cmi}
    --cmi %{lib:rrbvec:rrbvec.cmi}
    --cmi %{lib:logseq_db_worker.typed_data:worker_pure_data.cmi}
    --cmi %{lib:logseq_journal.worker_coordination:journal_worker_coordination.cmi}
@@ -342,6 +399,7 @@
  (name worker_coordination_pure_test)
  (modules worker_coordination_pure_test)
  (libraries datascript-ocaml-native logseq_db_worker.typed_read logseq_db_worker.identity coordination_test_fixture datascript_ocaml journal_worker_coordination_impl logseq_journal.worker_coordination
+  qcheck-core
   logseq_db_worker logseq_sync.pure_reducer uri
   logseq_db_types
   logseq_db_worker.contract
@@ -354,4 +412,4 @@
 (test
  (name macos_mutation_input_diagnostics_pure_reducer_test)
  (modules macos_mutation_input_diagnostics_pure_reducer_test)
- (libraries app journal_app_business lui logseq_db_worker.identity logseq_db_worker.typed_data))
+ (libraries app journal_app_business lui logseq_db_worker.identity logseq_db_worker.typed_data qcheck-core))

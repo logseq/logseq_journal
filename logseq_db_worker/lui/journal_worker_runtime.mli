@@ -1,4 +1,8 @@
-(** Process-wide singleton OCaml Worker Domain lifecycle. *)
+(**
+    Hosts at most one worker session on a reusable, process-wide OCaml Domain.
+    The runtime owns the Domain and session resources. A successful [start]
+    returns an initialized client. [stop] waits for that session to settle and
+    leaves the Domain available for reuse. *)
 
 type state =
   | Not_started
@@ -7,6 +11,77 @@ type state =
   | Stopping
   | Stopped
   | Terminal
+
+val start
+  :  runtime_epoch:Journal_worker_ids.Runtime.epoch
+  -> ('config, 'request, 'response, 'push) Journal_worker.Service.t
+  -> 'config
+  -> (('request, 'response, 'push) Journal_worker.client, string) result
+
+(** Stop each successfully started client when its owner exits, including on
+    exceptions. The call waits for the session to settle. Final shutdown joins
+    the process-wide Domain. *)
+val stop : ('request, 'response, 'push) Journal_worker.client -> unit
+
+(**
+    The runtime uses this pure machine to make decisions under its control
+    mutex. The runtime executes the instructions and reports completion.
+    Startup reserves a single spawn before publishing [Idle]. Session
+    completion releases the attachment, including after startup fails. Final
+    shutdown reserves a single join and publishes [Stopped] after any session
+    and Domain have settled. A completion outside its owning phase leaves the
+    state unchanged. [Terminal] rejects future starts and can still be shut
+    down. *)
+module Lifecycle : sig
+  type t
+
+  type input_event =
+    | Start_requested
+    | Domain_spawned
+    | Domain_spawn_failed
+    | Attach_requested
+    | Session_finished
+    | Loop_failed
+    | Shutdown_requested
+    | Shutdown_finished
+
+  type start_error =
+    | Busy
+    | Not_running
+    | Already_stopped
+    | Unrecoverable
+
+  type output_instruction =
+    | Spawn_domain
+    | Await_spawn
+    | Start_ready
+    | Start_rejected of start_error
+    | Attach_session
+    | Join_domain
+    | Stop_session_and_join_domain
+    | Await_shutdown
+
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config = unit
+     and type init_error := init_error
+
+  (** A reserved spawn still appears as [Not_started]. A loop failure during
+      shutdown appears as [Terminal] until the join owner finishes. *)
+  val phase : t -> state
+end
+
+module Test : Stm_spec.TEST
+  with type t = Lifecycle.t
+   and type input_event = Lifecycle.input_event
+   and type output_instruction = Lifecycle.output_instruction
+   and type config = Lifecycle.config
+   and type init_error = Lifecycle.init_error
+   and type transition = Lifecycle.transition
 
 type diagnostics =
   { state : state
@@ -42,16 +117,6 @@ type diagnostics =
   ; backend_identity : string
   ; backend_version : string
   }
-
-val start
-  :  runtime_epoch:Journal_worker_ids.Runtime.epoch
-  -> ('config, 'request, 'response, 'push) Journal_worker.Service.t
-  -> 'config
-  -> (('request, 'response, 'push) Journal_worker.client, string) result
-
-(** Cooperatively removes one attached session. This never joins the
-    process-wide Worker Domain. *)
-val stop : ('request, 'response, 'push) Journal_worker.client -> unit
 
 module For_testing : sig
   val diagnostics : unit -> diagnostics

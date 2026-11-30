@@ -6,6 +6,7 @@ let report_warning message =
 
 module Upload = Logseq_db_worker_pure_reducer.Asset_upload
 module Core = Logseq_db_worker_pure_reducer.Core
+module Orphan_cleanup = Core.Orphan_cleanup
 module Database = Logseq_overlay_db.Database
 module Overlay = Logseq_overlay_db.Types
 module Graph = Logseq_db_types.Graph_types
@@ -463,6 +464,11 @@ let dependencies ~runtime ~config ~overlay ~sync_runner ~publish =
 ;;
 
 let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_current =
+  let orphan_cleanup =
+    match Orphan_cleanup.initial () with
+    | Ok state -> state
+    | Error _ -> .
+  in
   Ok
     { sw
     ; dependencies
@@ -481,7 +487,7 @@ let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_curre
     ; local_imports = Hashtbl.create 32
     ; observation_slots = Hashtbl.create 32
     ; observation_registry = Core.Observation_registry.empty
-    ; orphan_cleanup = Core.Orphan_cleanup.empty
+    ; orphan_cleanup
     ; orphan_cleanup_running = false
     ; next_asset_cleanup = 0L
     ; next_asset_barrier = 0L
@@ -493,7 +499,7 @@ let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_curre
     ; asset_cleanup_stopped = Eio.Promise.create ()
     ; resource_cleanup_owners = Hashtbl.create 16
     ; resource_release_waiters = Hashtbl.create 16
-    ; writer_fence = Core.Writer_fence.empty
+    ; writer_fence = (match Core.Writer_fence.initial () with Ok state -> state | Error _ -> .)
     ; writer_jobs = Hashtbl.create 32
     ; resource_scopes = Hashtbl.create 16
     ; failed_database_closes = Hashtbl.create 4
@@ -687,10 +693,21 @@ let asset_unit ?(on_failure = fun _ -> ()) ?on_diagnostic t ~scope action =
     Error "Unexpected asset completion"
 ;;
 
+let step_writer_fence t event =
+  let transition = Core.Writer_fence.step t.writer_fence event in
+  t.writer_fence <- transition.next;
+  transition.effects
+;;
+
 let reserve_writer ?(cleanup=false) t scope =
   if t.stopped then Error "The Worker stopped before graph operation admission." else
-  let next,outcome=(if cleanup then Core.Writer_fence.admit_cleanup else Core.Writer_fence.admit) t.writer_fence scope in
-  t.writer_fence<-next;
+  let module Fence = Core.Writer_fence in
+  let admission = if cleanup then Fence.Cleanup else Fence.Data in
+  let outcome =
+    match step_writer_fence t (Fence.Admit (admission, scope)) with
+    | [ Fence.Admission_result outcome ] -> outcome
+    | _ -> assert false
+  in
   Result.map_error(function Core.Writer_fence.Fenced->"The graph incarnation is quiescing."
     |Full->"Graph operation capacity is full.")outcome
   |> Result.map(fun writer_operation->
@@ -700,7 +717,8 @@ let reserve_writer ?(cleanup=false) t scope =
     Hashtbl.add t.writer_jobs(Core.Writer_fence.operation_id writer_operation)job;job)
 ;;
 let finish_writer t job =
-  t.writer_fence<-Core.Writer_fence.finish t.writer_fence job.writer_operation;
+  ignore (step_writer_fence t (Core.Writer_fence.Finish job.writer_operation)
+    : Core.Writer_fence.output_instruction list);
   Hashtbl.remove t.writer_jobs(Core.Writer_fence.operation_id job.writer_operation);
   ignore(Eio.Promise.try_resolve job.writer_resolve():bool)
 ;;
@@ -3414,19 +3432,31 @@ let release_asset_file_result t ~scope ~handle ~report_failure =
 ;;
 let release_asset_file_checked t ~scope ~handle=release_asset_file_result t ~scope ~handle ~report_failure:true
 
-let unsettled_orphan_retains t=Core.Orphan_cleanup.count t.orphan_cleanup
+let unsettled_orphan_retains t = Orphan_cleanup.count t.orphan_cleanup
 
-let release_orphan_work t work =
-  let resource=Core.Orphan_cleanup.resource work in
+let step_orphan_cleanup t event =
+  let transition = Orphan_cleanup.step t.orphan_cleanup event in
+  t.orphan_cleanup <- transition.next;
+  transition.effects
+;;
+
+let request_orphan_release t release =
+  let effects = step_orphan_cleanup t Request_release in
+  List.iter (fun (Orphan_cleanup.Release work) -> release work) effects;
+  effects <> []
+;;
+
+let release_orphan_work t (work : Orphan_cleanup.release) =
+  let resource = work.resource in
   let result=try Eio.Cancel.protect(fun()->
     release_asset_file_result t ~scope:resource.scope ~handle:resource.handle
-      ~report_failure:(Core.Orphan_cleanup.first_attempt work))
+      ~report_failure:work.report_failure)
     with error ->
       let detail=exception_failure ~operation:"assetRelease" ~reason:"cleanupFailed" error in
-      if Core.Orphan_cleanup.first_attempt work then
+      if work.report_failure then
         publish_failure (report_current_graph t resource.scope) detail;
       Error (Logseq_db_types.Failure_diagnostic.message detail) in
-  t.orphan_cleanup<-Core.Orphan_cleanup.completed t.orphan_cleanup work result;
+  ignore (step_orphan_cleanup t (Release_completed (resource, work.attempt, result)));
   let key=resource.scope,resource.handle in
   let waiters=Option.value(Hashtbl.find_opt t.resource_release_waiters key)~default:[] in
   Hashtbl.remove t.resource_release_waiters key;
@@ -3442,22 +3472,18 @@ let abandon_asset_file_internal ?cleanup_job t ~scope ~handle =
       (resolve::Option.value(Hashtbl.find_opt t.resource_release_waiters key)~default:[]);
     finished)cleanup_job in
   Option.iter(fun job->Hashtbl.replace t.resource_cleanup_owners(scope,handle)job)cleanup_job;
-  t.orphan_cleanup<-Core.Orphan_cleanup.track t.orphan_cleanup {scope;handle};
+  ignore (step_orphan_cleanup t (Track { scope; handle }));
   if not t.orphan_cleanup_running && not t.stopped then (
     t.orphan_cleanup_running<-true;
-    let next,work=Core.Orphan_cleanup.next t.orphan_cleanup in
-    t.orphan_cleanup<-next;
-    Option.iter(release_orphan_work t)work;
+    ignore (request_orphan_release t (release_orphan_work t));
     if unsettled_orphan_retains t=0 then t.orphan_cleanup_running<-false else
       t.dependencies.runtime.fork ~sw:t.sw (fun()->
         Fun.protect ~finally:(fun()->t.orphan_cleanup_running<-false)(fun()->
-          let rec retry ()=
-            if not t.stopped then (
-              let next,work=Core.Orphan_cleanup.next t.orphan_cleanup in
-              t.orphan_cleanup<-next;
-              match work with None->()|Some work->
-                t.dependencies.runtime.sleep(Core.Orphan_cleanup.retry_delay work);
-                if not t.stopped then (release_orphan_work t work;retry())) in
+          let release_after_delay (work : Orphan_cleanup.release) =
+            t.dependencies.runtime.sleep work.retry_delay;
+            if not t.stopped then release_orphan_work t work in
+          let rec retry () =
+            if not t.stopped && request_orphan_release t release_after_delay then retry () in
           retry())));
   (* A second release can queue behind an in-flight release. Its cleanup job
      ends after its own real first attempt, so a host fence cannot mistake
@@ -3523,11 +3549,10 @@ let await_sync_io t ~scope =
 ;;
 
 let quiesce_writers t ~scope =
-  let next,outcome=Core.Writer_fence.freeze t.writer_fence scope in
-  t.writer_fence<-next;
-  match outcome with
-  |Error _->Error "Writer fence capacity is full."
-  |Ok fence->
+  let module Fence = Core.Writer_fence in
+  match step_writer_fence t (Fence.Freeze scope) with
+  | [ Fence.Freeze_result (Error _) ] -> Error "Writer fence capacity is full."
+  | [ Fence.Freeze_result (Ok fence) ] ->
     let rec join ()=
       let jobs=Hashtbl.fold(fun _ job jobs->
         if Core.Writer_fence.same_incarnation job.writer_scope scope
@@ -3549,6 +3574,7 @@ let quiesce_writers t ~scope =
         |Error _->Error "Scoped asset child I/O did not settle."))
       (fun()->Eio.Promise.await(fst t.asset_cleanup_stopped);
         Error "The Worker stopped before writer settlement.")
+  | _ -> assert false
 ;;
 
 let physical_host_scopes t =

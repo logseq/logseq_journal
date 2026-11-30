@@ -9,6 +9,8 @@
  (name logseq_db_types)
  (allow_empty)
  (depends
+  (qcheck-core (>= 0.91))
+  (stm_spec (= dev))
   (ocaml (>= 5.4))
   (dune (= 3.23.1))
   (ppx_deriving_yojson (>= 3.9.1))
@@ -18,6 +20,8 @@
  (name logseq_db_storage)
  (allow_empty)
  (depends
+  (qcheck-core (>= 0.91))
+  (stm_spec (= dev))
   (ocaml (>= 5.4))
   (dune (= 3.23.1))
   (ppx_deriving_yojson (>= 3.9.1))
@@ -33,6 +37,8 @@
  (name logseq_overlay_db)
  (allow_empty)
  (depends
+  (qcheck-core (>= 0.91))
+  (stm_spec (= dev))
   (rrbvec (= dev))
   (ocaml (>= 5.4))
   (dune (= 3.23.1))
@@ -54,6 +60,8 @@
  (name logseq_sync)
  (allow_empty)
  (depends
+  (qcheck-core (>= 0.91))
+  (stm_spec (= dev))
   (ocaml (>= 5.4))
   (dune (= 3.23.1))
   (ppx_deriving_yojson (>= 3.9.1))
@@ -83,6 +91,8 @@
  (name logseq_journal)
  (allow_empty)
  (depends
+  (qcheck-core (>= 0.91))
+  (stm_spec (= dev))
   (mldoc (= dev))
   (rrbvec (= dev))
   (ocaml (>= 5.4))
@@ -110,6 +120,8 @@
  (name logseq_db_worker)
  (allow_empty)
  (depends
+  (qcheck-core (>= 0.91))
+  (stm_spec (= dev))
   (rrbvec (= dev))
   (ocaml (>= 5.4))
   (dune (= 3.23.1))

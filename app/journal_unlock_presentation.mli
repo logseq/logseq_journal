@@ -1,0 +1,72 @@
+(**
+    Reduce the Journal encryption-password prompt, submission, and recovery
+    for the selected account and graph. State is process-local. The application
+    owns the editable password field, worker requests and their completions. *)
+
+module Unlock = Logseq_db_worker_lui.Logseq_db_worker_lui_service.Unlock
+
+type scope =
+  { account_generation : int
+  ; graph_generation : int
+  ; selected_graph : Logseq_db_types.Graph_types.Uuid.t option
+  }
+
+type t
+
+type input_event =
+  | Manager_updated of scope * Unlock.unlock_phase
+  | Password_submitted of Unlock.unlock_challenge * string
+  | Submission_rejected of scope * Unlock.unlock_challenge
+  | Worker_terminated
+
+type output_instruction = private
+  | Send_password of Unlock.unlock_challenge * string
+
+type config = unit
+type init_error = |
+
+include Stm_spec.S
+  with type t := t
+   and type input_event := input_event
+   and type output_instruction := output_instruction
+   and type config := config
+   and type init_error := init_error
+
+(** Install [next] and clear the editable field for an admitted password
+    submission before sending it. Queue rejection for a later serialized turn. *)
+
+(**
+    A manager update replaces previous presentation state when the account or
+    graph scope changes. Challenges, submissions and receipts are accepted
+    only for the updated scope. A repeated challenge preserves a queued or
+    active submission for that challenge. A running update for a completed
+    submission preserves its receipt.
+
+    Capture the challenge when the user submits. A submission must match the
+    challenge still advertised at step time and have a nonblank password.
+    Pending submissions suppress duplicates. An admitted submission sends the
+    original password. No password is retained in the state or in diagnostics.
+
+    A rejection releases the pending submission to retry only when both its
+    scope and challenge match. A worker termination also releases pending.
+    The manager advertises a fresh challenge after a password failure. A
+    repeated failure for the pending challenge leaves that attempt pending.
+    Manager cancellation or an inactive phase clears the prompt. *)
+
+val scope : t -> scope option
+val pending : t -> bool
+val advertised_challenge : t -> Unlock.unlock_challenge option
+val challenge_ready : t -> bool
+val error : t -> string option
+
+(** Supply manager updates using opaque evidence from the Sync reducer. *)
+module Test (_ : sig
+  val manager_updates : (scope * Unlock.unlock_phase) list
+end) :
+  Stm_spec.TEST
+    with type t = t
+     and type input_event = input_event
+     and type output_instruction = output_instruction
+     and type transition = transition
+     and type config = config
+     and type init_error = init_error

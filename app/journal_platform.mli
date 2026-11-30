@@ -1,18 +1,6 @@
-(** {1 TLDR}
-    Typed native platform envelopes and account-scoped restart draft storage.
-    Platform replies are validated before use; draft storage never restores
-    execution sessions or mutation authority.
-
-    {1 Minimal usage example}
-    Caller-provided [directory] is the configured application support directory:
-    {[
-      let store = Draft_store.create ~directory ~binding in
-      match Draft_store.load store with
-      | Ok drafts -> install_drafts drafts
-      | Error cause -> report_draft_failure cause
-    ]}
-
-    {1 Platform capabilities} *)
+(** Validate platform replies before use. Restart drafts never restore
+    execution sessions or mutation authority. Use the configured application
+    support directory for [Draft_store]. *)
 
 type network_lifecycle =
   | Backgrounded of { generation : int64 }
@@ -57,15 +45,13 @@ val is_environment_event : bytes -> bool
 val copy_text_request : text:string -> (bytes, string) result
 val decode_copy_text_response : bytes -> (unit, string) result
 
-val online_requested_request : bytes
-val online_cancelled_request : bytes
 val scoped_online_requested_request : Logseq_db_worker_lui.Logseq_db_worker_lui_service.startup_scope -> bytes
 val scoped_online_cancelled_request : Logseq_db_worker_lui.Logseq_db_worker_lui_service.startup_scope -> bytes
 val scoped_timeline_presented_request : Logseq_db_worker_lui.Logseq_db_worker_lui_service.startup_scope -> bytes
 val decode_online_event : bytes -> (bool * Logseq_db_worker_lui.Logseq_db_worker_lui_service.startup_scope, string) result
 val decode_authenticated_scope : bytes -> (Logseq_db_worker_lui.Logseq_db_worker_lui_service.startup_scope, string) result
 
-(** {1 Restart draft lifecycle}
+(**
     At most 128 drafts, 256 attachments, 256 KiB per text, 2 MiB metadata and 128 MiB media
     per account. Media is copied into private owned storage (32 MiB per file).
     Before manifest rename, failed saves preserve the last complete snapshot.

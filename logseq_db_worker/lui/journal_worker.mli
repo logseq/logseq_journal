@@ -1,23 +1,8 @@
-(** {1 TLDR}
-
-    Typed domain-0 client and Worker Domain service contract. Services own their
-    session state; clients enqueue requests and receive correlated outcomes.
-    [send] reports admission, not completion. Latest controls can supersede
-    queued state independently of ordinary request admission.
-
-    {1 Minimal usage example}
-
-    Given a ready [client] and service [request], retain the admitted ID and
-    match it against later {!event} responses:
-    {[
-      match send client request with
-      | Accepted request_id -> track request_id
-      | Full | Not_ready | Stopping -> defer_request request
-    ]}
-    [track] and [defer_request] are caller-supplied callbacks. Cancellation does
-    not imply rollback of an already accepted durable operation.
-
-    {1 Construction and validation} *)
+(** [send] reports queue admission. Match the admitted ID to later events.
+    Latest controls can supersede queued controls independently of ordinary
+    request admission. Install lifecycle state before interpreting instructions
+    and confirm stop after clearing retained controls. Cancellation does not
+    imply rollback of an admitted durable operation. *)
 
 type mono_clock = Eio.Time.Mono.ty Eio.Resource.t
 type net = [ `Generic ] Eio.Net.ty Eio.Resource.t
@@ -266,6 +251,65 @@ module Private : sig
       domain lock deadlocks against producer domains. *)
   val set_output_wakeup : ('request, 'response, 'push) client -> (unit -> unit) -> unit
 end
+
+module Lifecycle : sig
+  type phase = Starting | Ready | Stopping | Stopped | Terminal
+
+  (** [stop_requested] records explicit cancellation even when startup has
+      already failed. Startup failure alone can reach [Stopped] without it.
+      [startup_pending] records whether the coordinator can still resolve
+      startup. *)
+  type t = private
+    { phase : phase
+    ; stop_requested : bool
+    ; startup_pending : bool
+    }
+
+  (** [Startup_completed] resolves a successful initialization. If a stop
+      request won first, reply with an error and keep the initialized service
+      on the shutdown path. A duplicate completion has no effect.
+      Report [Startup_failed] after notifying the caller of an initialization
+      failure. Report [Shutdown_completed] after requests, daemons and service
+      cleanup finish.
+      Report [Terminal_published] after publishing the terminal output. *)
+  type input_event =
+    | Startup_completed
+    | Startup_failed
+    | Stop_requested
+    | Shutdown_completed
+    | Terminal_published
+
+  (** Execute the instructions in order after installing [next]. Applying a
+      phase is distinct from acknowledging it to stop waiters. Repeated stop
+      requests still close the mailbox and wake the coordinator. *)
+  type output_instruction =
+    | Report_startup of (unit, string) result
+    | Clear_service_controls
+    | Close_request_mailbox
+    | Wake_coordinator
+    | Acknowledge_stopped
+    | Wake_output_waiters
+
+  type init_error = |
+
+  include Stm_spec.S
+    with type t := t
+     and type input_event := input_event
+     and type output_instruction := output_instruction
+     and type config = unit
+     and type init_error := init_error
+end
+
+(** Generates inputs for the current client lifecycle and checks phase, startup
+    replies, stop intent and instruction ordering without running the worker. *)
+module Test :
+  Stm_spec.TEST
+    with type t = Lifecycle.t
+     and type input_event = Lifecycle.input_event
+     and type output_instruction = Lifecycle.output_instruction
+     and type config = Lifecycle.config
+     and type init_error = Lifecycle.init_error
+     and type transition = Lifecycle.transition
 
 module For_testing : sig
   val drain_events

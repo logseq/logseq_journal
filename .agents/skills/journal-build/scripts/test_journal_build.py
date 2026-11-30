@@ -976,7 +976,7 @@ while True: time.sleep(1)
                     envelope=envelope, path=path, root=root, save=save, runtime=runtime, provenance=provenance)
 
     @contextmanager
-    def native_dune_producer(self):
+    def native_dune_producer(self, *, interface_only=False):
         """A real Dune complete-object rule, including removable host C providers."""
         with self.ordinary_producer_fixture() as f:
             repo = self.build.ROOT
@@ -1013,6 +1013,11 @@ while True: time.sleep(1)
                        '-I', 'logseq_sync/lib/effect_runner', 'logseq_sync/lib/effect_runner/' + archive.name,
                        f.provenance['xmlm']['installed_archive'], f.provenance['mldoc']['installed_archive'],
                        'app/unit.cmx']
+            metadata = f.root / 'package/interface_only.cmxa'
+            if interface_only:
+                subprocess.run([compiler, '-a', '-o', metadata], check=True, capture_output=True)
+                self.assertFalse(metadata.with_suffix('.a').exists())
+                command.insert(-1, str(metadata))
             def atom(value):
                 return json.dumps(str(value))
             (repo / 'dune-project').write_text('(lang dune 3.0)\n')
@@ -1052,7 +1057,18 @@ while True: time.sleep(1)
                          '-j', '1', 'app/native_embed.exe.o')
             native = dune_dir / 'default/app/native_embed.exe.o'
             f.build.report['native_object'] = dict(path=str(native), sha256=self.build.sha(native), mode='native-producer')
-            yield SimpleNamespace(**vars(f), workspace=workspace, original_native=native, compiler=compiler)
+            yield SimpleNamespace(**vars(f), workspace=workspace, original_native=native, compiler=compiler,
+                                  metadata=metadata)
+
+    def test_producer_accepts_interface_only_archive(self):
+        with self.native_dune_producer(interface_only=True) as f:
+            envelope_path = f.build.compile(f.workspace)
+            envelope = json.loads(envelope_path.read_text())
+            link = self.build.read_evidence(envelope['link'], envelope_path.parent)
+            self.assertEqual(link['direct_native_input_sha256'][str(f.metadata)], self.build.sha(f.metadata))
+            f.build.args.native_manifest = envelope_path
+            imported = f.build.imported_native(f.build.inputs['source'])
+            self.assertEqual(imported['files'][str(f.metadata)], self.build.sha(f.metadata))
 
     def test_producer_uses_current_dune_rule_even_after_a_noop_build(self):
         self.assertTrue(hasattr(self.build.Build, 'produce_native'), 'producer-only entry is missing')
