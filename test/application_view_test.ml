@@ -1,6 +1,21 @@
 module Read = Worker_pure_read
 module Service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
 
+let open_detail_fixture routes ~block_id ~request_generation =
+  let target = Journal_routes.prepare_open routes ~block_id in
+  (Journal_routes.Test.step routes (Open_detail (target, request_generation))).next
+;;
+
+let route_graph_requests routes event =
+  let { Journal_routes.next; effects } = Journal_routes.Test.step routes event in
+  let requests =
+    List.map (function
+      | Journal_routes.Send_graph_request request -> request
+      | Discard_staged_attachment _ -> failwith "unexpected route cleanup") effects
+  in
+  next, requests
+;;
+
 (* Synthetic Timeline packets use a stable scope version. Keep their typed
    receipts and cursor positions on the same owner/query as the real protocol. *)
 let fixture_timeline_packet budget query ~items ~next =
@@ -451,7 +466,7 @@ let test_block_identity_admission_boundary () =
   in
   let creation_time = time 1_800_000_000_000L in
   let entropy () = Bytes.make 16 '\000' in
-  let draft = Journal_capture.create ~session_number:99L ~source:"Keep this draft" in
+  let draft = Result.get_ok (Journal_capture.Test.initial { session_number = 99L; source = "Keep this draft" }) in
   let admit block_id =
     Journal_capture.admit_save
       draft
@@ -5696,7 +5711,7 @@ let with_timeline_media_row run =
     Lui_app.create_with_extensions
       backend
       Journal_lui_native.registry
-      (Journal_routes.create (), 1)
+      ((Result.get_ok (Journal_routes.Test.initial ())), 1)
       (fun _ next -> next)
       (fun _ source _ ->
          Lui_elements.dyn
@@ -5740,38 +5755,25 @@ let test_timeline_media_identity_across_detail_routes () =
     (fun destination ->
        with_timeline_media_row (fun _ block find_text update ops ->
          let initial =
-           Journal_routes.select_destination (Journal_routes.create ()) destination
+           (Journal_routes.Test.step (Result.get_ok (Journal_routes.Test.initial ())) (Select_destination destination)).next
          in
          update initial 1;
          let source = Journal_model.source block in
          let original = find_text source in
          let loading =
-           Journal_routes.open_detail
-             initial
-             ~block_id:(Journal_model.id block)
-             ~request_generation:10L
+           (open_detail_fixture initial ~block_id:(Journal_model.id block) ~request_generation:10L)
          in
          let loaded =
-           Journal_routes.apply_detail_response
-             loading
-             ~request_generation:10L
-             { root = block; children = { blocks = []; continuation = None } }
+           (Journal_routes.Test.step loading (Detail_loaded (10L, { root = block; children = { blocks = []; continuation = None } }))).next
          in
          let failed =
-           Journal_routes.apply_detail_failure
-             loading
-             ~request_generation:10L
-             ~missing:false
-             ~message:"Retry"
+           (Journal_routes.Test.step loading (Detail_failed { block_id = None; request_generation = 10L; stale_cursor = false; missing = false; message = "Retry" })).next
          in
          let missing =
-           Journal_routes.apply_missing_detail loading ~request_generation:10L
+           (Journal_routes.Test.step loading (Detail_failed { block_id = None; request_generation = 10L; stale_cursor = false; missing = true; message = "Block unavailable" })).next
          in
          let reopened =
-           Journal_routes.open_detail
-             loaded
-             ~block_id:(Journal_model.id block)
-             ~request_generation:11L
+           (open_detail_fixture loaded ~block_id:(Journal_model.id block) ~request_generation:11L)
          in
          List.iter
            (fun (label, routes) ->
@@ -5797,15 +5799,15 @@ let test_timeline_media_identity_across_detail_routes () =
            ; "missing", missing
            ; "reopened", reopened
            ; ( "runtime replacement while Detail is retained"
-             , Journal_routes.runtime_replaced loaded )
-           ; "back", Journal_routes.back reopened
+             , (Journal_routes.Test.step loaded Runtime_replaced).next )
+           ; "back", (Journal_routes.Test.step reopened Back).next
            ]))
     [ Journal_routes.Journals; Favorites ]
 ;;
 
 let test_timeline_media_bounded_body_and_owner_replacement () =
   with_timeline_media_row (fun _ block find_text update ops ->
-    let initial = Journal_routes.create () in
+    let initial = Result.get_ok (Journal_routes.Test.initial ()) in
     let no_expansion () =
       Alcotest.(check bool) "no local expansion action" false
         (List.exists (function
@@ -5813,14 +5815,11 @@ let test_timeline_media_bounded_body_and_owner_replacement () =
           | _ -> false) (ops ())) in
     no_expansion ();
     let loading =
-      Journal_routes.open_detail
-        initial
-        ~block_id:(Journal_model.id block)
-        ~request_generation:10L
+      (open_detail_fixture initial ~block_id:(Journal_model.id block) ~request_generation:10L)
     in
     update loading 1;
     no_expansion ();
-    update (Journal_routes.back loading) 1;
+    update (Journal_routes.Test.step loading Back).next 1;
     no_expansion ();
     let original = find_text (Journal_model.source block) in
     update initial 2;
@@ -5830,7 +5829,7 @@ let test_timeline_media_bounded_body_and_owner_replacement () =
       (original <> find_text (Journal_model.source block));
     no_expansion ();
     let journals = find_text (Journal_model.source block) in
-    update (Journal_routes.select_destination initial Favorites) 2;
+    update (Journal_routes.Test.step initial (Select_destination Favorites)).next 2;
     Alcotest.(check bool)
       "Favorites is an independent presentation owner"
       true
@@ -5890,17 +5889,14 @@ let test_detail_page_property_value_presentation () =
       ~properties:[property] ~child_count:1 in
     let child=make 3 ~parent_id:(if page_root then None else Some (id root_id))
       ~source:"Property value body" ~properties:[marker] ~child_count:0 in
-    let routes=Journal_routes.open_detail (Journal_routes.create ())
-      ~block_id:(id root_id) ~request_generation:1L
-      |> fun routes -> Journal_routes.apply_detail_response routes ~request_generation:1L
-        {root;children={blocks=[child];continuation=None}} in
-    let routes, reads=Journal_routes.load_initial routes in
+    let routes=open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:(id root_id) ~request_generation:1L
+      |> fun routes -> (Journal_routes.Test.step routes (Detail_loaded (1L, {root;children={blocks=[child];continuation=None}}))).next in
+    let routes, reads=route_graph_requests routes Load_initial in
     let routes=List.fold_left (fun routes -> function
       | Journal_graph_request.Load_detail request ->
         Alcotest.(check string) "prepare the property's complete leaf body"
           (id 3) request.block_id;
-        Journal_routes.apply_detail_response routes ~request_generation:request.request_generation
-          {root=child;children={blocks=[];continuation=None}}
+        (Journal_routes.Test.step routes (Detail_loaded (request.request_generation, {root=child;children={blocks=[];continuation=None}}))).next
       | _ -> Alcotest.fail "unexpected initial detail request") routes reads in
     Alcotest.(check bool) "initial body is prepared before rendering" true
       (Option.is_some (Journal_routes.detail routes));
@@ -6988,8 +6984,8 @@ let test_native_authority_precedes_delayed_local_binding () =
     let staged=match Journal_asset_import.decode_event(Yojson.Safe.to_string
       (`Assoc["action",`String "picked";"selection",selection])) with
       |Ok(Picked(staged,_))->staged|_->failwith "invalid account attachment fixture" in
-    let capture=Journal_capture.create ~session_number:1L ~source:"private account draft"
-      |> fun capture->Journal_capture.add_attachment capture staged in
+    let capture=(Result.get_ok (Journal_capture.Test.initial { session_number = 1L; source = "private account draft" }))
+      |> fun capture->(Journal_capture.Test.step capture (Add_attachment staged)).next in
     Result.get_ok(Drafts.save store [Drafts.{graph=identity;parent=None;capture}]);
     Unix.unlink media;
     let startup = Logseq_db_worker.Config.create

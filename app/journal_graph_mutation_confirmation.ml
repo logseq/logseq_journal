@@ -744,28 +744,6 @@ module Insertion_machine = struct
     | Acknowledgement_finished (index,round,result) -> continue (acknowledged t ~index ~round result)
     | Recovery_elapsed recovery -> continue (resume_recovery t recovery)
 
-  let binding_response = function
-    | {next;effects=[]} -> Ok next
-    | {effects=[Binding_refused error];_} -> Error error
-    | _ -> assert false
-
-  let retarget_response = function
-    | {next;effects=[]} -> Ok next
-    | {effects=[Retarget_refused message];_} -> Error message
-    | _ -> assert false
-
-  let bind t ~index ~round ~intent ~presentation =
-    step t (Bind {index;round;intent;presentation}) |> binding_response
-
-  let rebind_ack t ~index ~round ~intent ~presentation =
-    step t (Rebind_ack {index;round;intent;presentation}) |> binding_response
-
-  let retarget t ~command ~resolved_status =
-    step t (Retarget_child (command,resolved_status)) |> retarget_response
-
-  let retarget_capture t ~command ~resolved_status =
-    step t (Retarget_capture (command,resolved_status)) |> retarget_response
-
   let show t =
     let phase = match t.phase with
       | Writing _ -> "writing"

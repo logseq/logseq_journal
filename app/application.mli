@@ -1,5 +1,3 @@
-module Admission_refresh = Journal_admission_refresh
-
 module Account_pure_lifecycle : sig
   (**
       Admit verified native accounts while previous runtime and worker owners

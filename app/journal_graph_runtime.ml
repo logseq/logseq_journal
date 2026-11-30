@@ -1124,13 +1124,16 @@ let submit_unowned t (request : Journal_graph_request.t) =
          && command.task_state=previous.task_state then Ok(Child.resolved_status chain)
          else task_status_uuid t command.task_state in
        (match resolved with Error message->responses[response(Capture_waiting{command;message})]
-        | Ok resolved_status->match Child.retarget_capture chain ~command ~resolved_status with
-          | Error message->responses[response(Capture_waiting{command;message})]
-          | Ok chain->
+        | Ok resolved_status->
+          match Child.step chain (Retarget_capture (command, resolved_status)) with
+          | { effects = [Retarget_refused message]; _ } ->
+            responses [response (Capture_waiting {command; message})]
+          | { next = chain; effects = [] } ->
             Option.iter(fun pending->Hashtbl.replace t.pending(Graph.Uuid.to_string root)
               {pending with operation=Capture_chain{command;chain;projection}})
               (Hashtbl.find_opt t.pending(Graph.Uuid.to_string root));
-            apply_child_transition t root projection (Child.step chain Retry_requested))
+            apply_child_transition t root projection (Child.step chain Retry_requested)
+          | _ -> assert false)
      | None->
        if not(calendar_generation_is_current t calendar_generation) then
          responses[response(Capture_not_admitted{command;message="The local calendar changed before capture admission."})]
@@ -1181,11 +1184,13 @@ let submit_unowned t (request : Journal_graph_request.t) =
            else task_status_uuid t command.task_state) with
         | Error message -> responses[child_failure command message]
         | Ok resolved_status ->
-          (match Child.retarget chain ~command ~resolved_status with
-           | Error message->responses[child_failure command message]
-           | Ok chain->
+          (match Child.step chain (Retarget_child (command, resolved_status)) with
+           | { effects = [Retarget_refused message]; _ } ->
+             responses [child_failure command message]
+           | { next = chain; effects = [] } ->
              let projection=Option.bind(child_root t root)(fun(_,_,projection)->projection) in
-             apply_child_transition t root projection (Child.step chain Retry_requested)))
+             apply_child_transition t root projection (Child.step chain Retry_requested)
+           | _ -> assert false))
      | None ->
     let reject message = responses[response(Child_not_admitted{command;message})]in
     if not (calendar_generation_is_current t command.calendar_generation)
@@ -3034,6 +3039,13 @@ let worker_intent t request session =
   | _->Error(Worker.Invalid_input "The mutation is no longer owned by its business request.")
 ;;
 
+let binding_result (transition : Child.transition) =
+  match transition with
+  | { next; effects = [] } -> Ok next
+  | { effects = [Binding_refused error]; _ } -> Error error
+  | _ -> assert false
+;;
+
 let bind_mutation t request ~presentation ~intent =
   let key=Graph.Uuid.to_string request in
   match Hashtbl.find_opt t.pending key with
@@ -3043,7 +3055,8 @@ let bind_mutation t request ~presentation ~intent =
        let resolved_status=root.task_status in
        (match Child.initial (Capture {command;resolved_status;root}) with
         | Error message->Error (Worker.Invalid_input message)
-        | Ok chain->match Child.bind chain ~index:0 ~round:1L ~intent ~presentation with
+        | Ok chain->
+          match binding_result (Child.step chain (Bind { index = 0; round = 1L; intent; presentation })) with
           | Error error->Error error
           | Ok chain->Hashtbl.replace t.pending key
             {pending with operation=Capture_chain{chain;projection=None;command};planned=Stage};Ok ())
@@ -3056,7 +3069,7 @@ let bind_mutation t request ~presentation ~intent =
        (match Child.initial (Create_child {command;page;resolved_status;insert}) with
         | Error message->Error (Worker.Invalid_input message)
         | Ok chain->
-          (match Child.bind chain ~index:0 ~round:1L ~intent ~presentation with
+          (match binding_result (Child.step chain (Bind { index = 0; round = 1L; intent; presentation })) with
            | Error error->Error error
            | Ok chain->Hashtbl.replace t.pending key {pending with operation=Child_chain{chain;projection=None};planned=Stage};Ok ()))
        |_->Error (Worker.Invalid_input "The child request does not contain an insertion plan.")))
@@ -3064,7 +3077,7 @@ let bind_mutation t request ~presentation ~intent =
     (match child_root t root with
      | None->Error (Worker.Invalid_input "The child chain no longer owns this write request.")
      | Some(_,chain,projection)->
-       (match Child.bind chain ~index ~round ~intent ~presentation with
+       (match binding_result (Child.step chain (Bind { index; round; intent; presentation })) with
         | Error error->Error error|Ok chain->update_child_root t root chain projection;Ok ()))
   | Some pending when pending.delivery=Dispatched ->
     (match pending.operation with
@@ -3236,7 +3249,7 @@ let rebind_child_ack t (request:Graph.Uuid.t) ~presentation =
     (match child_root t root with
      | None -> Error (Worker.Invalid_input "The child chain no longer owns this acknowledgement.")
      | Some(_,chain,projection)->
-      match Child.rebind_ack chain ~index ~round ~intent ~presentation with
+      match binding_result (Child.step chain (Rebind_ack { index; round; intent; presentation })) with
       | Error error -> Error error
       | Ok chain -> update_child_root t root chain projection; Ok ())
   | _ -> Error (Worker.Invalid_input "The child acknowledgement is no longer dispatched.")

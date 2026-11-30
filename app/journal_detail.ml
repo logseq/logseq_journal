@@ -168,7 +168,7 @@ let complete_retained_composer draft ~child ~parent =
 let lock_retained_attempt draft ~message =
   match draft.draft_pending with
   | Some (Journal_graph_request.Create_child _) ->
-    { draft with draft_capture = Journal_capture.fail draft.draft_capture ~message }
+    { draft with draft_capture = (Journal_capture.step draft.draft_capture (Fail message)).next }
   | _ -> draft
 ;;
 
@@ -234,12 +234,6 @@ let initial { session_number; projection = detail } : (t, init_error) result =
   ; reveal_id = None
   ; reveal_outcome = None
   }
-;;
-
-let create ~session_number projection =
-  match initial { session_number; projection } with
-  | Ok state -> state
-  | Error _ -> .
 ;;
 
 let root (t : t) = Blocks.find t.root_id t.blocks
@@ -336,7 +330,6 @@ let map_retained_capture draft ~f =
 ;;
 
 let continuation (t : t) ~parent_id = (branch t parent_id).continuation
-let request_back _ = `Close
 
 (* Root is level one; typography independently caps at three levels. *)
 let maximum_depth = 9
@@ -522,7 +515,7 @@ let fail_child_attempt (t : t) message =
   { t with
     mode = Failed message
   ; child_capture =
-      (if lock then Option.map(fun capture->Journal_capture.fail capture ~message)t.child_capture
+      (if lock then Option.map(fun capture->(Journal_capture.step capture (Fail message)).next)t.child_capture
        else t.child_capture)
   }
 ;;
@@ -554,7 +547,7 @@ let start_child
           mode = Saving_child
         ; pending = Some request
         ; child_error = None
-        ; child_capture = Some (Journal_capture.begin_submission capture)
+        ; child_capture = Some (Journal_capture.step capture Begin_submission).next
         }
     ; effects = [request]
     }
@@ -564,8 +557,9 @@ let start_child
 let replace_child_source (t : t) source =
   let capture =
     match t.child_capture with
-    | None -> Journal_capture.create ~session_number:t.session_number ~source
-    | Some capture -> Journal_capture.update_source capture ~source
+    | None ->
+      Result.get_ok (Journal_capture.initial { session_number = t.session_number; source })
+    | Some capture -> (Journal_capture.step capture (Replace_source source)).next
   in
   if t.pending <> None
   then { t with child_capture = Some capture }
@@ -576,9 +570,10 @@ let accept_child_edit t edit =
   let initial =
     match t.child_capture with
     | Some capture -> capture
-    | None -> Journal_capture.create ~session_number:t.session_number ~source:""
+    | None ->
+      Result.get_ok (Journal_capture.initial { session_number = t.session_number; source = "" })
   in
-  let capture = Journal_capture.apply_text_edit initial edit in
+  let capture = (Journal_capture.step initial (Native_edit edit)).next in
   if capture == initial
   then t
   else if t.pending <> None
@@ -593,7 +588,7 @@ let choose_child_task (t : t) task_state =
     let t = if t.child_capture = None then replace_child_source t "" else t in
     let child_capture =
       Option.map
-        (fun capture -> Journal_capture.with_task_state capture task_state)
+        (fun capture -> (Journal_capture.step capture (Set_task_state task_state)).next)
         t.child_capture
     in
     if Option.fold ~none:false ~some:Journal_capture.retry_identity_locked child_capture
@@ -780,11 +775,6 @@ let row_key = function
   | More { parent_id; _ } -> "more:" ^ parent_id
 ;;
 
-let update_child_source t source = (step t (Edit_child_source source)).next
-let apply_child_edit t edit = (step t (Edit_child edit)).next
-let set_child_task t task_state = (step t (Set_child_task task_state)).next
-let toggle_child_task t = (step t (Toggle_child_task Journal_model.Default_status)).next
-
 let admit_child
       (t : t)
       ~mutation_id
@@ -799,16 +789,15 @@ let admit_child
   next, List.nth_opt effects 0
 ;;
 
-let fail (t : t) ~message = if t.pending = None then t else fail_child_attempt t message
 let await_child_confirmation (t:t) ~block_id =
   if not(pending_child t.pending block_id)then t else
     {t with mode=Saving_child;child_error=None;
-      child_capture=Option.map Journal_capture.await_confirmation t.child_capture}
+      child_capture=Option.map (fun state -> (Journal_capture.step state Await_confirmation).next) t.child_capture}
 ;;
 let await_retained_confirmation draft ~block_id =
   if not(pending_child draft.draft_pending block_id)then draft else
     {draft with draft_mode=Saving_child;draft_error=None;
-      draft_capture=Journal_capture.await_confirmation draft.draft_capture}
+      draft_capture=(Journal_capture.step draft.draft_capture Await_confirmation).next}
 ;;
 
 let retry (t : t) =
@@ -908,13 +897,11 @@ let account_initial_update ~(previous : t) (t : t) =
   else t
 ;;
 
-let apply_child_created t ~child ~parent = (step t (Child_created { child; parent })).next
-
 let preview_child_created (t:t) ~command ~child ~parent ~error =
   if not(has_child_request t command) || not(matching_child t.pending ~root_id:t.root_id ~child ~parent)
   then t
   else
-    let next=apply_child_created t ~child ~parent in
+    let next = (step t (Child_created { child; parent })).next in
     {next with mode=Saving_child;pending=t.pending;child_capture=t.child_capture;
       child_error=error;session_number=t.session_number;composer_revision=t.composer_revision;
       automatic_reads=t.automatic_reads;materialized_blocks=t.materialized_blocks;
@@ -945,11 +932,11 @@ let child_failure_applied (t:t) ~command ~message = has_child_request t command 
 let retained_failure_applied draft ~command ~message = retained_has_child_request draft command && draft.draft_error=Some message
 let release_rejected_child (t:t) ~command ~message =
   if has_child_request t command then {t with pending=None;mode=Failed message;child_error=Some message;
-    child_capture=Option.map Journal_capture.release_rejected_attempt t.child_capture} else t
+    child_capture=Option.map (fun state -> (Journal_capture.step state Release_rejected_attempt).next) t.child_capture} else t
 ;;
 let release_rejected_retained draft ~command ~message =
   if retained_has_child_request draft command then {draft with draft_pending=None;draft_mode=Failed message;
-    draft_error=Some message;draft_capture=Journal_capture.release_rejected_attempt draft.draft_capture} else draft
+    draft_error=Some message;draft_capture=(Journal_capture.step draft.draft_capture Release_rejected_attempt).next} else draft
 ;;
 
 let restore_composer (t : t) draft =
@@ -957,7 +944,7 @@ let restore_composer (t : t) draft =
   then t
   else (
     let capture =
-      Journal_capture.rebind draft.draft_capture ~session_number:t.session_number
+      (Journal_capture.step draft.draft_capture (Rebind t.session_number)).next
     in
     let restored=invalidate_rows
       { t with
@@ -1041,11 +1028,11 @@ let retained_child_chain draft ~command =
 let retain_child_chain (t:t) ~command chain =
   if not(has_child_request t command) then t else match t.child_capture with
   | None->t
-  | Some capture->let next=Journal_capture.retain_child_chain capture ~command chain in
+  | Some capture->let next=(Journal_capture.step capture (Retain_child_chain (command, chain))).next in
     if next==capture then t else {t with child_capture=Some next}
 let retain_retained_child_chain draft ~command chain =
   if not(retained_has_child_request draft command) then draft else
-  let next=Journal_capture.retain_child_chain draft.draft_capture ~command chain in
+  let next=(Journal_capture.step draft.draft_capture (Retain_child_chain (command, chain))).next in
   if next==draft.draft_capture then draft else {draft with draft_capture=next}
 ;;
 

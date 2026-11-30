@@ -1685,7 +1685,7 @@ let test_client_to_typed_read () =
     require
       (List.length first.children.blocks = 1 && first.children.continuation <> None)
       "actual Detail first page lost Partial cursor";
-    let ui = Journal_detail.create ~session_number:350L first in
+    let ui = (Result.get_ok (Journal_detail.initial { Journal_detail.session_number = 350L; projection = first })) in
     let { Journal_detail.next = ui; effects = demands } =
       Journal_detail.step ui (Load_more block_id)
     in
@@ -2370,7 +2370,10 @@ let test_host_durable_recovery_confirmation_ack () =
           let stage=Child.stage state index in
           let durable=Child.stage_intent session stage |> Result.get_ok in
           let intent=match durable with W.Mutation_intent intent->intent|_->assert false in
-          let state=Child.bind state ~index ~round ~intent:(W.Mutation_intent intent) ~presentation |> Result.get_ok in
+          let { Child.next = state; effects } =
+            Child.Test.step state (Bind { index; round; intent = W.Mutation_intent intent; presentation })
+          in
+          assert (effects = []);
           let receipt=match value(call(W.Mutate intent)) with
             | W.Submission_committed receipt->receipt|_->failwith "real Child lost durable commit" in
           proofs:=(intent,receipt):: !proofs;

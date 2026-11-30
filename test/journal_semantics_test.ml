@@ -1,5 +1,20 @@
 module Ui = Journal_view
 
+let open_detail_fixture routes ~block_id ~request_generation =
+  let target = Journal_routes.prepare_open routes ~block_id in
+  (Journal_routes.Test.step routes (Open_detail (target, request_generation))).next
+;;
+
+let route_graph_requests routes event =
+  let { Journal_routes.next; effects } = Journal_routes.Test.step routes event in
+  let requests =
+    List.map (function
+      | Journal_routes.Send_graph_request request -> request
+      | Discard_staged_attachment _ -> failwith "unexpected route cleanup") effects
+  in
+  next, requests
+;;
+
 let fail format = Printf.ksprintf failwith format
 
 let require condition format =
@@ -1315,8 +1330,9 @@ let test_tags_choose_block_presentation () =
     let timeline = Journal_row.view
       ~render_media:(fun ~title:_ ~root:_ ~image_children:_ child -> child)
       { Journal_graph_projection.block = root; child_summaries = [] } in
-    let detail = Journal_detail.create ~session_number:1L
-      { root; children = { blocks = []; continuation = None } } in
+    let detail =
+      Result.get_ok (Journal_detail.Test.initial { session_number = 1L; projection = { root; children = { blocks = []; continuation = None } } })
+    in
     let detail_view = Journal_detail_view.view
       { content = Ready detail; scope = "tagged-block"; enabled = true; copy_enabled = false
       ; copy_feedback = None; import_request = Journal_asset_import.file_request ~id:1
@@ -1512,15 +1528,15 @@ let test_detail_preserves_named_properties_and_independent_status () =
     let member block:Journal_graph_projection.block_member={block;revision="fixture-1"} in
     let projection=Journal_graph_projection.detail ~page ~time_context:{localtime=(fun instant -> Unix.gmtime (instant -. 28800.))}
       ~root:(member root) {items=[member child];continuation=None} |> require_ok in
-    let routes=Journal_routes.create () |> fun r->Journal_routes.open_detail r ~block_id ~request_generation:1L
-      |> fun r->Journal_routes.apply_detail_response r ~request_generation:1L projection in
-    let routes, requests=Journal_routes.load_initial routes in
+    let routes=(Result.get_ok (Journal_routes.Test.initial ())) |> fun r->open_detail_fixture r ~block_id:block_id ~request_generation:1L
+      |> fun r->(Journal_routes.Test.step r (Detail_loaded (1L, projection))).next in
+    let routes, requests=route_graph_requests routes Load_initial in
     let generation=match requests with
       |[Journal_graph_request.Load_detail {request_generation;_}]->request_generation
       |_ -> fail "property staging lost its public bounded read" in
     let leaf=Journal_graph_projection.detail ~page ~time_context:{localtime=(fun instant -> Unix.gmtime (instant -. 28800.))}
       ~root:(member child) {items=[];continuation=None} |> require_ok in
-    let routes=Journal_routes.apply_detail_response routes ~request_generation:generation leaf in
+    let routes=(Journal_routes.Test.step routes (Detail_loaded (generation, leaf))).next in
     let body=Application.For_testing.detail_page ~routes ~write_enabled:true ignore in
     with_mounted (V.Body.Private.to_widget body) (fun _ ops ->
       List.iter (fun text->require (has_text (ops ()) text) "Detail lost named property/status %S" text)
@@ -2793,11 +2809,11 @@ let test_detail_uses_shared_capture_control () =
     { root = block (); children = { blocks = []; continuation = None } }
   in
   let routes =
-    Journal_routes.create ()
+    (Result.get_ok (Journal_routes.Test.initial ()))
     |> fun routes ->
-    Journal_routes.open_detail routes ~block_id ~request_generation:1L
+    (open_detail_fixture routes ~block_id:block_id ~request_generation:1L)
     |> fun routes ->
-    Journal_routes.apply_detail_response routes ~request_generation:1L projection
+    (Journal_routes.Test.step routes (Detail_loaded (1L, projection))).next
   in
   List.iter
     (fun write_enabled ->
@@ -2867,9 +2883,9 @@ let test_detail_three_tiers_keep_deep_order_and_plain_rows () =
   let projection root children : Journal_graph_projection.detail =
     { root; children = { blocks = children; continuation = None } }
   in
-  let routes = Journal_routes.create ()
-    |> fun t -> Journal_routes.open_detail t ~block_id ~request_generation:1L
-    |> fun t -> Journal_routes.apply_detail_response t ~request_generation:1L (projection root [ child; sibling ])
+  let routes = (Result.get_ok (Journal_routes.Test.initial ()))
+    |> fun t -> (open_detail_fixture t ~block_id:block_id ~request_generation:1L)
+    |> fun t -> (Journal_routes.Test.step t (Detail_loaded (1L, (projection root [ child; sibling ])))).next
   in
   let pages =
     [ projection child [grandchild]; projection grandchild [deep]
@@ -2880,12 +2896,12 @@ let test_detail_three_tiers_keep_deep_order_and_plain_rows () =
     match Journal_routes.initial_load routes with
     | None -> routes
     | Some (_, parent) ->
-      let routes, requests = Journal_routes.load_initial routes in
+      let routes, requests = route_graph_requests routes Load_initial in
       let generation = match requests with
         | [Journal_graph_request.Load_detail {limit=128;request_generation;_}] -> request_generation
         | _ -> fail "Initial composition must use a bounded owned read" in
       let page = List.find (fun page -> Journal_model.id page.Journal_graph_projection.root=parent) pages in
-      complete (Journal_routes.apply_detail_response routes ~request_generation:generation page)
+      complete (Journal_routes.Test.step routes (Detail_loaded (generation, page))).next
   in
   let routes = complete routes in
   let body = Application.For_testing.detail_page ~routes ~write_enabled:true ignore in
@@ -2962,15 +2978,16 @@ let test_detail_flat_branch_has_no_collapse_action () =
   let child = block ~id:"20000000-0000-4000-a000-000000000002" ~parent_id:block_id ~child_count:0 () in
   let projection : Journal_graph_projection.detail =
     { root = block (); children = { blocks = [ child ]; continuation = None } } in
-  let routes = Journal_routes.create ()
-    |> fun t -> Journal_routes.open_detail t ~block_id ~request_generation:1L
-    |> fun t -> Journal_routes.apply_detail_response t ~request_generation:1L projection in
-  let routes, requests = Journal_routes.load_initial routes in
+  let routes = (Result.get_ok (Journal_routes.Test.initial ()))
+    |> fun t -> (open_detail_fixture t ~block_id:block_id ~request_generation:1L)
+    |> fun t -> (Journal_routes.Test.step t (Detail_loaded (1L, projection))).next in
+  let routes, requests = route_graph_requests routes Load_initial in
   let generation = match requests with
     | [Journal_graph_request.Load_detail {request_generation;_}] -> request_generation
     | _ -> fail "Flat child composition needs one initial read" in
-  let routes = Journal_routes.apply_detail_response routes ~request_generation:generation
-    {root=child;children={blocks=[];continuation=None}} in
+  let routes =
+    (Journal_routes.Test.step routes (Detail_loaded (generation, {root=child;children={blocks=[];continuation=None}}))).next
+  in
   let actions = ref [] in
   let body = Application.For_testing.detail_page ~routes ~write_enabled:true (fun a -> actions := a :: !actions) in
   with_mounted (V.Body.Private.to_widget body) (fun app ops ->
@@ -3059,7 +3076,9 @@ let test_bottom_controls_reuse_lui_inset_and_keep_capture () =
 
 
 let test_detail_initial_blank_preserves_chrome () =
-  let routes = Journal_routes.open_detail (Journal_routes.create ()) ~block_id ~request_generation:700L in
+  let routes =
+    open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:block_id ~request_generation:700L
+  in
   let body = Application.For_testing.detail_page ~routes ~write_enabled:true ignore in
   with_mounted (V.Body.Private.to_widget body) (fun _ ops ->
     require (not (current_text (ops ()) "Loading block")) "initial grace period renders loading";
@@ -3081,8 +3100,12 @@ let test_detail_initial_blank_preserves_chrome () =
    files arrive. This composition is not reproducible in the route reducer. *)
 let test_detail_known_image_reserves_initial_slot () =
   let root = Journal_model.with_asset_file_type (block ~source:"Image attachment" ()) ~asset_file_type:(Some "jpg") in
-  let routes = Journal_routes.open_detail (Journal_routes.create ()) ~block_id ~request_generation:701L in
-  let routes = Journal_routes.apply_detail_response routes ~request_generation:701L {root;children={blocks=[];continuation=None}} in
+  let routes =
+    open_detail_fixture (Result.get_ok (Journal_routes.Test.initial ())) ~block_id:block_id ~request_generation:701L
+  in
+  let routes =
+    (Journal_routes.Test.step routes (Detail_loaded (701L, {root;children={blocks=[];continuation=None}}))).next
+  in
   let body = Application.For_testing.detail_page ~routes ~write_enabled:true ignore in
   with_mounted (V.Body.Private.to_widget body) (fun _ ops ->
     require (List.length (mounted_nodes (ops ()) AccessibilityIdentifier (StringValue ("journal-image-slot:" ^ block_id))) = 1) "Detail known image has no stable slot before descriptor arrival";

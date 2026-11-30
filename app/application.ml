@@ -521,7 +521,9 @@ let root_startup_state =
   ; next_worker_error_sequence = 1L
   ; worker_errors = []
   ; next_sync_error_sequence = 1L
-  ; e2ee_password = Journal_capture.create ~session_number:9_000_000L ~source:""
+  ; e2ee_password =
+      Journal_capture.initial { session_number = 9_000_000L; source = "" }
+      |> Result.get_ok
   ; unlock = Result.get_ok (Unlock_presentation.initial ())
   ; modal = No_modal
   ; confirmation_sequence = 0L
@@ -774,9 +776,8 @@ let switch_draft_graph ~discard state graph_id =
           (fun capture ->
              match Journal_capture.phase capture with
              | Saving ->
-               Journal_capture.fail
-                 capture
-                 ~message:"Save was interrupted. Your original attempt is retained."
+               let message = "Save was interrupted. Your original attempt is retained." in
+               (Journal_capture.step capture (Fail message)).next
              | Editing | Failed _ -> capture)
           state.direct_capture
       in
@@ -806,7 +807,7 @@ let switch_draft_graph ~discard state graph_id =
     | Some retained ->
       ( Option.map
           (fun capture ->
-             Journal_capture.rebind capture ~session_number:state.next_local_sequence)
+             (Journal_capture.step capture (Rebind state.next_local_sequence)).next)
           retained.capture_draft
       , route_state state.routes (Restore_drafts retained.append_drafts) )
   in
@@ -887,7 +888,8 @@ let apply_manager_state ~discard state (manager_state : Graph_service.state) =
        && not (owner_changed || graph_context_changed)
     then state.e2ee_password, state.next_local_sequence
     else
-      ( Journal_capture.create ~session_number:state.next_local_sequence ~source:""
+      ( Journal_capture.initial { session_number = state.next_local_sequence; source = "" }
+        |> Result.get_ok
       , Int64.succ state.next_local_sequence )
   in
   let modal =
@@ -1294,17 +1296,30 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
     let state=Option.fold ~none:state ~some:(report_coordination_error state
       ~operation:"appendJournal" ~phase:"presentation") failure in
     let message=Option.map coordinated_error_message failure in
-    {state with timeline;direct_capture=Option.map Journal_capture.lock_for_retry state.direct_capture;
+    let direct_capture =
+      Option.map (fun capture -> (Journal_capture.step capture Lock_for_retry).next) state.direct_capture
+    in
+    {state with timeline;direct_capture;
       capture_error=Option.map(fun message->Local_capture_failure message)message;
       capture_error_owner=Option.map(fun _->Timeline_composer)message}
   | Capture_not_admitted{command;message}->
     if not(owns_capture state command) then state else
-    {state with direct_capture=Option.map Journal_capture.release_rejected_attempt state.direct_capture;
+    let direct_capture =
+      Option.map
+        (fun capture -> (Journal_capture.step capture Release_rejected_attempt).next)
+        state.direct_capture
+    in
+    {state with direct_capture;
       capture_error=Some(Local_capture_failure message);capture_error_owner=Some Timeline_composer}
   | Capture_waiting{command;message}->
     if not(owns_capture state command) then state else
     let state=report_unknown_outcome state ~operation:"appendJournal" ~message in
-    {state with direct_capture=Option.map Journal_capture.await_confirmation state.direct_capture;
+    let direct_capture =
+      Option.map
+        (fun capture -> (Journal_capture.step capture Await_confirmation).next)
+        state.direct_capture
+    in
+    {state with direct_capture;
       capture_error=None;capture_error_owner=None}
   | Capture_projection_settled{command;result;failure;insert_rejected;_}->
     if not(owns_capture state command) then state else
@@ -1316,7 +1331,7 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
      | Some error->let message=coordinated_error_message error in
        let state=report_coordination_error state ~operation:"appendJournal" ~phase:"mutation" error in
        {state with direct_capture=Option.map(fun capture->
-         Journal_capture.release_rejected_attempt capture)state.direct_capture;
+         (Journal_capture.step capture Release_rejected_attempt).next)state.direct_capture;
          capture_error=Some(Local_capture_failure message);capture_error_owner=Some Timeline_composer}
      | None->apply_worker_response ~settling:true ~discard ~record_feed_loaded state {payload=result})
   | Child_projection_ready {command;result;failure;_} ->
@@ -1791,7 +1806,7 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
         | None -> state
         | Some capture ->
           let failed =
-            Journal_capture.fail_attempt capture ~mutation_id ~block_id ~message
+            (Journal_capture.step capture (Fail_attempt { mutation_id; block_id; message })).next
           in
           if failed == capture
           then state
@@ -1966,9 +1981,8 @@ module Root_navigation_machine = struct
             { state with
               direct_capture =
                 Some
-                  (Journal_capture.create
-                     ~session_number:state.next_local_sequence
-                     ~source:"")
+                  (Journal_capture.initial { session_number = state.next_local_sequence; source = "" }
+                   |> Result.get_ok)
             ; next_local_sequence = Int64.succ state.next_local_sequence
             }
         in
@@ -2036,7 +2050,7 @@ module Root_navigation_machine = struct
            let capture, rejected =
              List.fold_left
                (fun (capture, rejected) staged ->
-                  let next = Journal_capture.add_attachment capture staged in
+                  let next = (Journal_capture.step capture (Add_attachment staged)).next in
                   if next == capture
                   then (
                     discard_from (Journal_capture.pending_attachments capture) staged;
@@ -2075,7 +2089,7 @@ module Root_navigation_machine = struct
         (match state.direct_capture with
          | None -> state
          | Some capture ->
-           let next = Journal_capture.apply_text_edit capture edit in
+           let next = (Journal_capture.step capture (Native_edit edit)).next in
            if next == capture then state else { state with direct_capture = Some next })
       | Capture_task_intent selected ->
         (match state.direct_capture with
@@ -2088,11 +2102,10 @@ module Root_navigation_machine = struct
              then (
                match state.task_catalog.default_status with
                | Some uuid ->
-                 Journal_capture.with_task_state
-                   capture
-                   (Journal_model.Status (Logseq_db_types.Graph_types.Uuid.to_string uuid))
+                 let status = Journal_model.Status (Logseq_db_types.Graph_types.Uuid.to_string uuid) in
+                 (Journal_capture.step capture (Set_task_state status)).next
                | None -> capture)
-             else Journal_capture.with_task_state capture Journal_model.No_status
+             else (Journal_capture.step capture (Set_task_state Journal_model.No_status)).next
            in
            if
              selected
@@ -2107,10 +2120,11 @@ module Root_navigation_machine = struct
         let capture, next_local_sequence =
           match state.direct_capture with
           | None ->
-            ( Journal_capture.create ~session_number:state.next_local_sequence ~source
+            ( Journal_capture.initial { session_number = state.next_local_sequence; source }
+              |> Result.get_ok
             , Int64.succ state.next_local_sequence )
           | Some capture ->
-            Journal_capture.update_source capture ~source, state.next_local_sequence
+            (Journal_capture.step capture (Replace_source source)).next, state.next_local_sequence
         in
         if
           (match state.direct_capture with
@@ -4084,7 +4098,9 @@ let prune_resident_models state =
     match timeline_scope saved with
     | Some owner when not(runtime_owner_is_live state owner) ->
       let capture_draft=Option.map(fun capture->match Journal_capture.phase capture with
-        | Saving -> Journal_capture.fail capture ~message:"Graph closed. Your original save is retained."
+        | Saving ->
+          let message = "Graph closed. Your original save is retained." in
+          (Journal_capture.step capture (Fail message)).next
         | Editing | Failed _ -> capture) saved.direct_capture in
       retained,Graph_drafts.add (Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id)
         {capture_draft;append_drafts=Journal_routes.retain_drafts ~interrupted:true saved.routes} drafts
@@ -5129,7 +5145,7 @@ let start
       if not(owns_capture state command) then state else
       (match state.direct_capture with
        | None->state
-       | Some capture->let next=Journal_capture.retain_chain capture chain in
+       | Some capture->let next=(Journal_capture.step capture (Retain_capture_chain chain)).next in
          if next==capture then state else {state with direct_capture=Some next})
     | `Child(command,chain)->
       if not(Journal_routes.has_child_request state.routes command) then state else
@@ -7228,7 +7244,7 @@ let start
         update (fun state ->
           match Journal_routes.detail state.routes with
           | Some detail when is_current_detail state ->
-            let detail = Journal_detail.update_child_source detail source in
+            let detail = (Journal_detail.step detail (Edit_child_source source)).next in
             let selecting =
               toggle
               && Option.fold
@@ -7243,7 +7259,8 @@ let start
                 (Journal_detail.step detail
                    (Toggle_child_task
                       (Journal_model.Status (Logseq_db_types.Graph_types.Uuid.to_string uuid)))).next
-              | true, None when not selecting -> Journal_detail.toggle_child_task detail
+              | true, None when not selecting ->
+                (Journal_detail.step detail (Toggle_child_task Journal_model.Default_status)).next
               | _ -> detail
             in
             { state with
@@ -7270,8 +7287,9 @@ let start
         let capture =
           match snapshot.direct_capture with
           | None ->
-            Journal_capture.create ~session_number:snapshot.next_local_sequence ~source
-          | Some capture -> Journal_capture.update_source capture ~source
+            Journal_capture.initial { session_number = snapshot.next_local_sequence; source }
+            |> Result.get_ok
+          | Some capture -> (Journal_capture.step capture (Replace_source source)).next
         in
         (match Journal_capture.phase capture with
          | Saving -> Effect.ignore
@@ -7438,14 +7456,14 @@ let start
           (match Journal_routes.detail state.routes with
            | None -> state
            | Some detail ->
-             let next = Journal_detail.apply_child_edit detail edit in
+             let next = (Journal_detail.step detail (Edit_child edit)).next in
              if next == detail
              then state
              else { state with routes = update_route_detail state.routes next })
         | _, Some { startup = { awaiting_e2ee_password = true; _ }; _ }
         | _, Some { startup = { failure = Some During_e2ee; _ }; _ }
           when not (Unlock_presentation.pending state.unlock) ->
-          let e2ee_password = Journal_capture.apply_text_edit state.e2ee_password edit in
+          let e2ee_password = (Journal_capture.step state.e2ee_password (Native_edit edit)).next in
           (* A mount-time echo produces an identical capture; rebuilding the
              record would republish the model and remount the field, which
              echoes again — an unbounded render loop. *)
@@ -7809,7 +7827,7 @@ let start
                         if String.equal (Journal_asset_import.staged_token staged) token
                         then discard staged)
                      (Journal_capture.pending_attachments capture);
-                   Journal_capture.remove_attachment capture ~token))
+                   (Journal_capture.step capture (Remove_attachment token)).next))
              | _ -> state)
            |> defer_root_cleanup)
        | Journal_asset_import.Picked_batch (items, request_id, error) ->
@@ -7829,7 +7847,7 @@ let start
         | Some detail ->
           let detail =
             if Journal_detail.child_capture detail = None
-            then Journal_detail.update_child_source detail ""
+            then (Journal_detail.step detail (Edit_child_source "")).next
             else detail
           in
           { state with
@@ -8056,7 +8074,8 @@ let start
             ( { state with
                 unlock = submission.next
               ; e2ee_password =
-                  Journal_capture.create ~session_number:state.next_local_sequence ~source:""
+                  Journal_capture.initial { session_number = state.next_local_sequence; source = "" }
+                  |> Result.get_ok
               ; next_local_sequence = Int64.succ state.next_local_sequence
               }
             , Effect.many (List.map interpret effects) ))
@@ -8108,7 +8127,8 @@ let start
           let fail message =
             set_composer_error state owner (Some (Local_capture_failure message)), Effect.ignore
           in
-          let detail = Journal_detail.update_child_source detail (Journal_capture.source capture) in
+          let source = Journal_capture.source capture in
+          let detail = (Journal_detail.step detail (Edit_child_source source)).next in
           let number = state.next_local_sequence in
           let install detail =
             { state with routes = update_route_detail ~entry_id state.routes detail }
@@ -8181,7 +8201,7 @@ let start
              modal = Capture_sheet
            ; direct_capture =
                Option.map
-                 (fun capture -> Journal_capture.with_task_state capture task_state)
+                 (fun capture -> (Journal_capture.step capture (Set_task_state task_state)).next)
                  state.direct_capture
            })
        | Status_sheet "append-draft", true, None, None, Some task_state ->
@@ -8191,7 +8211,7 @@ let start
              { state with
                modal = Append_sheet
              ; routes = update_route_detail
-                 state.routes (Journal_detail.set_child_task detail task_state)
+                 state.routes (Journal_detail.step detail (Set_child_task task_state)).next
              }
            | _ -> state)
        | Status_sheet block_id, true, None, None, Some task_state ->

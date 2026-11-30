@@ -61,9 +61,6 @@ include Stm_spec.S
 (** Install [next] before sending graph requests. Queue completions for later
     serialized turns. *)
 
-(** Initialize after obtaining the root projection. *)
-val create : session_number:int64 -> Journal_graph_projection.detail -> t
-
 type row =
   | Block of
       { block : Journal_model.t
@@ -110,7 +107,6 @@ val mode : t -> mode
 val session_id : t -> ID.Text_input.session_id
 val composer_revision : t -> int64
 val reveal_id : t -> string option
-val request_back : t -> [ `Close ]
 val child_capture : t -> Journal_capture.t option
 
 (** Update the owned draft only while editable; an admitted child remains frozen. *)
@@ -123,11 +119,6 @@ val child_attachment_imports
   -> parent:Journal_model.t
   -> (string * Journal_asset_import.staged list) option
 
-val update_child_source : t -> string -> t
-val apply_child_edit : t -> Journal_view.Event.Payload.text_edit -> t
-val set_child_task : t -> Journal_model.task_state -> t
-val toggle_child_task : t -> t
-val fail : t -> message:string -> t
 val retry : t -> t * Journal_graph_request.t option
 
 val admit_child
@@ -145,8 +136,6 @@ val reconcile_children : t -> Journal_graph_projection.detail -> t
 (** Charge newly materialized shared updates to the still-hidden initial owner.
     Existing nodes are not charged twice; consumed counters never decrease. *)
 val account_initial_update : previous:t -> t -> t
-
-val apply_child_created : t -> child:Journal_model.t -> parent:Journal_model.t -> t
 
 (** Remove a committed subtree from the materialized outline. Unrelated pending
     reads retain their ownership; removed branches cannot accept completions. *)

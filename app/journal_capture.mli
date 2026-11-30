@@ -27,8 +27,11 @@ type capture_request =
 
 type input_event =
   | Rebind of int64
+      (** Remount with a fresh editor session, retaining the draft value. *)
   | Replace_source of string
   | Native_edit of Ui.Event.Payload.text_edit
+      (** Ignore obsolete sessions, non-increasing local revisions, future
+          document revisions and exact mount echoes. *)
   | Set_task_state of Journal_model.task_state
   | Toggle_task_intent
   | Add_attachment of Journal_asset_import.staged
@@ -38,6 +41,7 @@ type input_event =
   | Retry_requested
   | Lock_for_retry
   | Release_rejected_attempt
+      (** Only after a known-not-applied outcome was consumed and acknowledged. *)
   | Begin_submission
   | Await_confirmation
   | Finish_submission
@@ -60,22 +64,6 @@ include Stm_spec.S
    and type input_event := input_event
    and type output_instruction := output_instruction
 
-(** Install [next] before interpreting effects. Queue graph callbacks for later
-    serialized turns. *)
-
-val create : session_number:int64 -> source:string -> t
-
-(** Remount the same owned draft with a fresh editor session and unchanged value. *)
-val rebind : t -> session_number:int64 -> t
-
-val update_source : t -> source:string -> t
-val with_task_state : t -> Journal_model.task_state -> t
-val toggle_task_intent : t -> t
-
-(** Obsolete sessions, non-increasing local revisions, future document revisions
-    and exact mount echoes leave the current draft unchanged. *)
-val apply_text_edit : t -> Ui.Event.Payload.text_edit -> t
-
 (** Upper bound on attachments a draft capture may hold. *)
 val attachment_limit : int
 
@@ -88,10 +76,6 @@ val submission_source : t -> string
 (** Whether the draft can accept another attachment. A submission may lock
     attachment ownership even after the attempt reports a failure. *)
 val can_attach : t -> bool
-
-val add_attachment : t -> Journal_asset_import.staged -> t
-val remove_attachment : t -> token:string -> t
-val clear_attachments : t -> t
 
 (** For an admitted save, the captured block id and the attachments to import
     into it; [None] without a pending capture or attachments. *)
@@ -114,22 +98,7 @@ val admit_save
   -> creation_time:Journal_time.t
   -> t * Journal_graph_request.t option
 
-val fail : t -> message:string -> t
-val fail_attempt : t -> mutation_id:string -> block_id:string -> message:string -> t
 val retry : t -> t * Journal_graph_request.t option
-val lock_for_retry : t -> t
-
-(** Only after a known-not-applied outcome was consumed and acknowledged. *)
-val release_rejected_attempt : t -> t
-
-val retain_chain : t -> Journal_graph_mutation_confirmation.Pure_insertion.t -> t
-
-val retain_child_chain : t -> command:Journal_graph_projection.create_child ->
-  Journal_graph_mutation_confirmation.Pure_insertion.t -> t
-
-(** Freeze submission ownership independently of subsequent editor changes. *)
-val begin_submission : t -> t
-val await_confirmation : t -> t
 
 (** Consume only a settled submission. Retain newer text as an editable draft;
     the caller transfers the original attachments before consuming this value. *)

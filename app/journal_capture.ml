@@ -441,29 +441,6 @@ let show t =
     t.retry_identity_locked (List.length t.pending_attachments)
 ;;
 
-let create ~session_number ~source =
-  match initial { session_number; source } with Ok t -> t | Error _ -> .
-;;
-
-let rebind t ~session_number = (step t (Rebind session_number)).next
-let update_source t ~source = (step t (Replace_source source)).next
-let apply_text_edit t edit = (step t (Native_edit edit)).next
-let with_task_state t task_state = (step t (Set_task_state task_state)).next
-let toggle_task_intent t = (step t Toggle_task_intent).next
-let add_attachment t staged = (step t (Add_attachment staged)).next
-let remove_attachment t ~token = (step t (Remove_attachment token)).next
-let clear_attachments t = (step t Clear_attachments).next
-let lock_for_retry t = (step t Lock_for_retry).next
-let release_rejected_attempt t = (step t Release_rejected_attempt).next
-let begin_submission t = (step t Begin_submission).next
-let await_confirmation t = (step t Await_confirmation).next
-let fail t ~message = (step t (Fail message)).next
-let fail_attempt t ~mutation_id ~block_id ~message =
-  (step t (Fail_attempt { mutation_id; block_id; message })).next
-;;
-let retain_chain t chain = (step t (Retain_capture_chain chain)).next
-let retain_child_chain t ~command chain = (step t (Retain_child_chain (command, chain))).next
-
 let finish_submission t =
   match step t Finish_submission with
   | { next; effects = [] } -> Some next

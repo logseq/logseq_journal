@@ -548,7 +548,8 @@ let apply_detail_response t ~request_generation projection =
               && loading.block_id
                  = Journal_model.id projection.Journal_graph_projection.root ->
          let detail =
-           Journal_detail.create ~session_number:loading.session_number projection
+           Journal_detail.initial { session_number = loading.session_number; projection }
+           |> Result.get_ok
          in
          settle_initial
            { t with
@@ -637,7 +638,7 @@ let apply_child_created t ~child ~parent =
   in
   let t = if drafts = t.drafts then t else { t with drafts } in
   map_details t ~f:(fun detail ->
-    Journal_detail.apply_child_created detail ~child ~parent)
+    (Journal_detail.step detail (Child_created { child; parent })).next)
 ;;
 
 let apply_child_failure t ~block_id ~message =
@@ -1694,55 +1695,3 @@ module Test = struct
       (QCheck.Gen.oneof_list (List.filter (precond state) events))
   ;;
 end
-
-(* Compatibility helpers for existing pure scenario tests. Production callers
-   submit events and interpret the returned instructions. *)
-let dispatch t event = (step t event).next
-let requests effects =
-  List.map (function Send_graph_request request -> request | Discard_staged_attachment _ -> assert false) effects
-;;
-let open_detail t ~block_id ~request_generation =
-  dispatch t (Open_detail (prepare_open t ~block_id, request_generation))
-;;
-let open_favorite t ~request_generation item =
-  let target = prepare_open t ~block_id:(favorite_block_id item) in
-  let { next; effects } = step t (Open_detail (target, request_generation)) in
-  next, List.nth_opt (requests effects) 0
-;;
-let select_destination t destination = dispatch t (Select_destination destination)
-let back t = dispatch t Back
-let pop_to_root t = dispatch t Pop_to_root
-let background t = dispatch t Background
-let graph_unavailable t = dispatch t Graph_unavailable
-let runtime_replaced t = dispatch t Runtime_replaced
-let apply_detail_response t ~request_generation projection =
-  dispatch t (Detail_loaded (request_generation, projection))
-;;
-let apply_detail_failure ?block_id ?(stale_cursor = false) t ~request_generation ~missing ~message =
-  dispatch t (Detail_failed { block_id; request_generation; stale_cursor; missing; message })
-;;
-let apply_missing_detail t ~request_generation =
-  apply_detail_failure t ~request_generation ~missing:true ~message:"Block unavailable"
-;;
-let observe_loading_delay t ~entry_id ~request_generation ~elapsed =
-  dispatch t (Observe_loading_delay { entry_id; request_generation; elapsed })
-;;
-let load_initial t =
-  let { next; effects } = step t Load_initial in
-  next, requests effects
-;;
-let retry t ~entry_id ~request_generation =
-  let { next; effects } = step t (Retry_detail { entry_id; request_generation }) in
-  next, List.nth_opt (requests effects) 0
-;;
-let retry_detail = retry ~entry_id:None
-let retry_detail_at t ~entry_id = retry t ~entry_id:(Some entry_id)
-let update_detail t detail = dispatch t (Update_detail { entry_id = None; detail })
-let update_detail_at t ~entry_id detail = dispatch t (Update_detail { entry_id = Some entry_id; detail })
-let apply_child_created t ~child ~parent = dispatch t (Child_created { child; parent })
-let apply_child_failure t ~block_id ~message = dispatch t (Child_failed { block_id; message })
-let restore_drafts t retained = dispatch t (Restore_drafts retained)
-let commit_delete t ~block_id =
-  let { next; effects } = step t (Commit_delete block_id) in
-  next, List.map (function Discard_staged_attachment file -> file | Send_graph_request _ -> assert false) effects
-;;

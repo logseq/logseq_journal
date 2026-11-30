@@ -78,9 +78,9 @@
     the host applies it through the same serialized coordinator turn:
     {[
       let app_turn (state : AC.t ref) (runner : AR.t) (event : AC.event) =
-        let transition = AC.step !state event in
+        let transition = AC.Machine.step !state event in
         state := transition.next;
-        List.iter (AR.submit runner) transition.instructions
+        List.iter (AR.submit runner) transition.effects
 
       let journal_reply
           (state : AC.t ref)
@@ -88,9 +88,9 @@
         AC.reply (AC.view !state) ticket
 
       let forget_consumed_reply state runner ticket =
-        let transition = AC.step !state (AC.Forget ticket) in
+        let transition = AC.Machine.step !state (AC.Forget ticket) in
         state := transition.next;
-        List.iter (AR.submit runner) transition.instructions
+        List.iter (AR.submit runner) transition.effects
     ]}
 
     [None] from [AC.reply] means pending; [Answered (Ok None)] means the page is
@@ -128,12 +128,12 @@
     {v
       AR.create
         -> queued AC.Worker_bound binding
-        -> AC.step
+        -> AC.Machine.step
         -> private AC.Bootstrap instruction
         -> AR.submit
         -> existing Service registration + authoritative baseline/replay
         -> queued AC.Bootstrap_received (binding, A.Ready projection)
-        -> AC.step
+        -> AC.Machine.step
     v}
 
     [AR.create] success is not [Ready]. [Ready] with no resident graphs is valid
@@ -191,7 +191,7 @@
         -> Service response and existing mailbox
         -> AR.on_event
         -> queued AC.Completed (ticket, reply)
-        -> AC.step, AC.reply, business projection and UI
+        -> AC.Machine.step, AC.reply, business projection and UI
     v}
 
     App tickets, actual accepted mailbox IDs and Worker request/effect tickets are

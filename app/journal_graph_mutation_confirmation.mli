@@ -150,19 +150,7 @@ module Pure_insertion : sig
      and type input_event := input_event
      and type output_instruction := output_instruction
 
-  (**
-      The synchronous helpers call [step] and return its typed acceptance or
-      refusal. A refusal leaves the input chain unchanged. *)
-
   val stage_intent : Worker.session -> stage -> (Worker.durable_intent,Worker.error) result
-  val bind : t -> index:int -> round:int64 -> intent:Worker.durable_intent
-    -> presentation:Worker.presentation -> (t, Worker.error) result
-  val rebind_ack : t -> index:int -> round:int64 -> intent:Worker.durable_intent
-    -> presentation:Worker.presentation -> (t, Worker.error) result
-  val retarget : t -> command:Journal_graph_projection.create_child
-    -> resolved_status:Graph.Uuid.t option -> (t,string) result
-  val retarget_capture : t -> command:Journal_graph_projection.capture
-    -> resolved_status:Graph.Uuid.t option -> (t,string) result
 
   (**
       Old rounds and callbacks outside their owning phase are ignored. Unknown
