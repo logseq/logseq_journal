@@ -418,11 +418,22 @@ extension EnvironmentValues {
     private(set) var atTop = false
     #if os(iOS)
     weak var scrollView: UIScrollView?
+    private weak var suspendedScrollView: UIScrollView?
     weak var cover: UIView?
     private enum Phase { case fadingOut, jumping, waitingForLayout, fadingIn }
     private var phase: Phase?
     private var pending: (id: UUID, token: Int64, complete: (Int64, String) -> Void)?
     private var restoredOffset: (y: CGFloat, complete: (CGFloat) -> Void)?
+    func suspendScrollPosition(retaining: Bool) {
+      suspendedScrollView = retaining ? scrollView : nil
+    }
+    func resumeScrollPosition() -> CGFloat? {
+      defer { suspendedScrollView = nil }
+      guard let scrollView, scrollView === suspendedScrollView, scrollView.window != nil else {
+        return nil
+      }
+      return scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+    }
     func cancelRestore() { restoredOffset = nil }
     func restoreOffset(_ y: CGFloat, complete: @escaping (CGFloat) -> Void) {
       restoredOffset = (y, complete)
@@ -701,6 +712,24 @@ extension EnvironmentValues {
     private var scrollIdentity: String? {
       guard let scope = graphScrollScope, let key = properties?.retention_key else { return nil }
       return "\(context.nodeID):\(scope.pageID):\(key)"
+    }
+
+    private func bindScrollPositionOnAppearance() {
+      #if os(iOS)
+      let retainedOffset = topScroll.resumeScrollPosition()
+      if let retainedOffset, let scope = graphScrollScope, let key = properties?.retention_key,
+        boundScrollIdentity == scrollIdentity {
+        // The retained List can adjust its pixel offset to keep the same rows
+        // visible when content changes under a pushed destination.
+        restoringPosition = false
+        topScroll.geometryChanged(retainedOffset <= 1)
+        if scope.records {
+          graphScrollOffsets?.write(page: scope.pageID, list: key, y: retainedOffset)
+        }
+        return
+      }
+      #endif
+      restoreScrollPosition()
     }
 
     private func restoreScrollPosition() {
@@ -1081,7 +1110,7 @@ extension EnvironmentValues {
           bindPresentationLayout()
           prepared.bind(context)
           scrollMounted = true
-          restoreScrollPosition()
+          bindScrollPositionOnAppearance()
           scrollProxy = proxy
           performPendingScroll()
           observeScrollRequests()
@@ -1091,7 +1120,11 @@ extension EnvironmentValues {
         topScroll.presentationLayout = nil
         presentedScrollIdentity = nil
         scrollMounted = false
+        #if os(iOS)
+        topScroll.suspendScrollPosition(retaining: !restoringPosition && boundScrollIdentity != nil)
+        #else
         boundScrollIdentity = nil
+        #endif
         restoringPosition = true
         restorationY = nil
         cancelPull()
@@ -1115,6 +1148,9 @@ extension EnvironmentValues {
         topScroll.cancel()
         pendingScroll = nil
         prepared.dispose()
+        #if os(iOS)
+        topScroll.suspendScrollPosition(retaining: false)
+        #endif
         topScroll.handledToken = 0
         topScroll.geometryChanged(false)
         prepared.bind(context)
