@@ -7447,11 +7447,12 @@ let test_application_token_control ~saturated ~failure () =
        let packet = Journal_platform.id_token_request request |> Bytes.to_string in
        if saturated
        then (
-         for _ = 1 to 32 do
+         let capacity = 128 in
+         for _ = 1 to capacity do
            send S.Get_graph_state
          done;
-         wait "32 undrained data responses" (fun () ->
-           W.For_testing.pending_output_count client = 32);
+         wait "undrained data responses reach capacity" (fun () ->
+           W.For_testing.pending_output_count client = capacity);
          Alcotest.(check bool)
            "ordinary lane is Full"
            true

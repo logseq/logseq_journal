@@ -665,14 +665,16 @@ let with_control_fixture ?crash run =
     (fun () -> run client (Option.get (Atomic.get ticket)) replies latest control_count)
 ;;
 
+let data_capacity = 128
+
 let test_control_bypasses_full_data_and_waiting_handlers () =
   with_control_fixture (fun client ticket replies _ _ ->
-    let ids = List.init 32 (fun i -> Worker.send client (Data i) |> accepted) in
+    let ids = List.init data_capacity (fun i -> Worker.send client (Data i) |> accepted) in
     control_wait "all data permits are occupied" (fun () ->
       let metrics = Worker.Private.metrics (Worker.Private.pack_client client) in
-      metrics.active_handlers = 2 && metrics.waiting_request_fibers = 30);
+      metrics.active_handlers = 2 && metrics.waiting_request_fibers = data_capacity - 2);
     T.require
-      (Worker.send client (Data 32) = Worker.Full)
+      (Worker.send client (Data data_capacity) = Worker.Full)
       "data backpressure remains Full";
     T.require
       (Worker.send_control client (Reply (ticket, 1)) = Worker.Control_accepted)
@@ -687,11 +689,11 @@ let test_control_bypasses_full_data_and_waiting_handlers () =
       (Worker.For_testing.pending_control_count client <= 2)
       "control storage is bounded";
     control_wait "all data responds without draining first" (fun () ->
-      Worker.For_testing.pending_output_count client = 32);
+      Worker.For_testing.pending_output_count client = data_capacity);
     T.require
-      (Worker.send client (Data 33) = Worker.Full)
+      (Worker.send client (Data (data_capacity + 1)) = Worker.Full)
       "control did not steal or enlarge data reservations";
-    let events = Worker.For_testing.drain_events client ~max_events:64 in
+    let events = Worker.For_testing.drain_events client ~max_events:data_capacity in
     let completed =
       List.filter_map
         (function
@@ -700,7 +702,7 @@ let test_control_bypasses_full_data_and_waiting_handlers () =
           | _ -> None)
         events
     in
-    T.require (List.length completed = 32) "every accepted data request completes once";
+    T.require (List.length completed = data_capacity) "every accepted data request completes once";
     List.iteri
       (fun i id ->
          T.require (List.mem (id, i) completed) "ordinary response identities survive")
@@ -1360,7 +1362,7 @@ let test_real_auth_control ~transition () =
                  |> accepted);
             let full = ref false
             and admissions = ref 0 in
-            while (not !full) && !admissions < 32 do
+            while (not !full) && !admissions <= data_capacity do
               match Worker.send client Service.Get_graph_state with
               | Worker.Accepted _ -> incr admissions
               | Worker.Full -> full := true
