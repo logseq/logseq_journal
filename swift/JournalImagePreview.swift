@@ -419,6 +419,7 @@ import UIKit
       pageIndicator.textAlignment = .center
       pageIndicator.isAccessibilityElement = true
       pageIndicator.accessibilityIdentifier = "journal-media-page-indicator"
+      pageIndicator.isHidden = preview.itemCount <= 1
       preview.onPageChanged = { [weak self] in self?.updateNavigation() }
       updateNavigation()
       save.onBusyChanged = { [weak self] busy in
@@ -428,13 +429,17 @@ import UIKit
           busy ? Self.text("Saving…", "正在保存…") : Self.text("Save to Photos", "保存到相册")
       }
       addChild(preview)
-      preview.view.translatesAutoresizingMaskIntoConstraints = false
-      view.addSubview(preview.view)
+      // The navigation bar offsets its title to fit the current page's
+      // buttons. A separate row stays centered across images and videos.
+      let content = UIStackView(arrangedSubviews: [pageIndicator, preview.view])
+      content.axis = .vertical
+      content.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(content)
       NSLayoutConstraint.activate([
-        preview.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-        preview.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-        preview.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-        preview.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        content.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+        content.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        content.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+        content.bottomAnchor.constraint(equalTo: view.bottomAnchor),
       ])
       preview.didMove(toParent: self)
       dismissPan.maximumNumberOfTouches = 1
@@ -456,16 +461,12 @@ import UIKit
       let page = preview.currentPage
       navigationItem.rightBarButtonItems =
         page is ImagePage ? [saveButton, shareButton, rotateButton] : [shareButton]
-      guard preview.itemCount > 1, let page else {
-        navigationItem.titleView = nil
-        return
-      }
+      guard preview.itemCount > 1, let page else { return }
       let position = (page.index + 1).formatted()
       let count = preview.itemCount.formatted()
       pageIndicator.text = "\(position) / \(count)"
       pageIndicator.accessibilityLabel = String(
         format: Self.text("Item %1$@ of %2$@", "第 %1$@ 项，共 %2$@ 项"), position, count)
-      navigationItem.titleView = pageIndicator
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
