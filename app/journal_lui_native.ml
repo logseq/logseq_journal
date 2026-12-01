@@ -109,7 +109,8 @@ let decode_event = function
   | _ -> None
 ;;
 
-let mount ?key ~payload ?payload_signal ~children ?on_event identifier context parent =
+let mount ?key ~payload ?payload_signal ~children ?on_event identifier =
+  Lui_elements.custom (fun context parent ->
   let node = Lui_ui.extension context identifier in
   Option.iter (Lui_ui.key context node) key;
   Lui_ui.extension_property context node "payload" (StringValue payload);
@@ -126,27 +127,28 @@ let mount ?key ~payload ?payload_signal ~children ?on_event identifier context p
     on_event;
   Lui_elements.attach context parent node;
   Lui_elements.mount_children context node children;
-  node
+  node)
 ;;
 
 let list ?key ~payload ?(scroll_request = "null") ?scroll_request_signal ?on_event children : Lui_elements.t =
-  fun context parent ->
-  let node = mount ?key ~payload ~children ?on_event list_identifier context parent in
+  Lui_elements.custom (fun context parent ->
+  let node =
+    Lui_elements.mount context ?parent
+      (mount ?key ~payload ~children ?on_event list_identifier)
+  in
   (match scroll_request_signal with
    | None -> Lui_ui.extension_property context node "scroll_request" (StringValue scroll_request)
    | Some source ->
      let values = Signal.map (fun json -> StringValue json) source in
      Signal.on_dispose context.Lui_ui.ui_scope (fun () -> Signal.dispose_signal values);
      Lui_ui.extension_property_signal context node "scroll_request" values);
-  node
+  node)
 ;;
 
 let image_preview ?key ~payload ?on_event children : Lui_elements.t =
-  fun context parent ->
-  mount ?key ~payload ~children ?on_event image_preview_identifier context parent
+  mount ?key ~payload ~children ?on_event image_preview_identifier
 ;;
 
 let video_thumbnail ~payload ~on_event : Lui_elements.t =
-  fun context parent ->
-  mount ~payload ~children:[] ~on_event video_thumbnail_identifier context parent
+  mount ~payload ~children:[] ~on_event video_thumbnail_identifier
 ;;

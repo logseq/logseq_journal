@@ -130,9 +130,10 @@ def probe_compiler(prefix):
 SYMBOL_GROUPS = {
     'sqlite3': re.compile(r'^sqlite3_'), 'gmp': re.compile(r'^__gmp'),
     'libzstd': re.compile(r'^ZSTD_'),
+    'sdl3': re.compile(r'^SDL_'),
     'zlib': re.compile(r'^(?:zlibVersion|adler32|crc32|compress|uncompress|inflate|deflate|gz)'),
 }
-LIBRARY_GROUPS = {'sqlite3': 'sqlite3', 'gmp': 'gmp', 'zstd': 'libzstd', 'z': 'zlib'}
+LIBRARY_GROUPS = {'sqlite3': 'sqlite3', 'gmp': 'gmp', 'zstd': 'libzstd', 'SDL3': 'sdl3', 'z': 'zlib'}
 
 
 def native_link_checks(prefix, libraries):

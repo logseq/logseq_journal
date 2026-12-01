@@ -302,7 +302,7 @@ let view
         (match store with
          | None -> render entry
          | Some store ->
-           V.of_lui (fun context parent ->
+           V.of_lui (Lui_elements.scoped (fun context ->
              let block_id = Journal_model.id entry.block in
              let current =
                Signal.state context.Lui_ui.ui_scheduler (Store.find store block_id)
@@ -319,9 +319,7 @@ let view
                (function
                  | None -> Journal_view.mount (V.column [])
                  | Some entry -> Journal_view.mount (render entry))
-               (Signal.value current)
-               context
-               parent))
+               (Signal.value current))))
       | Day_continuation { day; _ } ->
         (match Timeline.day_error state ~day with
          | None -> V.loading ~message:"Loading more journal entries" ()
@@ -405,7 +403,7 @@ let view
   in
   (match store with
    | None -> collection (scroll_target (Timeline.scroll_target state))
-   | Some store -> V.of_lui (fun context parent ->
+   | Some store -> V.of_lui (Lui_elements.scoped (fun context ->
        let command = Signal.state context.Lui_ui.ui_scheduler
          (scroll_target (Store.scroll_target store)) in
        let unsubscribe = Store.subscribe_scroll store (fun () ->
@@ -413,7 +411,7 @@ let view
        Signal.on_dispose context.ui_scope (fun () ->
          unsubscribe ();
          Signal.dispose_signal (Signal.value command));
-       Ui.mount (collection ~scroll_target_signal:(Signal.value command) None) context parent))
+       Ui.mount (collection ~scroll_target_signal:(Signal.value command) None))))
   |> fun content -> V.of_lui
     (Journal_lui_native.mount ~key:"journal-timeline-mode"
        ~payload:{|{"mode":"timeline-interaction"}|}

@@ -71,7 +71,7 @@ let content { kind; capture; saving; enabled; error; assets } ~on_action =
       (* The shared buttons composite has no disabled state. Native leaf buttons
          retain the same glass capsule and 44-point hit areas. *)
       let action ~label ~icon source =
-        Lui_elements.button
+        Lui_elements.icon_button
           ~label ~icon:(`app icon) ~variant:`ghost ~size:`icon
           ~foreground:"foreground" ~width:44 ~height:44 ~disabled
           ~on_press:(fun _ -> if not disabled then on_action (Attach source))

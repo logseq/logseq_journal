@@ -1184,7 +1184,7 @@ let () =
   (* Journal uses the upstream native host ABI decoder; keep the OCaml
      installation and Apple package on the same validated revision. *)
   let compatible_lui_revision =
-    "git+https://github.com/logseq/lui.git#93b209713acd852094af085737762e59161e2265"
+    "git+https://github.com/logseq/lui.git#3c1a014633c665b93d6ea6617a0f65db5fed53e7"
   in
   List.iter
     (fun relative -> require_occurrences root relative compatible_lui_revision 1)

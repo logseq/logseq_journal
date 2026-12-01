@@ -107,12 +107,8 @@ for tracked in sources + [source]:
 lui_probe_host.stage(host, app_swift=source.read_text(),
                      bundle_id='org.logseq.journal.warm-start-probe',
                      display_name='Logseq Journal')
-# Reuse a resolution file when present; a Git worktree need not contain the
-# original checkout's untracked SwiftPM lock. The isolated host resolves its
-# dependencies against the explicitly supplied LUI package source.
 resolution = root/'swift/Package.resolved'
 if resolution.is_file():
-    shutil.copy2(resolution, host/'swift/Package.resolved')
     record['swiftPackageResolution'] = hashlib.sha256(resolution.read_bytes()).hexdigest()
 
 for case in ['valid', 'missing']:

@@ -6871,6 +6871,8 @@ let test_local_account_failure_retries_local_discovery ?(typed_reason=false) ?(r
 
 (* The App owns deferred admission; public Worker delivery lets a newer native
    event run before a capacity-release callback, without replacing either owner. *)
+let worker_data_capacity = 128
+
 let test_pending_auth_never_replays_older_identity ~newer_accepted () =
   let module W = Logseq_db_worker_lui.Journal_worker in
   let observed = ref [] in
@@ -6927,7 +6929,7 @@ let test_pending_auth_never_replays_older_identity ~newer_accepted () =
       match W.send client Service.Get_graph_state with
       | Accepted request_id -> filled_requests := request_id :: !filled_requests; fill (remaining - 1)
       | Full -> () | _ -> failwith "fixture stopped" in
-    fill 128;
+    fill (worker_data_capacity + 1);
     hooks.platform_event (payload "A"); ignore (hooks.pump ());
     Alcotest.(check bool) "older native identity reached Full admission" true (List.mem (Some "A") !observed);
     hooks.platform_event (payload "B");
@@ -7447,11 +7449,11 @@ let test_application_token_control ~saturated ~failure () =
        let packet = Journal_platform.id_token_request request |> Bytes.to_string in
        if saturated
        then (
-         for _ = 1 to 32 do
+         for _ = 1 to worker_data_capacity do
            send S.Get_graph_state
          done;
-         wait "32 undrained data responses" (fun () ->
-           W.For_testing.pending_output_count client = 32);
+         wait "undrained data responses reach capacity" (fun () ->
+           W.For_testing.pending_output_count client = worker_data_capacity);
          Alcotest.(check bool)
            "ordinary lane is Full"
            true

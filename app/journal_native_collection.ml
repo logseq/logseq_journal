@@ -179,10 +179,10 @@ let view
     sections in
   (match scroll_target_signal with
    | None -> list ()
-   | Some source -> V.of_lui (fun context parent ->
+   | Some source -> V.of_lui (Lui_elements.scoped (fun context ->
        let requests = Signal.map scroll_request source in
        Signal.on_dispose context.Lui_ui.ui_scope (fun () -> Signal.dispose_signal requests);
-       Ui.mount (list ~scroll_request_signal:requests ()) context parent))
+       Ui.mount (list ~scroll_request_signal:requests ()))))
   |> V.Viewport.Vertical.with_test_id test_id
   |> V.Viewport.Vertical.overlay
        ~key:(Ui.Key.string "journal-empty-presentation")

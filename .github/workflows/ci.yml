@@ -61,11 +61,11 @@ jobs:
           exit "$result"
       - name: Prepare native system libraries before cache lookup
         run: |
-          brew install pkg-config gmp sqlite zlib zstd openssl@3
+          brew install pkg-config gmp sqlite zlib zstd sdl3 openssl@3
           openssl_bin="$(brew --prefix openssl@3)/bin"
           "$openssl_bin/openssl" version
           echo "$openssl_bin" >> "$GITHUB_PATH"
-          echo "PKG_CONFIG_PATH=$(brew --prefix gmp)/lib/pkgconfig:$(brew --prefix sqlite)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix gmp)/lib/pkgconfig:$(brew --prefix sqlite)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig:$(brew --prefix sdl3)/lib/pkgconfig" >> "$GITHUB_ENV"
       - name: Prepare optional controlled SQLite provider
         run: python3 .agents/skills/journal-build/scripts/prepare_ci_sqlite.py
       - name: Resolve declared dependency sources

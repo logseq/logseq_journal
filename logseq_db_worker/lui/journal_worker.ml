@@ -419,8 +419,8 @@ type packed_client =
 let client_phase client = (Atomic.get client.lifecycle).phase
 let stop_requested client = (Atomic.get client.lifecycle).stop_requested
 
-let request_capacity = 32
-let response_capacity = 32
+(* Every admitted request reserves a response slot until its reply is drained. *)
+let request_capacity = 128
 let injected_capacity = 1024
 let no_duration = -1L
 let now_ns () = Mtime_clock.elapsed_ns ()
@@ -500,7 +500,7 @@ let prepare ~runtime_epoch ~worker_generation service config =
     ; control_pending = Atomic.make false
     ; classify_control
     ; next_control_topic = 0
-    ; responses = Journal_bounded_mailbox.Reserved.create ~capacity:response_capacity
+    ; responses = Journal_bounded_mailbox.Reserved.create ~capacity:request_capacity
     ; pushes = Journal_bounded_mailbox.Coalesced.create ~capacity:push_topic_count
     ; injected = Journal_bounded_mailbox.Fifo.create ~capacity:injected_capacity
     ; lifecycle = Atomic.make lifecycle

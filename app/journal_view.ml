@@ -68,6 +68,8 @@ let element ?key ?test_id mount =
 ;;
 
 let mount t = t.mount
+let mount_element view context parent = Lui_elements.mount context ?parent view
+let custom_element ?key build = element ?key (Lui_elements.custom build)
 let int_of_float_nan v = int_of_float (Float.round v)
 
 (* lui icon properties accept built-in names or [app:<slug>] custom names; the
@@ -134,8 +136,8 @@ let node_is_standard context node =
 let modify f t =
   { t with
     mount =
-      (fun context parent ->
-        let node = t.mount context parent in
+      Lui_elements.custom (fun context parent ->
+        let node = mount_element t.mount context parent in
         if node_is_standard context node then f context node;
         node)
   }
@@ -568,18 +570,18 @@ module View = struct
 
   let with_test_id test_id t =
     let mount context parent =
-      let node = t.mount context parent in
+      let node = mount_element t.mount context parent in
       (* Extension nodes carry only extension properties; standard props like
          the accessibility identifier don't apply to them. *)
       if node_is_standard context node
       then Lui_ui.accessibility_identifier context node (Test_id.to_string test_id);
       node
     in
-    { t with test_id = Some (Test_id.to_string test_id); mount }
+    { t with test_id = Some (Test_id.to_string test_id); mount = Lui_elements.custom mount }
   ;;
 
   let of_lui mount = element mount
-  let empty ?key:_ () = element (fun _context _parent -> 0)
+  let empty ?key:_ () = custom_element (fun _ _ -> 0)
 
   let text
         ?key
@@ -813,15 +815,20 @@ module View = struct
       | None -> Option.map Button_style.lui_variant style
     in
     let result =
-      element
-        ?key
-        (Lui_elements.button
-           ~disabled:(not enabled)
-           ?variant
-           ~autofocus
-           ~on_press:(fun _ -> invoke on_press Event.Payload.Unit)
-           (* Leaf controls carry label/icon as properties, not child nodes. *)
-           [ leaf_label child.label_content ])
+      element ?key (Lui_elements.scoped (fun _ ->
+        let on_press () = invoke on_press Event.Payload.Unit in
+        match child.label_content with
+        | Some { title; icon = Some icon } when !icon_only ->
+          Lui_elements.icon_button ~label:title ~icon:(journal_icon icon)
+            ~disabled:(not enabled) ~autofocus ~variant:`ghost ~foreground:"foreground"
+            ~on_press
+            [ Lui_elements.dynamic (fun _ node ->
+                icon_only_collapsed_nodes := node :: !icon_only_collapsed_nodes) ]
+        | label ->
+          let text = Option.fold ~none:"" ~some:(fun l -> l.title) label in
+          let icon = Option.bind label (fun l -> Option.map journal_icon l.icon) in
+          Lui_elements.button ~text ?icon ~disabled:(not enabled)
+            ?variant ~autofocus ~on_press []))
     in
     { result with
       control_label = Option.map (fun label -> label.title) child.label_content
@@ -830,8 +837,7 @@ module View = struct
 
   let text_edit_handler ~session_id ~document_revision ~accepted_local_revision ~on_edit =
     let local_revision = ref accepted_local_revision in
-    function
-    | Lui_protocol.TextChanged (_, text) ->
+    fun text ->
       local_revision := Journal_ids.Text_input.Local_revision.succ !local_revision;
       invoke
         on_edit
@@ -843,16 +849,13 @@ module View = struct
            ; selection = { start_utf16 = 0; end_utf16 = 0 }
            ; composing = None
            })
-    | _ -> ()
   ;;
 
   (* The shared composer composite owns the content-sized capsule, bounded
      [composer-input] textarea, attachments, feedback and action row. Journal
      keeps its revision-aware edit payloads by
-     translating the composer's raw [on_input] events through the same
-     per-mount local-revision bookkeeping. The composite's
-     textarea cannot be disabled, so [~enabled] state is carried only by the
-     actions and the send button (the model drops edits while saving). *)
+     translating the composer's text input through per-mount local-revision
+     bookkeeping. *)
   let composer
         ?key
         ?accessibility_identifier
@@ -872,7 +875,7 @@ module View = struct
         ~on_send
         ()
     =
-    element ?key (fun context parent ->
+    element ?key (Lui_elements.scoped (fun context ->
       Lui_element_combine.composer
         ?accessibility_identifier
         ?label
@@ -890,11 +893,9 @@ module View = struct
              ~document_revision
              ~accepted_local_revision
              ~on_edit)
-        ~on_submit:(fun _ -> invoke on_submit Event.Payload.Unit)
-        ~on_send:(fun _ -> invoke on_send Event.Payload.Unit)
-        ()
-        context
-        parent)
+        ~on_submit:(fun () -> invoke on_submit Event.Payload.Unit)
+        ~on_send:(fun () -> invoke on_send Event.Payload.Unit)
+        ()))
   ;;
 
   type buttons_action =
@@ -908,7 +909,7 @@ module View = struct
         { buttons_action_label : string
         ; buttons_action_icon : string
         ; buttons_action_text : string option
-        ; buttons_action_menu : Lui_elements.t list
+        ; buttons_action_menu : Lui_elements.dropdown_menu_item_el list
         ; buttons_action_on_dismiss : Event.handler option
         }
 
@@ -986,7 +987,7 @@ module View = struct
         ?on_limit_reached:_
         ()
     =
-    element ?key (fun context parent ->
+    element ?key (Lui_elements.scoped (fun _ ->
       Lui_elements.secure_field
         ~text:(Text_editing.Value.text value)
         ~placeholder:prompt
@@ -999,10 +1000,8 @@ module View = struct
              ~document_revision
              ~accepted_local_revision
              ~on_edit)
-        ~on_submit:(fun _ -> invoke on_submit Event.Payload.Unit)
-        []
-        context
-        parent)
+        ~on_submit:(fun () -> invoke on_submit Event.Payload.Unit)
+        []))
   ;;
 
   let labeled_content ?key ~label ~value () =
@@ -1086,9 +1085,9 @@ module View = struct
      overlay stack — grow/container_relative_frame alone leave it a
      zero-height strip. *)
   let tap_area ?key ~on_press () =
-    element ?key (fun context parent ->
+    custom_element ?key (fun context parent ->
       let node =
-        Lui_elements.column ~grow:1.0 [ Lui_elements.spacer [] ] context parent
+        mount_element (Lui_elements.column ~grow:1.0 [ Lui_elements.spacer [] ]) context parent
       in
       Lui_ui.bool_property context node Lui_protocol.PressEnabled true;
       Lui_ui.on_event context node (fun event ->
@@ -1109,16 +1108,16 @@ module View = struct
 
   module Section = struct
     let create ?key ?header_text ?footer entries =
-      element ?key (fun context parent ->
+      custom_element ?key (fun context parent ->
         let card =
-          Lui_element_combine.settings_section
+          mount_element (Lui_element_combine.settings_section
             ?title:header_text
             ~rows:(List.map (fun (entry : Keyed.t) -> entry.view.mount) entries)
-            ()
+            ())
             context
             parent
         in
-        Option.iter (fun footer -> ignore (footer.mount context parent)) footer;
+        Option.iter (fun footer -> ignore (mount_element footer.mount context parent)) footer;
         card)
     ;;
   end
@@ -1151,7 +1150,7 @@ module View = struct
        principal title, and trailing icon-only actions grouped in a capsule.
        lui has no chrome node, so the shim reproduces that layout inline. *)
     let mount_icon_only (item : item) : Lui_elements.t =
-      fun context parent ->
+      Lui_elements.custom (fun context parent ->
       let previous = !icon_only
       and previous_nodes = !icon_only_collapsed_nodes in
       icon_only := true;
@@ -1161,7 +1160,7 @@ module View = struct
           icon_only := previous;
           icon_only_collapsed_nodes := previous_nodes)
         (fun () ->
-           let mounted = item.content.mount context parent in
+           let mounted = mount_element item.content.mount context parent in
            if mounted <> 0
            then (
              Lui_ui.key context mounted item.item_key;
@@ -1171,7 +1170,7 @@ module View = struct
                (fun node ->
                   if node_is_standard context node then Lui_ui.width context node 40)
                !icon_only_collapsed_nodes);
-           mounted)
+           mounted))
     ;;
 
     (* Cancellation glyphs retain the original accessible label and action.
@@ -1187,7 +1186,7 @@ module View = struct
             icon_only := previous;
             icon_only_collapsed_nodes := previous_nodes)
           (fun () ->
-             let node = item.content.mount context parent in
+             let node = mount_element item.content.mount context parent in
              if node_is_standard context node
              then (
                Lui_ui.width context node 44;
@@ -1200,35 +1199,41 @@ module View = struct
           (toolbar_control_props_to_yojson
              { mode = "toolbar-control"; title = Option.value item.content.control_label ~default:"Close" }
            |> Yojson.Safe.to_string)
-        ~children:[ child ]
+        ~children:[ Lui_elements.custom child ]
         Journal_lui_native.chrome_identifier
     ;;
 
-    let nav_button ~icon ~label ~on_press : Lui_elements.t =
-      (* Icon-only button: the schema rejects empty text + icon without an
-         accessibility label. *)
-      Lui_elements.button
-        ~text:""
+    let nav_button ~icon ~label ~on_press =
+      Lui_elements.toolbar_icon_button
         ~label
         ~icon:(journal_icon icon)
         ~variant:`ghost
         ~foreground:"foreground"
-        ~on_press:(fun _ -> on_press ())
+        ~on_press
         []
     ;;
 
     let flexible_space : Lui_elements.t = Lui_elements.spacer ~grow:1.0 []
 
     let mount_items items =
-      element (fun context parent ->
+      element (Lui_elements.scoped (fun _ ->
         (* Items hoist into the platform chrome by placement: each
            `placement` toolbar emits its children as system ToolbarItems
            (the navigation bar's leading/principal/trailing areas on iOS,
            the window toolbar on macOS).
            Hosts without chrome hoisting render the toolbar's inline row
            content instead, so this row keeps the emulated arrangement. *)
-        let emit_bar placement children : Lui_elements.t =
-          Lui_elements.toolbar ~label:"navigation" ~toolbar_gap:16 ~placement children
+        let emit_custom_bar placement children =
+          (* Journal's native chrome extensions are valid runtime children
+             but are outside the built-in toolbar element capability. *)
+          Lui_elements.custom (fun context parent ->
+            let node = Lui_ui.toolbar context in
+            Lui_ui.accessibility_label context node "navigation";
+            Lui_ui.int_property context node Lui_protocol.Gap 16;
+            Lui_ui.placement context node placement;
+            Lui_elements.attach context parent node;
+            Lui_elements.mount_children context node children;
+            node)
         in
         let of_placement p =
           List.filter (fun (item : item) -> item.placement = Some p) items
@@ -1247,8 +1252,7 @@ module View = struct
           ~padding_vertical:4
           ((if nav_can_pop
             then
-              [ emit_bar
-                  "navigation"
+              [ Lui_elements.toolbar ~label:"navigation" ~toolbar_gap:16 ~placement:`navigation
                   (match !nav_bar with
                    | Some { nav_can_pop = true; nav_on_change; nav_remaining; _ } ->
                      [ nav_button ~icon:"chevron.left" ~label:"Back" ~on_press:(fun () ->
@@ -1261,7 +1265,7 @@ module View = struct
             else [])
            @ (if cancellation <> []
               then
-                [ emit_bar
+                [ emit_custom_bar
                     "cancellation-action"
                     (List.map mount_cancellation cancellation)
                 ]
@@ -1269,41 +1273,38 @@ module View = struct
            @ [ flexible_space ]
            @ (match principal, !nav_bar with
               | [], Some { nav_title = title; _ } when title <> "" ->
-                [ emit_bar
-                    "principal"
-                    [ Lui_elements.text ~value:title ~style_class:"semibold" [] ]
+                [ Lui_elements.toolbar ~label:"navigation" ~toolbar_gap:16 ~placement:`principal
+                    [ Lui_elements.toolbar_text ~value:title ~style_class:"semibold" [] ]
                 ]
               | [], _ -> []
               | _ :: _, _ ->
-                [ emit_bar
+                [ emit_custom_bar
                     "principal"
                     (List.map
-                       (fun (item : item) (context : Lui_ui.ui_context) parent ->
-                          let mounted = item.content.mount context parent in
+                       (fun (item : item) -> Lui_elements.custom (fun context parent ->
+                          let mounted = mount_element item.content.mount context parent in
                           if mounted <> 0
                           then (
                             Lui_ui.key context mounted item.item_key;
                             if node_is_standard context mounted
                             then Lui_ui.style_class context mounted "semibold");
-                          mounted)
+                          mounted))
                        principal)
                 ])
            @ [ flexible_space ]
            @ List.concat_map
                (fun (placement, items) ->
                   if items <> []
-                  then [ emit_bar placement (List.map mount_icon_only items) ]
+                  then [ emit_custom_bar placement (List.map mount_icon_only items) ]
                   else [])
                [ "primary-action", of_placement Primary_action
                ; "automatic", List.filter (fun (i : item) -> i.placement = None) items
                ; "secondary-action", of_placement Secondary_action
-               ])
-          context
-          parent)
+               ])))
     ;;
 
     let create ?key ~items t =
-      element ?key (fun context parent ->
+      element ?key (Lui_elements.scoped (fun _ ->
         Lui_elements.column
           ~grow:1.0
           ((if
@@ -1311,13 +1312,11 @@ module View = struct
               || Option.fold ~none:false ~some:(fun bar -> bar.nav_can_pop) !nav_bar
             then [ (mount_items items).mount ]
             else [])
-           @ [ (fun context parent ->
-                 let body = t.mount context parent in
+           @ [ Lui_elements.custom (fun context parent ->
+                 let body = mount_element t.mount context parent in
                  if node_is_standard context body then Lui_ui.grow context body 1.0;
                  body)
-             ])
-          context
-          parent)
+             ])))
     ;;
   end
 
@@ -1420,16 +1419,16 @@ module View = struct
       let respond token result =
         invoke on_response (Event.Payload.Confirmation_response { token; result })
       in
-      element ?key:view.key (fun context parent ->
+      custom_element ?key:view.key (fun context parent ->
         match request with
-        | None -> view.mount context parent
+        | None -> mount_element view.mount context parent
         | Some request ->
           let node =
             match parent with
             | Some parent -> parent
-            | None -> view.mount context None
+            | None -> mount_element view.mount context None
           in
-          ignore (view.mount context (Some node));
+          ignore (mount_element view.mount context (Some node));
           let cancels, confirms =
             List.partition
               (fun (action : action) -> action.role = Button_role.Cancel)
@@ -1465,7 +1464,7 @@ module View = struct
                         [])
                    request.actions)
           in
-          ignore (dialog_mount context (Some node));
+          ignore (mount_element dialog_mount context (Some node));
           node)
     ;;
 
@@ -1764,7 +1763,7 @@ module View = struct
           | "row_event" -> Option.iter dispatch_row wire.payload
           | _ -> ()
       in
-      element ?key (fun context parent ->
+      element ?key (Lui_elements.scoped (fun context ->
         let requests = Option.map (fun source ->
           let mapped = Signal.map encode_scroll_request source in
           Signal.on_dispose context.Lui_ui.ui_scope (fun () -> Signal.dispose_signal mapped);
@@ -1775,9 +1774,7 @@ module View = struct
           ~scroll_request:(encode_scroll_request scroll_request)
           ?scroll_request_signal:requests
           ~on_event
-          (List.map (fun element -> element.mount) contents)
-          context
-          parent)
+          (List.map (fun element -> element.mount) contents)))
     ;;
   end
 
@@ -1794,7 +1791,7 @@ module View = struct
       =
       element
         ?key
-        (fun context parent ->
+        (Lui_elements.scoped (fun context ->
          let disabled_signal = Option.map (fun source ->
            let mapped = Signal.map not source in
            Signal.on_dispose context.Lui_ui.ui_scope (fun () -> Signal.dispose_signal mapped);
@@ -1810,7 +1807,7 @@ module View = struct
            ~icon_placement:`trailing
            (* A list-item must carry text or children; mount the label as the
               item content so composite labels render too. *)
-           [ label.mount ] context parent)
+           [ label.mount ]))
     ;;
   end
 
@@ -1832,7 +1829,7 @@ module View = struct
        system navigation title, which the chrome hides — an empty title
        renders no bar content. *)
     let create ?key ~title ~on_path_change ~path root =
-      element ?key (fun context parent ->
+      custom_element ?key (fun context parent ->
         let top =
           match List.rev path with
           | [] -> None
@@ -1864,13 +1861,13 @@ module View = struct
           (fun () ->
              (* Fill the hosting column so the emulated bar rows pin to the top
              instead of the whole page centering vertically. *)
-             Lui_elements.column
+             mount_element (Lui_elements.column
                ~grow:1.0
-               [ (fun context parent ->
+               [ Lui_elements.custom (fun context parent ->
                    let mounted =
                      match top with
-                     | None -> root.mount context parent
-                     | Some destination -> destination.content.mount context parent
+                     | None -> mount_element root.mount context parent
+                     | Some destination -> mount_element destination.content.mount context parent
                    in
                    (* Extension nodes live outside the standard prop store —
                     set_prop on one raises; they expand through their own
@@ -1878,7 +1875,7 @@ module View = struct
                    if node_is_standard context mounted
                    then Lui_ui.grow context mounted 1.0;
                    mounted)
-               ]
+               ])
                context
                parent))
     ;;
@@ -1905,7 +1902,8 @@ module View = struct
           ~content
           base
       =
-      element ?key (fun context parent ->
+      element ?key
+        (
         Lui_elements.column
           ~grow:1.0
           (base.mount
@@ -1913,13 +1911,13 @@ module View = struct
            (if presented
             then
               [ Lui_elements.sheet
-                  ~text:(if String.equal title "" then "Sheet" else title)
+                  ~title:(if String.equal title "" then "Sheet" else title)
                   ~style_class:"navigation-content navigation-inline-title"
                   ?sizing:
                     (Option.bind sizing (function
                        | Automatic -> None
-                       | Form -> Some "form"
-                       | Fitted -> Some "fitted"))
+                       | Form -> Some `form
+                       | Fitted -> Some `fitted))
                   ?detents:
                     (Option.map
                        (fun values ->
@@ -1939,9 +1937,7 @@ module View = struct
                      else None)
                   [ content.mount ]
               ]
-            else []))
-          context
-          parent)
+            else [])))
     ;;
   end
 
@@ -1966,7 +1962,7 @@ module View = struct
           choices
           ()
       =
-      element ?key (fun context parent ->
+      custom_element ?key (fun context parent ->
         let choice_radio (choice : choice) : Lui_elements.radio_el =
           Lui_elements.radio
             ~key:(Int64.to_string choice.id)
@@ -1977,16 +1973,15 @@ module View = struct
                | _ -> None)
             ~on_change:(fun _ -> invoke on_select (Event.Payload.Int64 choice.id))
             ~on_press:(fun _ -> invoke on_select (Event.Payload.Int64 choice.id))
-            ~on_toggle:(fun event ->
-              match event with
-              | Lui_protocol.ToggleChanged (_, true) ->
-                invoke on_select (Event.Payload.Int64 choice.id)
-              | _ -> ())
+            ~on_toggle:(fun checked ->
+              if checked then invoke on_select (Event.Payload.Int64 choice.id))
             ?accessibility_identifier:choice.label.test_id
             [ leaf_label choice.label.label_content ]
         in
         let node =
-          Lui_elements.radio_group ?label (List.map choice_radio choices) context parent
+          mount_element
+            (Lui_elements.radio_group ~label:(Option.value label ~default:"Options")
+               (List.map choice_radio choices)) context parent
         in
         if not enabled then Lui_ui.disabled context node true;
         node)
@@ -2010,12 +2005,12 @@ module View = struct
 
     let to_elements ~on_select entries =
       List.map
-        (fun entry context parent ->
+        (fun entry -> Lui_elements.scoped_dropdown_menu_item (fun context ->
            let disabled_signal = Option.map (fun source ->
              let mapped = Signal.map not source in
              Signal.on_dispose context.Lui_ui.ui_scope (fun () -> Signal.dispose_signal mapped);
              mapped) entry.enabled_signal in
-           Lui_elements.menu_item
+           Lui_elements.dropdown_menu_item
              ~key:(Int64.to_string entry.id)
              ?accessibility_identifier:entry.test_id
              ~text:(if String.length entry.title = 0 then " " else entry.title)
@@ -2023,7 +2018,7 @@ module View = struct
              ~disabled:(not entry.enabled) ?disabled_signal
              ?variant:(Button_role.lui_variant entry.role)
              ~on_press:(fun _ -> invoke on_select (Event.Payload.Int64 entry.id))
-             [] context parent)
+             []))
         entries
     ;;
   end
@@ -2076,7 +2071,7 @@ module Native_widget = struct
 
   let mount extension ?key ~props ~on_event ~children context parent =
     let payload = Bytes.to_string (extension.Extension.encode_props props) in
-    Journal_lui_native.mount
+    mount_element (Journal_lui_native.mount
       ?key
       ~payload
       ~children:(List.map (fun child -> child.mount) children)
@@ -2084,13 +2079,13 @@ module Native_widget = struct
         match decode extension event with
         | Ok decoded -> on_event decoded
         | Error source -> report_event_error "decodeExtensionEvent" source)
-      extension.Extension.identifier
+      extension.Extension.identifier)
       context
       parent
   ;;
 
   let widget extension ?key ~props ?props_signal ~on_event ?(children = []) () =
-    element ?key (fun context parent ->
+    custom_element ?key (fun context parent ->
       let node = mount extension ?key ~props ~on_event ~children context parent in
       Option.iter
         (fun source ->

@@ -304,7 +304,7 @@ class CacheBoundaryTests(unittest.TestCase):
                        CI_COMPILER='ocaml-base-compiler.5.5.0', CI_OPAM_VERSION='2.6.1',
                        PKG_CONFIG_PATH=':'.join(str(Path(subprocess.check_output(
                            ['brew', '--prefix', name], text=True).strip()) / 'lib/pkgconfig')
-                           for name in ('gmp', 'sqlite', 'zlib', 'zstd')),
+                           for name in ('gmp', 'sqlite', 'zlib', 'zstd', 'sdl3')),
                        CI_OPAM_REPOSITORY='git+https://github.com/ocaml/opam-repository.git#' + 'a' * 40)
             with patch.dict(os.environ, env, clear=True):
                 baseline = ci.cache_identity(f.journal)

@@ -115,6 +115,8 @@ private let receivePatch: PatchCallback = { source in
       (.virtualWindow(node: node, generation: node + 1, first: node + 2, last: node + 3,
         pins: [node + 4, node + 5]),
         "virtualWindow:\(node + 1):\(node + 2):\(node + 3):\(node + 4),\(node + 5)"),
+      (.virtualRetention(owner: node, ticket: node + 1, receipt: "日记\0📓"),
+        "virtualRetention:\(node + 1):日记\0📓"),
       (.picked(node: node, payload: payload), "picked:" + payload),
       (
         .extension(

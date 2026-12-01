@@ -37,6 +37,9 @@ struct JournalCapturePresentation: UIViewControllerRepresentable {
     init(content: AnyView, interactive: Bool) {
       waiting = interactive
       super.init(rootView: content)
+      // LUI can update the hosted composer without updating its parent.
+      // Invalidate the outer measurement when the hosted content grows.
+      sizingOptions = [.intrinsicContentSize]
     }
 
     @MainActor required dynamic init?(coder: NSCoder) { return nil }

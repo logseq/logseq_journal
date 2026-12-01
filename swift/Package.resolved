@@ -1,0 +1,15 @@
+{
+  "originHash" : "8ec8be7a2cb6eff37297d1cad416d3e4fc9b14b79a2c72e502789d5e8e0b2f91",
+  "pins" : [
+    {
+      "identity" : "swiftdraw",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swhitty/SwiftDraw.git",
+      "state" : {
+        "revision" : "dbb4ef98824053ead8c83fa866c2c6054fb41809",
+        "version" : "0.24.0"
+      }
+    }
+  ],
+  "version" : 3
+}
