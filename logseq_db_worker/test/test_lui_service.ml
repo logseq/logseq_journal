@@ -1273,7 +1273,7 @@ let test_real_auth_control ~transition () =
                | Worker.Response { request_id; outcome = Cancelled; _ } ->
                  cancelled := request_id :: !cancelled
                | _ -> ())
-             (Worker.For_testing.drain_events client ~max_events:64)
+             (Worker.For_testing.drain_events client ~max_events:(data_capacity + 1))
          in
          let permit_online () =
            let startup : Service.startup_facts = Option.get !current_startup in
