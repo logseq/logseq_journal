@@ -173,7 +173,17 @@ import UIKit
 
   final class ImagePage: Page, UIScrollViewDelegate {
     private let scroll = UIScrollView()
+    private let zoomContent = UIView()
     private let image = UIImageView()
+    private var quarterTurns = 0
+    private lazy var uprightSize = [
+      image.widthAnchor.constraint(equalTo: zoomContent.widthAnchor),
+      image.heightAnchor.constraint(equalTo: zoomContent.heightAnchor),
+    ]
+    private lazy var sidewaysSize = [
+      image.widthAnchor.constraint(equalTo: zoomContent.heightAnchor),
+      image.heightAnchor.constraint(equalTo: zoomContent.widthAnchor),
+    ]
     var isZoomed: Bool { scroll.zoomScale > scroll.minimumZoomScale }
 
     override func viewDidLoad() {
@@ -191,25 +201,73 @@ import UIKit
       image.contentMode = .scaleAspectFit
       image.isAccessibilityElement = true
       image.accessibilityLabel = url.deletingPathExtension().lastPathComponent
+      let chinese = Locale.current.language.languageCode?.identifier == "zh"
+      image.accessibilityCustomActions = [
+        UIAccessibilityCustomAction(name: chinese ? "切换缩放" : "Toggle Zoom") { [weak self] _ in
+          guard let self else { return false }
+          let viewport = scroll.bounds
+          toggleZoom(at: scroll.convert(CGPoint(x: viewport.midX, y: viewport.midY), to: zoomContent))
+          return true
+        },
+      ]
       scroll.translatesAutoresizingMaskIntoConstraints = false
+      zoomContent.translatesAutoresizingMaskIntoConstraints = false
       image.translatesAutoresizingMaskIntoConstraints = false
       view.addSubview(scroll)
-      scroll.addSubview(image)
+      scroll.addSubview(zoomContent)
+      zoomContent.addSubview(image)
       NSLayoutConstraint.activate([
         scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
         scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         scroll.topAnchor.constraint(equalTo: view.topAnchor),
         scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        image.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-        image.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-        image.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-        image.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-        image.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
-        image.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+        zoomContent.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+        zoomContent.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+        zoomContent.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+        zoomContent.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+        zoomContent.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+        zoomContent.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+        image.centerXAnchor.constraint(equalTo: zoomContent.centerXAnchor),
+        image.centerYAnchor.constraint(equalTo: zoomContent.centerYAnchor),
       ])
+      fitRotatedImage()
+
+      let doubleTap = UITapGestureRecognizer(target: self, action: #selector(zoomByDoubleTap(_:)))
+      doubleTap.numberOfTapsRequired = 2
+      scroll.addGestureRecognizer(doubleTap)
     }
 
-    func viewForZooming(in scrollView: UIScrollView) -> UIView? { image }
+    func setRotation(quarterTurns: Int) {
+      guard self.quarterTurns != quarterTurns else { return }
+      self.quarterTurns = quarterTurns
+      if isViewLoaded { fitRotatedImage() }
+    }
+
+    private func fitRotatedImage() {
+      scroll.setZoomScale(scroll.minimumZoomScale, animated: false)
+      // Swap the image's fitting box for a sideways turn. The scroll view
+      // always zooms an unrotated container with the viewport's dimensions.
+      NSLayoutConstraint.deactivate(uprightSize + sidewaysSize)
+      NSLayoutConstraint.activate(quarterTurns.isMultiple(of: 2) ? uprightSize : sidewaysSize)
+      image.transform = CGAffineTransform(rotationAngle: CGFloat(quarterTurns) * .pi / 2)
+    }
+
+    @objc private func zoomByDoubleTap(_ gesture: UITapGestureRecognizer) {
+      toggleZoom(at: gesture.location(in: zoomContent))
+    }
+
+    private func toggleZoom(at point: CGPoint) {
+      if isZoomed {
+        scroll.setZoomScale(scroll.minimumZoomScale, animated: true)
+        return
+      }
+      let width = scroll.bounds.width / 2
+      let height = scroll.bounds.height / 2
+      scroll.zoom(to: CGRect(x: point.x - width / 2, y: point.y - height / 2,
+                             width: width, height: height), animated: true)
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { zoomContent }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
       // At fit size the outer page controller owns horizontal input. Once
@@ -220,6 +278,7 @@ import UIKit
 
   final class Gallery: UIPageViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
     private let items: [Media]
+    private var rotations: [Int: Int] = [:]
     private weak var activeVideo: VideoPage?
     private var visible = false
     var onPageChanged: (() -> Void)?
@@ -237,6 +296,14 @@ import UIKit
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     var currentPage: Page? { viewControllers?.first as? Page }
+    var itemCount: Int { items.count }
+
+    func rotateCurrentImage() {
+      guard let image = currentPage as? ImagePage else { return }
+      let quarterTurns = ((rotations[image.index] ?? 0) + 1) % 4
+      rotations[image.index] = quarterTurns
+      image.setRotation(quarterTurns: quarterTurns)
+    }
 
     override func viewDidLoad() {
       super.viewDidLoad()
@@ -260,7 +327,10 @@ import UIKit
 
     private func page(at index: Int) -> Page {
       let item = items[index]
-      return item.video ? VideoPage(index: index, url: item.url) : ImagePage(index: index, url: item.url)
+      if item.video { return VideoPage(index: index, url: item.url) }
+      let image = ImagePage(index: index, url: item.url)
+      image.setRotation(quarterTurns: rotations[index] ?? 0)
+      return image
     }
 
     private func adjacent(to controller: UIViewController, offset: Int) -> UIViewController? {
@@ -284,6 +354,15 @@ import UIKit
     }
 
     func pageViewController(
+      _ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]
+    ) {
+      // UIKit can reuse a previously created neighbor when paging back.
+      if let image = pendingViewControllers.first as? ImagePage {
+        image.setRotation(quarterTurns: rotations[image.index] ?? 0)
+      }
+    }
+
+    func pageViewController(
       _ pageViewController: UIPageViewController, didFinishAnimating finished: Bool,
       previousViewControllers: [UIViewController], transitionCompleted completed: Bool
     ) {
@@ -293,8 +372,7 @@ import UIKit
     }
   }
 
-  /// Standard navigation keeps Save visible above native paging and zooming.
-  /// Save and Share read the native current controller's URL on each tap.
+  /// Standard navigation keeps the page indicator and actions above the pager.
   final class Screen: UIViewController, UIGestureRecognizerDelegate {
     let preview: Gallery
     var onClose: (() -> Void)?
@@ -310,6 +388,11 @@ import UIKit
 
     private lazy var shareButton = UIBarButtonItem(
       systemItem: .action, primaryAction: UIAction { [weak self] _ in self?.shareCurrent() })
+    private lazy var rotateButton = UIBarButtonItem(
+      primaryAction: UIAction(title: "", image: UIImage(systemName: "rotate.right")) { [weak self] _ in
+        self?.preview.rotateCurrentImage()
+      })
+    private let pageIndicator = UILabel()
     private lazy var dismissPan = UIPanGestureRecognizer(target: self, action: #selector(dismissBySwipe))
 
     init(preview: Gallery) {
@@ -327,8 +410,17 @@ import UIKit
       navigationItem.leftBarButtonItem = JournalImagePreview.closeButton(
         identifier: "journal-image-close", onClose: { [weak self] in self?.onClose?() })
       saveButton.accessibilityIdentifier = "journal-save-current-image"
-      preview.onPageChanged = { [weak self] in self?.updateActions() }
-      updateActions()
+      rotateButton.accessibilityIdentifier = "journal-image-rotate"
+      rotateButton.accessibilityLabel = Self.text("Rotate 90° Clockwise", "顺时针旋转 90°")
+      pageIndicator.font = .preferredFont(forTextStyle: .subheadline)
+      pageIndicator.adjustsFontForContentSizeCategory = true
+      pageIndicator.adjustsFontSizeToFitWidth = true
+      pageIndicator.minimumScaleFactor = 0.75
+      pageIndicator.textAlignment = .center
+      pageIndicator.isAccessibilityElement = true
+      pageIndicator.accessibilityIdentifier = "journal-media-page-indicator"
+      preview.onPageChanged = { [weak self] in self?.updateNavigation() }
+      updateNavigation()
       save.onBusyChanged = { [weak self] busy in
         self?.saveButton.isEnabled = !busy
         self?.shareButton.isEnabled = !busy
@@ -360,9 +452,20 @@ import UIKit
       preview.setVisible(false)
     }
 
-    private func updateActions() {
+    private func updateNavigation() {
+      let page = preview.currentPage
       navigationItem.rightBarButtonItems =
-        preview.currentPage is ImagePage ? [saveButton, shareButton] : [shareButton]
+        page is ImagePage ? [saveButton, shareButton, rotateButton] : [shareButton]
+      guard preview.itemCount > 1, let page else {
+        navigationItem.titleView = nil
+        return
+      }
+      let position = (page.index + 1).formatted()
+      let count = preview.itemCount.formatted()
+      pageIndicator.text = "\(position) / \(count)"
+      pageIndicator.accessibilityLabel = String(
+        format: Self.text("Item %1$@ of %2$@", "第 %1$@ 项，共 %2$@ 项"), position, count)
+      navigationItem.titleView = pageIndicator
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -397,8 +500,7 @@ import UIKit
     private func shareCurrent() {
       guard let url = currentURL else { return }
       let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-      activity.popoverPresentationController?.barButtonItem =
-        navigationItem.rightBarButtonItems?.last
+      activity.popoverPresentationController?.barButtonItem = shareButton
       present(activity, animated: true)
     }
 
