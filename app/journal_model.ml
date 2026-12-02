@@ -687,8 +687,7 @@ module Title = struct
             cyclic := !cyclic || cycle;
             emit runs
           | External (target, content) ->
-            let url = if reference_style = Expanded || path = [] then Some target else None in
-            let runs, cycle = expand path depth styles url content in
+            let runs, cycle = expand path depth styles (Some target) content in
             cyclic := !cyclic || cycle;
             emit runs
           | Reference (target, token, label) ->
