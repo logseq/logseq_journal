@@ -168,18 +168,16 @@ module Coalesced = struct
         `Added))
   ;;
 
-  let drain t ~max_items =
+  let drain ?(compare = fun (left, _) (right, _) -> Int.compare left right) t ~max_items =
     validate_max_items "Bounded_mailbox.Coalesced.drain" max_items;
-    with_lock t (fun () ->
-      let topics = Hashtbl.to_seq_keys t.slots |> List.of_seq |> List.sort Int.compare in
-      let rec take remaining reversed = function
-        | _ when remaining = 0 -> List.rev reversed
-        | [] -> List.rev reversed
-        | topic :: rest ->
-          let value = Hashtbl.find t.slots topic in
-          Hashtbl.remove t.slots topic;
-          take (remaining - 1) ((topic, value) :: reversed) rest
-      in
-      take max_items [] topics)
+    if max_items = 0
+    then []
+    else
+      with_lock t (fun () ->
+        let selected =
+          Hashtbl.to_seq t.slots |> List.of_seq |> List.sort compare |> List.take max_items
+        in
+        List.iter (fun (topic, _) -> Hashtbl.remove t.slots topic) selected;
+        selected)
   ;;
 end

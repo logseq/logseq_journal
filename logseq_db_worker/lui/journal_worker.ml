@@ -1579,13 +1579,14 @@ let raw_events client ~max_events =
     in
     let remaining = remaining - List.length injected in
     let pushes =
+      (* The sequence check in [accepted_event] spans drain batches. *)
       Journal_bounded_mailbox.Coalesced.drain client.pushes ~max_items:remaining
+        ~compare:(fun (_, left) (_, right) ->
+          match left, right with
+          | Push left, Push right ->
+            ID.Worker.Push_sequence.compare left.push_sequence right.push_sequence
+          | _ -> 0)
       |> List.map snd
-      |> List.sort (fun left right ->
-        match left, right with
-        | Push left, Push right ->
-          ID.Worker.Push_sequence.compare left.push_sequence right.push_sequence
-        | _ -> 0)
     in
     let events = responses @ terminal @ injected @ pushes in
     decrement_pending_output_locked client (List.length events);
