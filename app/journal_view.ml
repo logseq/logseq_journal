@@ -72,14 +72,14 @@ let mount_element view context parent = Lui_elements.mount context ?parent view
 let custom_element ?key build = element ?key (Lui_elements.custom build)
 let int_of_float_nan v = int_of_float (Float.round v)
 
-(* lui icon properties accept built-in names or [app:<slug>] custom names; the
-   journal vocabulary is SF Symbol names, registered with the host backend under
-   their [app:]-slugged form (see JournalIcons.swift). *)
+(* LUI icon properties accept built-in names or [app:<slug>] custom names.
+   Journal registers SF Symbols and app assets under their [app:]-slugged
+   form (see JournalIcons.swift). *)
 let journal_icon_name name =
   "app:" ^ String.map (fun c -> if c = '.' then '-' else c) name
 ;;
 
-(* [Lui_elements] icon parameters are typed: journal symbols travel as
+(* [Lui_elements] icon parameters are typed: Journal icons travel as
    [`app]-registered icons, which [icon_value] writes back as the same
    app:slug [journal_icon_name] produces. *)
 let journal_icon name : Lui_elements.icon =

@@ -157,7 +157,7 @@ let content { kind; capture; saving; enabled; error; assets; bots } ~on_action =
            | Some (Error _) when id = 1L -> on_action Reload_bots
            | None | Some _ -> ())
         | _ -> ()) in
-      [ V.buttons ~actions:[ V.buttons_menu_action ~label:"Bot" ~icon:"cpu" ~on_select choices ] ()
+      [ V.buttons ~actions:[ V.buttons_menu_action ~label:"Bot" ~icon:"robot" ~on_select choices ] ()
         |> V.with_test_id (Ui.Test_id.string (scope ^ "-bot"))
       ]
   in
