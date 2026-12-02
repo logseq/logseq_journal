@@ -70,6 +70,11 @@ val attachment_limit : int
 (** Assets picked for this draft, awaiting attach-on-save. *)
 val pending_attachments : t -> Journal_asset_import.staged list
 
+val bot_tag : t -> Logseq_db_types.Graph_types.tag_summary option
+
+(** Set the bot for this draft while the capture identity is editable. *)
+val select_bot : t -> Logseq_db_types.Graph_types.tag_summary option -> t
+
 (** Exact draft text, or the first attachment's friendly title for a blank draft. *)
 val submission_source : t -> string
 

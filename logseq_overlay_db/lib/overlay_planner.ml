@@ -45,8 +45,10 @@ let append_children root parent =
 let append_identity root =
   let buffer=Buffer.create 128 in
   let rec emit (node:Types.append_node) =
-    Buffer.add_string buffer(Printf.sprintf "%s:%S:%s:[" (Graph.Uuid.to_string node.uuid)node.title
+    Buffer.add_string buffer(Printf.sprintf "%s:%S:%s:" (Graph.Uuid.to_string node.uuid)node.title
       (Option.fold ~none:"none" ~some:Graph.Uuid.to_string node.task_status));
+    Option.iter (fun tag -> Buffer.add_string buffer ("bot:" ^ Graph.Uuid.to_string tag ^ ":")) node.bot_tag;
+    Buffer.add_char buffer '[';
     Rrbvec.iteri(fun index child->if index>0 then Buffer.add_char buffer ';';emit child)node.children;
     Buffer.add_char buffer ']' in
   emit root;Buffer.contents buffer

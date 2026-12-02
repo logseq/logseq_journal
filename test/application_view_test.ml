@@ -4997,23 +4997,26 @@ let run_favorites_native_visibility
              "iOS draft does not rebuild Timeline"
              0
              (Option.value (Hashtbl.find_opt regions "timeline") ~default:0);
-           let dismiss =
-             Hashtbl.fold
-               (fun id values found ->
-                  if
-                    List.assoc_opt "press-enabled" values = Some (`Bool true)
-                    &&
-                    match List.assoc_opt "grow" values with
-                    | Some (`Int 1) | Some (`Float 1.) -> true
-                    | _ -> false
-                  then Some id
-                  else found)
-               props
-               None
+           let dismiss_capture () =
+             let dismiss =
+               Hashtbl.fold
+                 (fun id values found ->
+                    if
+                      List.assoc_opt "press-enabled" values = Some (`Bool true)
+                      &&
+                      match List.assoc_opt "grow" values with
+                      | Some (`Int 1) | Some (`Float 1.) -> true
+                      | _ -> false
+                    then Some id
+                    else found)
+                 props
+                 None
+             in
+             dispatch (Lui_protocol.Press (Option.get dismiss));
+             wait "iOS collapse removes editor" (fun () ->
+               Option.is_none (find "style-class" "composer-input"))
            in
-           dispatch (Lui_protocol.Press (Option.get dismiss));
-           wait "iOS collapse removes editor" (fun () ->
-             Option.is_none (find "style-class" "composer-input"));
+           dismiss_capture ();
            press_root "Capture";
            for _ = 1 to 10 do
              hooks.pump () |> consume;
@@ -5023,8 +5026,7 @@ let run_favorites_native_visibility
              "iOS reopen retains latest draft"
              true
              (Option.is_some (find "text" "iOS persistent draft"));
-           dispatch
-             (Lui_protocol.Press (Option.get (find "accessibility-label" "Discard draft"))));
+           dismiss_capture ());
          let connecting () =
            Hashtbl.fold
              (fun _ values found ->

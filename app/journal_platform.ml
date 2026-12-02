@@ -265,9 +265,11 @@ module Draft_store = struct
   type draft = { graph : string; parent : string option; capture : Journal_capture.t }
 
   module Wire = struct
+    module Graph = Logseq_db_types.Graph_types
     type asset = { name : string; title : string; kind : string } [@@deriving yojson]
     type draft =
       { graph : string; parent : string option; source : string; task : string option
+      ; bot_tag : Graph.tag_summary option [@default None]
       ; interrupted : bool; assets : asset list }
     [@@deriving yojson]
     type snapshot = { version : int; origin : string; user : string; drafts : draft list }
@@ -422,6 +424,7 @@ module Draft_store = struct
         |Journal_model.No_status->None |Default_status->Some "default"
         |Status id->Some id |Invalid_status _->fail "Draft task status is invalid." in
       Wire.{graph=draft.graph;parent=draft.parent;source=Journal_capture.source capture;task;
+        bot_tag=Journal_capture.bot_tag capture;
         interrupted=Journal_capture.retry_identity_locked capture || Journal_capture.phase capture=Saving;assets})drafts in
     validate wire;
     let encoded=Yojson.Safe.to_string(Wire.snapshot_to_yojson(snapshot t wire)) in
@@ -472,6 +475,7 @@ module Draft_store = struct
         let task=match draft.task with None->Journal_model.No_status
           |Some "default"->Default_status |Some id->Status id in
         let capture=(Journal_capture.step capture (Set_task_state task)).next in
+        let capture=Journal_capture.select_bot capture draft.bot_tag in
         let capture=List.fold_left(fun capture(asset:Wire.asset)->
           let temporary=Filename.temp_file "journal-import-recovered-" ".tmp" in
           staged_files:=temporary::!staged_files;

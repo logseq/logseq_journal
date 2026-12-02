@@ -2107,11 +2107,47 @@ let graph_tag_search database =
     | _ -> Alcotest.fail "a renamed tag did not invalidate continuation")
 ;;
 
+let bot_tag_search database =
+  let module J = Transit_core.Json in
+  let behavior = "bot namespace tag search" in
+  let uuid n = T.uuid (Printf.sprintf "77000000-0000-4000-8000-%012d" n) in
+  let add n = T.status_add (J.Int (31000 + n)) in
+  let tag n title =
+    [ add n "block/uuid" (J.Uuid (Graph.Uuid.to_string (uuid n)))
+    ; add n "block/name" (J.String (String.lowercase_ascii title))
+    ; add n "block/title" (J.String title)
+    ; add n "block/tags" (J.Keyword "logseq.class/Tag")
+    ]
+  in
+  let extends child parent =
+    add child "logseq.property.class/extends" (T.status_lookup (uuid parent))
+  in
+  T.apply_test_transaction database ~cursor:1
+    (tag 1 "Bot" @ tag 2 "Review" @ tag 3 "Writer" @ tag 4 "Bot/Literal" @ tag 5 "Nested"
+     @ [ extends 2 1; extends 3 1; extends 5 2 ]);
+  let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+  Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
+    let read prefix cursor =
+      Database.get_timeline_filter_tags snapshot ~prefix ~limit:1 ~cursor |> T.require_ok ~behavior
+    in
+    let first, next = read "#bot/" None in
+    let second, finished = read "#bot/" next in
+    let literal, _ = read "bot/" None in
+    let ids = List.map (fun (tag : Graph.tag_summary) -> tag.uuid) in
+    T.require
+      (ids first = [uuid 2] && ids second = [uuid 3] && finished = None && ids literal = [uuid 4])
+      "qualified search should page through direct child tags and preserve literal title search")
+;;
+
 let () =
   Alcotest.run "logseq_overlay_db reads"
     [ "public reads", cases
-    ; "graph tag search", [ Alcotest.test_case "graph-wide stable paging" `Quick
-        (fun () -> T.with_database ~behavior:"graph-wide tag search" graph_tag_search) ]
+    ; "graph tag search",
+      [ Alcotest.test_case "graph-wide stable paging" `Quick
+          (fun () -> T.with_database ~behavior:"graph-wide tag search" graph_tag_search)
+      ; Alcotest.test_case "bot namespace" `Quick
+          (fun () -> T.with_database ~behavior:"bot namespace tag search" bot_tag_search)
+      ]
     ; "tag catalogue",
       [ Alcotest.test_case "prefix paging and cursor isolation" `Quick tag_catalog_paging
       ; Alcotest.test_case "bounded catalogue construction" `Quick tag_catalog_candidate_budget

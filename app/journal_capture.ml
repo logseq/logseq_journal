@@ -141,6 +141,7 @@ type output_instruction =
 type t =
   { editor : Editor.t
   ; task_state : Journal_model.task_state
+  ; bot_tag : Logseq_db_types.Graph_types.tag_summary option
   ; phase : phase
   ; pending : capture_request option
   ; submitted_source : string option
@@ -155,6 +156,7 @@ let initial ({ session_number; source } : config) : (t, init_error) result =
   Ok
     { editor = Editor.create ~session_number ~source
     ; task_state = Journal_model.No_status
+    ; bot_tag = None
     ; phase = Editing
     ; pending = None
     ; submitted_source = None
@@ -171,6 +173,10 @@ let update_mode t = Editor.update_mode t.editor
 let value t = Editor.value t.editor
 let source t = Editor.source t.editor
 let task_state t = t.task_state
+let bot_tag t = t.bot_tag
+let bot_tag_uuid t =
+  Option.map (fun (tag : Logseq_db_types.Graph_types.tag_summary) -> tag.uuid) t.bot_tag
+;;
 let phase t = t.phase
 let retry_identity_locked t = t.retry_identity_locked
 let retained_chain t = t.retained_chain
@@ -217,6 +223,12 @@ let replace_attempt t =
   match t.phase with
   | Failed _ -> { t with phase = Editing; pending = None }
   | Editing | Saving -> t
+;;
+
+let select_bot t bot_tag =
+  if t.phase = Saving || t.retry_identity_locked || t.bot_tag = bot_tag
+  then t
+  else { (replace_attempt t) with bot_tag }
 ;;
 
 let attachment_limit = 9
@@ -324,6 +336,7 @@ let make_request t (save : save) =
       ; sibling_order = save.sibling_order
       ; source = submission_source t
       ; task_state = t.task_state
+      ; bot_tag = bot_tag_uuid t
       ; status_confirmation = t.task_state <> Journal_model.No_status
       ; status_intent_revision = 0L
       ; creation_time = save.creation_time
@@ -387,7 +400,7 @@ let step t event =
   | Finish_submission ->
     (match t.submitted_source with
      | Some submitted when not (String.equal submitted (source t)) ->
-       state { (release_attempt t) with pending_attachments = [] }
+       state { (release_attempt t) with pending_attachments = []; bot_tag = None }
      | _ -> { next = t; effects = [ Discard_draft ] })
   | Fail message
     when Option.is_some t.pending || Option.is_some t.submitted_source || t.retry_identity_locked ->
@@ -492,6 +505,7 @@ module Test : Stm_spec.TEST
   let same_state expected actual =
     expected.editor = actual.editor
     && expected.task_state = actual.task_state
+    && expected.bot_tag = actual.bot_tag
     && expected.phase = actual.phase
     && expected.pending = actual.pending
     && expected.submitted_source = actual.submitted_source
@@ -530,11 +544,11 @@ module Test : Stm_spec.TEST
         ; retry_identity_locked = true }
         next
     in
-    let released attachments =
+    let released attachments bot_tag =
       only
         { before with phase = Editing; pending = None; retained_chain = None
         ; submitted_source = None; retry_identity_locked = false
-        ; pending_attachments = attachments }
+        ; pending_attachments = attachments; bot_tag }
     in
     let failed message =
       only { before with phase = Failed message; retry_identity_locked = true }
@@ -637,6 +651,7 @@ module Test : Stm_spec.TEST
                  Journal_asset_import.staged_title staged
                | _ -> source before)
            && command.task_state = before.task_state
+           && command.bot_tag = bot_tag_uuid before
            && command.status_confirmation = (before.task_state <> Journal_model.No_status)
            && command.status_intent_revision = 0L
            && command.children = []
@@ -647,7 +662,7 @@ module Test : Stm_spec.TEST
          effects = [ Submit_capture request ] && same_state { before with phase = Saving } next
        | _ -> unchanged)
     | Lock_for_retry -> only { before with retry_identity_locked = true }
-    | Release_rejected_attempt -> released before.pending_attachments
+    | Release_rejected_attempt -> released before.pending_attachments before.bot_tag
     | Begin_submission -> effects = [] && submitted before.pending
     | Await_confirmation ->
       if before.submitted_source = None
@@ -655,7 +670,7 @@ module Test : Stm_spec.TEST
       else only { before with phase = Saving; retry_identity_locked = true }
     | Finish_submission ->
       if Option.exists (fun submitted -> submitted <> source before) before.submitted_source
-      then released []
+      then released [] None
       else next == before && effects = [ Discard_draft ]
     | Fail message ->
       if before.retry_identity_locked || Option.is_some before.submitted_source || Option.is_some before.pending

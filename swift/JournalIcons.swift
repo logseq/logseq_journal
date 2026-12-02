@@ -18,6 +18,7 @@ let journalIconNames: [String] = [
     "circle",
     "circle.fill",
     "clock",
+    "cpu",
     "doc",
     "doc.on.doc",
     "doc.text",

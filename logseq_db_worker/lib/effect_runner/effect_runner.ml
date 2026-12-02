@@ -1406,7 +1406,8 @@ let rec block_tree (value : Worker_pure_data.block_tree) : Overlay.block_tree =
 ;;
 
 let rec append_node (node:Worker_pure_data.append_node) : Overlay.append_node =
-  {uuid=node.block_id;title=node.title;task_status=node.task_status;children=Rrbvec.map append_node node.children}
+  {uuid=node.block_id;title=node.title;task_status=node.task_status;bot_tag=node.bot_tag;
+   children=Rrbvec.map append_node node.children}
 ;;
 
 let journal_append_title format day =

@@ -293,12 +293,14 @@ val change_ack_through : change_ack -> string
 
 type append_intent = Logseq_db_worker_contract.Worker_pure_mutation.append_intent
 
-(** Persist the complete bounded root/child/status payload and normalized stable
+(** Persist the complete bounded root/child/status payload, optional root bot
+    tag, and normalized stable
     identity before first send. Retries reuse it; a changed choice creates a new
     intent even for A -> B -> A. Worker resolves an existing Web-created journal
     page by day; it must not assume the App's candidate UUID became the page. *)
 val append_intent
-  :  session
+  :  ?bot_tag:Uuid.t
+  -> session
   -> mutation_id:Uuid.t
   -> block_id:Uuid.t
   -> day:journal_day

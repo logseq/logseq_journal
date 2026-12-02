@@ -4930,10 +4930,10 @@ module Child_chain_fixture = struct
     let resolved_status=match task_state with Journal_model.Status id->Some(uuid id)|_->None in
     let initial,action=if not append then C.start ~command ~page ~resolved_status ~insert |> Result.get_ok
       else let capture:Journal_graph_projection.capture={mutation_id=command.mutation_id;block_id=command.block_id;
-        source=command.source;sibling_order=command.sibling_order;creation_time=command.creation_time;children=[];
+        source=command.source;sibling_order=command.sibling_order;creation_time=command.creation_time;children=[];bot_tag=None;
         task_state=command.task_state;status_confirmation=command.status_confirmation;status_intent_revision=command.status_intent_revision} in
       C.start_capture ~command:capture ~resolved_status
-        ~root:Worker_pure_data.{block_id=child;title=command.source;task_status=resolved_status;children=Rrbvec.empty}
+        ~root:Worker_pure_data.{block_id=child;title=command.source;task_status=resolved_status;bot_tag=None;children=Rrbvec.empty}
       |> Result.get_ok in
     let confirm index intent presentation =
       let id=W.durable_intent_id intent in
@@ -5127,11 +5127,11 @@ let test_capture_chain_freezes_complete_payload () =
   let command:Journal_graph_projection.capture={mutation_id=fixture.command.mutation_id;
     block_id=fixture.command.block_id;sibling_order=fixture.command.sibling_order;
     source=fixture.command.source;task_state=Journal_model.No_status;
-    status_confirmation=false;status_intent_revision=0L;creation_time=fixture.command.creation_time;
+    bot_tag=None;status_confirmation=false;status_intent_revision=0L;creation_time=fixture.command.creation_time;
     children=[child]} in
-  let root:Worker_pure_data.append_node={block_id=uuid command.block_id;title=command.source;task_status=None;
+  let root:Worker_pure_data.append_node={block_id=uuid command.block_id;title=command.source;task_status=None;bot_tag=None;
     children=Rrbvec.singleton Worker_pure_data.{block_id=uuid child.block_id;title=child.source;
-      task_status=(match child_status_a with Status id->Some(uuid id)|_->assert false);children=Rrbvec.empty}} in
+      task_status=(match child_status_a with Status id->Some(uuid id)|_->assert false);bot_tag=None;children=Rrbvec.empty}} in
   let state,_=C.start_capture ~command ~resolved_status:None ~root |> Result.get_ok in
   let original=F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage state 0) |> Result.get_ok) in
   require(Result.is_error(C.retarget_capture state ~command:{command with source="Changed"} ~resolved_status:None))
@@ -5720,7 +5720,7 @@ let () =
   let command:Journal_graph_projection.capture={mutation_id=fixture.command.mutation_id;
     block_id=fixture.command.block_id;sibling_order=fixture.command.sibling_order;
     source=fixture.command.source;task_state=Journal_model.Default_status;creation_time=fixture.command.creation_time;
-    children=[];status_confirmation=false;status_intent_revision=0L} in
+    children=[];bot_tag=None;status_confirmation=false;status_intent_revision=0L} in
   let request=R.submit runtime(Capture{calendar_generation=Journal_calendar.generation calendar;command}) |> only in
   let intent=R.worker_intent runtime request fixture.session |> Result.get_ok in
   let wire=F.W.encode_durable_intent intent in

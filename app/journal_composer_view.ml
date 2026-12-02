@@ -4,6 +4,7 @@ module V = Ui.View
 type kind = Capture | Append
 
 type assets = { camera : bool }
+type bot_tag = Logseq_db_types.Graph_types.tag_summary
 
 type props =
   { kind : kind
@@ -12,6 +13,7 @@ type props =
   ; enabled : bool
   ; error : string option
   ; assets : assets option
+  ; bots : (bot_tag Rrbvec.t, string) result option
   }
 
 type action =
@@ -19,7 +21,8 @@ type action =
   | Toggle_task of bool
   | Save
   | Close
-  | Discard
+  | Select_bot of bot_tag option
+  | Reload_bots
   | Attach of Journal_asset_import.source
   | Remove_attachment of string
 
@@ -37,7 +40,7 @@ let can_submit ~capture ~saving ~enabled =
   && Journal_capture.can_save capture
 ;;
 
-let content { kind; capture; saving; enabled; error; assets } ~on_action =
+let content { kind; capture; saving; enabled; error; assets; bots } ~on_action =
   let scope = scope kind in
   let title = title kind in
   let ignored = Ui.Event.Handler.create (fun _ -> ()) in
@@ -114,21 +117,49 @@ let content { kind; capture; saving; enabled; error; assets } ~on_action =
                       ())
                  pending)))
   in
-  let discard =
-    if
-      kind = Capture && Journal_capture.phase capture = Journal_capture.Editing
-    then
-      [ V.buttons
-          ~actions:
-            [ V.buttons_action
-                ~label:"Discard draft"
-                ~icon:"trash"
-                ~on_press:(Ui.Event.Handler.create ~name:"journal-action" (fun _ -> on_action Discard))
-                ()
-            ]
-          ()
+  let selected_bot = Journal_capture.bot_tag capture in
+  let bot =
+    match kind with
+    | Append -> []
+    | Capture ->
+      let can_select = enabled && not saving && not (Journal_capture.retry_identity_locked capture) in
+      let is_selected (tag : bot_tag) =
+        Option.exists (fun (selected : bot_tag) -> selected.uuid = tag.uuid) selected_bot
+      in
+      let choices =
+        match bots with
+        | None -> [ V.Menu.action ~id:1L ~title:"Loading bots…" ~enabled:false () ]
+        | Some (Error _) ->
+          [ V.Menu.action ~id:1L ~title:"Retry loading bots" ~enabled:can_select () ]
+        | Some (Ok tags) when Rrbvec.is_empty tags ->
+          [ V.Menu.action ~id:1L ~title:"No bots found" ~enabled:false () ]
+        | Some (Ok tags) ->
+          Rrbvec.mapi
+            (fun index (tag : bot_tag) ->
+               V.Menu.action ~id:(Int64.of_int (index + 1)) ~title:tag.title
+                 ?icon:(if is_selected tag then Some "checkmark.circle" else None)
+                 ~enabled:can_select ())
+            tags
+          |> Rrbvec.to_list
+      in
+      let choices =
+        match selected_bot with
+        | None -> choices
+        | Some _ -> V.Menu.action ~id:0L ~title:"No bot" ~enabled:can_select () :: choices
+      in
+      let on_select = Ui.Event.Handler.create ~name:"journal-action" (function
+        | Ui.Event.Payload.Int64 0L when can_select -> on_action (Select_bot None)
+        | Ui.Event.Payload.Int64 id when can_select && id > 0L ->
+          (match bots with
+           | Some (Ok tags) when id <= Int64.of_int (Rrbvec.length tags) ->
+             let tag = Rrbvec.nth tags (Int64.to_int (Int64.pred id)) in
+             on_action (Select_bot (Some tag))
+           | Some (Error _) when id = 1L -> on_action Reload_bots
+           | None | Some _ -> ())
+        | _ -> ()) in
+      [ V.buttons ~actions:[ V.buttons_menu_action ~label:"Bot" ~icon:"cpu" ~on_select choices ] ()
+        |> V.with_test_id (Ui.Test_id.string (scope ^ "-bot"))
       ]
-    else []
   in
   let composer =
     V.composer
@@ -146,6 +177,7 @@ let content { kind; capture; saving; enabled; error; assets } ~on_action =
       ?feedback:
         (let messages =
            Option.to_list error
+           @ (Option.map (fun (tag : bot_tag) -> "Bot: " ^ tag.title) selected_bot |> Option.to_list)
            @ if List.length pending >= Journal_capture.attachment_limit then
                [ "9 attachments maximum. Remove one to add another." ]
              else []
@@ -153,7 +185,7 @@ let content { kind; capture; saving; enabled; error; assets } ~on_action =
          match messages with
          | [] -> None
          | messages -> Some (V.column (List.map live_region_text messages)))
-      ~actions:(attach @ [ task ] @ discard)
+      ~actions:(attach @ [ task ] @ bot)
       ~on_edit:(Ui.Event.Handler.create ~name:"journal-dispatch" (function
         | Ui.Event.Payload.Text_edit edit -> on_action (Edit edit)
         | _ -> ()))

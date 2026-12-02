@@ -2415,6 +2415,23 @@ let page_record_of_entity ?cache database entity =
     entity
 ;;
 
+let live_tag_entity database class_entity entity =
+  entity_has_ref database entity "block/tags" class_entity
+  && one database entity "logseq.property/deleted-at" = None
+;;
+
+let bot_tag_exists database uuid =
+  match entity_of_ident database "logseq.class/Tag", entity_of_uuid database uuid with
+  | Some tag_class, Some tag when live_tag_entity database tag_class tag ->
+    Datascript.datoms database Datascript.Eavt ~e:tag ~a:"logseq.property.class/extends" ()
+    |> Seq.exists (fun (datom : Datascript.datom) ->
+      match datom.v with
+      | Ref parent ->
+        live_tag_entity database tag_class parent && one database parent "block/name" = Some (String "bot")
+      | _ -> false)
+  | _ -> false
+;;
+
 let page_of_database ?cache database uuid =
   Option.bind (entity_of_uuid database uuid) (page_record_of_entity ?cache database)
 ;;
@@ -3618,13 +3635,15 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                   | Some creator ->
                     set_uuid_property_values ?cache authoritative created_by_ident [creator] properties
                 in
+                let tags = Option.to_list node.bot_tag @ inserted.block.tags in
                 let tags =
                   if not (record_changes_task_tag ?cache ~submitted:true record uuid)
-                  then inserted.block.tags
+                  then tags
                   else
                     (match task_class_uuid authoritative with
-                     | None -> inserted.block.tags
-                     | Some task -> List.sort_uniq Graph.Uuid.compare (task :: inserted.block.tags))
+                     | None -> tags
+                     | Some task -> task :: tags)
+                  |> List.sort_uniq Graph.Uuid.compare
                 in
                 Some{inserted with block={inserted.block with properties; tags};task_status=Option.map(fun id->Types.Status_uuid id)node.task_status})
            | Insert_blocks { parent; tree; asset; _ } ->
@@ -4357,6 +4376,16 @@ let get_timeline_filter_tags snapshot ~prefix ~limit ~cursor =
       let prefix = Catalog.normalize prefix in
       let version = state_digest (snapshot.owner.graph_uuid, snapshot.version) in
       let prefix_key = state_digest prefix in
+      (* A qualified hashtag searches child classes by leaf title. Plain
+         prefixes still search the literal titles of all tags. *)
+      let parent_name, title_prefix =
+        match String.index_opt prefix '/' with
+        | Some slash when slash > 1 && prefix.[0] = '#' ->
+          ( Some (String.sub prefix 1 (slash - 1))
+          , String.sub prefix (slash + 1) (String.length prefix - slash - 1) )
+        | _ -> None, prefix
+      in
+      let catalog_key = state_digest (version, parent_name) in
       let offset = match cursor with
         | None -> None
         | Some cursor ->
@@ -4369,7 +4398,7 @@ let get_timeline_filter_tags snapshot ~prefix ~limit ~cursor =
            | _ -> invalid "invalid tag cursor") in
       let catalog =
         match Atomic.get snapshot.owner.tag_catalog_cache with
-        | Some (key, catalog) when key = version -> catalog
+        | Some (key, catalog) when key = catalog_key -> catalog
         | _ ->
           let database = Option.get snapshot.authoritative_database in
           let context = lazy (read_context snapshot) in
@@ -4377,33 +4406,47 @@ let get_timeline_filter_tags snapshot ~prefix ~limit ~cursor =
             match entity_of_ident database "logseq.class/Tag" with
             | None -> Seq.empty
             | Some class_entity ->
-              Datascript.datoms database Datascript.Avet ~a:"block/tags"
-                ~v:(Datascript.Ref class_entity) () in
+              (match parent_name with
+               | None ->
+                 Datascript.datoms database Datascript.Avet ~a:"block/tags"
+                   ~v:(Datascript.Ref class_entity) ()
+               | Some name ->
+                 let active_tag = live_tag_entity database class_entity in
+                 Datascript.datoms database Datascript.Avet ~a:"block/name"
+                   ~v:(Datascript.String name) ()
+                 |> Seq.filter (fun (parent : Datascript.datom) -> active_tag parent.e)
+                 |> Seq.flat_map (fun (parent : Datascript.datom) ->
+                   Datascript.datoms database Datascript.Avet ~a:"logseq.property.class/extends"
+                     ~v:(Datascript.Ref parent.e) ())
+                 |> Seq.filter (fun (child : Datascript.datom) -> active_tag child.e)) in
           let examined = ref 0 in
           let text_bytes = ref 0 in
+          let seen = Hashtbl.create 16 in
           let candidates = Seq.filter_map (fun (datom : Datascript.datom) ->
             incr examined;
             if !examined > 10_000 then exceeded ();
-            Option.bind (uuid_of_entity database datom.e) (fun uuid ->
-              match read_page (Lazy.force context) uuid with
-              | Some { page = { kind = (Graph.Class_page | Graph.Built_in_page); title; recycled = false; _ } } ->
-                let ident = Option.bind (one database datom.e "db/ident") ident_of_value in
-                let bytes = String.length title + Option.fold ~none:0 ~some:String.length ident in
-                if bytes > 65_536 || bytes > (8 * 1024 * 1024) - !text_bytes then exceeded ();
-                text_bytes := !text_bytes + bytes;
-                Some Graph.{ uuid; title; ident }
-              | _ -> None)) candidates in
+            if Hashtbl.mem seen datom.e then None else (
+              Hashtbl.add seen datom.e ();
+              Option.bind (uuid_of_entity database datom.e) (fun uuid ->
+                match read_page (Lazy.force context) uuid with
+                | Some { page = { kind = (Graph.Class_page | Graph.Built_in_page); title; recycled = false; _ } } ->
+                  let ident = Option.bind (one database datom.e "db/ident") ident_of_value in
+                  let bytes = String.length title + Option.fold ~none:0 ~some:String.length ident in
+                  if bytes > 65_536 || bytes > (8 * 1024 * 1024) - !text_bytes then exceeded ();
+                  text_bytes := !text_bytes + bytes;
+                  Some Graph.{ uuid; title; ident }
+                | _ -> None))) candidates in
           (match Catalog.create ~maximum_candidates:10_000 candidates with
            | Error _ -> exceeded ()
            | Ok catalog ->
-             Atomic.set snapshot.owner.tag_catalog_cache (Some (version, catalog));
+             Atomic.set snapshot.owner.tag_catalog_cache (Some (catalog_key, catalog));
              catalog) in
-      let after = Option.map (fun offset -> match Catalog.resume catalog ~prefix offset with
+      let after = Option.map (fun offset -> match Catalog.resume catalog ~prefix:title_prefix offset with
         | Ok after -> after
         | Error _ -> invalid "tag cursor outside matching range") offset in
       let budget = max 1 (snapshot.owner.dependencies.limits.response_budget_bytes - 8192) in
       let rec read limit =
-        match Catalog.search catalog ~prefix ~limit ~after with
+        match Catalog.search catalog ~prefix:title_prefix ~limit ~after with
         | Error _ -> invalid "invalid tag search"
         | Ok (items, next) ->
           let bytes = List.fold_left (fun bytes (tag : Graph.tag_summary) ->
@@ -6145,6 +6188,10 @@ let rec local_operations
           | Some reference ->
             Datascript.Add (node_ref, created_by_ident, Ref_to reference) :: fields
         in
+        let fields = match node.bot_tag with
+          | None -> fields
+          | Some tag -> Datascript.Add (node_ref, "block/tags", Ref_to (uuid_lookup tag)) :: fields
+        in
         let fields = match node.task_status with
           | None -> fields
           | Some _ when changes_task_tag node.uuid ->
@@ -6933,9 +6980,12 @@ let planned_effect database context ~now = function
   | Types.Append_journal{page;root;journal_day;_}->
     let resolved=resolve_append_page context.read_snapshot ~candidate:page ~day:journal_day in
     let nodes=Overlay_planner.append_nodes root in
-    let has_task_class = Option.is_some (task_class_uuid (authoritative_database database)) in
+    let authoritative = authoritative_database database in
+    let has_task_class = Option.is_some (task_class_uuid authoritative) in
     let invalid=Rrbvec.find_map(fun(node:Types.append_node)->
       if append_identity_present context.read_snapshot node.uuid then Some "An append block UUID is already present."
+      else if Option.exists (fun tag -> not (bot_tag_exists authoritative tag)) node.bot_tag
+      then Some "The selected bot tag is missing, recycled or outside the bot namespace."
       else match node.task_status with
         |Some status when task_status_at context.read_snapshot status=None ->Some "Append status is missing or recycled."
         |Some _ when not has_task_class -> Some "Built-in Task class is missing or has no UUID."
@@ -8247,7 +8297,8 @@ let mutation_required_uuids (record:outbox_record) = match record.mutation with
   | Types.Append_journal{root;_}->
     (if record.append_create then [] else record.effect_footprint.page_uuids)
     @ (Overlay_planner.append_nodes root
-       |> Rrbvec.filter_map(fun(node:Types.append_node)->node.task_status) |> Rrbvec.to_list)
+       |> Rrbvec.fold_left (fun required (node : Types.append_node) ->
+         Option.to_list node.bot_tag @ Option.to_list node.task_status @ required) [])
   | Types.Set_asset_reference { block; asset; _ } -> [ block; asset ]
   | Types.Publish_asset { block; _ }
   | Types.Save_block { block; _ }
@@ -8354,6 +8405,10 @@ let promised_task_tag_satisfied database changes_task_tag ~present (value : Type
       | None -> not present)
 ;;
 
+let promised_bot_tag_satisfied (node : Types.append_node) (value : Types.block_record) =
+  Option.for_all (fun tag -> List.exists (Graph.Uuid.equal tag) value.block.tags) node.bot_tag
+;;
+
 let authoritative_satisfies_record database (record : outbox_record) =
   let tag_satisfied =
     promised_task_tag_satisfied database (record_changes_task_tag ~submitted:true record)
@@ -8364,6 +8419,7 @@ let authoritative_satisfies_record database (record : outbox_record) =
       | Some value->(match parent with None->true|Some parent->value.block.parent=parent)
         && value.block.title=node.title && value.task_status=Option.map(fun id->Types.Status_uuid id)node.task_status
         && tag_satisfied ~present:true value
+        && promised_bot_tag_satisfied node value
         && Rrbvec.for_all(matches(Some node.uuid))node.children
       | None->false in
     matches None root && (match block_of_database database root.uuid with
@@ -10052,6 +10108,7 @@ let logical_snapshot_satisfies_record snapshot (record : outbox_record) =
       | Some value->(match parent with None->true|Some parent->value.block.parent=parent)
         && value.block.title=node.title && value.task_status=Option.map(fun id->Types.Status_uuid id)node.task_status
         && tag_satisfied ~present:true value
+        && promised_bot_tag_satisfied node value
         && Rrbvec.for_all(matches(Some node.uuid))node.children
       | None->false in
     matches None root && (match logical_block_at snapshot root.uuid with
@@ -10158,6 +10215,10 @@ let invalid_replan_dependency ?append_owner snapshot mutation =
     if conflict then Some page else
       Overlay_planner.append_nodes root |> Rrbvec.find_map(fun(node:Types.append_node)->
         if append_identity_present snapshot node.uuid then Some node.uuid
+        else if Option.exists
+          (fun tag -> not (bot_tag_exists (Option.get snapshot.authoritative_database) tag))
+          node.bot_tag
+        then node.bot_tag
         else match node.task_status with Some status when task_status_at snapshot status=None->Some status|_->None)
   | Types.Set_asset_reference { block; previous; asset; _ } ->
     (match logical_block_at snapshot block, asset_descriptor_at snapshot asset with
