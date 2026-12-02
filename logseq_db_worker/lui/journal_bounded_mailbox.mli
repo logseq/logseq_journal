@@ -48,5 +48,7 @@ module Coalesced : sig
     -> 'a
     -> [ `Added | `Replaced | `Full ]
 
-  val drain : 'a t -> max_items:int -> (int * 'a) list
+  (** Orders pending entries before selecting up to [max_items]. The default
+      order is by topic. [compare] runs under the lock and must not reenter the mailbox. *)
+  val drain : ?compare:(int * 'a -> int * 'a -> int) -> 'a t -> max_items:int -> (int * 'a) list
 end

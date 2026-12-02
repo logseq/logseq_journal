@@ -1906,6 +1906,33 @@ let test_observation_invalidations_are_bounded_latest_facts () =
      | _ -> false)
     "coalescing modified an earlier immutable batch"
 ;;
+
+let test_push_delivery_order_across_batches () =
+  let service =
+    Worker.Service.create
+      ~push_topic_count:2
+      ~concurrency:Serial
+      ~init:(fun context () ->
+        Worker.Session_context.emit context ~topic:(ID.Worker.Push_topic.of_int 1) "first";
+        Worker.Session_context.emit context ~topic:(ID.Worker.Push_topic.of_int 0) "second";
+        Ok ())
+      ~handle:(fun _ () () -> Ok ())
+      ~shutdown:(fun () -> ())
+      ()
+  in
+  let client =
+    Worker_runtime.start ~runtime_epoch:(ID.Runtime.Epoch.of_int64 2200L) service ()
+    |> Result.get_ok
+  in
+  Fun.protect ~finally:(fun () -> Worker_runtime.stop client) (fun () ->
+    let first = Worker.For_testing.drain_events client ~max_events:1 in
+    let second = Worker.For_testing.drain_events client ~max_events:1 in
+    match first, second with
+    | [ Worker.Push { payload = "first"; _ } ], [ Worker.Push { payload = "second"; _ } ] ->
+      ()
+    | _ -> T.fail "Partial drains must deliver both pushes in emission order")
+;;
+
 let () =
   T.run
     "lui worker service"
@@ -1923,6 +1950,7 @@ let () =
     ; T.case "real host receipt is single-use" test_host_handoff_real_service_single_use
     ; T.case "resident invalidations preserve all graphs" test_resident_invalidations_survive_coalescing
     ; T.case "observation invalidations bounded latest epochs" test_observation_invalidations_are_bounded_latest_facts
+    ; T.case "push delivery order across batches" test_push_delivery_order_across_batches
     ; T.case "typed asset failures reach ledger" test_asset_failure_rows
     ; T.case "safe worker failure rows" test_safe_worker_failure_rows
     ; T.case "authoritative integrity rows" test_authoritative_integrity_rows
