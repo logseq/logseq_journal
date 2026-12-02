@@ -364,7 +364,8 @@ let test_resolved_references_are_plain_text () =
   let lookup target =
     if target=id then Some ("**Date** " ^ token parent_id ^ " https://example.org/in-reference")
     else if target=parent_id then Some "nested" else None in
-  let runs=Journal_model.Title.render ~lookup (token id ^ " https://example.org/ordinary") in
+  let runs=Journal_model.Title.render ~reference_style:Bracketed ~lookup
+      (token id ^ " https://example.org/ordinary") in
   let json=Journal_model.Title.to_yojson runs in
   (match json with
    | `List values -> List.iter (function
