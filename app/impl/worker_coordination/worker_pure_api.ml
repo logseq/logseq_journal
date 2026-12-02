@@ -315,8 +315,8 @@ let unavailable feature =
   Error (Unsupported_operation (feature ^ " backend guarantee is not available"))
 ;;
 
-let append_intent (session:session) ~mutation_id ~block_id ~day ~title ~task_status ~children =
-  let root:Worker_pure_data.append_node={block_id;title;task_status;children} in
+let append_intent ?bot_tag (session:session) ~mutation_id ~block_id ~day ~title ~task_status ~children =
+  let root:Worker_pure_data.append_node={block_id;title;task_status;bot_tag;children} in
   if not(Worker_pure_data.valid_append_node root) then Error(Invalid_input "Invalid bounded Append tree")
   else
     let digits=Printf.sprintf "%08d" (For_worker.journal_day_value day) in
@@ -857,4 +857,3 @@ let validate_baseline (b : Service.coordination_baseline) =
       then invalid "Deletion belongs to another account"
       else Ok ())
 ;;
-

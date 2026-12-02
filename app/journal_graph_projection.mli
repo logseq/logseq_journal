@@ -38,6 +38,7 @@ type capture =
   ; source : string
   ; task_state : Journal_model.task_state
   ; status_confirmation : bool
+  ; bot_tag : Logseq_db_types.Graph_types.Uuid.t option
   ; status_intent_revision : int64
     (** Capture-owned choice generation; stable for retries of one selection. *)
   ; creation_time : Journal_time.t

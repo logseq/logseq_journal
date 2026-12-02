@@ -276,6 +276,10 @@ type 'a query = 'a Worker_effect_authority.query =
   (** Graph-wide class search. Empty prefix browses all classes. Supply at most
       1024 prefix bytes and 200 items; reuse the same normalized prefix and
       budget with [next]. Restart at [None] after a stale continuation. *)
+  | Bot_tags : Graph.tag_summary continuation option -> Graph.tag_summary slice query
+  (** Active direct child tags of the graph's [bot] tag. Supply at most 200
+      items and reuse the budget with [next]. Restart at [None] after a stale
+      continuation. *)
   | Task_statuses :
       Graph.task_status_definition continuation option
       -> task_status_catalog query
@@ -316,12 +320,14 @@ val change_ack_through : change_ack -> string
 
 type append_intent = Worker_effect_authority.append_intent
 
-(** Persist the complete bounded root/child/status payload and normalized stable
+(** Persist the complete bounded root/child/status payload, optional root bot
+    tag, and normalized stable
     identity before first send. Retries reuse it; a changed choice creates a new
     intent even for A -> B -> A. Worker resolves an existing Web-created journal
     page by day; it must not assume the App's candidate UUID became the page. *)
 val append_intent
-  :  session
+  :  ?bot_tag:Uuid.t
+  -> session
   -> mutation_id:Uuid.t
   -> block_id:Uuid.t
   -> day:journal_day

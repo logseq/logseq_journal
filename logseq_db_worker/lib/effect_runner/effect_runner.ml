@@ -1406,7 +1406,8 @@ let rec block_tree (value : Worker_pure_data.block_tree) : Overlay.block_tree =
 ;;
 
 let rec append_node (node:Worker_pure_data.append_node) : Overlay.append_node =
-  {uuid=node.block_id;title=node.title;task_status=node.task_status;children=Rrbvec.map append_node node.children}
+  {uuid=node.block_id;title=node.title;task_status=node.task_status;bot_tag=node.bot_tag;
+   children=Rrbvec.map append_node node.children}
 ;;
 
 let journal_append_title format day =
@@ -1753,6 +1754,10 @@ let read_typed
           ~generation:(Overlay.Generation.to_string result.version.generation) ~projection_revision:(Overlay.Projection_revision.to_string result.version.projection_revision)))
     |Tag_search{prefix;_}->with_snapshot(fun snapshot _ limit->
       Database.get_timeline_filter_tags snapshot ~prefix ~limit ~cursor
+      |> Result.map_error typed_read_error
+      |> Result.map(fun (items, next_cursor)->F.slice ~items ~next:(next next_cursor)))
+    |Bot_tags _->with_snapshot(fun snapshot _ limit->
+      Database.get_bot_tags snapshot ~limit ~cursor
       |> Result.map_error typed_read_error
       |> Result.map(fun (items, next_cursor)->F.slice ~items ~next:(next next_cursor)))
     |Task_statuses _->with_snapshot(fun snapshot _ limit->

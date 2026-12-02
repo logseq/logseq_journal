@@ -257,6 +257,11 @@ type filter_tag_picker =
   ; page : filter_tag_page
   }
 
+type capture_bot_menu =
+  { generation : int64
+  ; choices : (Journal_composer_view.bot_tag Rrbvec.t, string) result option
+  }
+
 type state =
   { resident_states : state Graph_drafts.t
   ; graph_preview : string option
@@ -278,6 +283,7 @@ type state =
   ; pending_delete : pending_delete option
   ; pending_status : pending_status option
   ; direct_capture : Journal_capture.t option
+  ; capture_bot_menu : capture_bot_menu option
   ; draft_graph : Graph_service.graph_id option
   ; graph_drafts : graph_drafts Graph_drafts.t
   ; asset_offline : (Journal_asset_policy.offline * Journal_asset_policy.offline) option
@@ -479,6 +485,7 @@ let root_startup_state =
   ; pending_delete = None
   ; pending_status = None
   ; direct_capture = None
+  ; capture_bot_menu = None
   ; draft_graph = None
   ; graph_drafts = Graph_drafts.empty
   ; asset_offline = None
@@ -713,6 +720,7 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
   ; task_status_page = 0
   ; reference_sources = Reference_sources.empty
   ; direct_capture = None
+  ; capture_bot_menu = None
   ; pending_delete = None
   ; pending_status = None
   ; capture_error = None
@@ -1990,7 +1998,9 @@ module Root_navigation_machine = struct
         then state
         else { state with modal = Capture_sheet }
       | Capture_closed ->
-        if state.modal = No_modal then state else { state with modal = No_modal }
+        if state.modal = No_modal
+        then state
+        else { state with modal = No_modal; capture_bot_menu = None }
       | Capture_discarded ->
         (match state.direct_capture with
          | Some capture when Journal_capture.phase capture = Journal_capture.Editing ->
@@ -2770,7 +2780,8 @@ type command =
   | Begin_online_recovery
   | Open_capture
   | Close_composer
-  | Discard_capture
+  | Pick_capture_bot of Journal_composer_view.bot_tag option
+  | Reload_capture_bots
   | Capture_task_on
   | Capture_task_off
   | Open_append
@@ -3174,10 +3185,10 @@ type composer_assets =
 
 let composer_view
       ~render ~kind ~capture ~saving ~enabled ~on_edit ~on_toggle ~on_save ~on_close
-      ~error ~assets
+      ~bots ~error ~assets
   =
   let props : Journal_composer_view.props =
-    { kind; capture; saving; enabled; error
+    { kind; capture; saving; enabled; error; bots
     ; assets = Option.map (fun (assets : composer_assets) ->
         { Journal_composer_view.camera = assets.camera }) assets
     }
@@ -3190,7 +3201,8 @@ let composer_view
     | Save -> Ui.Event.Handler.Private.invoke on_save Ui.Event.Payload.Unit
     | Close -> Option.iter (fun handler ->
         Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit) on_close
-    | Discard -> on_edit.send Discard_capture
+    | Select_bot tag -> on_edit.send (Pick_capture_bot tag)
+    | Reload_bots -> on_edit.send Reload_capture_bots
     | Attach source -> Option.iter (fun assets -> assets.on_attach source) assets
     | Remove_attachment token -> Option.iter (fun assets -> assets.on_remove token) assets)
 ;;
@@ -7233,7 +7245,7 @@ let start
   let prev_sync_error_key =
     graph_ref (fun () -> Option.map (fun notice -> notice.sequence) initial_state.sync_error)
   in
-  let read_filter_picker : type value. owner:Graph_service.timeline_scope option -> maximum_items:int ->
+  let read_tag_picker : type value. owner:Graph_service.timeline_scope option -> maximum_items:int ->
       value Wc.query -> ((value, string) result -> unit) -> unit =
     fun ~owner ~maximum_items query finish ->
       let failed error = finish (Error (Coordination_host.reply_error_message
@@ -7252,13 +7264,45 @@ let start
              | _ -> failed reply))))
       | _ -> finish (Error "The graph is not ready.")
   in
+  let load_capture_bots state =
+    let generation = state.next_request_generation in
+    let owner = timeline_scope state in
+    let current state =
+      state.modal = Capture_sheet
+      && Option.exists (fun menu -> menu.generation = generation) state.capture_bot_menu
+    in
+    let publish choices =
+      Effect.run (set_state (fun state ->
+        if current state
+        then { state with capture_bot_menu = Some { generation; choices = Some choices } }
+        else state))
+    in
+    let rec load after collected =
+      if current !state_ref then
+        read_tag_picker ~owner ~maximum_items:200 (Wc.Bot_tags after)
+          (function
+            | Error message -> publish (Error message)
+            | Ok { items; next } ->
+              let collected = Rrbvec.append collected (Rrbvec.of_list items) in
+              match next with
+              | None -> publish (Ok collected)
+              | Some after -> load (Some after) collected)
+    in
+    let pending =
+      { state with
+        capture_bot_menu = Some { generation; choices = None }
+      ; next_request_generation = Int64.succ generation
+      }
+    in
+    pending, Effect.of_thunk (fun () -> load None Rrbvec.empty)
+  in
   let search_filter_tags ~owner picker ~after ~debounce =
     let current state = state.modal = Filters_sheet
       && state.filter_tag_picker.sheet_epoch = picker.sheet_epoch
       && state.filter_tag_picker.search_epoch = picker.search_epoch in
     let run () = run_owned owner (fun () -> Effect.of_thunk (fun () ->
       if current !state_ref then
-        read_filter_picker ~owner ~maximum_items:24 (Wc.Tag_search { prefix = picker.prefix; after })
+        read_tag_picker ~owner ~maximum_items:24 (Wc.Tag_search { prefix = picker.prefix; after })
           (fun result -> Effect.run (set_state (fun state ->
             if not (current state) then state else
             let page = match result with Ok page -> Tag_results page | Error message -> Tag_failed message in
@@ -7271,7 +7315,7 @@ let start
       | uuid :: rest ->
         let state = !state_ref in
         if state.modal = Filters_sheet && state.filter_tag_picker.sheet_epoch = sheet_epoch then
-          read_filter_picker ~owner ~maximum_items:1 (Wc.Page { uuid; revision = None }) (fun result ->
+          read_tag_picker ~owner ~maximum_items:1 (Wc.Page { uuid; revision = None }) (fun result ->
             (match result with
              | Ok (Worker_pure_data.V2_present_page { page; _ }) when not page.recycled ->
                Effect.run (set_state (fun state ->
@@ -7910,10 +7954,22 @@ let start
       when snapshot.write_enabled
            && snapshot.pending_delete = None
            && snapshot.pending_status = None ->
-      update (fun state -> step_root state Capture_opened)
+      set_state_and_effect (fun state -> load_capture_bots (step_root state Capture_opened))
     | Close_composer -> update (fun state -> step_root state Capture_closed)
-    | Discard_capture ->
-      set_state_and_effect (root_event Capture_discarded)
+    | Reload_capture_bots when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
+      set_state_and_effect load_capture_bots
+    | Pick_capture_bot tag when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
+      update (fun state ->
+        match state.direct_capture with
+        | Some capture
+          when Option.for_all (fun (tag : Journal_composer_view.bot_tag) ->
+            match state.capture_bot_menu with
+            | Some { choices = Some (Ok tags); _ } ->
+              Rrbvec.exists (fun (candidate : Journal_composer_view.bot_tag) -> candidate.uuid = tag.uuid) tags
+            | _ -> false) tag ->
+          let next = Journal_capture.select_bot capture tag in
+          if next == capture then state else { state with direct_capture = Some next }
+        | _ -> state)
     | Capture_attach value ->
       update (fun state ->
         match current_composer_owner state with
@@ -8684,6 +8740,7 @@ let start
       List.fold_left(fun items (parent,capture)->Draft_store.{graph;parent=Some parent;capture}::items)
         items(Journal_routes.recovery_captures draft.append_drafts))saved []
     |> List.filter(fun(draft:Draft_store.draft)->Journal_capture.source draft.capture<>""
+      || Option.is_some (Journal_capture.bot_tag draft.capture)
       || Journal_capture.pending_attachments draft.capture<>[] || Journal_capture.retry_identity_locked draft.capture) in
   let same_draft_state left right =
     left.graph_state.graph_id=right.graph_state.graph_id
@@ -8811,6 +8868,7 @@ let start
   in
   let equal_capture_presentation left right =
     left.direct_capture == right.direct_capture
+    && left.capture_bot_menu == right.capture_bot_menu
     && current_composer_owner left = current_composer_owner right
     && (let owner = current_composer_owner left in
         match owner with
@@ -9037,6 +9095,7 @@ let start
                          | Failed _ when snd(Journal_detail.retry detail)<>None ->
                            Detail_retry_child revision
                          | _ -> Detail_submit revision )))
+               ~bots:None
                ~error:
                  (match Journal_detail.mode detail with
                   | Failed message -> Some message
@@ -9065,6 +9124,7 @@ let start
                       (if selected then Capture_task_on else Capture_task_off)
                   | _ -> ()))
              ~on_save:(bind_action dispatch Capture_submit)
+             ~bots:(Option.bind state.capture_bot_menu (fun menu -> menu.choices))
              ~error:
                (match composer_error state Timeline_composer with
                 | Some failure -> Some (capture_failure_message failure)

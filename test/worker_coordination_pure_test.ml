@@ -1966,7 +1966,7 @@ let test_durable_mutation_properties ?(append=false) () =
       ~block_id:graph ~day:(W.journal_day 20261102 |> Result.get_ok) ~title:"stable durable Append"
       ~task_status:(Some(uuid "98000000-0000-4000-8000-000000000096"))
       ~children:(Rrbvec.singleton Worker_pure_data.{block_id=uuid "98000000-0000-4000-8000-000000000095";
-        title="complete child";task_status=None;children=Rrbvec.empty}) |> Result.get_ok) in
+        title="complete child";task_status=None;bot_tag=None;children=Rrbvec.empty}) |> Result.get_ok) in
   let intent = match append_intent with
   | Some intent->W.Append_intent intent
   | None->W.mutation_intent
@@ -4575,7 +4575,7 @@ let test_atomic_append_intent_and_admission () =
     ~day:(W.journal_day 20261102 |> Result.get_ok) ~title:"Atomic typed source"
     ~task_status:(Some(uuid "98000000-0000-4000-8000-000000006053"))
     ~children:(Rrbvec.singleton Worker_pure_data.{block_id=uuid "98000000-0000-4000-8000-000000006054";
-      title="Nested status";task_status=Some(uuid "98000000-0000-4000-8000-000000006055");children=Rrbvec.empty}) with
+      title="Nested status";task_status=Some(uuid "98000000-0000-4000-8000-000000006055");bot_tag=None;children=Rrbvec.empty}) with
     | Ok intent->intent|Error _->failwith "atomic Append constructor is unavailable after the real backend contract" in
   let bytes=W.encode_durable_intent(W.Append_intent intent) in
   check(W.encode_durable_intent(W.restore_durable_intent session bytes |> Result.get_ok)=bytes)

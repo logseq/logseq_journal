@@ -129,7 +129,12 @@ type asset_reference_v16 =
 [@@deriving yojson]
 
 type append_node_wire =
-  { uuid : string; title : string; task_status : string option; children : append_node_wire list }
+  { uuid : string
+  ; title : string
+  ; task_status : string option
+  ; bot_tag : string option [@default None]
+  ; children : append_node_wire list
+  }
 [@@deriving yojson]
 
 type append_journal_wire =
@@ -139,13 +144,16 @@ type append_journal_wire =
 let rec append_to_wire (node:Types.append_node) : append_node_wire =
   {uuid=Graph.Uuid.to_string node.uuid;title=node.title;
    task_status=Option.map Graph.Uuid.to_string node.task_status;
+   bot_tag=Option.map Graph.Uuid.to_string node.bot_tag;
    children=Rrbvec.map append_to_wire node.children |> Rrbvec.to_list}
 let rec append_of_wire (node:append_node_wire) =
   let* uuid=Graph.Uuid.of_string node.uuid in
   let* task_status=match node.task_status with None->Ok None
     |Some id->Graph.Uuid.of_string id |> Result.map Option.some in
+  let* bot_tag=match node.bot_tag with None->Ok None
+    |Some id->Graph.Uuid.of_string id |> Result.map Option.some in
   let* children=list_map_result append_of_wire node.children in
-  Ok Types.{uuid;title=node.title;task_status;children=Rrbvec.of_list children}
+  Ok Types.{uuid;title=node.title;task_status;bot_tag;children=Rrbvec.of_list children}
 
 type mutation_wire =
   | Set_asset_reference of asset_reference_v16

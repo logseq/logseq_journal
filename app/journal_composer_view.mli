@@ -1,6 +1,7 @@
 type kind = Capture | Append
 
 type assets = { camera : bool }
+type bot_tag = Logseq_db_types.Graph_types.tag_summary
 
 type props =
   { kind : kind
@@ -9,6 +10,7 @@ type props =
   ; enabled : bool
   ; error : string option
   ; assets : assets option
+  ; bots : (bot_tag Rrbvec.t, string) result option
   }
 
 type action =
@@ -16,7 +18,8 @@ type action =
   | Toggle_task of bool
   | Save
   | Close
-  | Discard
+  | Select_bot of bot_tag option
+  | Reload_bots
   | Attach of Journal_asset_import.source
   | Remove_attachment of string
 

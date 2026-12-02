@@ -1,8 +1,7 @@
 import LUIAppleBackend
 
-/// OCaml icon properties carry SF Symbol names slugged to `app:<slug>`
-/// (dots replaced by dashes) — this table resolves each slug back to its
-/// system symbol name. Keep in sync with `journal_icon_name` call sites.
+/// Keep the system symbol names in sync with their OCaml icon call sites.
+/// The registry below uses `app:<slug>` names with dots replaced by dashes.
 let journalIconNames: [String] = [
     "arrow.clockwise",
     "arrow.triangle.2.circlepath",
@@ -48,5 +47,5 @@ let journalIconNames: [String] = [
 let journalAppIcons: [String: LUIAppleIconSource] = Dictionary(
     uniqueKeysWithValues: journalIconNames.map { name in
         (name.replacingOccurrences(of: ".", with: "-"), .systemName(name))
-    }
+    } + [("robot", .assetName("ComposerBot"))]
 )
