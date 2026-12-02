@@ -927,7 +927,7 @@ let media_item n file_type presentation size =
       ~dimensions:(if file_type = "jpg" then Some (1200, 800) else None)
     |> Result.get_ok
   in
-  { Journal_media_runtime.token = string_of_int n; asset; file_type; presentation }
+  { Journal_media_runtime.token = string_of_int n; asset; file_type; presentation; transfer = None }
 ;;
 
 let seeded_media_store views =

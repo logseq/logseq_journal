@@ -12,6 +12,24 @@ let port uri = Option.value (Uri.port uri) ~default:443
 let successful_status status = status >= 200 && status < 300
 let next_attempt = Atomic.make 0
 
+let write_upload ~guard ~report writer bytes =
+  let total = String.length bytes in
+  let rec write offset =
+    if offset = total
+    then Httpun.Body.Writer.close writer
+    else (
+      let length = min (256 * 1024) (total - offset) in
+      let next = offset + length in
+      Httpun.Body.Writer.write_string writer ~off:offset ~len:length bytes;
+      Httpun.Body.Writer.flush writer (function
+        | `Written -> guard (fun () ->
+            report ~transferred_bytes:next ~total_bytes:(Some total);
+            write next)
+        | `Closed -> ()))
+  in
+  write 0
+;;
+
 let header name headers =
   List.find_map
     (fun (key, value) ->
@@ -49,7 +67,7 @@ let tls_stream_socket flow =
   Eio.Resource.T (flow, Eio.Net.Pi.stream_socket (module Socket))
 ;;
 
-let with_attempt ~sw ~authenticator ~network ~clock ~response_budget request ~consume =
+let with_attempt ?on_upload_progress ~sw ~authenticator ~network ~clock ~response_budget request ~consume =
   Eio.Switch.check sw;
   let id = Atomic.fetch_and_add next_attempt 1 in
   let stage = ref "setup"
@@ -207,10 +225,12 @@ let with_attempt ~sw ~authenticator ~network ~clock ~response_budget request ~co
                          ~error_handler
                          ~response_handler
                      in
-                     (match request.Http.operation with
-                      | Get -> ()
-                      | Put bytes | Post bytes -> Httpun.Body.Writer.write_string writer bytes);
-                     Httpun.Body.Writer.close writer;
+                     (match request.Http.operation, on_upload_progress with
+                      | Put bytes, Some report -> write_upload ~guard ~report writer bytes
+                      | (Put bytes | Post bytes), _ ->
+                        Httpun.Body.Writer.write_string writer bytes;
+                        Httpun.Body.Writer.close writer
+                      | Get, _ -> Httpun.Body.Writer.close writer);
                      Eio.Promise.await completed;
                      Eio.Fiber.check ();
                      (* Cancellation of this private switch interrupts blocked I/O and joins
@@ -250,8 +270,14 @@ let read_body ~maximum_bytes ~received ~guard ~settle ~on_chunk ~on_eof body =
   read ()
 ;;
 
-let request_once ~sw ~authenticator ~network ~clock ~response_budget request =
+let request_once ?on_transfer_progress ~sw ~authenticator ~network ~clock ~response_budget request =
+  let on_upload_progress =
+    match request.Http.expected_content_type, request.operation with
+    | Asset_binary, Put _ -> on_transfer_progress
+    | _ -> None
+  in
   with_attempt
+    ?on_upload_progress
     ~sw
     ~authenticator
     ~network
@@ -260,12 +286,28 @@ let request_once ~sw ~authenticator ~network ~clock ~response_budget request =
     request
     ~consume:(fun ~status ~headers ~received ~guard ~settle body ->
       let buffer = Buffer.create 4096 in
+      let on_chunk =
+        match request.Http.expected_content_type, on_transfer_progress with
+        | Asset_download _, Some report when successful_status status ->
+          let total_bytes =
+            match header "transfer-encoding" headers with
+            | Some _ -> None
+            | None ->
+              (match Option.bind (header "content-length" headers) int_of_string_opt with
+               | Some length when length > 0 -> Some length
+               | _ -> None)
+          in
+          (fun data ->
+            Buffer.add_string buffer data;
+            report ~transferred_bytes:(!received + String.length data) ~total_bytes)
+        | _ -> Buffer.add_string buffer
+      in
       read_body
         ~maximum_bytes:request.Http.maximum_response_bytes
         ~received
         ~guard
         ~settle
-        ~on_chunk:(Buffer.add_string buffer)
+        ~on_chunk
         ~on_eof:(fun () -> settle (Ok { status; headers; body = Buffer.contents buffer }))
         body)
 ;;
@@ -326,14 +368,27 @@ let response_deadline (request : Http.request) =
   else 30. +. (Float.of_int (min asset_bytes (280 * 1024 * 1024)) /. 262144.)
 ;;
 
-let perform ~sw ~authenticator ~network ~clock request =
+let perform ?on_transfer_progress ~sw ~authenticator ~network ~clock request =
   Tls_client_eio.initialize_rng ();
   let deadline = response_deadline request in
   let response_budget = ref deadline in
+  let on_transfer_progress =
+    Option.map
+      (fun report ->
+         let last_report = ref (Eio.Time.now clock) in
+         fun ~transferred_bytes ~total_bytes ->
+           let now = Eio.Time.now clock in
+           if now < !last_report then last_report := now
+           else if now -. !last_report >= 1.
+           then (
+             last_report := now;
+             report ~transferred_bytes ~total_bytes))
+      on_transfer_progress
+  in
   let perform () =
     Result.bind
       (follow_redirects
-         (request_once ~sw ~authenticator ~network ~clock ~response_budget)
+         (request_once ?on_transfer_progress ~sw ~authenticator ~network ~clock ~response_budget)
          request)
       (fun (request, response) ->
          if successful_status response.status

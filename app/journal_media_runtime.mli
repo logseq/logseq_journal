@@ -20,11 +20,14 @@ type read_request = private
       }
       -> read_request
 
+type transfer = Uploading of float option | Downloading of float option
+
 type item =
   { token : string
   ; asset : Asset.t
   ; file_type : string
   ; presentation : Journal_media.presentation
+  ; transfer : transfer option
   }
 
 type view =
@@ -64,9 +67,16 @@ val reject_read : t -> 'a read_ticket -> unit
     Keep ordinary display owners and rediscover visible roots after real rebind. *)
 val retire_coordinated_previews:t -> unit
 val retire_coordinated_resources:t -> unit
-val bind_coordinated_resources:t -> Worker.binding -> unit
+val bind_coordinated_resources
+  : ?upload_notices:(unit -> Worker.asset_notice list) -> t -> Worker.binding -> unit
 val resume_coordinated_previews:t -> unit
 val reset : t -> graph_generation:int option -> unit
+
+val transfer_progress
+  : t
+  -> scope:Logseq_db_worker_lui.Logseq_db_worker_lui_service.asset_scope
+  -> Logseq_db_types.Asset_transfer_progress.t
+  -> unit
 
 (** Visibility belongs to a retained presentation. Shared roots and assets are
     released after their last owner leaves; omitting [owner] uses one default owner. *)

@@ -320,7 +320,7 @@ let handle_push context = function
   | Graph_states states -> List.iter (fun (_,state)->handle_graph_state context state) states
   | Session_states _ -> ()
   | Coordination_updates updates->List.iter(function Service.Coordination_snapshot value->accept_baseline context value|_->())updates
-  | Coordination_observations _ -> ()
+  | Coordination_observations _ | Asset_transfer_progress _ -> ()
 ;;
 
 let handle_event context = function

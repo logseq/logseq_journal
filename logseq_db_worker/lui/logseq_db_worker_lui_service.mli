@@ -406,6 +406,7 @@ type push =
   | Graph_states of (asset_scope * Logseq_db_worker.graph_state) list
   | Session_states of (asset_scope * state) list
   | Asset_notices of asset_notice_batch
+  | Asset_transfer_progress of (asset_scope * Logseq_db_types.Asset_transfer_progress.t) list
   | Graph_push of Worker_pure_data.changefeed_signal
   | Client_state_changed of state
   | Need_id_token of token_request

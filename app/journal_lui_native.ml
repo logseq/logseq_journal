@@ -7,6 +7,7 @@ let asset_settings_identifier = "journal-asset-settings"
 let list_identifier = "journal-list"
 let image_preview_identifier = "journal-image-preview"
 let video_thumbnail_identifier = "journal-video-thumbnail"
+let transfer_progress_identifier = "journal-transfer-progress"
 
 let apple_profiles =
   [ { profile_os = MacOS; profile_host = SwiftUIHost }
@@ -82,6 +83,9 @@ let registry =
   register_component
     registry
     (component video_thumbnail_identifier apple_profiles false [] [ payload_property ] [ event_schema ]);
+  register_component
+    registry
+    (component transfer_progress_identifier apple_profiles false [] [ payload_property ] []);
   freeze registry;
   registry
 ;;
@@ -151,4 +155,8 @@ let image_preview ?key ~payload ?on_event children : Lui_elements.t =
 
 let video_thumbnail ~payload ~on_event : Lui_elements.t =
   mount ~payload ~children:[] ~on_event video_thumbnail_identifier
+;;
+
+let transfer_progress ~payload =
+  mount ~payload ~children:[] transfer_progress_identifier
 ;;

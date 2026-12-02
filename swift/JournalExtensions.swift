@@ -213,6 +213,58 @@ enum JournalExtensionFingerprint {
     }
   }
 
+  private struct TransferProgress: Decodable {
+    let label: String
+    let value: Double?
+  }
+
+  private struct IndeterminateLinearProgress: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+      Capsule().fill(.tint).opacity(0.2)
+        .overlay {
+          if reduceMotion {
+            segment(at: .center)
+          } else {
+            Capsule().fill(.tint)
+              .phaseAnimator([false, true]) { capsule, atEnd in
+                capsule.scaleEffect(x: 0.28, y: 1, anchor: atEnd ? .trailing : .leading)
+              } animation: { _ in
+                .easeInOut(duration: 0.9)
+              }
+          }
+        }
+        .frame(height: 4)
+        .accessibilityElement(children: .ignore)
+    }
+
+    private func segment(at anchor: UnitPoint) -> some View {
+      Capsule().fill(.tint).scaleEffect(x: 0.28, y: 1, anchor: anchor)
+    }
+  }
+
+  private static func transferProgressExtension() -> LUIAppleExtension {
+    journalExtension(identifier: "journal-transfer-progress", profiles: appleProfiles,
+      standardChildren: false, events: false) { context in
+      guard let progress = decode(TransferProgress.self, context: context) else {
+        return AnyView(EmptyView())
+      }
+      return AnyView(
+        Group {
+          if let value = progress.value {
+            ProgressView(value: value)
+              .progressViewStyle(.linear)
+          } else {
+            IndeterminateLinearProgress()
+          }
+        }
+        .accessibilityLabel(progress.label)
+        .allowsHitTesting(false)
+      )
+    }
+  }
+
   static func registry() throws -> LUIAppleExtensionRegistry {
     let registry = LUIAppleExtensionRegistry()
     try LUINavigation.register(in: registry)
@@ -223,6 +275,7 @@ enum JournalExtensionFingerprint {
       listExtension(),
       imagePreviewExtension(),
       videoThumbnailExtension(),
+      transferProgressExtension(),
     ] {
       try registry.register(journalExtension)
     }

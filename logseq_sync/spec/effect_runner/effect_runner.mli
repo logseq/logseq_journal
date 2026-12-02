@@ -113,11 +113,17 @@ val dependencies
   -> id_token_provider:id_token_provider
   -> (dependencies, dependency_error) result
 
+(** [on_asset_progress] observes intermediate HTTP body byte counts for live
+    asset operations, at most once per second per transfer. It has no bearing
+    on completion. A transfer may finish without an intermediate sample. *)
 val create
   :  ?on_asset_diagnostic:(scope:Logseq_sync_pure_reducer.Core.graph_scope
        -> operation:string
        -> request_operation:string
        -> Logseq_db_types.Failure_diagnostic.t
+       -> unit)
+  -> ?on_asset_progress:(scope:Logseq_sync_pure_reducer.Core.graph_scope
+       -> Logseq_db_types.Asset_transfer_progress.t
        -> unit)
   -> sw:Eio.Switch.t
   -> dependencies

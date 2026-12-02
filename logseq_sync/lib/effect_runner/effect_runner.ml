@@ -34,7 +34,11 @@ type runtime =
 let runtime ~fork ~sleep = Ok { fork; sleep }
 
 type transport =
-  { perform_http : sw:Eio.Switch.t -> Http.request -> (Http_eio.response, string) result
+  { perform_http :
+      ?on_transfer_progress:(transferred_bytes:int -> total_bytes:int option -> unit)
+      -> sw:Eio.Switch.t
+      -> Http.request
+      -> (Http_eio.response, string) result
   ; download :
       sw:Eio.Switch.t
       -> request:Http.request
@@ -133,8 +137,9 @@ let transport ~tls_authenticator ~network ~clock ~websocket_liveness =
   else
     Ok
       { perform_http =
-          (fun ~sw request ->
-            Http_eio.perform ~sw ~authenticator:tls_authenticator ~network ~clock request)
+          (fun ?on_transfer_progress ~sw request ->
+            Http_eio.perform ?on_transfer_progress ~sw
+              ~authenticator:tls_authenticator ~network ~clock request)
       ; download =
           (fun ~sw ~request ~destination ~maximum_bytes ~on_progress ->
             Http_eio.download
@@ -364,6 +369,7 @@ type t =
   ; post : Core.event -> unit
   ; on_asset_diagnostic : scope:Core.graph_scope -> operation:string
       -> request_operation:string -> Failure_diagnostic.t -> unit
+  ; on_asset_progress : (scope:Core.graph_scope -> Asset_transfer_progress.t -> unit) option
   ; operations : (string, operation) Hashtbl.t
   ; asset_jobs : (string,Core.graph_scope * unit Eio.Promise.t)Hashtbl.t
   ; mutable next_general_job : int64
@@ -388,12 +394,13 @@ type t =
   }
 
 let create ?(on_asset_diagnostic=(fun ~scope:_ ~operation:_ ~request_operation:_ _ -> ()))
-      ~sw dependencies ~post =
+      ?on_asset_progress ~sw dependencies ~post =
   Ok
     { sw
     ; dependencies
     ; post
     ; on_asset_diagnostic
+    ; on_asset_progress
     ; operations = Hashtbl.create 32
     ; asset_jobs = Hashtbl.create 32
     ; next_general_job = 0L
@@ -1556,6 +1563,20 @@ let with_byte_reservation t bytes work =
          work ()))
 ;;
 
+let asset_progress t ~current ~scope ~asset ~version direction =
+  Option.map
+    (fun report ~transferred_bytes ~total_bytes ->
+       if not t.closed && current () then (
+         let sample : Asset_transfer_progress.t =
+           { asset; version; direction; transferred_bytes; total_bytes }
+         in
+         (* An observational callback must not fail the transport. *)
+         try report ~scope sample with
+         | Eio.Cancel.Cancelled _ as cancelled -> raise cancelled
+         | _ -> ()))
+    t.on_asset_progress
+;;
+
 let fetch_asset_admitted
       t
       ~cache
@@ -1589,6 +1610,7 @@ let fetch_asset_admitted
       asset_wire_bytes ~maximum_plaintext_bytes (Option.is_some graph_key)
     in
     let last_failure = ref Core.Asset_authentication in
+    let on_transfer_progress = asset_progress t ~current ~scope ~asset ~version Download in
     let* response =
       authenticated_operation
         t.dependencies.id_token_provider
@@ -1602,7 +1624,7 @@ let fetch_asset_admitted
             ; expected_content_type = Asset_download { estimated_wire_bytes }
             }
           in
-          match t.dependencies.transport.perform_http ~sw:t.sw request with
+          match t.dependencies.transport.perform_http ?on_transfer_progress ~sw:t.sw request with
           | Error message ->
             last_failure :=
               (if message = "HTTP body exceeds its configured bound"
@@ -1926,6 +1948,9 @@ let send_asset_upload
         version.file_type
     in
     let failure = ref Core.Asset_authentication in
+    let on_transfer_progress =
+      asset_progress t ~current ~scope:context.scope ~asset ~version Upload
+    in
     let* response =
       authenticated_operation
         t.dependencies.id_token_provider
@@ -1949,7 +1974,9 @@ let send_asset_upload
               ; expected_content_type = Asset_binary
               }
             in
-            let perform request = t.dependencies.transport.perform_http ~sw:t.sw request in
+            let perform request =
+              t.dependencies.transport.perform_http ?on_transfer_progress ~sw:t.sw request
+            in
             let control action =
               let payload = Yojson.Safe.to_string (`Assoc
                 [ "action", `String action; "size", `Int size

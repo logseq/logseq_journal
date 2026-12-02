@@ -81,6 +81,7 @@ include Stm_spec.S
     An explicit retry applies only to a network failure. *)
 
 val presentation : t -> presentation
+val downloading : t -> bool
 val descriptor : t -> Asset.t option
 val ticket_current : t -> ticket -> bool
 
