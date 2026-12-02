@@ -1443,8 +1443,8 @@ let notify_asset t asset =
 let update_uploading t asset status =
   let sending =
     match status with
-    | Logseq_db_worker_pure_reducer.Asset_upload.Sending | Publishing -> true
-    | Preparing | Waiting | Cancelling | Uploaded | Cancelled | Failed_upload _ -> false
+    | Logseq_db_worker_pure_reducer.Asset_upload.Sending -> true
+    | Preparing | Waiting | Publishing | Cancelling | Uploaded | Cancelled | Failed_upload _ -> false
   in
   if Hashtbl.mem t.uploading asset <> sending then (
     if sending then Hashtbl.replace t.uploading asset None else Hashtbl.remove t.uploading asset;
