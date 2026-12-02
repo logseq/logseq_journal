@@ -43,11 +43,14 @@ type read_request =
       }
       -> read_request
 
+type transfer = Uploading of float option | Downloading of float option
+
 type item =
   { token : string
   ; asset : Asset.t
   ; file_type : string
   ; presentation : P.presentation
+  ; transfer : transfer option
   }
 
 type view =
@@ -60,6 +63,7 @@ type controller =
   { mutable asset : Asset.t
   ; consumer : string
   ; mutable state : P.t
+  ; mutable download_progress : float option
   ; mutable shown : bool
   ; mutable owners : Owners.t
   }
@@ -132,6 +136,7 @@ type t =
   ; changed : string -> view -> unit
   ; groups : (string, group) Hashtbl.t
   ; consumers : (string, group * controller) Hashtbl.t
+  ; uploading : (G.Uuid.t, float option) Hashtbl.t
   ; previews : (string, string * string * string) Hashtbl.t
   ; facts : (string, fact) Hashtbl.t
   ; pages : (string, page_fact) Hashtbl.t
@@ -157,6 +162,7 @@ let create_state ~release_file ~release_consumer ~read_port ~read_planned ~read_
   ; changed
   ; groups = Hashtbl.create 16
   ; consumers = Hashtbl.create 32
+  ; uploading = Hashtbl.create 8
   ; previews = Hashtbl.create 4
   ; facts = Hashtbl.create 64
   ; pages = Hashtbl.create 16
@@ -202,6 +208,12 @@ let retire_outgoing t outgoing =
 
 let empty_view = { items = []; more = false; error = None }
 
+let transfer t asset download =
+  match Hashtbl.find_opt t.uploading asset with
+  | Some value -> Some (Uploading value)
+  | None -> download
+;;
+
 let notify t g =
   let view =
     { items =
@@ -214,6 +226,7 @@ let notify t g =
                   ; asset = receipt.asset
                   ; file_type = receipt.file_type
                   ; presentation = P.File (Worker.file_path lease)
+                  ; transfer = transfer t receipt.asset.uuid None
                   })
                (Worker.import_preview local))
           g.local
@@ -231,6 +244,9 @@ let notify t g =
                        | Managed (Some v) -> v.file_type
                        | _ -> ""))
                ; presentation = P.presentation c.state
+               ; transfer =
+                   transfer t c.asset.uuid
+                     (if P.downloading c.state then Some (Downloading c.download_progress) else None)
                })
             (List.filter
                (fun c ->
@@ -415,6 +431,7 @@ let instructions t g c effects =
 
 let dispatch t g c event =
   let transition = P.step c.state event in
+  if not (P.downloading transition.next) then c.download_progress <- None;
   c.state <- transition.next;
   instructions t g c transition.effects
 ;;
@@ -506,6 +523,7 @@ let reset t ~graph_generation =
     t.groups;
   Hashtbl.clear t.groups;
   Hashtbl.clear t.consumers;
+  Hashtbl.clear t.uploading;
   Hashtbl.clear t.previews;
   Hashtbl.clear t.facts;
   Hashtbl.clear t.pages;
@@ -1254,6 +1272,7 @@ let receive_listing t ~root ~epoch ~request_id listing =
                  ; consumer = Printf.sprintf "media:%d:%d" epoch t.serial
                  ; state
                  ; shown = false
+                 ; download_progress = None
                  ; owners = Owners.empty
                  })
             items
@@ -1411,6 +1430,59 @@ let current_demand_notice t notice =
   | None,(Service.Upload_status _|Asset_capacity_available) -> true
   | _ -> false
 
+let notify_asset t asset =
+  Hashtbl.iter
+    (fun _ g ->
+       if Option.exists
+            (fun view -> List.exists (fun (item : item) -> item.asset.uuid = asset) view.items)
+            g.last_view
+       then notify t g)
+    t.groups
+;;
+
+let update_uploading t asset status =
+  let sending =
+    match status with
+    | Logseq_db_worker_pure_reducer.Asset_upload.Sending | Publishing -> true
+    | Preparing | Waiting | Cancelling | Uploaded | Cancelled | Failed_upload _ -> false
+  in
+  if Hashtbl.mem t.uploading asset <> sending then (
+    if sending then Hashtbl.replace t.uploading asset None else Hashtbl.remove t.uploading asset;
+    notify_asset t asset)
+;;
+
+let transfer_progress t ~(scope : Service.asset_scope) (sample : Logseq_db_types.Asset_transfer_progress.t) =
+  if t.generation = Some scope.graph_generation then (
+    let value = Logseq_db_types.Asset_transfer_progress.fraction sample in
+    match sample.direction with
+    | Upload ->
+      (match Hashtbl.find_opt t.uploading sample.asset with
+       | Some previous when previous <> value ->
+         Hashtbl.replace t.uploading sample.asset value;
+         notify_asset t sample.asset
+       | _ -> ())
+    | Download ->
+      Hashtbl.iter
+        (fun _ group ->
+           let changed =
+             List.fold_left
+               (fun changed (controller : controller) ->
+                  match controller.asset.source with
+                  | Asset.Managed (Some version)
+                    when controller.asset.uuid = sample.asset
+                         && Asset.equal_version version sample.version
+                         && P.downloading controller.state
+                         && controller.download_progress <> value ->
+                    controller.download_progress <- value;
+                    true
+                  | _ -> changed)
+               false
+               group.controllers
+           in
+           if changed then notify t group)
+        t.groups)
+;;
+
 let notice t notice =
   if current_demand_notice t notice then
   let scope=Worker.asset_notice_scope notice in
@@ -1422,7 +1494,8 @@ let notice t notice =
        notify t g;
        pump t
      | _ -> ())
-  | Upload_status { operation; target; status = Cancelled; _ } ->
+  | Upload_status { operation; asset; target; status = Cancelled; _ } ->
+    update_uploading t asset Cancelled;
     Option.iter
       (fun g ->
          let cancelled, pending =
@@ -1437,7 +1510,7 @@ let notice t notice =
          notify t g;
          pump t)
       (Hashtbl.find_opt t.groups (G.Uuid.to_string target))
-  | Upload_status _ -> ()
+  | Upload_status { asset; status; _ } -> update_uploading t asset status
   | Asset_capacity_available ->
     Hashtbl.iter (fun _ (g, c) -> dispatch t g c P.Capacity_available) t.consumers;
     pump t
@@ -1521,6 +1594,7 @@ let retire_coordinated_previews t =
 let retire_coordinated_resources t =
   if t.resource_binding<>None then (
     t.resource_binding<-None;
+    Hashtbl.clear t.uploading;
     t.queued<-List.filter(fun outgoing->match outgoing.request with
       |Release_preview _|Release_consumer _|Perform_read _->true
       |Demand _|Acquire _|Retry_asset _->retire_outgoing t outgoing;false)t.queued;
@@ -1544,10 +1618,17 @@ let resume_coordinated_previews t =
   Hashtbl.iter(fun _ g->if g.visible then ensure_fresh t g)t.groups;
   pump t
 ;;
-let bind_coordinated_resources t binding =
+let bind_coordinated_resources ?(upload_notices = fun () -> []) t binding =
   if Option.exists(fun previous->not(Worker.equal_binding previous binding))t.resource_binding
   then retire_coordinated_resources t;
-  t.resource_binding<-Some binding;
+  if t.resource_binding = None then (
+    t.resource_binding <- Some binding;
+    List.iter
+      (fun notice ->
+         match Worker.asset_notice_data notice with
+         | Service.Upload_status { asset; status; _ } -> update_uploading t asset status
+         | _ -> ())
+      (upload_notices ()));
   resume_coordinated_previews t
 ;;
 

@@ -6076,9 +6076,11 @@ let start
         if resident.Wc.phase=Wc.Open && Wc.matches_scope resident.session owner then Some resident.session else None)
         (Wc.residents projection)) in
       (match projection,session with
-       |Some projection,Some _->
+       |Some projection,Some session->
          let binding=Wc.projection_binding projection in
-         Journal_media_runtime.bind_coordinated_resources (!media_runtime_cell) binding;
+         Journal_media_runtime.bind_coordinated_resources
+           ~upload_notices:(fun () -> Coordination.session_asset_notices view session)
+           (!media_runtime_cell) binding;
          Journal_asset_runtime.bind_coordinated_resources (!asset_runtime_cell) binding;
          Rrbvec.iter(fun notice->
            let current()=match !coordination_host with
@@ -6587,7 +6589,7 @@ let start
     match event with
     | Worker.Push {payload=Graph_service.Coordination_updates _ | Coordination_observations _;_}
     | Worker.Response {outcome=Completed(Graph_service.Coordination_asset_demand_finalized _ | Coordination_observation_finalized _ | Coordination_query_revoked _ | Coordination_queried _ | Coordination_confirmed _ | Coordination_changes_acknowledged _ | Coordination_registered _ | Coordination_released _ | Coordination_mutation_result _ | Coordination_observed _ | Coordination_observation_released _ | Coordination_mutations_recovered _ | Coordination_mutation_acknowledged _ | Coordination_asset_demand_accepted _ | Coordination_asset_demand_released _ | Coordination_imported _ | Coordination_writers_quiesced _ | Coordination_host_prepared _ | Coordination_host_applied _ | Coordination_host_confirmed _ | Coordination_import_inputs_recovered _ | Coordination_import_input_confirmed _ | Coordination_import_input_acknowledged _);_}->Effect.ignore
-    | Worker.Push {payload=Graph_service.Graph_push _ | Graph_pushes _ | Graph_states _ | Session_states _;_} -> Effect.ignore
+    | Worker.Push {payload=Graph_service.Graph_push _ | Graph_pushes _ | Graph_states _ | Session_states _ | Asset_transfer_progress _;_} -> Effect.ignore
     | Worker.Response { request_id; outcome; _ }
       when Hashtbl.mem local_copy_requests request_id ->
       let request, confirm = Hashtbl.find local_copy_requests request_id in
@@ -9828,6 +9830,13 @@ let start
           run_owned (Some(owner_of_scope scope)) (fun () ->
             deliver (Worker.Push {envelope with payload=Graph_service.Asset_notice(scope,notice)})))
           (Graph_service.asset_notices payload)
+      | Worker.Push { payload = Graph_service.Asset_transfer_progress samples; _ } ->
+        List.iter
+          (fun (scope, sample) ->
+             run_owned (Some (owner_of_scope scope)) (fun () ->
+               Journal_media_runtime.transfer_progress (!media_runtime_cell) ~scope sample;
+               flush_media_only set_state))
+          samples
       | _ -> Effect.run (deliver event));
       progress_legacy_host_joins();!account_lifecycle_changed()
   in

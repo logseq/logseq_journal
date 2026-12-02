@@ -5,7 +5,8 @@ type response =
   }
 
 val perform
-  :  sw:Eio.Switch.t
+  :  ?on_transfer_progress:(transferred_bytes:int -> total_bytes:int option -> unit)
+  -> sw:Eio.Switch.t
   -> authenticator:X509.Authenticator.t
   -> network:_ Eio.Net.t
   -> clock:_ Eio.Time.clock

@@ -14,6 +14,7 @@ module Json = struct
 
   type thumbnail = { path : string; width : int; height : int; accessibility_id : string }
   [@@deriving yojson]
+  type transfer = { label : string; value : float option } [@@deriving yojson]
   type event = { event_type : string [@key "type"] } [@@deriving yojson]
   let dismissed payload =
     try match Logseq_db_types.Json_codec.decode event_of_yojson (Yojson.Safe.from_string payload) with
@@ -439,10 +440,31 @@ let view_content
            let selected =
              Option.value
                selected
-               ~default:{ item with presentation = Journal_media.Hidden }
+               ~default:{ item with presentation = Journal_media.Hidden; transfer = None }
            in
            render { selected with file_type = item.file_type })
         (Signal.value current))
+    in
+    let transfer_bar = function
+      | None -> []
+      | Some (transfer : Journal_media_runtime.transfer) ->
+        let label, value =
+          match transfer with
+          | Uploading value -> "Uploading attachment", value
+          | Downloading value -> "Downloading attachment", value
+        in
+        let payload = Json.transfer_to_yojson { label; value } |> Yojson.Safe.to_string in
+        [ Journal_lui_native.transfer_progress ~payload ]
+    in
+    let thumbnail_progress ~width (item : Journal_media_runtime.item) thumbnail =
+      match transfer_bar item.transfer with
+      | [] -> thumbnail
+      | bars ->
+        L.overlay ~key:item.token ~alignment:`bottom
+          [ thumbnail
+          ; L.column ~width:(width - 12) ~margin_bottom:6 ~padding:5
+              ~background:"#FFFFFFDC" ~corner_radius:6 bars
+          ]
     in
     let render_item ~gallery (item : Journal_media_runtime.item) =
       let visible _ = emit ~target_root:(asset_root item.token) ~asset:item.token Asset in
@@ -462,6 +484,7 @@ let view_content
           ~on_appear:visible
           ~on_press:(fun _ -> preview_file item path)
           []
+        |> thumbnail_progress ~width item
       | File path when is_video_type item.file_type ->
         let payload =
           Json.thumbnail_to_yojson { path; width; height; accessibility_id = id }
@@ -475,6 +498,7 @@ let view_content
               ~on_event:(fun event ->
                 if event.payload = "play" then preview_file item path)
           ]
+        |> thumbnail_progress ~width item
       | File path ->
         let typ =
           if item.file_type = "" then "File" else String.uppercase_ascii item.file_type
@@ -490,7 +514,7 @@ let view_content
           ~background:"#839B7F0B"
           ~corner_radius:10
           ~on_appear:visible
-          [ L.row
+          ([ L.row
               ~gap:10
               ~cross:`start
               [ L.icon
@@ -511,7 +535,7 @@ let view_content
                   ; L.text ~value:detail ~style_class:"caption" ~foreground:"secondary" []
                   ]
               ]
-          ]
+          ] @ transfer_bar item.transfer)
       | External url ->
         L.link
           ~key:item.token
@@ -530,6 +554,7 @@ let view_content
           ~corner_radius:10
           ~on_appear:visible
           ([ L.text ~value:message ~style_class:"caption" ~foreground:"secondary" [] ]
+           @ transfer_bar item.transfer
            @
            match item.presentation with
            | Network_failed _ ->
@@ -575,6 +600,7 @@ let view_content
                  ~foreground:"secondary"
                  []
              ]
+             @ transfer_bar item.transfer
              @
              match item.presentation with
              | Network_failed _ ->

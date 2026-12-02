@@ -498,6 +498,7 @@ type push =
   | Graph_states of (asset_scope * Logseq_db_worker.graph_state) list
   | Session_states of (asset_scope * state) list
   | Asset_notices of asset_notice_batch
+  | Asset_transfer_progress of (asset_scope * Logseq_db_types.Asset_transfer_progress.t) list
   | Graph_push of Worker_pure_data.changefeed_signal
   | Client_state_changed of state
   | Need_id_token of token_request
@@ -516,6 +517,7 @@ let asset_topic = ID.Worker.Push_topic.of_int 5
 let session_topic = ID.Worker.Push_topic.of_int 6
 let coordination_topic = ID.Worker.Push_topic.of_int 7
 let observation_topic = ID.Worker.Push_topic.of_int 8
+let asset_progress_topic = ID.Worker.Push_topic.of_int 9
 
 let asset_notices = function
   | Asset_notice (scope, notice) -> [ scope, notice ]
@@ -598,6 +600,15 @@ let merge_observations previous next =
 ;;
 let coalesce_push ~topic previous next =
   match previous,next with
+  | Asset_transfer_progress previous, Asset_transfer_progress next ->
+    let key (scope, (sample : Logseq_db_types.Asset_transfer_progress.t)) =
+      scope, sample.asset, sample.direction, sample.version.checksum, sample.version.file_type
+    in
+    let newer = List.map key next in
+    let pending = List.filter (fun sample -> not (List.mem (key sample) newer)) previous in
+    (* Each producer emits one sample. A suspended UI only needs recent values. *)
+    Asset_transfer_progress
+      (next @ List.take (max 0 (256 - List.length next)) pending)
   | Coordination_observations previous,Coordination_observations next ->
     Coordination_observations (merge_observations previous next)
   | Coordination_updates previous,Coordination_updates next ->
@@ -1031,7 +1042,7 @@ let create ~(dependencies : dependencies) =
   end
   in
   Journal_worker.Service.create
-    ~push_topic_count:9
+    ~push_topic_count:10
     ~merge_push:coalesce_push
     ~concurrency:(Journal_worker.Service.Concurrent { max_in_flight = 2 })
     ~discard_response:(fun session ~request_id:_ request response->
@@ -1138,6 +1149,9 @@ let create ~(dependencies : dependencies) =
                    Sync_runner.create ~sw runner_dependencies
                      ~on_asset_diagnostic:(fun ~scope ~operation ~request_operation diagnostic ->
                        !asset_diagnostic_sink ~scope ~operation ~request_operation diagnostic)
+                     ~on_asset_progress:(fun ~scope sample ->
+                       Journal_worker.Session_context.emit
+                         context ~topic:asset_progress_topic (Asset_transfer_progress [ scope, sample ]))
                      ~post:(fun event ->
                      !event_sink (Pure.Sync_event event))
                  with

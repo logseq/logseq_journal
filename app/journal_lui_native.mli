@@ -53,3 +53,5 @@ val image_preview
     [width] and [height] (tile dimensions in points), and [accessibility_id]
     (string). The event payload is [play] when its button is pressed. *)
 val video_thumbnail : payload:string -> on_event:(event -> unit) -> Lui_elements.t
+
+val transfer_progress : payload:string -> Lui_elements.t

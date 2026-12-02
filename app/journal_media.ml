@@ -65,6 +65,7 @@ module Phase = struct
   type t =
     | Hidden
     | Waiting of string
+    | Downloading
     | Acquiring of ticket
     | Held of lease
     | Failed of string
@@ -96,12 +97,15 @@ let presentation t : presentation =
   match t.phase with
   | Hidden -> Hidden
   | Waiting message -> Placeholder message
+  | Downloading -> Placeholder "Downloading"
   | Acquiring _ -> Placeholder "Loading"
   | Held { lease; _ } -> File (Worker.file_path lease)
   | Failed message -> Failed message
   | Network_failed message -> Network_failed message
   | External url -> External url
 ;;
+
+let downloading t = t.phase = Phase.Downloading
 
 let descriptor t = Option.map (fun selected -> selected.asset) t.selection
 
@@ -248,7 +252,7 @@ let phase_for_selection asset : Phase.t =
 let phase_for_availability (availability : Service.Asset.availability) : Phase.t =
   match availability with
   | Queued -> Waiting "Waiting for file"
-  | Downloading -> Waiting "Downloading"
+  | Downloading -> Downloading
   | Waiting_remote -> Waiting "Waiting for upload"
   | Waiting_network -> Waiting "Available when online"
   | Waiting_unlock -> Waiting "Unlock graph to view file"
@@ -406,6 +410,7 @@ module Machine = struct
       match t.phase with
       | Hidden -> "Hidden"
       | Waiting _ -> "Waiting"
+      | Downloading -> "Downloading"
       | Acquiring _ -> "Acquiring"
       | Held _ -> "Held"
       | Failed _ -> "Failed"
@@ -532,7 +537,8 @@ module Test :
              | Failed { failure = Network; _ }, Network_failed _ -> true
              | Failed { failure = Network; _ }, _ -> false
              | Failed _, Failed _ -> true
-             | (Queued | Downloading | Waiting_remote | Waiting_network | Waiting_unlock | Ready _),
+             | Downloading, Downloading -> true
+             | (Queued | Waiting_remote | Waiting_network | Waiting_unlock | Ready _),
                Waiting _ -> true
              | _ -> false))
     | _ -> unchanged ()
@@ -639,7 +645,7 @@ module Test :
       | Acquiring ticket -> [ Acquired (ticket, None); Demand_backpressured; Capacity_available ]
       | Held _ -> [ Pin_preview "preview-0"; Pin_preview "preview-1"; Retry_requested ]
       | Network_failed _ -> [ Retry_requested ]
-      | Waiting _ when Option.is_some (managed_selection t.selection) ->
+      | (Waiting _ | Downloading) when Option.is_some (managed_selection t.selection) ->
         if t.pressured then [ Capacity_available; Demand_accepted ] else [ Demand_backpressured ]
       | _ -> []
     in
