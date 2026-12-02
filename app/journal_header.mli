@@ -83,6 +83,7 @@ val date_header : ?relative_label:string -> title:string -> unit -> Journal_view
 val detail_text
   :  ?title:Journal_model.Title.t
   -> ?quoted:bool
+  -> ?on_reference:(string -> unit)
   -> id:string
   -> depth:int
   -> string

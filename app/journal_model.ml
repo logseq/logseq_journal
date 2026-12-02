@@ -380,10 +380,12 @@ module Title = struct
     { text : string
     ; styles : string list
     ; url : string option
+    ; reference : string option [@default None]
     }
   [@@deriving yojson]
 
   type t = run list
+  type reference_style = Expanded | Bracketed | Linked
 
   type atom =
     | Text of string
@@ -402,9 +404,17 @@ module Title = struct
     |> Result.get_ok
   ;;
 
-  let reference_id = function
-    | I.Page_ref id when Journal_validation.is_uuid id -> Some (String.lowercase_ascii id)
-    | _ -> None
+  let reference_id id =
+    if Journal_validation.is_uuid id then Some (String.lowercase_ascii id) else None
+  ;;
+
+  let bracket_contents token =
+    let length = String.length token in
+    if length >= 4
+       && String.starts_with ~prefix:"[[" token
+       && String.ends_with ~suffix:"]]" token
+    then Some (String.sub token 2 (length - 4))
+    else None
   ;;
 
   let external_url url =
@@ -461,9 +471,9 @@ module Title = struct
               (Option.value (external_url link.url) ~default:(I.string_of_url link.url))
           ]
       in
-      (match reference_id link.url with
-       | Some id -> Reference (id, link.full_text, if labeled then Some label else None)
-       | None ->
+      (match link.url with
+       | I.Page_ref target -> Reference (target, link.full_text, if labeled then Some label else None)
+       | _ ->
          (match external_url link.url with
           | Some url when not (String.starts_with ~prefix:"!" link.full_text) ->
             External (url, label)
@@ -477,7 +487,10 @@ module Title = struct
     | Export_Snippet (_, text) -> Text text
     | Inline_Source_Block block -> Span ("code", [ Text block.code ])
     | Email email -> Text (email.local_part ^ "@" ^ email.domain)
-    | Nested_link value -> Text value.content
+    | Nested_link value ->
+      (match bracket_contents value.content with
+       | Some target -> Reference (target, value.content, None)
+       | None -> Text value.content)
     | Cookie (Percent value) -> Text (Printf.sprintf "[%d%%]" value)
     | Cookie (Absolute (current, total)) -> Text (Printf.sprintf "[%d/%d]" current total)
     | Footnote_Reference value -> Text ("[^" ^ value.name ^ "]")
@@ -626,11 +639,13 @@ module Title = struct
     let seen = Hashtbl.create 8
     and ids = ref [] in
     let rec visit = function
-      | Reference (id, _, _) ->
-        if not (Hashtbl.mem seen id)
-        then (
-          Hashtbl.add seen id ();
-          ids := id :: !ids)
+      | Reference (target, _, _) ->
+        Option.iter (fun id ->
+          if not (Hashtbl.mem seen id)
+          then (
+            Hashtbl.add seen id ();
+            ids := id :: !ids))
+          (reference_id target)
       | Span (_, content) | External (_, content) ->
         List.iter visit content
       | Text _ -> ()
@@ -639,7 +654,7 @@ module Title = struct
     List.rev !ids
   ;;
 
-  let render ?(lookup = fun _ -> None) source =
+  let render ?(reference_style = Expanded) ?(lookup = fun _ -> None) source =
     let remaining = ref 256
     and work = ref 512 in
     let rec expand path depth styles url atoms =
@@ -654,12 +669,12 @@ module Title = struct
           runs
       in
       let emit_atom atom =
-        let emit_text text = emit [ { text; styles; url } ] in
+        let text_run text = { text; styles; url; reference = None } in
         decr work;
         if !work >= 0
         then (
           match atom with
-          | Text text -> emit_text text
+          | Text text -> emit [ text_run text ]
           | Span (style, content) ->
             let runs, cycle =
               expand
@@ -672,38 +687,55 @@ module Title = struct
             cyclic := !cyclic || cycle;
             emit runs
           | External (target, content) ->
-            let runs, cycle =
-              expand path depth styles (Some target) content
-            in
+            let url = if reference_style = Expanded || path = [] then Some target else None in
+            let runs, cycle = expand path depth styles url content in
             cyclic := !cyclic || cycle;
             emit runs
-          | Reference (id, token, label) ->
-            let fallback () = emit_text token in
-            if List.mem id path
-            then (
-              cyclic := true;
-              fallback ())
-            else if depth >= maximum_reference_depth || !remaining = 0
-            then fallback ()
-            else (
+          | Reference (target, token, label) ->
+            let contents =
+              if reference_style = Expanded then None else bracket_contents token
+            in
+            let brackets runs =
+              match contents with
+              | None -> runs
+              | Some _ ->
+                let bracket text = { (text_run text) with styles = "reference-bracket" :: styles } in
+                bracket "[[" :: (runs @ [ bracket "]]" ])
+            in
+            let emit_reference ?id runs =
+              let runs = brackets runs in
+              match id with
+              | Some id when reference_style = Linked && path = [] ->
+                (* The entire expansion opens the outer reference, even if its
+                   label contains references or URLs of its own. *)
+                emit (List.map (fun run -> { run with url = None; reference = Some id }) runs)
+              | _ -> emit runs
+            in
+            let fallback ?id () =
+              emit_reference ?id [ text_run (Option.value contents ~default:token) ]
+            in
+            match reference_id target with
+            | None -> fallback ()
+            | Some id when List.mem id path -> cyclic := true; fallback ()
+            | Some _ when depth >= maximum_reference_depth || !remaining = 0 -> fallback ()
+            | Some id ->
               match lookup id with
               | None -> fallback ()
               | Some target ->
                 decr remaining;
-                let content = Option.value label ~default:(parse target) in
-                let runs, cycle =
-                  expand (id :: path) (depth + 1) styles None content
-                in
+                let content = match label with Some label -> label | None -> parse target in
+                let runs, cycle = expand (id :: path) (depth + 1) styles None content in
+                let delimiter_bytes = if Option.is_some contents then 4 else 0 in
                 if cycle
                 then (
                   cyclic := true;
-                  fallback ())
+                  fallback ~id ())
                 else if
-                  !size
+                  !size + delimiter_bytes
                   + List.fold_left (fun n run -> n + String.length run.text) 0 runs
                   > 65536
-                then fallback ()
-                else emit runs))
+                then fallback ~id ()
+                else emit_reference ~id runs)
       in
       List.iter emit_atom atoms;
       List.rev !output, !cyclic
@@ -711,7 +743,7 @@ module Title = struct
     let runs, _ = expand [] 0 [] None (parse source) in
     if
       List.fold_left (fun n run -> n + String.length run.text) 0 runs > 65536 || !work < 0
-    then [ { text = source; styles = []; url = None } ]
+    then [ { text = source; styles = []; url = None; reference = None } ]
     else runs
   ;;
 
