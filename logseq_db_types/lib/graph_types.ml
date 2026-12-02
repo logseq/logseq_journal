@@ -181,6 +181,8 @@ type property_summary =
   }
 [@@deriving yojson]
 
+type reaction_summary = { emoji_id : string; count : int } [@@deriving yojson]
+
 type block =
   { uuid : block_uuid
   ; title : string
@@ -192,6 +194,8 @@ type block =
   ; refs : Uuid.t list
   ; tags : class_uuid list
   ; properties : property_summary list
+  ; reactions : reaction_summary list [@default []]
+  ; bot_authored : bool [@default false]
   }
 [@@deriving yojson]
 

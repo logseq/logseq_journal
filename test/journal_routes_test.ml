@@ -2989,7 +2989,7 @@ let test_projected_unknown_children_are_read_once () =
     { block =
         { uuid = uuid n; title = Printf.sprintf "Level %d" n; parent; page = page.uuid
         ; order = "a"; created_at_ms = page.created_at_ms; updated_at_ms = page.updated_at_ms
-        ; refs = []; tags = []; properties = [] }
+        ; refs = []; tags = []; properties = []; reactions = []; bot_authored = false }
     ; revision = "fixture-1" } in
   let root = member 1 page.uuid in
   let child = member 2 (uuid 1) in
@@ -4947,7 +4947,7 @@ module Child_chain_fixture = struct
         | Ok(W.Answered(Ok(W.Submission_committed proof))) -> proof
         | _ -> failwith "Production mutation receipt was rejected") in
       let block:G.block={uuid=child;title=command.source;parent;page=page.uuid;order="a";
-        created_at_ms=1L;updated_at_ms=1L;refs=[];tags=[];properties=[]} in
+        created_at_ms=1L;updated_at_ms=1L;refs=[];tags=[];properties=[]; reactions = []; bot_authored = false } in
       (* Equal visible status is deliberately insufficient to prove a status sub-operation. *)
       let value:Worker_pure_data.block_record={block;task_status=resolved_status;rendered_page_title=page.title;tag_titles=[]} in
       let confirmation=Coordination_test_fixture.confirmed_summary issuer session presentation receipt (W.request_id id)

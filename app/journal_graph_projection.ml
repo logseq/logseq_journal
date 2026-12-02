@@ -253,6 +253,9 @@ let block_in_context
           block
           ~properties:value.properties
         |> fun block ->
+        Journal_model.with_reactions_and_author
+          block ~reactions:value.reactions ~bot_authored:value.bot_authored
+        |> fun block ->
         Journal_model.with_asset_file_type block ~asset_file_type:(asset_file_type value)
         |> fun block ->
         Journal_model.with_content_metadata

@@ -86,6 +86,13 @@ val creator_id
 (** Property presentation projected with the active local-time context; semantic values remain in [properties]. *)
 val display_properties : t -> Logseq_db_types.Graph_types.property_summary list
 val with_properties : ?localtime:(float -> Unix.tm) -> t -> properties:Logseq_db_types.Graph_types.property_summary list -> t
+val reactions : t -> Logseq_db_types.Graph_types.reaction_summary list
+val bot_authored : t -> bool
+val with_reactions_and_author
+  :  t
+  -> reactions:Logseq_db_types.Graph_types.reaction_summary list
+  -> bot_authored:bool
+  -> t
 
 (** Visible named property values. UUID values use the existing bounded reference syntax. *)
 val property_sources : ?localtime:(float -> Unix.tm) -> Logseq_db_types.Graph_types.property_summary list -> (string * string) list

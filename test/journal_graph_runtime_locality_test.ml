@@ -271,6 +271,8 @@ let block : Graph.block =
   ; refs = []
   ; tags = []
   ; properties = []
+  ; reactions = []
+  ; bot_authored = false
   }
 ;;
 

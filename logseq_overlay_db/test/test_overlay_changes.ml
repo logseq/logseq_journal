@@ -785,6 +785,80 @@ let authoritative_rebase_notifies_and_publishes_merged_pending_intent database =
        ignore (require_queued_submission database ~behavior mutation_id))
 ;;
 
+let reaction_changes_refresh_target_rows database =
+  let behavior = "reaction changes refresh target rows" in
+  let module J = Transit_core.Json in
+  let target = T.authoritative_block_uuid and other = T.reference_source_uuid in
+  let reaction_uuid = T.mutation_uuid 811 in
+  let reaction = T.status_lookup reaction_uuid in
+  let add = T.status_add reaction in
+  let retract attribute = J.Array [J.Keyword "db/retractAttribute"; reaction; J.Keyword attribute] in
+  let snapshot () = Database.current_snapshot database |> T.require_ok ~behavior in
+  let scope snapshot =
+    Database.timeline_scope_version snapshot (Database.Page_roots T.page_uuid)
+    |> T.require_ok ~behavior
+  in
+  let outlines snapshot =
+    Database.get_outline_blocks snapshot [target; other] |> T.require_ok ~behavior
+    |> List.map (function
+      | Present_block {value; revision} -> value.block.reactions, revision
+      | Missing_block _ -> Alcotest.fail "reaction target disappeared")
+  in
+  let subscription, initial = Database.listen database |> T.require_ok ~behavior in
+  Database.release_snapshot initial;
+  let changes = ref [] in
+  Database.activate_subscription subscription ~notify:(fun change -> changes := change :: !changes)
+  |> T.require_ok ~behavior;
+  Fun.protect ~finally:(fun () -> Database.unlisten subscription) (fun () ->
+    let check cursor operations expected affected =
+      let before = snapshot () in
+      Fun.protect ~finally:(fun () -> Database.release_snapshot before) (fun () ->
+        let previous_scope = scope before in
+        let previous_revisions = List.map snd (outlines before) in
+        changes := [];
+        T.apply_test_transaction database ~cursor operations;
+        Eio.Fiber.yield ();
+        (match !changes with
+         | [Exact {block_uuids; _}] ->
+           List.iter (fun uuid ->
+             T.require (List.exists (Graph.Uuid.equal uuid) block_uuids)
+               "reaction change omitted its affected target") affected
+         | _ -> Alcotest.fail "reaction change did not publish one exact event");
+        let after = snapshot () in
+        Fun.protect ~finally:(fun () -> Database.release_snapshot after) (fun () ->
+          T.require (not (Database.equal_timeline_scope_version previous_scope (scope after)))
+            "reaction change retained a stale Timeline scope";
+          let roots, _ = Database.get_timeline_roots after ~page:T.page_uuid ~limit:64 ~after:None
+            |> T.require_ok ~behavior in
+          let actual = outlines after in
+          T.require (previous_revisions = List.map snd actual)
+            "reaction changes invalidated block write preconditions";
+          List.iter2 (fun (uuid, reactions) (outline, _) ->
+            let expected = List.map (fun emoji_id -> Graph.{emoji_id; count = 1}) reactions in
+            T.require (outline = expected) "outline reactions are stale";
+            let root = List.find (fun (item : Types.tree_member) ->
+              Graph.Uuid.equal item.block.block.uuid uuid) roots in
+            T.require (root.block.block.reactions = expected) "Timeline reactions are stale")
+            expected actual))
+    in
+    check 1
+      (List.map (fun (attribute, value) -> T.status_add (J.String "new-reaction") attribute value)
+         [ "block/uuid", J.Uuid (Graph.Uuid.to_string reaction_uuid)
+         ; "logseq.property.reaction/emoji-id", J.String "eyes"
+         ; "logseq.property.reaction/target", T.status_lookup target ])
+      [target, ["eyes"]; other, []] [target];
+    check 2 [add "logseq.property.reaction/emoji-id" (J.String "+1")]
+      [target, ["+1"]; other, []] [target];
+    check 3 [add "logseq.property.reaction/target" (T.status_lookup other)]
+      [target, []; other, ["+1"]] [target; other];
+    check 4 [add "logseq.property/deleted-at" (J.Int 1)]
+      [target, []; other, []] [other];
+    check 5 [retract "logseq.property/deleted-at"]
+      [target, []; other, ["+1"]] [other];
+    check 6 [J.Array [J.Keyword "db/retractEntity"; reaction]]
+      [target, []; other, []] [other])
+;;
+
 let cases =
   [ T.database_case
       "listen returns paused subscriber and predecessor lease"
@@ -820,6 +894,7 @@ let cases =
   ; T.database_case
       "authoritative rebase notifies and publishes merged pending intent"
       authoritative_rebase_notifies_and_publishes_merged_pending_intent
+  ; T.database_case "reaction changes refresh target rows" reaction_changes_refresh_target_rows
   ]
 ;;
 

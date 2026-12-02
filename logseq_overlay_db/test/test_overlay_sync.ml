@@ -3318,6 +3318,15 @@ let accepted_delete_rejects_missing_own_incorporation database =
 
 let accepted_delete_allows_server_normalized_order database =
   let behavior = "accepted delete allows server normalized order" in
+  let module Transit = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  let reaction = T.mutation_uuid 332 in
+  let add = T.status_add (Transit.String "reaction") in
+  T.apply_test_transaction database ~cursor:1
+    [ add "block/uuid" (Transit.Uuid (Graph.Uuid.to_string reaction))
+    ; add "logseq.property.reaction/emoji-id" (Transit.String "eyes")
+    ; add "logseq.property.reaction/target" (T.status_lookup T.authoritative_block_uuid)
+    ];
   let mutation =
     Types.Delete_blocks
       { mutation_id = T.mutation_uuid 331; root = T.authoritative_block_uuid }
@@ -3335,7 +3344,7 @@ let accepted_delete_allows_server_normalized_order database =
     | Local_existing _ -> Alcotest.fail "fresh normalized delete fixture already existed"
   in
   let submitted = submit_one database local behavior in
-  let barrier = { through = server_cursor 1; checksum = checksum "2323232323232323" } in
+  let barrier = { through = server_cursor 2; checksum = checksum "2323232323232323" } in
   let sync = Database.inspect_sync database |> T.require_ok ~behavior in
   let accepted, _crypto =
     Database.begin_outbox_transition
@@ -3347,8 +3356,6 @@ let accepted_delete_allows_server_normalized_order database =
   Database.apply_outbox_transition database accepted ~encrypted:None
   |> T.require_ok ~behavior
   |> ignore;
-  let module Transit = Transit_core.Json in
-  let module Codec = Transit_native.Transit.Json in
   let wire =
     let transaction =
       server_transaction
@@ -3369,7 +3376,9 @@ let accepted_delete_allows_server_normalized_order database =
         | _ -> false
       in
       let updated_at, rest = List.partition is_updated_at operations in
-      Codec.to_string ~mode:Codec.Verbose (Transit.Array (updated_at @ rest)) |> encoded
+      let cleanup = Transit.Array [Transit.Keyword "db/retractEntity"; T.status_lookup reaction] in
+      Codec.to_string ~mode:Codec.Verbose (Transit.Array (updated_at @ rest @ [cleanup]))
+      |> encoded
     | _ -> Alcotest.fail "submitted delete was not a Transit array"
   in
   let batch =
@@ -3377,8 +3386,8 @@ let accepted_delete_allows_server_normalized_order database =
       ~maximum_count:16
       ~maximum_bytes:4_096
       ~transactions:
-        [ authoritative_transaction ~cursor:(server_cursor 1) ~transaction:wire ]
-      ~through:(server_cursor 1)
+        [ authoritative_transaction ~cursor:barrier.through ~transaction:wire ]
+      ~through:barrier.through
       ~checksum:(Some barrier.checksum)
     |> T.require_ok ~behavior
   in

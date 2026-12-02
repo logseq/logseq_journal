@@ -2620,6 +2620,8 @@ let test_child_preview_point_updates () =
                 }
             ])
           asset
+    ; reactions = []
+    ; bot_authored = false
     }
   in
   let time_context = Projection.{ localtime = Unix.gmtime } in

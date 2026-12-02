@@ -36,6 +36,8 @@ type t =
   ; asset_file_type : string option
   ; properties : Logseq_db_types.Graph_types.property_summary list
   ; display_properties : Logseq_db_types.Graph_types.property_summary list
+  ; reactions : Logseq_db_types.Graph_types.reaction_summary list
+  ; bot_authored : bool
   ; task_state : task_state
   ; tag_titles : string list
   ; tags_present : bool
@@ -105,6 +107,8 @@ let create_on_page
         ; asset_file_type = None
         ; properties = []
         ; display_properties = []
+        ; reactions = []
+        ; bot_authored = false
         ; task_state
         ; tag_titles = []
         ; tags_present = false
@@ -227,6 +231,13 @@ let creator_id properties =
 ;;
 
 let display_properties value = value.display_properties
+let reactions value = value.reactions
+let bot_authored value = value.bot_authored
+
+let with_reactions_and_author value ~reactions ~bot_authored =
+  { value with reactions; bot_authored }
+;;
+
 let with_properties ?(localtime = Unix.localtime) value ~properties =
   let display_properties = List.map (fun (p : Graph.property_summary) ->
     {p with values=List.map (function

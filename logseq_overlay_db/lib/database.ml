@@ -2420,9 +2420,9 @@ let live_tag_entity database class_entity entity =
   && one database entity "logseq.property/deleted-at" = None
 ;;
 
-let bot_tag_exists database uuid =
-  match entity_of_ident database "logseq.class/Tag", entity_of_uuid database uuid with
-  | Some tag_class, Some tag when live_tag_entity database tag_class tag ->
+let live_bot_tag_entity database tag =
+  match entity_of_ident database "logseq.class/Tag" with
+  | Some tag_class when live_tag_entity database tag_class tag ->
     Datascript.datoms database Datascript.Eavt ~e:tag ~a:"logseq.property.class/extends" ()
     |> Seq.exists (fun (datom : Datascript.datom) ->
       match datom.v with
@@ -2430,6 +2430,10 @@ let bot_tag_exists database uuid =
         live_tag_entity database tag_class parent && one database parent "block/name" = Some (String "bot")
       | _ -> false)
   | _ -> false
+;;
+
+let bot_tag_exists database uuid =
+  Option.exists (live_bot_tag_entity database) (entity_of_uuid database uuid)
 ;;
 
 let page_of_database ?cache database uuid =
@@ -2563,6 +2567,33 @@ let block_header database cache field =
   | _ -> None
 ;;
 
+let reaction_target = "logseq.property.reaction/target"
+let reaction_emoji = "logseq.property.reaction/emoji-id"
+let created_by_ref = "logseq.property/created-by-ref"
+
+let reaction_summaries database entity =
+  let counts = Hashtbl.create 4 in
+  Datascript.datoms database Datascript.Avet ~a:reaction_target ~v:(Datascript.Ref entity) ()
+  |> Seq.iter (fun (reaction : Datascript.datom) ->
+    if one database reaction.e "logseq.property/deleted-at" = None then
+      Option.iter (fun emoji ->
+        let count = Option.value ~default:0 (Hashtbl.find_opt counts emoji) in
+        Hashtbl.replace counts emoji (count + 1))
+        (Option.bind (one database reaction.e reaction_emoji) string_of_value));
+  Hashtbl.to_seq counts
+  |> Seq.map (fun (emoji_id, count) -> Graph.{ emoji_id; count })
+  |> List.of_seq
+  |> List.sort (fun a b -> String.compare a.Graph.emoji_id b.emoji_id)
+;;
+
+let reaction_target_of_datom database (datom : Datascript.datom) =
+  match datom.a, datom.v with
+  | attribute, Datascript.Ref target when attribute = reaction_target -> Some target
+  | attribute, _ when attribute = reaction_emoji || attribute = "logseq.property/deleted-at" ->
+    Option.bind (one database datom.e reaction_target) reference_of_value
+  | _ -> None
+;;
+
 let block_record_of_datoms_with_cache database cache datoms =
   match block_header database cache (one_in_datoms datoms) with
   | None -> None
@@ -2604,6 +2635,12 @@ let block_record_of_datoms_with_cache database cache datoms =
                       (cached_uuid_of_entity database cache))
                   |> List.sort_uniq Graph.Uuid.compare
               ; properties = property_summaries_of_datoms_with_cache database cache datoms
+              ; reactions =
+                  Option.fold ~none:[] ~some:(reaction_summaries database)
+                    (cached_entity_of_uuid database cache uuid)
+              ; bot_authored =
+                  Option.exists (live_bot_tag_entity database)
+                    (Option.bind (one_in_datoms datoms created_by_ref) reference_of_value)
               }
         ; task_status = task_status_of_datoms database datoms
         ; rendered_page_title
@@ -3143,10 +3180,15 @@ let state_digest value =
   Marshal.to_string value [ Marshal.No_sharing ] |> Digest.string |> Digest.to_hex
 ;;
 
+let block_write_state =
+  Option.map (fun (record : Types.block_record) ->
+    { record with block = { record.block with reactions = []; bot_authored = false } })
+;;
+
 let logical_block_revision uuid value =
   token
     Types.Block_state_revision.of_string
-    ("block-state:v1:" ^ Graph.Uuid.to_string uuid ^ ":" ^ state_digest value)
+    ("block-state:v1:" ^ Graph.Uuid.to_string uuid ^ ":" ^ state_digest (block_write_state value))
 ;;
 
 let logical_page_revision uuid value =
@@ -3278,6 +3320,8 @@ let rec inserted_block
               ; refs = []
               ; tags = []
               ; properties
+              ; reactions = []
+              ; bot_authored = false
               }
         ; task_status = None
         ; rendered_page_title = ""
@@ -3319,6 +3363,8 @@ let block_record_of_shadow shadow =
           ; refs = []
           ; tags = []
           ; properties = []
+          ; reactions = []
+          ; bot_authored = false
           }
     ; task_status = shadow.shadow_task_status
     ; rendered_page_title = ""
@@ -5621,6 +5667,15 @@ let maintain_timeline_scopes database (before : snapshot) (after : snapshot) =
           (uuid_of_entity old_db datom.e)) changed_datoms;
     enqueue (entity_jobs old_db changed_datoms false);
     enqueue (entity_jobs new_db changed_datoms false);
+    let reaction_jobs db =
+      Seq.filter_map
+        (fun (datom : Datascript.datom) ->
+          Option.bind (reaction_target_of_datom db datom) (fun target ->
+            Option.map (fun uuid -> uuid, false) (uuid_of_entity db target)))
+        changed_datoms
+    in
+    enqueue (reaction_jobs old_db);
+    enqueue (reaction_jobs new_db);
     let index records = List.fold_left (fun map (record : outbox_record) ->
       Uuid_map.add (Graph.Uuid.to_string record.mutation_id) record map) Uuid_map.empty records in
     let old_records = index (Option.get before.outbox) and new_records = index (Option.get after.outbox) in
@@ -9071,6 +9126,19 @@ let expected_record_operations database (record : outbox_record) =
       (fun decrypted_values ->
          Sync_tx_codec.decode ~db:database ~decrypted_values submitted
          |> Result.map_error decode_error)
+  | Delete_blocks _, _ ->
+    let reaction_entities =
+      (Option.get record.delete_artifacts).frontier
+      |> List.filter_map (entity_of_uuid database)
+      |> List.concat_map (fun target ->
+        Datascript.datoms database Datascript.Avet ~a:reaction_target ~v:(Datascript.Ref target) ()
+        |> Seq.map (fun (datom : Datascript.datom) -> datom.e)
+        |> List.of_seq)
+      |> List.sort_uniq Int.compare
+    in
+    (* The server expands the submitted delete to remove reactions on its targets. *)
+    Ok (synchronized_record_operations record
+        @ List.map (fun entity -> Datascript.RetractEntity (Entity_id entity)) reaction_entities)
   | _ -> Ok (synchronized_record_operations record)
 ;;
 
@@ -9510,7 +9578,9 @@ let delete_conflict_kinds_between before after (record : outbox_record) =
   let after_frontier = entities_for_uuids after frontier in
   let frontier_changed =
     List.exists
-      (fun uuid -> block_of_database before uuid <> block_of_database after uuid)
+      (fun uuid ->
+         block_write_state (block_of_database before uuid)
+         <> block_write_state (block_of_database after uuid))
       frontier
   in
   let descendant_changed =
@@ -11050,6 +11120,58 @@ let changed_entity_uuids before after transaction_data =
   |> List.sort_uniq Graph.Uuid.compare
 ;;
 
+let changed_reaction_targets before after transaction_data =
+  transaction_data
+  |> List.concat_map (List.concat_map (fun (datom : Datascript.datom) ->
+    List.filter_map (fun db ->
+      Option.bind (reaction_target_of_datom db datom) (uuid_of_entity db)) [before; after]))
+  |> List.sort_uniq Graph.Uuid.compare
+;;
+
+let bot_author_dependents before after transaction_data ~maximum =
+  let changed_tags = Hashtbl.create 16 in
+  let tag_changes = Hashtbl.create 16 in
+  List.iter (List.iter (fun (datom : Datascript.datom) ->
+    match datom.a with
+    | "logseq.property.class/extends" -> Hashtbl.replace changed_tags datom.e ()
+    | "block/name" | "block/tags" | "logseq.property/deleted-at" ->
+      Hashtbl.replace tag_changes datom.e ();
+      Hashtbl.replace changed_tags datom.e ()
+    | _ -> ())) transaction_data;
+  let remaining = ref maximum in
+  let overflow = ref false in
+  let collect sequence use =
+    let rec loop sequence =
+      if not !overflow then
+        match sequence () with
+        | Seq.Nil -> ()
+        | Seq.Cons (_, _) when !remaining = 0 -> overflow := true
+        | Seq.Cons ((datom : Datascript.datom), rest) ->
+          decr remaining;
+          use datom.e;
+          loop rest
+    in
+    loop sequence
+  in
+  let incoming database attribute entity =
+    Datascript.datoms database Datascript.Avet ~a:attribute ~v:(Datascript.Ref entity) ()
+  in
+  Hashtbl.iter (fun entity () ->
+    let is_bot_parent database = one database entity "block/name" = Some (Datascript.String "bot") in
+    if is_bot_parent before || is_bot_parent after then
+      List.iter (fun database ->
+        collect (incoming database "logseq.property.class/extends" entity)
+          (fun child -> Hashtbl.replace changed_tags child ())) [before; after]) tag_changes;
+  let holders = Hashtbl.create 16 in
+  Hashtbl.iter (fun tag () ->
+    if not !overflow && live_bot_tag_entity before tag <> live_bot_tag_entity after tag then
+      List.iter (fun database ->
+        collect (incoming database created_by_ident tag) (fun entity ->
+          Option.iter (fun uuid -> Hashtbl.replace holders (Graph.Uuid.to_string uuid) uuid)
+            (uuid_of_entity database entity))) [before; after]) changed_tags;
+  Hashtbl.to_seq_values holders |> List.of_seq, !overflow
+;;
+
 let page_dependents database page ~maximum =
   match entity_of_uuid database page with
   | None -> [], false
@@ -11330,6 +11452,10 @@ let logical_change_footprint
       page_candidates
   in
   let maximum_dependents = before.owner.dependencies.limits.change_max_items in
+  let bot_holders, bot_overflow =
+    bot_author_dependents authoritative_before authoritative_after transaction_data
+      ~maximum:maximum_dependents
+  in
   let page_dependent_blocks, dependent_overflow =
     let rec collect remaining reversed = function
       | [] -> List.rev reversed, false
@@ -11359,7 +11485,8 @@ let logical_change_footprint
   let block_candidates =
     List.sort_uniq
       Graph.Uuid.compare
-      (direct @ outbox_blocks @ page_dependent_blocks @ property_holders)
+      (direct @ outbox_blocks @ page_dependent_blocks @ property_holders @ bot_holders
+       @ changed_reaction_targets authoritative_before authoritative_after transaction_data)
   in
   let block_uuids =
     List.filter
@@ -11414,7 +11541,7 @@ let logical_change_footprint
   ( block_uuids
   , List.sort_uniq Graph.Uuid.compare (changed_pages @ membership_pages @ asset_pages)
   , List.sort_uniq compare structure_interests
-  , dependent_overflow || property_overflow || favorite_overflow || asset_overflow )
+  , dependent_overflow || property_overflow || favorite_overflow || asset_overflow || bot_overflow )
 ;;
 
 let storage_session_error = function

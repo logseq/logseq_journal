@@ -729,7 +729,7 @@ let page_root_member (page : Graph.page) revision : Projection.block_member =
       { uuid = page.uuid; page = page.uuid; parent = page.uuid; order = "page"
       ; title = page.title; created_at_ms = page.created_at_ms
       ; updated_at_ms = page.updated_at_ms; refs = []; tags = page.tags
-      ; properties = page.properties }
+      ; properties = page.properties; reactions = []; bot_authored = false }
   }
 ;;
 

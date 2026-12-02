@@ -154,6 +154,8 @@ type property_summary =
   ; values_truncated : bool
   }
 
+type reaction_summary = { emoji_id : string; count : int }
+
 type block =
   { uuid : block_uuid
   ; title : string
@@ -165,6 +167,8 @@ type block =
   ; refs : Uuid.t list
   ; tags : class_uuid list
   ; properties : property_summary list
+  ; reactions : reaction_summary list
+  ; bot_authored : bool
   }
 
 type page =

@@ -1437,6 +1437,8 @@ let graph_node ?file_type ?(order = "a") ~id ~parent title =
     ; refs = []
     ; tags = []
     ; properties
+    ; reactions = []
+    ; bot_authored = false
     }
 ;;
 
@@ -3159,6 +3161,8 @@ let test_status_property_identity_preserved () =
         ; refs = [ uuid 80 ]
         ; tags = []
         ; properties
+        ; reactions = []
+        ; bot_authored = false
         }
     }
   in
