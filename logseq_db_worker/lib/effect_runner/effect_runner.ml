@@ -1756,6 +1756,10 @@ let read_typed
       Database.get_timeline_filter_tags snapshot ~prefix ~limit ~cursor
       |> Result.map_error typed_read_error
       |> Result.map(fun (items, next_cursor)->F.slice ~items ~next:(next next_cursor)))
+    |Bot_tags _->with_snapshot(fun snapshot _ limit->
+      Database.get_bot_tags snapshot ~limit ~cursor
+      |> Result.map_error typed_read_error
+      |> Result.map(fun (items, next_cursor)->F.slice ~items ~next:(next next_cursor)))
     |Task_statuses _->with_snapshot(fun snapshot _ limit->
       Database.get_task_statuses snapshot ~limit ~cursor |>Result.map_error typed_read_error |>Result.map(fun (result:Overlay.task_status_catalog_result)->
         F.task_status_catalog ~property_uuid:result.property_uuid ~default_status:result.default_status ~items:result.items ~next:(next result.next_cursor)))

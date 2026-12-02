@@ -2123,20 +2123,24 @@ let bot_tag_search database =
     add child "logseq.property.class/extends" (T.status_lookup (uuid parent))
   in
   T.apply_test_transaction database ~cursor:1
-    (tag 1 "Bot" @ tag 2 "Review" @ tag 3 "Writer" @ tag 4 "Bot/Literal" @ tag 5 "Nested"
+    (tag 1 "Bot" @ tag 2 "Review" @ tag 3 "Writer" @ tag 4 "#Bot/Literal" @ tag 5 "Nested"
      @ [ extends 2 1; extends 3 1; extends 5 2 ]);
   let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
   Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
-    let read prefix cursor =
-      Database.get_timeline_filter_tags snapshot ~prefix ~limit:1 ~cursor |> T.require_ok ~behavior
+    let read_bots cursor =
+      Database.get_bot_tags snapshot ~limit:1 ~cursor |> T.require_ok ~behavior
     in
-    let first, next = read "#bot/" None in
-    let second, finished = read "#bot/" next in
-    let literal, _ = read "bot/" None in
+    let first, next = read_bots None in
+    let second, finished = read_bots next in
+    let literal, _ =
+      Database.get_timeline_filter_tags snapshot ~prefix:"#bot/" ~limit:1 ~cursor:None
+      |> T.require_ok ~behavior
+    in
     let ids = List.map (fun (tag : Graph.tag_summary) -> tag.uuid) in
-    T.require
-      (ids first = [uuid 2] && ids second = [uuid 3] && finished = None && ids literal = [uuid 4])
-      "qualified search should page through direct child tags and preserve literal title search")
+    T.require (ids first = [uuid 2] && ids second = [uuid 3] && finished = None)
+      "bot search should page through direct child tags";
+    T.require (ids literal = [uuid 4])
+      "Timeline search should match the literal hashtag prefix")
 ;;
 
 let () =

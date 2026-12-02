@@ -7278,7 +7278,7 @@ let start
     in
     let rec load after collected =
       if current !state_ref then
-        read_tag_picker ~owner ~maximum_items:200 (Wc.Tag_search { prefix = "#bot/"; after })
+        read_tag_picker ~owner ~maximum_items:200 (Wc.Bot_tags after)
           (function
             | Error message -> publish (Error message)
             | Ok { items; next } ->

@@ -70,6 +70,7 @@ let kind : type a. a Worker.query -> a kind = function
   | Tree _ -> Tree
   | Favorites _ -> Favorites
   | Tag_search _ -> Tags
+  | Bot_tags _ -> Tags
   | Task_statuses _ -> Statuses
   | Task_status_definitions _ -> Definitions
   | Asset_descriptors _ -> Asset_lookup
@@ -920,6 +921,7 @@ let validate_continuation_session : type a. Worker.session -> a Worker.query -> 
     | Worker.Tree {after;_} -> Option.map Worker.continuation_budget after
     | Worker.Favorites after -> Option.map Worker.continuation_budget after
     | Worker.Tag_search {after;_} -> Option.map Worker.continuation_budget after
+    | Worker.Bot_tags after -> Option.map Worker.continuation_budget after
     | Worker.Task_statuses after -> Option.map Worker.continuation_budget after
     | Worker.Assets {after;_} -> Option.map Worker.continuation_budget after
     | Worker.Timeline_read _ | Worker.Timeline_check _

@@ -4364,7 +4364,7 @@ let get_task_status_definitions snapshot uuids =
     else Ok (List.map (task_status_at snapshot) uuids))
 ;;
 
-let get_timeline_filter_tags snapshot ~prefix ~limit ~cursor =
+let get_tag_catalog_page snapshot ~parent_name ~prefix ~limit ~cursor =
   with_snapshot_read snapshot (fun snapshot ->
     let module Catalog = Logseq_db_types.Tag_catalog in
     let exception Read_error of Types.read_error in
@@ -4376,21 +4376,13 @@ let get_timeline_filter_tags snapshot ~prefix ~limit ~cursor =
       let prefix = Catalog.normalize prefix in
       let version = state_digest (snapshot.owner.graph_uuid, snapshot.version) in
       let prefix_key = state_digest prefix in
-      (* A qualified hashtag searches child classes by leaf title. Plain
-         prefixes still search the literal titles of all tags. *)
-      let parent_name, title_prefix =
-        match String.index_opt prefix '/' with
-        | Some slash when slash > 1 && prefix.[0] = '#' ->
-          ( Some (String.sub prefix 1 (slash - 1))
-          , String.sub prefix (slash + 1) (String.length prefix - slash - 1) )
-        | _ -> None, prefix
-      in
       let catalog_key = state_digest (version, parent_name) in
+      let cursor_kind = if Option.is_none parent_name then "timeline-tags" else "bot-tags" in
       let offset = match cursor with
         | None -> None
         | Some cursor ->
           (match String.split_on_char ':' (Graph.Cursor.to_string cursor) with
-           | [ "timeline-tags"; "v1"; previous; key; offset ] when key = prefix_key ->
+           | [ kind; "v1"; previous; key; offset ] when kind = cursor_kind && key = prefix_key ->
              if previous <> version then raise (Read_error Types.Stale_read_cursor);
              (match int_of_string_opt offset with
               | Some offset -> Some offset
@@ -4441,12 +4433,12 @@ let get_timeline_filter_tags snapshot ~prefix ~limit ~cursor =
            | Ok catalog ->
              Atomic.set snapshot.owner.tag_catalog_cache (Some (catalog_key, catalog));
              catalog) in
-      let after = Option.map (fun offset -> match Catalog.resume catalog ~prefix:title_prefix offset with
+      let after = Option.map (fun offset -> match Catalog.resume catalog ~prefix offset with
         | Ok after -> after
         | Error _ -> invalid "tag cursor outside matching range") offset in
       let budget = max 1 (snapshot.owner.dependencies.limits.response_budget_bytes - 8192) in
       let rec read limit =
-        match Catalog.search catalog ~prefix:title_prefix ~limit ~after with
+        match Catalog.search catalog ~prefix ~limit ~after with
         | Error _ -> invalid "invalid tag search"
         | Ok (items, next) ->
           let bytes = List.fold_left (fun bytes (tag : Graph.tag_summary) ->
@@ -4454,9 +4446,17 @@ let get_timeline_filter_tags snapshot ~prefix ~limit ~cursor =
           if bytes > budget then (if limit = 1 then exceeded () else read (limit / 2))
           else Ok (items, Option.map (fun next ->
             token Graph.Cursor.of_string
-              (Printf.sprintf "timeline-tags:v1:%s:%s:%d" version prefix_key (Catalog.cursor_offset next))) next) in
+              (Printf.sprintf "%s:v1:%s:%s:%d" cursor_kind version prefix_key (Catalog.cursor_offset next))) next) in
       read limit
     with Read_error error -> Error error)
+;;
+
+let get_timeline_filter_tags snapshot ~prefix ~limit ~cursor =
+  get_tag_catalog_page snapshot ~parent_name:None ~prefix ~limit ~cursor
+;;
+
+let get_bot_tags snapshot ~limit ~cursor =
+  get_tag_catalog_page snapshot ~parent_name:(Some "bot") ~prefix:"" ~limit ~cursor
 ;;
 
 let get_task_statuses snapshot ~limit ~cursor =
