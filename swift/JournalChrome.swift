@@ -1457,9 +1457,14 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let text: String
     let styles: [String]
     let url: String?
+    let reference: String?
   }
 
-  private static func attributed(_ runs: [TitleRun]?, fallback: String) -> AttributedString {
+  private static let referenceScheme = "logseq-journal-reference"
+
+  private static func attributed(
+    _ runs: [TitleRun]?, fallback: String, linkReferences: Bool = false
+  ) -> AttributedString {
     guard let runs else { return AttributedString(fallback) }
     var result = AttributedString()
     for run in runs {
@@ -1472,7 +1477,12 @@ struct JournalSheetDismissButton: SwiftUI.View {
       if run.styles.contains("underline") { fragment.underlineStyle = .single }
       if run.styles.contains("strike") { fragment.strikethroughStyle = .single }
       if run.styles.contains("highlight") { fragment.backgroundColor = .yellow.opacity(0.25) }
-      if let target = run.url.flatMap(URL.init(string:)) {
+      let isBracket = run.styles.contains("reference-bracket")
+      if isBracket { fragment.foregroundColor = .secondary }
+      if linkReferences, let id = run.reference {
+        fragment.link = URL(string: "\(referenceScheme)://target/\(id)")
+        if !isBracket { fragment.foregroundColor = .primary }
+      } else if let target = run.url.flatMap(URL.init(string:)) {
         fragment.link = target
       }
       result.append(fragment)
@@ -2130,13 +2140,23 @@ struct JournalSheetDismissButton: SwiftUI.View {
       case .detailText:
         if let properties, let text = properties.text, let id = properties.id,
           let level = properties.level, context.childIDs.isEmpty {
-          let attributed = JournalChrome.attributed(properties.runs, fallback: text)
-          if properties.quoted == true {
-            QuoteRail(content: DetailText(text: attributed, level: level))
-              .accessibilityIdentifier(id)
-          } else {
-            DetailText(text: attributed, id: id, level: level)
+          let attributed = JournalChrome.attributed(properties.runs, fallback: text, linkReferences: true)
+          Group {
+            if properties.quoted == true {
+              QuoteRail(content: DetailText(text: attributed, level: level))
+                .accessibilityIdentifier(id)
+            } else {
+              DetailText(text: attributed, id: id, level: level)
+            }
           }
+          .environment(\.openURL, OpenURLAction { url in
+            guard url.scheme == JournalChrome.referenceScheme else { return .systemAction }
+            let target = String(url.path.dropFirst())
+            guard url.host == "target", properties.runs?.contains(where: { $0.reference == target }) == true
+              else { return .discarded }
+            return JournalExtensions.emit(context: context, payload: Data(target.utf8))
+              ? .handled : .discarded
+          })
         }
       case .codeBlock:
         if let code = properties?.code, context.childIDs.isEmpty {

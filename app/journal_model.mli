@@ -97,11 +97,15 @@ module Title : sig
     { text : string
     ; styles : string list
     ; url : string option
+    ; reference : string option
     }
 
   type t = run list
+  (** Bracketed retains the delimiters of inline references. Linked also
+      carries the resolved outer UUID for detail navigation. *)
+  type reference_style = Expanded | Bracketed | Linked
 
-  val render : ?lookup:(string -> string option) -> string -> t
+  val render : ?reference_style:reference_style -> ?lookup:(string -> string option) -> string -> t
 
   val plain : t -> string
   val to_yojson : t -> Yojson.Safe.t

@@ -1246,34 +1246,47 @@ let test_status_and_tags_mount () =
 ;;
 
 (* Title layout is owned by the mounted view, outside the pure reducers. *)
-let test_rich_title_references_are_not_links () =
+let test_rich_title_reference_navigation () =
   let target="20000000-0000-4000-a000-000000000099" in
-  let title=Journal_model.Title.render ~lookup:(fun _->Some "Target") ("[["^target^"]]") in
-  with_mounted (Journal_header.detail_text ~title ~id:"rich-plain" ~depth:0 "") (fun app ops ->
-    let payload=List.find_map (function
-      | Lui_protocol.SetExtensionProp (_, "payload", StringValue value)->Some (Yojson.Basic.from_string value)
-      | _->None) (ops ()) |> Option.get in
-    let runs=Yojson.Basic.Util.member "runs" payload |> Yojson.Basic.Util.to_list in
-    List.iter (fun run ->
-      require (not (List.mem_assoc "reference" (Yojson.Basic.Util.to_assoc run)))
-        "plain UUID label retained reference action metadata") runs;
-       let node =
-         List.find_map
-           (function
-             | Lui_protocol.CreateExtension (node, name, _)
-               when name = Journal_lui_native.chrome_identifier -> Some node
-             | _ -> None)
-           (ops ())
-         |> Option.get
-       in
-    let properties=Lui_protocol.String_map.empty
-      |> Lui_protocol.String_map.add "id" (Lui_protocol.IntValue 1)
-      |> Lui_protocol.String_map.add "payload" (Lui_protocol.StringValue
-        (Yojson.Basic.to_string (`Assoc ["reference",`String target]))) in
-    let before=List.length (ops ()) in
-    ignore (Lui_app.dispatch_event app (Lui_protocol.ExtensionEvent (node,Journal_lui_native.chrome_identifier,"event",properties)));
-    ignore (Lui_app.flush app);
-    require (List.length (ops ())=before) "removed UUID event changed the mounted view")
+  let nested="20000000-0000-4000-a000-000000000098" in
+  let token id = "[[" ^ id ^ "]]" in
+  let render reference_style = Journal_model.Title.render ~reference_style
+      ~lookup:(fun id ->
+        if id = target then Some ("Target " ^ token nested)
+        else if id = nested then Some "Nested" else None)
+      (token target)
+  in
+  let opened = ref [] in
+  let check view reference expected =
+    with_mounted view (fun app ops ->
+      let payload = List.find_map (function
+        | Lui_protocol.SetExtensionProp (_, "payload", StringValue value) ->
+          Some (Yojson.Basic.from_string value)
+        | _ -> None) (ops ()) |> Option.get in
+      let member = Yojson.Basic.Util.member in
+      require (member "text" payload = `String "[[Target [[Nested]]]]")
+        "resolved references lost their brackets";
+      let runs = member "runs" payload |> Yojson.Basic.Util.to_list in
+      require (List.for_all (fun run -> member "reference" run = reference) runs)
+        "reference runs have the wrong navigation target";
+      let node = List.find_map (function
+        | Lui_protocol.CreateExtension (node, name, _)
+          when name = Journal_lui_native.chrome_identifier -> Some node
+        | _ -> None) (ops ()) |> Option.get in
+      List.iter (fun id ->
+        let properties = Lui_protocol.String_map.empty
+          |> Lui_protocol.String_map.add "id" (Lui_protocol.IntValue 1)
+          |> Lui_protocol.String_map.add "payload" (Lui_protocol.StringValue id) in
+        ignore (Lui_app.dispatch_event app
+          (Lui_protocol.ExtensionEvent (node, Journal_lui_native.chrome_identifier, "event", properties)));
+        ignore (Lui_app.flush app))
+        [ nested; target ];
+      require (!opened = expected) "only a displayed Detail target should open")
+  in
+  check (Journal_header.bounded_text ~child:false (render Bracketed)) `Null [];
+  check (Journal_header.detail_text ~title:(render Linked)
+    ~on_reference:(fun id -> opened := id :: !opened) ~id:"rich-detail" ~depth:0 "")
+    (`String target) [target]
 ;;
 
 let test_mldoc_titles_share_runs () =
@@ -3302,7 +3315,7 @@ let tests =
   ; "top image asset body", test_top_image_asset_has_no_filename_body
   ; "scoped theme wire properties", test_scoped_theme_wire_properties
   ; "loading indicator and message", test_loading_keeps_indicator_and_message
-  ; "rich title references are plain text", test_rich_title_references_are_not_links
+  ; "rich title reference navigation", test_rich_title_reference_navigation
   ; "shared mldoc title runs", test_mldoc_titles_share_runs
   ; "graph tags choose block presentation", test_tags_choose_block_presentation
   ; "UUID reference body and summary", test_reference_body_and_summary

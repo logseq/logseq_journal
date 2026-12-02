@@ -114,20 +114,28 @@ let bottom_controls ~key ~controls body =
 ;;
 
 (* The same wire representation drives bounded previews and unbounded Detail. *)
-let title_text ~mode ?id ~level ?max_lines ?(quoted = false) title =
+let title_text ~mode ?id ~level ?max_lines ?(quoted = false) ?on_reference title =
   let fields = ["mode", `String mode; "text", `String (Journal_model.Title.plain title);
     "runs", Journal_model.Title.to_yojson title; "level", `Int level]
     @ Option.to_list (Option.map (fun id -> "id", `String id) id)
     @ Option.to_list (Option.map (fun n -> "maxLines", `Int n) max_lines)
     @ (if quoted then ["quoted", `Bool true] else []) in
+  let on_event =
+    Option.map (fun open_reference (event : Journal_lui_native.event) ->
+      if List.exists (fun (run : Journal_model.Title.run) ->
+           run.reference = Some event.payload) title
+      then open_reference event.payload) on_reference
+  in
   V.of_lui (Journal_lui_native.mount ?key:(Option.map (fun id -> "detail-label:" ^ id) id)
-    ~payload:(Yojson.Safe.to_string (`Assoc fields)) ~children:[]
+    ~payload:(Yojson.Safe.to_string (`Assoc fields)) ~children:[] ?on_event
     Journal_lui_native.chrome_identifier)
 ;;
 
-let detail_text ?title ?quoted ~id ~depth text =
-  title_text ~mode:"detail-text" ~id ~level:(min 2 depth) ?quoted
-    (match title with Some title -> title | None -> Journal_model.Title.render text)
+let detail_text ?title ?quoted ?on_reference ~id ~depth text =
+  title_text ~mode:"detail-text" ~id ~level:(min 2 depth) ?quoted ?on_reference
+    (match title with
+     | Some title -> title
+     | None -> Journal_model.Title.render ~reference_style:Bracketed text)
 ;;
 
 let bounded_text ?quoted ~child title =

@@ -85,7 +85,7 @@ let view
   in
   let render source = match render_title with
     | Some render -> render source
-    | None -> Journal_model.Title.render (render_source source) in
+    | None -> Journal_model.Title.render ~reference_style:Bracketed (render_source source) in
   let source = Journal_model.source block in
   let thumbnail = is_thumbnail_asset (Journal_model.asset_file_type block) in
   let code =

@@ -130,6 +130,7 @@ let view
   let saving = Option.fold ~none:false
       ~some:(fun detail -> Journal_detail.mode detail = Saving_child) detail in
   let bind command = handler on_action command in
+  let on_reference id = on_action (Open_block id) in
   let button ?(enabled = true) ~id ~command ~symbol title =
     V.button
       ~enabled
@@ -214,7 +215,7 @@ let view
             match Journal_header.code_block block with
             | Some card -> card
             | None ->
-              Journal_header.detail_text ~title:(render_title source)
+              Journal_header.detail_text ~title:(render_title source) ~on_reference
                 ~quoted:(Journal_model.has_tag block ~name:"quote") ~id ~depth:text_depth source
           in
           let text =
@@ -223,7 +224,9 @@ let view
           let fields =
             List.map (fun (name, value) ->
               let key = "detail-property:" ^ Journal_model.id block ^ ":" ^ name in
-              field name (Journal_header.detail_text ~title:(render_title value) ~id:key ~depth:2 value))
+              field name
+                (Journal_header.detail_text ~title:(render_title value) ~on_reference
+                   ~id:key ~depth:2 value))
               named_sources
           in
           V.column ~spacing:8. ~alignment:Leading

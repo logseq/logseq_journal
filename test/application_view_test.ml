@@ -5652,7 +5652,7 @@ let test_reference_outer_terminals cancel =
        wait "terminated targets can be read again" (fun () ->
          Array.for_all (fun attempt -> Atomic.get attempt = 2) (Array.sub attempts 0 4));
        let expected =
-         String.concat " | " (List.init 8 (Printf.sprintf "Fresh target %d"))
+         String.concat " | " (List.init 8 (Printf.sprintf "[[Fresh target %d]]"))
        in
        wait "resolved label recovers after termination and refresh" (fun () ->
          Hashtbl.fold (fun _ text found -> found || text = expected) texts false);

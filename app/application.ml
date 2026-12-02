@@ -3070,8 +3070,9 @@ let render_source state =
     Reference_sources.find_opt id state.reference_sources)
 ;;
 
-let render_title state =
-  Journal_model.Title.render ~lookup:(fun id -> Reference_sources.find_opt id state.reference_sources)
+let render_title state reference_style =
+  Journal_model.Title.render ~reference_style
+    ~lookup:(fun id -> Reference_sources.find_opt id state.reference_sources)
 ;;
 
 let timeline_account_id user_id =
@@ -3422,7 +3423,7 @@ let timeline_page
         ~empty_state
         ~on_region
         ~render_source
-        ~render_title
+        ~render_title:(render_title Journal_model.Title.Bracketed)
         ~render_media:render_row_media
         ~state:timeline_state
         ~day_presentation
@@ -3443,7 +3444,7 @@ let timeline_page
     then (
       on_region "favorites";
       favorites_view
-        ~render_title
+        ~render_title:(render_title Journal_model.Title.Expanded)
         ~state:favorites
         ~actions_enabled:interaction_enabled
         ~on_visible_range:on_favorites_visible_range
@@ -3716,7 +3717,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
            | Copy_failed_detail message -> "Copy failed: " ^ message))
     ; import_request = Journal_asset_import.file_request ~id:0
     ; import_completion = state.import_completion
-    ; render_title = Journal_model.Title.render
+    ; render_title = Journal_model.Title.render ~reference_style:Linked
         ~lookup:(fun id -> Reference_sources.find_opt id sources)
     ; status_name = Journal_status_view.status_name
         ~lookup:(fun id -> Reference_sources.find_opt id statuses)
