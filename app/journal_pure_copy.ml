@@ -262,7 +262,7 @@ let enqueue_references refs ~depth title =
   if depth > Journal_model.maximum_reference_depth
   then refs
   else
-    Journal_model.fold_reference_ids title ~init:refs ~f:(fun refs id ->
+    Journal_model.fold_copy_reference_ids title ~init:refs ~f:(fun refs id ->
       if Labels.mem id refs.labels
       then refs
       else
@@ -615,7 +615,7 @@ module Test : Stm_spec.TEST
             let has_references =
               List.exists
                 (fun (fragment : fragment) ->
-                   Journal_model.fold_reference_ids fragment.title ~init:false
+                   Journal_model.fold_copy_reference_ids fragment.title ~init:false
                      ~f:(fun _ _ -> true))
                 fragments
             in

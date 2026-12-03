@@ -3195,7 +3195,12 @@ let test_copy_resolves_reference_text () =
   let link uuid = "[[" ^ Graph.Uuid.to_string uuid ^ "]]" in
   let child = copy_child unrelated_uuid block_uuid ("See " ^ link target_uuid) in
   let state, effects = copy_start block_uuid in
-  let state, effects = copy_root state effects ("**Notes** for " ^ link page_uuid) in
+  let code = "`" ^ link page_uuid ^ "`\n\n```text\n" ^ link page_uuid ^ "\n```" in
+  let root =
+    "**Notes** for **" ^ link page_uuid ^ "** and [the itinerary](" ^ link page_uuid
+    ^ "), example: " ^ code
+  in
+  let state, effects = copy_root state effects root in
   let rec finish state = function
     | [ Copy.Read (_, query, _) ] as effects ->
       let reply =
@@ -3225,7 +3230,8 @@ let test_copy_resolves_reference_text () =
       finish state effects
     | [ Copy.Copied text ] ->
       Alcotest.(check string) "clipboard resolves reference text"
-        "**Notes** for Travel plans\n  - See Pack\n    Bring Travel plans"
+        ("**Notes** for **Travel plans** and the itinerary, example: " ^ code
+         ^ "\n  - See Pack\n    Bring Travel plans")
         text
     | [ Copy.Failed reason ] -> Alcotest.fail reason
     | _ -> Alcotest.fail "copy did not produce text"
