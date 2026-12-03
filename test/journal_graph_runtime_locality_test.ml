@@ -3198,7 +3198,7 @@ let test_copy_resolves_reference_text () =
   let code = "`" ^ link page_uuid ^ "`\n\n```text\n" ^ link page_uuid ^ "\n```" in
   let root =
     "**Notes** for **" ^ link page_uuid ^ "** and [the itinerary](" ^ link page_uuid
-    ^ "), example: " ^ code
+    ^ "), also [](" ^ link page_uuid ^ "), example: " ^ code
   in
   let state, effects = copy_root state effects root in
   let rec finish state = function
@@ -3230,7 +3230,7 @@ let test_copy_resolves_reference_text () =
       finish state effects
     | [ Copy.Copied text ] ->
       Alcotest.(check string) "clipboard resolves reference text"
-        ("**Notes** for **Travel plans** and the itinerary, example: " ^ code
+        ("**Notes** for **Travel plans** and the itinerary, also Travel plans, example: " ^ code
          ^ "\n  - See Pack\n    Bring Travel plans")
         text
     | [ Copy.Failed reason ] -> Alcotest.fail reason

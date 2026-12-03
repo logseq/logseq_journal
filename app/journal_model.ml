@@ -807,12 +807,12 @@ let iter_copy_references source emit =
           let start_pos = offset + start_pos and end_pos = offset + end_pos in
           let reference id label = emit start_pos end_pos id label in
           (match node with
-           | Mldoc.Inline.Link { url = Page_ref target; _ }
+           | Mldoc.Inline.Link { url = Page_ref target; label; _ }
              when source.[start_pos] = '[' ->
              Option.iter (fun id ->
-               if start_pos + 1 < end_pos && source.[start_pos + 1] = '['
-               then reference id None
-               else
+               match label with
+               | [] | [ Plain "" ] -> reference id None
+               | _ ->
                  let token = String.sub source start_pos (end_pos - start_pos) in
                  Option.iter (fun label -> reference id (Some label)) (copy_link_label token id))
                (Title.reference_id target)
