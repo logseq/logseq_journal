@@ -657,6 +657,12 @@ module View : sig
       | Hidden
       | Visible
 
+    type leading_rule =
+      | Single
+      | Start
+      | Middle
+      | End
+
     type row
     type section
 
@@ -665,6 +671,7 @@ module View : sig
       -> ?test_id:Test_id.t
       -> ?separator:separator
       -> ?context_menu:Context_menu.t
+      -> ?leading_rule:leading_rule
       -> t
       -> row
 
