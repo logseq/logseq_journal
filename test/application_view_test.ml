@@ -6093,12 +6093,17 @@ let test_favorites_compact_shared_titles () =
              | _ -> false)
            !ops
        in
-    Alcotest.(check bool) "shared mldoc title is plain text" true
-      (has TextValue (StringValue "Favorite [[Named page]]"));
-    Alcotest.(check int) "both title nodes use existing single-line policy" 2
-      (List.length (List.filter (function
-        | Lui_protocol.SetProp (_,StyleClass,StringValue "single-line") -> true
-        | _ -> false) !ops));
+    Alcotest.(check bool) "favorite block uses compact reading text" true
+      (List.exists (function
+        | Lui_protocol.SetExtensionProp (_, "payload", StringValue payload) ->
+          let json = Yojson.Safe.from_string payload in
+          let member name = Yojson.Safe.Util.member name json in
+          member "mode" = `String "bounded-text"
+          && member "text" = `String "Favorite [[Named page]]"
+          && member "maxLines" = `Int 1
+        | _ -> false) !ops);
+    Alcotest.(check bool) "page title keeps the single-line policy" true
+      (has StyleClass (StringValue "single-line"));
     Alcotest.(check bool) "status is omitted" false (has TextValue (StringValue "Todo"));
     Alcotest.(check bool) "page icon" true (has IconName (StringValue "app:doc-text"));
     let bullet = List.find_map (function

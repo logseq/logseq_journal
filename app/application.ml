@@ -3132,17 +3132,23 @@ let favorites_view
              (fun value ->
                 let favorite = Journal_graph_projection.favorite value in
                 let key = favorite.membership_id in
-                let title = render_title favorite.title in
-                let icon = match favorite.target with
-                  | Page _ -> V.symbol ~name:"doc.text" ()
+                let text = Journal_model.Title.plain (render_title favorite.title) in
+                let icon, title = match favorite.target with
+                  | Page _ ->
+                    V.symbol ~name:"doc.text" (),
+                    V.of_lui (Lui_elements.text ~grow:1. ~text_alignment:`start
+                      ~style_class:"single-line" ~value:text [])
                   | Block _ ->
-                    V.stack [ Journal_symbols.create ~size:6. Dot ]
-                    |> V.frame ~width:18. ~height:18. in
-                let label = V.label
-                  ~title:(V.of_lui (Lui_elements.text ~grow:1. ~text_alignment:`start
-                    ~style_class:"single-line" ~value:(Journal_model.Title.plain title) []))
-                  ~icon () in
-                key, label)
+                    let icon =
+                      V.stack [ Journal_symbols.create ~size:6. Dot ]
+                      |> V.frame ~width:18. ~height:18.
+                    in
+                    let plain : Journal_model.Title.run =
+                      { text; styles = []; url = None; reference = None }
+                    in
+                    icon, Journal_header.bounded_text ~max_lines:1 ~child:false [ plain ]
+                in
+                key, V.label ~title ~icon ())
              rows)
       in
       let footer =

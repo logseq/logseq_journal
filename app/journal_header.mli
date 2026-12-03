@@ -88,7 +88,12 @@ val detail_text
   -> depth:int
   -> string
   -> Journal_view.View.t
-val bounded_text : ?quoted:bool -> child:bool -> Journal_model.Title.t -> Journal_view.View.t
+val bounded_text
+  :  ?quoted:bool
+  -> ?max_lines:int
+  -> child:bool
+  -> Journal_model.Title.t
+  -> Journal_view.View.t
 
 (** Show the original source of a block with the [code] tag in a native code
     card. A [quote] tag also gives the card a quote rail. *)

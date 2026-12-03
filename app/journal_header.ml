@@ -138,9 +138,9 @@ let detail_text ?title ?quoted ?on_reference ~id ~depth text =
      | None -> Journal_model.Title.render ~reference_style:Bracketed text)
 ;;
 
-let bounded_text ?quoted ~child title =
+let bounded_text ?quoted ?max_lines ~child title =
   title_text ~mode:"bounded-text" ~level:(if child then 1 else 0)
-    ~max_lines:(if child then 2 else 4) ?quoted title
+    ~max_lines:(Option.value max_lines ~default:(if child then 2 else 4)) ?quoted title
 ;;
 
 let code_block block =
