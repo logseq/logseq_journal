@@ -185,10 +185,10 @@ enum JournalExtensionFingerprint {
     }
   }
 
-  static func assetSettingsExtension() -> LUIAppleExtension {
+  static func settingsExtension() -> LUIAppleExtension {
     journalExtension(identifier: "journal-asset-settings", profiles: appleProfiles,
       standardChildren: true, events: true) { context in
-      AnyView(JournalAssetSettings.View(context: context))
+      AnyView(JournalSettings.View(context: context))
     }
   }
 
@@ -271,7 +271,7 @@ enum JournalExtensionFingerprint {
     for journalExtension in [
       chromeExtension(),
       assetImportExtension(),
-      assetSettingsExtension(),
+      settingsExtension(),
       listExtension(),
       imagePreviewExtension(),
       videoThumbnailExtension(),

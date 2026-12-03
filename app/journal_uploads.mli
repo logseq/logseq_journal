@@ -4,7 +4,7 @@ module Uuid = Logseq_db_types.Graph_types.Uuid
 type t
 
 type row =
-  { id : string
+  { upload_id : Uuid.t
   ; title : string
   ; message : string
   ; busy : bool

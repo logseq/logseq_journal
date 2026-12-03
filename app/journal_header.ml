@@ -214,7 +214,7 @@ let detail ~capture_enabled ~on_capture ~copy_enabled ~on_copy ~copy_feedback bo
 ;;
 
 type account_action =
-  | Open_asset_settings
+  | Open_settings
   | Open_diagnostics
   | Switch_graph
   | Open_feature_demos
@@ -310,9 +310,9 @@ let view_impl
         (fun dispatch ->
            let actions =
              [ ( 5L
-               , "Attachment settings"
-               , "slider.horizontal.3"
-               , Open_asset_settings
+               , "Settings"
+               , "gearshape"
+               , Open_settings
                , V.Button_role.Normal )
              ; 1L, "Diagnostics", "stethoscope", Open_diagnostics, V.Button_role.Normal
              ; ( 2L
@@ -383,9 +383,9 @@ let view_impl
                       ~hint:
                         (match context with
                          | Context.Journals ->
-                           "Attachment settings, diagnostics, graph, feature demos and account actions"
+                           "Settings, diagnostics, graph, feature demos and account actions"
                          | Context.Favorites ->
-                           "Attachment settings, diagnostics, graph and account actions")
+                           "Settings, diagnostics, graph and account actions")
                       ~role:Button
                       ())
             |> test_id "journal-account-menu-button"

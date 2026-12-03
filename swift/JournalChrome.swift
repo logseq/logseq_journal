@@ -1505,6 +1505,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let text: AttributedString
     let id: String?
     let level: Int
+    @Environment(\.journalReadingFont) private var readingFont
     @ScaledMetric(relativeTo: .body) private var size: CGFloat = 17
     @ScaledMetric(relativeTo: .body) private var targetLineHeight: CGFloat = 27
 
@@ -1527,7 +1528,8 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
     @ViewBuilder var body: some SwiftUI.View {
       let label = Text(text)
-        .font(.system(size: size, weight: level == 0 ? .bold : level == 1 ? .semibold : .regular))
+        .font(.system(size: size, weight: level == 0 ? .bold : level == 1 ? .semibold : .regular,
+          design: readingFont.design))
         .foregroundStyle(.primary)
         .lineSpacing(lineSpacing)
         .multilineTextAlignment(.leading)
@@ -1903,6 +1905,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
   struct View: SwiftUI.View {
     let context: LUIAppleExtensionViewContext
     @Environment(\.journalTimelineDetails) private var timelineDetails
+    @Environment(\.journalReadingFont) private var readingFont
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsTimelineDetails = false
     #if os(iOS)
@@ -2150,7 +2153,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           maxLines > 0, context.childIDs.isEmpty {
           let attributed = JournalChrome.attributed(properties?.runs, fallback: text)
           let label = Text(attributed)
-            .font(properties?.level == 1 ? .subheadline : .body)
+            .font(.system(properties?.level == 1 ? .subheadline : .body, design: readingFont.design))
             .foregroundStyle(properties?.level == 1 ? .secondary : .primary)
             .multilineTextAlignment(.leading)
             .lineLimit(maxLines)

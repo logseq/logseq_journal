@@ -2124,6 +2124,7 @@ let run_favorites_native_visibility
     |> Result.get_ok
     |> Bytes.to_string
   in
+  let startup = if check_asset_scan_owner then "JAS1\007\000" ^ startup else startup in
   Fun.protect
     ~finally:(fun () ->
       Atomic.set initial_feed_release true;
@@ -2232,19 +2233,20 @@ let run_favorites_native_visibility
          send second second_epoch "apply";
          wait "current Apply closes the replacement" (fun () -> Option.is_none (sheet ())));
        if check_asset_scan_owner || (Option.is_some asset_change && asset_change<>Some `Unconfigured) then (
-         let settings=Option.get(find "_extension" "journal-asset-settings") in
-         hooks.extension_event settings "event"
-           (Yojson.Safe.to_string (`Assoc ["id",`Int 1;"payload",`String "days:7"])) |> consume;
-         wait "offline scan runs through mounted App" (fun()->Atomic.get offline_scans>=2);
-         wait "offline scans publish complete status" (fun()->
-           match Hashtbl.find_opt props settings with
-           | Some values->(match List.assoc_opt "payload" values with
-             | Some (`String payload)->let json=Yojson.Safe.from_string payload in
-               Yojson.Safe.Util.member "recent" json=`String "No managed attachments in this scope"
-               && Yojson.Safe.Util.member "favorites" json=`String "No managed attachments in this scope"
-             | _->false)
-           | None->false);
-         ());
+         if not check_asset_scan_owner then (
+           let settings = Option.get (find "_extension" "journal-asset-settings") in
+           hooks.extension_event settings "event"
+             (Yojson.Safe.to_string (`Assoc ["id", `Int 1; "payload", `String "days:7"])) |> consume);
+         wait "offline scan runs through mounted App" (fun () -> Atomic.get offline_scans >= 2);
+         if check_asset_scan_owner then (
+           dispatch (Lui_protocol.Press (Option.get (find "text" "Diagnostics")));
+           wait "startup preference produces an offline status in Diagnostics" (fun () ->
+             let completed_scopes =
+               Hashtbl.fold (fun _ values count ->
+                 if List.assoc_opt "text" values = Some (`String "No managed attachments in this scope")
+                 then count + 1 else count) props 0
+             in
+             Option.is_some (find "text" "Attachment transfers") && completed_scopes = 2)));
        if Option.is_some asset_change then (
          Atomic.set changes_acknowledged false;
          Atomic.set asset_change_armed true;

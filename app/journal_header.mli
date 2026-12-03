@@ -13,7 +13,7 @@ module Context : sig
 end
 
 type account_action =
-  | Open_asset_settings
+  | Open_settings
   | Open_diagnostics
   | Switch_graph
   | Open_feature_demos

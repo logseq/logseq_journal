@@ -11,6 +11,7 @@ import AppKit
 /// scene (App.swift) and the apple-tests acceptance harnesses — it replaces
 /// `BonsaiApplicationView(entrypoint:payload:nativeViews:applicationBridge:)`.
 struct JournalRuntimeHost: View {
+  @AppStorage(JournalReadingFont.preferenceKey) private var readingFont = JournalReadingFont.system
   let platform: JournalApplicationPlatform
   let payload: Data
   let extensions: LUIAppleExtensionRegistry
@@ -82,6 +83,7 @@ struct JournalRuntimeHost: View {
     }
     .environment(\.journalStartupClock, platform.startupClock)
     .environment(\.journalGraphScrollOffsets, graphScrollOffsets)
+    .environment(\.journalReadingFont, readingFont)
     .background(JournalEnvironmentObserver { platform.pushEnvironment($0) })
     .task(id: startupRevision) {
       if runtime == nil && startingRuntime == nil {
