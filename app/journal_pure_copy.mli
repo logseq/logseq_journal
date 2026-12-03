@@ -38,8 +38,10 @@ include Stm_spec.S
     Copy first samples the graph version, then reads the selected outline block.
     If that block is absent, it looks up a live page with the same UUID. It
     fetches all pages of each direct child list before visiting the children in
-    depth-first order. A matching final graph version and a valid bounded
-    clipboard payload are required for [Copied]. Failures discard partial text. *)
+    depth-first order. It expands UUID references using titles from the same
+    graph, preserving outline indentation. A matching final graph version and
+    a valid bounded clipboard payload are required for [Copied]. Failures
+    discard partial text. *)
 
 (** Encode a UTF-8 clipboard payload for the native envelope writer, including
     its JSON escaping. The encoded payload must fit within 256 KiB. *)

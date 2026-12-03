@@ -3191,6 +3191,48 @@ let test_copy_empty_and_root_whitespace () =
     [ ""; "  Root\n\n" ]
 ;;
 
+let test_copy_resolves_reference_text () =
+  let link uuid = "[[" ^ Graph.Uuid.to_string uuid ^ "]]" in
+  let child = copy_child unrelated_uuid block_uuid ("See " ^ link target_uuid) in
+  let state, effects = copy_start block_uuid in
+  let state, effects = copy_root state effects ("**Notes** for " ^ link page_uuid) in
+  let rec finish state = function
+    | [ Copy.Read (_, query, _) ] as effects ->
+      let reply =
+        match query with
+        | Copy_worker.Child_members { parent; _ } ->
+          copy_children parent (if parent = block_uuid then [ child ] else [])
+        | Copy_worker.Graph_info -> graph_info_outcome ~journal_title_format:None
+        | _ ->
+          query_sample (fun (Read.Read_query (budget, query)) ->
+            let module F = Read.For_worker in
+            match query with
+            | Read.Page { uuid; _ } ->
+              let value : Worker_pure_data.page_lookup =
+                if uuid = page_uuid
+                then V2_present_page
+                    { page = { page with title = "Travel plans" }; revision = "page" }
+                else V2_missing_page { uuid; revision = "missing-page" }
+              in
+              F.answer budget query (Ok value)
+            | Read.Outline_block { uuid; _ } when uuid = target_uuid ->
+              let block = { block with uuid; title = "Pack\nBring " ^ link page_uuid } in
+              F.answer budget query
+                (Ok (V2_present_block { value = { record with block }; revision = "target" }))
+            | _ -> Alcotest.fail "unexpected copy read")
+      in
+      let state, effects = copy_reply state effects reply in
+      finish state effects
+    | [ Copy.Copied text ] ->
+      Alcotest.(check string) "clipboard resolves reference text"
+        "**Notes** for Travel plans\n  - See Pack\n    Bring Travel plans"
+        text
+    | [ Copy.Failed reason ] -> Alcotest.fail reason
+    | _ -> Alcotest.fail "copy did not produce text"
+  in
+  finish state effects
+;;
+
 let test_copy_cancel_and_replacement () =
   let state, effects = copy_step (copy_initial ()) (Copy.Start block_uuid) in
   let ticket, _ = copy_read effects in
@@ -9658,6 +9700,10 @@ let () =
             "empty and whitespace text"
             `Quick
             test_copy_empty_and_root_whitespace
+        ; Alcotest.test_case
+            "reference labels in copied outlines"
+            `Quick
+            test_copy_resolves_reference_text
         ; Alcotest.test_case
             "cancel and replaced ownership"
             `Quick

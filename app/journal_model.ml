@@ -336,8 +336,12 @@ let fold_references source ~init ~f =
 
 let maximum_reference_depth = 16
 
-let render_references ~lookup source =
-  let remaining = ref 256 in
+let fold_reference_ids source ~init ~f =
+  fold_references source ~init ~f:(fun acc _offset id -> f acc id)
+;;
+
+let expand_references ~lookup ~maximum_bytes ~maximum_expansions ~fallback source =
+  let remaining = ref maximum_expansions in
   let rec expand path depth source =
     let output = Buffer.create (min 65536 (String.length source)) in
     let copied = ref 0
@@ -349,11 +353,12 @@ let render_references ~lookup source =
         then (
           cyclic := true;
           None)
-        else if depth >= maximum_reference_depth || !remaining = 0
+        else if depth >= maximum_reference_depth
         then None
         else (
           match lookup id with
           | None -> None
+          | Some _ when !remaining = 0 -> fallback ()
           | Some target ->
             decr remaining;
             let result = expand (id :: path) (depth + 1) target in
@@ -366,9 +371,9 @@ let render_references ~lookup source =
         Option.bind replacement (fun text ->
           if
             Buffer.length output + String.length text + String.length source - offset - 40
-            <= 65536
+            <= maximum_bytes
           then Some text
-          else None)
+          else fallback ())
       in
       (match replacement with
        | Some text -> Buffer.add_string output text
@@ -380,6 +385,19 @@ let render_references ~lookup source =
   Option.value (expand [] 0 source) ~default:source
 ;;
 
+let render_references ~lookup source =
+  expand_references ~lookup ~maximum_bytes:65536 ~maximum_expansions:256
+    ~fallback:(fun () -> None) source
+;;
+
+let render_copy_references ~lookup ~maximum_bytes source =
+  let exception Expansion_limit in
+  try
+    Ok (expand_references ~lookup ~maximum_bytes ~maximum_expansions:8192
+          ~fallback:(fun () -> raise Expansion_limit) source)
+  with
+  | Expansion_limit -> Error ()
+;;
 
 (* Parse once per source, independently of graph identity. Resolved output is
    never cached: graph-session sources and their epoch fences remain authoritative. *)

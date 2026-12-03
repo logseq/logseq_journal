@@ -74,7 +74,17 @@ val has_tag : t -> name:string -> bool
 val with_tag_titles : t -> tag_titles:string list -> t
 val maximum_reference_depth : int
 val reference_ids : string -> string list
+(** Visit UUIDs recognized by the literal renderer in source order. *)
+val fold_reference_ids : string -> init:'a -> f:('a -> string -> 'a) -> 'a
 val render_references : lookup:(string -> string option) -> string -> string
+
+(** Preserve literal source formatting. Report expansion exhaustion so the
+    caller can fail the copy without writing partially resolved text. *)
+val render_copy_references
+  :  lookup:(string -> string option)
+  -> maximum_bytes:int
+  -> string
+  -> (string, unit) result
 
 (** Typed graph properties retained by the projection, including hidden ownership metadata. *)
 val properties : t -> Logseq_db_types.Graph_types.property_summary list
