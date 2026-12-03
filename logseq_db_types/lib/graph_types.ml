@@ -51,6 +51,29 @@ end
 
 type block_uuid = Uuid.t [@@deriving yojson]
 type page_uuid = Uuid.t [@@deriving yojson]
+
+let prepend_page_reference page title =
+  "[[" ^ Uuid.to_string page ^ "]] " ^ title
+;;
+
+let rec drop_retired_append_bot_tags : Yojson.Safe.t -> Yojson.Safe.t = function
+  | `Assoc fields ->
+    let fields =
+      match List.assoc_opt "bot_tag" fields with
+      | Some (`String value)
+        when not (List.mem_assoc "bot_page" fields)
+          && Uuid.of_string value = Ok value ->
+        List.remove_assoc "bot_tag" fields
+      | _ -> fields
+    in
+    `Assoc
+      (List.map (function
+         | "children", `List children ->
+           "children", `List (List.map drop_retired_append_bot_tags children)
+         | field -> field) fields)
+  | json -> json
+;;
+
 type class_uuid = Uuid.t [@@deriving yojson]
 type property_uuid = Uuid.t [@@deriving yojson]
 type qualified_ident = string [@@deriving yojson]
@@ -181,6 +204,8 @@ type property_summary =
   }
 [@@deriving yojson]
 
+type reaction_summary = { emoji_id : string; count : int } [@@deriving yojson]
+
 type block =
   { uuid : block_uuid
   ; title : string
@@ -192,6 +217,8 @@ type block =
   ; refs : Uuid.t list
   ; tags : class_uuid list
   ; properties : property_summary list
+  ; reactions : reaction_summary list [@default []]
+  ; bot_authored : bool [@default false]
   }
 [@@deriving yojson]
 
@@ -220,6 +247,12 @@ type tag_summary =
   { uuid : class_uuid
   ; title : string
   ; ident : qualified_ident option
+  }
+[@@deriving yojson]
+
+type bot_page =
+  { uuid : page_uuid
+  ; title : string
   }
 [@@deriving yojson]
 

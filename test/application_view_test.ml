@@ -930,6 +930,8 @@ let run_favorites_native_visibility
                 ; schema = { property_type = Default; cardinality = One; hidden = false; public = false }
                  ; values = [ Default_value (G.Uuid.to_string (status_uuid value)) ]
                 ; values_truncated = false } ])
+        ; reactions = []
+        ; bot_authored = false
         }
     ; task_status = Option.map status_uuid (Atomic.get status_value)
     ; rendered_page_title = page.title
@@ -5375,6 +5377,8 @@ let test_reference_outer_terminals cancel =
     ; refs = []
     ; tags = []
     ; properties = []
+    ; reactions = []
+    ; bot_authored = false
     }
   in
   let record block : Worker_pure_data.block_record =
@@ -5940,7 +5944,8 @@ let test_favorite_page_uses_shared_reference_lookup () =
     ; created_at_ms = 0L; updated_at_ms = 0L; recycled = false; tags = []; properties = [] } in
   let block : G.block =
     { uuid = uuid 2; title = "Block " ^ token; parent = page.uuid; page = page.uuid
-    ; order = "a"; created_at_ms = 0L; updated_at_ms = 0L; refs = []; tags = []; properties = [] } in
+    ; order = "a"; created_at_ms = 0L; updated_at_ms = 0L; refs = []; tags = []; properties = []
+    ; reactions = []; bot_authored = false } in
   let manager : Service.state =
     { snapshot =
         { sync_phase = Current; catalog = []; resident_graphs=[];resident_scopes=[]; selected_graph = Some (uuid 9)
@@ -8619,7 +8624,8 @@ let test_detail_reconciliation_diagnostics mode =
     recycled=false; tags=[]; properties=[]} in
   let block : G.block = {uuid=block_id; title="private-block-sentinel"; parent=page_id;
     page=page_id; order="a"; created_at_ms=1_788_192_000_000L;
-    updated_at_ms=1_788_192_000_000L; refs=[]; tags=[]; properties=[]} in
+    updated_at_ms=1_788_192_000_000L; refs=[]; tags=[]; properties=[];
+    reactions=[]; bot_authored=false} in
   let one label = function [x] -> x | _ -> Alcotest.fail label in
   let module W=Journal_worker_coordination.Worker_api in
   let issuer,_,_,session=Coordination_test_fixture.fixture 9900L in

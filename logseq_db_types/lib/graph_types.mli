@@ -33,6 +33,14 @@ end
 
 type block_uuid = Uuid.t
 type page_uuid = Uuid.t
+
+(** Prefix a title with the native DB representation of a page reference. *)
+val prepend_page_reference : page_uuid -> string -> string
+
+(** Strip former Bot tag UUIDs from a stored append tree before comparing its
+    canonical encoding. The original bytes remain the durable intent identity. *)
+val drop_retired_append_bot_tags : Yojson.Safe.t -> Yojson.Safe.t
+
 type class_uuid = Uuid.t
 type property_uuid = Uuid.t
 type qualified_ident = string
@@ -154,6 +162,8 @@ type property_summary =
   ; values_truncated : bool
   }
 
+type reaction_summary = { emoji_id : string; count : int }
+
 type block =
   { uuid : block_uuid
   ; title : string
@@ -165,6 +175,8 @@ type block =
   ; refs : Uuid.t list
   ; tags : class_uuid list
   ; properties : property_summary list
+  ; reactions : reaction_summary list
+  ; bot_authored : bool
   }
 
 type page =
@@ -191,6 +203,12 @@ type tag_summary =
   { uuid : class_uuid
   ; title : string
   ; ident : qualified_ident option
+  }
+[@@deriving yojson]
+
+type bot_page =
+  { uuid : page_uuid
+  ; title : string
   }
 [@@deriving yojson]
 

@@ -26,7 +26,7 @@ let is_valid_utf_8 value =
 let contains_nul value = String.contains value '\000'
 
 let validate_block_source value =
-  if String.length value > 65_536
+  if String.length value > Logseq_db_types.Limits.maximum_block_title_bytes
   then Error "source exceeds 65,536 UTF-8 bytes"
   else if not (is_valid_utf_8 value)
   then Error "source is not valid UTF-8"

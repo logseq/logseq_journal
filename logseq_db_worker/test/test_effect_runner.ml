@@ -1220,11 +1220,11 @@ let test_observation_release_waits_for_initial_snapshot () =
         let grandchild = Fixture.mutation_uuid 29015 in
         let day = Read.journal_day 20261107 |> Result.get_ok in
         let root : Worker_pure_data.append_node = {
-          block_id=Fixture.mutation_uuid 29011;title="Root";task_status=None;bot_tag=None;
+          block_id=Fixture.mutation_uuid 29011;title="Root";task_status=None;bot_page=None;
           children=Rrbvec.of_list Worker_pure_data.[
-            {block_id=child;title="Child";task_status=None;bot_tag=None;
-             children=Rrbvec.singleton {block_id=grandchild;title="Grandchild";task_status=None;bot_tag=None;children=Rrbvec.empty}};
-            {block_id=Fixture.mutation_uuid 29016;title="Sibling";task_status=None;bot_tag=None;children=Rrbvec.empty}] } in
+            {block_id=child;title="Child";task_status=None;bot_page=None;
+             children=Rrbvec.singleton {block_id=grandchild;title="Grandchild";task_status=None;bot_page=None;children=Rrbvec.empty}};
+            {block_id=Fixture.mutation_uuid 29016;title="Sibling";task_status=None;bot_page=None;children=Rrbvec.empty}] } in
         commit (Mutation.Append_intent (Mutation.create_append ~origin ~user ~graph
           ~mutation_id:(Fixture.mutation_uuid 29013) ~page:journal ~day ~root |> Result.get_ok));
         let status = Fixture.builtin_todo_uuid in
@@ -3534,7 +3534,7 @@ let test_durable_commit_notifies_own_graph ~resident () =
         Mutation.create_append ~origin:(Uri.of_string "https://api.logseq.io") ~user:"fixture-user" ~graph:graph_id
           ~mutation_id:(Test_support.mutation_uuid n) ~page:(Test_support.mutation_uuid 29801)
           ~day:(Logseq_db_worker_contract.Worker_pure_day.create 20261107 |> Result.get_ok)
-          ~root:{block_id=Test_support.mutation_uuid(n+100);title;task_status=None;bot_tag=None;children=Rrbvec.empty}
+          ~root:{block_id=Test_support.mutation_uuid(n+100);title;task_status=None;bot_page=None;children=Rrbvec.empty}
           |> Result.get_ok |> fun value->Mutation.Append_intent value in
       Fun.protect ~finally:(fun()->Runner.shutdown runner)(fun()->
         drive(Sync.Sign_in_requested{account_generation=0;presentation_generation=0});
@@ -3657,7 +3657,7 @@ let test_durable_commit_during_protection ?(resident=false) mode () =
         Mutation.create_append ~origin:(Uri.of_string "https://api.logseq.io") ~user:"fixture-user" ~graph:graph_id
           ~mutation_id:(Test_support.mutation_uuid n) ~page:(Test_support.mutation_uuid 29801)
           ~day:(Logseq_db_worker_contract.Worker_pure_day.create 20261107 |> Result.get_ok)
-          ~root:{block_id=Test_support.mutation_uuid(n+100);title;task_status=None;bot_tag=None;children=Rrbvec.empty}
+          ~root:{block_id=Test_support.mutation_uuid(n+100);title;task_status=None;bot_page=None;children=Rrbvec.empty}
           |> Result.get_ok |> fun value->Mutation.Append_intent value in
       Fun.protect ~finally:(fun()->Runner.shutdown runner)(fun()->
         drive(Sync.Sign_in_requested{account_generation=0;presentation_generation=0});

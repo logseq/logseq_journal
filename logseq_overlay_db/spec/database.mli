@@ -294,15 +294,15 @@ val get_timeline_filter_tags
   -> cursor:Graph.Cursor.t option
   -> (Graph.tag_summary list * Graph.Cursor.t option, Types.read_error) result
 
-(** Browse active direct child tags of the graph's [bot] tag, ordered by
+(** Browse active pages tagged with [bot], ordered by
     normalized title then UUID. Uses the same page and catalog bounds as
     [get_timeline_filter_tags]. Restart without a cursor after
     [Types.Stale_read_cursor]. *)
-val get_bot_tags
+val get_bot_pages
   :  snapshot
   -> limit:int
   -> cursor:Graph.Cursor.t option
-  -> (Graph.tag_summary list * Graph.Cursor.t option, Types.read_error) result
+  -> (Graph.bot_page list * Graph.Cursor.t option, Types.read_error) result
 
 (** Reads active status choices owned by the status property in database order.
     Limit is 1..200. Cursors bind to one captured projection. Empty placeholders

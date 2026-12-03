@@ -1286,17 +1286,18 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
       ]);
   if not remote_day then (
     let module J = Transit_core.Json in
-    let tag entity title uuid =
+    let page entity title uuid class_ident =
       let add = T.status_add (J.String entity) in
       [ add "block/uuid" (J.Uuid (Uuid.to_string uuid))
       ; add "block/title" (J.String title)
       ; add "block/name" (J.String (String.lowercase_ascii title))
-      ; add "block/tags" (J.Keyword "logseq.class/Tag")
+      ; add "block/tags" (J.Keyword class_ident)
       ]
     in
     T.apply_test_transaction database ~cursor:2
-      (tag "bot-parent" "Bot" (T.mutation_uuid 7788) @ tag "bot-child" "Review" bot
-       @ [ T.status_add (J.String "bot-child") "logseq.property.class/extends" (J.String "bot-parent") ]));
+      (page "bot-tag" "Bot" (T.mutation_uuid 7788) "logseq.class/Tag"
+       @ page "bot-page" "Review" bot "logseq.class/Page"
+       @ [ T.status_add (J.String "bot-page") "block/tags" (J.String "bot-tag") ]));
   let owner =
     `Assoc
       [ "graph", `String (Uuid.to_string T.graph_uuid)
@@ -1313,19 +1314,21 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
   let root_status = if remote_day then None else Some (T.status_uuid 2) in
   let child_status = if remote_day then None else Some (T.status_uuid 3) in
   let root:Types.append_node={uuid=root_uuid;title="Atomic wire root";task_status=root_status;
-    bot_tag=(if remote_day then None else Some bot);
+    bot_page=(if remote_day then None else Some bot);
     children=Rrbvec.of_list
-      [{uuid=child_uuid;title="Atomic wire child";task_status=child_status;bot_tag=None;children=Rrbvec.empty};
-       {uuid=plain_uuid;title="Plain child";task_status=None;bot_tag=None;children=Rrbvec.empty}]} in
-  let check_tags database stage =
+      [{uuid=child_uuid;title="Atomic wire child";task_status=child_status;bot_page=None;children=Rrbvec.empty};
+       {uuid=plain_uuid;title="Plain child";task_status=None;bot_page=None;children=Rrbvec.empty}]} in
+  let check_bot_reference database stage =
     let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
     Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
       match Database.get_outline_blocks snapshot [root_uuid; child_uuid; plain_uuid]
             |> T.require_ok ~behavior with
       | [Present_block {value=root;_}; Present_block {value=child;_}; Present_block {value=plain;_}] ->
-        T.require (root.block.tags = List.sort Uuid.compare [task; bot]
+        T.require (root.block.title = "[[" ^ Uuid.to_string bot ^ "]] Atomic wire root"
+          && root.block.refs = [bot] && root.block.tags = [task]
+          && child.block.refs = [] && plain.block.refs = []
           && child.block.tags = [task] && plain.block.tags = [])
-          "%s: bot tag must stay on the root alongside Task, with child tags unchanged" stage
+          "%s: the root must start with its Bot page reference and retain its Task tag" stage
       | _ -> Alcotest.fail (stage ^ ": capture nodes missing"))
   in
   let check_creators database stage =
@@ -1359,10 +1362,10 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
     ~expected mutation |> T.require_ok ~behavior in
   let proof=Database.commit_local_intent database intent |> T.require_ok ~behavior in
   let local = Database.intent_commit_outcome proof in
-  if not remote_day then check_tags database "local commit";
+  if not remote_day then check_bot_reference database "local commit";
   check_creators database "local commit";
   let database = reopen database in
-  if not remote_day then check_tags database "reopened queue";
+  if not remote_day then check_bot_reference database "reopened queue";
   check_creators database "reopened queue";
   let earlier_root_uuid = T.mutation_uuid 7797 and tail_root_uuid = T.mutation_uuid 7795 in
   let resolved_page=if not remote_day then page else (
@@ -1445,7 +1448,7 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
         let fresh, next = read after None |> T.require_ok ~behavior in
         T.require (fresh = first && Option.is_some next && read ~limit:2 after next = Ok suffix)
           "fresh authoritative prefix and continuation changed logical results"));
-  if not remote_day then check_tags database "authoritative echo";
+  if not remote_day then check_bot_reference database "authoritative echo";
   check_creators database "authoritative echo";
   let snapshot=Database.current_snapshot database |> T.require_ok ~behavior in
   Fun.protect ~finally:(fun()->Database.release_snapshot snapshot)(fun()->
@@ -1497,7 +1500,7 @@ let atomic_append_queue_replans_actual_owners database =
   let roots=Rrbvec.init 128(fun index->T.mutation_uuid(80000+index)) in
   Rrbvec.iteri(fun index uuid->
     let slot=index mod 3 in
-    let root:Types.append_node={uuid;title=Printf.sprintf "Queued root %d" index;task_status=None;bot_tag=None;children=Rrbvec.empty} in
+    let root:Types.append_node={uuid;title=Printf.sprintf "Queued root %d" index;task_status=None;bot_page=None;children=Rrbvec.empty} in
     let mutation=Types.Append_journal{mutation_id=T.mutation_uuid(90000+index);page=T.mutation_uuid(79000+slot);
       title=Printf.sprintf "Day %d" slot;journal_day=20261101+slot;root} in
     ignore(T.commit_mutation database ~expected mutation ~behavior)) roots;
@@ -1549,7 +1552,7 @@ let atomic_append_tail_includes_later_submitted_shadow database =
     ignore(T.commit_mutation database ~expected ~behavior
       (Types.Append_journal{mutation_id=T.mutation_uuid(92100+index);page=T.mutation_uuid 92004;
         title="Unused candidate";journal_day=20261102;
-        root={uuid=T.mutation_uuid(92001+index);title="Queued append";task_status=None;bot_tag=None;children=Rrbvec.empty}})) in
+        root={uuid=T.mutation_uuid(92001+index);title="Queued append";task_status=None;bot_page=None;children=Rrbvec.empty}})) in
   append 0;
   let saved=match T.commit_mutation database ~expected:(T.delete_precondition database
     ~block:T.authoritative_block_uuid ~behavior) ~behavior
@@ -1593,7 +1596,7 @@ let submitted_append_page_shadow_stays_in_journal_index database =
   let record=match T.commit_mutation database ~expected ~behavior
     (Types.Append_journal{mutation_id=T.mutation_uuid 92900;page=T.mutation_uuid 92901;
       title="Unused candidate";journal_day=20261102;
-      root={uuid=T.mutation_uuid 92902;title="Submitted root";task_status=None;bot_tag=None;children=Rrbvec.empty}}) with
+      root={uuid=T.mutation_uuid 92902;title="Submitted root";task_status=None;bot_page=None;children=Rrbvec.empty}}) with
     |Local_committed record->record|_->Alcotest.fail "Append already existed" in
   let submitted=submit_one database record behavior in
   let own=server_transaction ~mutation_id:record.mutation_id ~operation:"append-journal" submitted in
@@ -3318,6 +3321,15 @@ let accepted_delete_rejects_missing_own_incorporation database =
 
 let accepted_delete_allows_server_normalized_order database =
   let behavior = "accepted delete allows server normalized order" in
+  let module Transit = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  let reaction = T.mutation_uuid 332 in
+  let add = T.status_add (Transit.String "reaction") in
+  T.apply_test_transaction database ~cursor:1
+    [ add "block/uuid" (Transit.Uuid (Graph.Uuid.to_string reaction))
+    ; add "logseq.property.reaction/emoji-id" (Transit.String "eyes")
+    ; add "logseq.property.reaction/target" (T.status_lookup T.authoritative_block_uuid)
+    ];
   let mutation =
     Types.Delete_blocks
       { mutation_id = T.mutation_uuid 331; root = T.authoritative_block_uuid }
@@ -3335,7 +3347,7 @@ let accepted_delete_allows_server_normalized_order database =
     | Local_existing _ -> Alcotest.fail "fresh normalized delete fixture already existed"
   in
   let submitted = submit_one database local behavior in
-  let barrier = { through = server_cursor 1; checksum = checksum "2323232323232323" } in
+  let barrier = { through = server_cursor 2; checksum = checksum "2323232323232323" } in
   let sync = Database.inspect_sync database |> T.require_ok ~behavior in
   let accepted, _crypto =
     Database.begin_outbox_transition
@@ -3347,8 +3359,6 @@ let accepted_delete_allows_server_normalized_order database =
   Database.apply_outbox_transition database accepted ~encrypted:None
   |> T.require_ok ~behavior
   |> ignore;
-  let module Transit = Transit_core.Json in
-  let module Codec = Transit_native.Transit.Json in
   let wire =
     let transaction =
       server_transaction
@@ -3369,7 +3379,9 @@ let accepted_delete_allows_server_normalized_order database =
         | _ -> false
       in
       let updated_at, rest = List.partition is_updated_at operations in
-      Codec.to_string ~mode:Codec.Verbose (Transit.Array (updated_at @ rest)) |> encoded
+      let cleanup = Transit.Array [Transit.Keyword "db/retractEntity"; T.status_lookup reaction] in
+      Codec.to_string ~mode:Codec.Verbose (Transit.Array (updated_at @ rest @ [cleanup]))
+      |> encoded
     | _ -> Alcotest.fail "submitted delete was not a Transit array"
   in
   let batch =
@@ -3377,8 +3389,8 @@ let accepted_delete_allows_server_normalized_order database =
       ~maximum_count:16
       ~maximum_bytes:4_096
       ~transactions:
-        [ authoritative_transaction ~cursor:(server_cursor 1) ~transaction:wire ]
-      ~through:(server_cursor 1)
+        [ authoritative_transaction ~cursor:barrier.through ~transaction:wire ]
+      ~through:barrier.through
       ~checksum:(Some barrier.checksum)
     |> T.require_ok ~behavior
   in
@@ -4098,6 +4110,76 @@ let stale_commit database mutation behavior =
   | Local_existing _ -> Alcotest.fail "Stale mutation fixture already exists"
 ;;
 
+let retired_capture_keeps_queued_content () =
+  let behavior = "retired Bot capture survives upgrade" in
+  let module J = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  let module Uuid = Logseq_db_types.Graph_types.Uuid in
+  let mutation_id = T.mutation_uuid 7950 in
+  let page = T.mutation_uuid 7951 in
+  let block = T.mutation_uuid 7952 in
+  let tag = T.mutation_uuid 7953 in
+  let title = "Queued capture" in
+  let task = T.uuid "00000002-1282-1814-5700-000000000000" in
+  (* Fingerprint captured from the retired append identity for this fixture. *)
+  let old_fingerprint = "34793225c6807835e2bea2439431b0d9d25e5dfc08e02a4095562d109a011180" in
+  T.with_temp_directory "overlay-retired-capture-" (fun support ->
+    let path = T.seed_mirror support in
+    let dependencies = T.dependencies ~behavior in
+    Eio_main.run (fun _ -> Eio.Switch.run (fun sw ->
+      let open_database () =
+        let inspection = Database.inspect_mirror ~application_support_directory:support
+            ~graph_id:T.graph_uuid |> T.require_ok ~behavior in
+        Database.open_ ~sw dependencies inspection ~graph_name:"oracle-graph"
+        |> T.require_ok ~behavior
+      in
+      let first = open_database () in
+      T.seed_task_statuses first;
+      let mutation =
+        Append_journal
+          { mutation_id; page; title = "Legacy day"; journal_day = 20261102
+          ; root = { uuid = block; title; task_status = Some (T.status_uuid 2)
+                   ; bot_page = None; children = Rrbvec.empty }
+          }
+      in
+      let local = stale_commit first mutation behavior in
+      Database.close first |> T.require_ok ~behavior;
+      let sqlite = Sqlite3.db_open ~mode:`NO_CREATE path in
+      Fun.protect ~finally:(fun () -> T.require (Sqlite3.db_close sqlite) "close retired fixture")
+        (fun () ->
+           let normalized = ref None in
+           Sqlite3.Rc.check
+             (Sqlite3.exec sqlite ~cb:(fun row _ -> normalized := row.(0))
+                "SELECT json_extract(record, '$.normalized_transaction') FROM sync_outbox");
+           let transaction =
+             match Codec.of_string (Option.get !normalized) with
+             | J.Array operations ->
+               let add_tag = J.Array
+                 [ J.Keyword "db/add"; J.String ("overlay-insert:" ^ Uuid.to_string block)
+                 ; J.Keyword "block/tags"; T.status_lookup tag ] in
+               Codec.to_string ~mode:Codec.Verbose (J.Array (add_tag :: operations))
+             | _ -> Alcotest.fail "expected an append transaction"
+           in
+           let statement = Sqlite3.prepare sqlite
+               "UPDATE sync_outbox SET record = json_set(record, '$.mutation[1].root.bot_tag', ?, '$.fingerprint', ?, '$.normalized_transaction', ?)" in
+           Fun.protect ~finally:(fun () -> Sqlite3.Rc.check (Sqlite3.finalize statement)) (fun () ->
+             Sqlite3.Rc.check (Sqlite3.bind_values statement
+               [ TEXT (Uuid.to_string tag); TEXT old_fingerprint; TEXT transaction ]);
+             T.require (Sqlite3.step statement = DONE && Sqlite3.changes sqlite = 1)
+               "rewrite exactly one retired Capture"));
+      let database = open_database () in
+      Fun.protect ~finally:(fun () -> Database.close database |> T.require_ok ~behavior) (fun () ->
+        let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+        let result = Database.get_outline_blocks snapshot [block] |> T.require_ok ~behavior in
+        Database.release_snapshot snapshot;
+        (match result with
+         | [Present_block {value; _}] ->
+           T.require (value.block.title = title && value.block.tags = [task] && value.block.refs = [])
+             "reopened Capture should preserve its content and Task status"
+         | _ -> Alcotest.fail "queued Capture missing after upgrade");
+        ignore (submit_one database local behavior)))))
+;;
+
 let clear_removes_only_builtin_task ?(stale = false) database =
   let behavior = "clear status and only the built-in Task tag" in
   let module J = Transit_core.Json in
@@ -4201,7 +4283,7 @@ let legacy_task_tag_submission ?(recovery = `Echo) ~append () =
         if append then
           Append_journal
             { mutation_id; page = T.mutation_uuid 7822; title = "Legacy day"; journal_day = 20261102
-            ; root = {uuid = block; title; task_status = Some (T.status_uuid 2); bot_tag = None; children = Rrbvec.empty}
+            ; root = {uuid = block; title; task_status = Some (T.status_uuid 2); bot_page = None; children = Rrbvec.empty}
             }
         else Clear_task_status {mutation_id; block}
       in
@@ -5126,7 +5208,7 @@ let queued_delete_survives_own_append_echo ?(existing_block=false) ?(remote_late
  let root=if existing_block then T.authoritative_block_uuid else T.mutation_uuid 9001 in
  let append=Types.Append_journal {mutation_id=T.mutation_uuid 9002;page=T.mutation_uuid 9003;
  title="2026-11-07";journal_day=20261107;
- root={uuid=root;title="Synthetic capture";task_status=None;bot_tag=None;children=Rrbvec.empty}} in
+ root={uuid=root;title="Synthetic capture";task_status=None;bot_page=None;children=Rrbvec.empty}} in
  let mutation = if existing_block then
    Types.Save_block {mutation_id=T.mutation_uuid 9002;block=root;title="Own saved title"}
    else append in
@@ -5196,7 +5278,8 @@ let () =
       T.database_case "mixed-day queued prefix uses incremental owners" atomic_append_queue_replans_actual_owners;
       atomic_append_with_reopen "complete protected transaction echoes atomically" ~remote_day:false;
       atomic_append_with_reopen "queued append adopts remote day and follows its tail" ~remote_day:true;
-      T.database_case "journal catalog keeps submitted page shadow" submitted_append_page_shadow_stays_in_journal_index]
+      T.database_case "journal catalog keeps submitted page shadow" submitted_append_page_shadow_stays_in_journal_index;
+      Alcotest.test_case "retired Capture keeps queued content" `Quick retired_capture_keeps_queued_content]
     ; "task tags",
       [ T.database_case "clear preserves title and unrelated tags" (clear_removes_only_builtin_task ~stale:false)
       ; T.database_case "stale clear still removes Task when only status was cleared remotely" (clear_removes_only_builtin_task ~stale:true)

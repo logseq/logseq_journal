@@ -665,6 +665,8 @@ let block n parent page refs =
     ; refs = List.map uuid refs
     ; tags = []
     ; properties = []
+    ; reactions = []
+    ; bot_authored = false
     }
 ;;
 

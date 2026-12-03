@@ -418,6 +418,8 @@ let raw_block ?(refs = []) ?(properties = []) n parent : G.block =
   ; refs
   ; tags = []
   ; properties
+  ; reactions = []
+  ; bot_authored = false
   }
 ;;
 

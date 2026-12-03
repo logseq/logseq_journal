@@ -32,6 +32,29 @@ let metadata_row = function
   | children -> [ V.of_lui (L.row ~gap:8 ~cross:`start children) ]
 ;;
 
+let reactions block =
+  match Journal_model.reactions block with
+  | [] -> []
+  | reactions ->
+    let reaction (item : Logseq_db_types.Graph_types.reaction_summary) =
+      `Assoc [ "emojiID", `String item.emoji_id; "count", `Int item.count ]
+    in
+    let payload =
+      Yojson.Safe.to_string
+        (`Assoc [ "mode", `String "reactions"; "reactions", `List (List.map reaction reactions) ])
+    in
+    [ V.of_lui
+        (Journal_lui_native.mount ~payload ~children:[] Journal_lui_native.chrome_identifier) ]
+;;
+
+let bot_background block body =
+  if Journal_model.bot_authored block
+  then V.of_lui
+    (L.column ~cross:`start ~grow:1. ~padding_horizontal:8 ~padding_vertical:6
+      ~background:"#839B7F26" ~corner_radius:8 [ Ui.mount body ])
+  else body
+;;
+
 let metadata ?status_name block =
   let tags =
     match Journal_model.tag_titles block with
@@ -102,10 +125,11 @@ let view
     V.column
       ~spacing:8.
       ~alignment:Leading
-      (label :: metadata_row (status_badge ?status_name block))
+      (label :: (metadata_row (status_badge ?status_name block) @ reactions block))
   in
   let preview_labels =
-    [ render_media ~title:source ~root:id ~image_children:thumbnail_children content ]
+    [ render_media ~title:source ~root:id ~image_children:thumbnail_children content
+      |> bot_background block ]
   in
   let preview_labels =
     preview_labels

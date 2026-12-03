@@ -299,7 +299,7 @@ type append_node =
   { uuid : Graph.block_uuid
   ; title : string
   ; task_status : Graph.Uuid.t option
-  ; bot_tag : Graph.Uuid.t option
+  ; bot_page : Graph.Uuid.t option
   ; children : append_node Rrbvec.t
   }
 

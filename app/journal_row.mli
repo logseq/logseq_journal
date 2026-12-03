@@ -25,3 +25,6 @@ val metadata
   :  ?status_name:(Journal_model.task_state -> string)
   -> Journal_model.t
   -> Journal_view.View.t list
+
+val reactions : Journal_model.t -> Journal_view.View.t list
+val bot_background : Journal_model.t -> Journal_view.View.t -> Journal_view.View.t

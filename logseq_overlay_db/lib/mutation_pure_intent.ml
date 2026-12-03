@@ -182,12 +182,25 @@ let rec map_result f = function
     Ok (value :: rest)
 ;;
 
+let without_retired_append_tags = function
+  | `Assoc fields ->
+    `Assoc (List.map (function
+      | "mutation", `List [ `String "Append_journal"; `Assoc append ] ->
+        let append = List.map (function
+          | "root", root -> "root", Graph.drop_retired_append_bot_tags root
+          | field -> field) append in
+        "mutation", `List [ `String "Append_journal"; `Assoc append ]
+      | field -> field) fields)
+  | json -> json
+;;
+
 let decode ~namespace ~graph_uuid encoded =
   try
     if not (bounded 2097152 encoded)
     then Error "Invalid stored intent bounds"
     else
-      let* wire = intent_wire_of_yojson (Yojson.Safe.from_string encoded) in
+      let json = Yojson.Safe.from_string encoded in
+      let* wire = intent_wire_of_yojson json in
       if
         wire.version <> 1
         || wire.namespace <> namespace
@@ -219,9 +232,11 @@ let decode ~namespace ~graph_uuid encoded =
             ~expected:{ blocks; pages; scopes }
             wire.mutation
         in
-        if intent.encoded <> encoded
-        then Error "Stored intent is not canonical"
-        else Ok intent)
+        if intent.encoded = encoded then Ok intent
+        else if canonical json = encoded
+                && canonical (without_retired_append_tags json) = intent.encoded
+        then Ok { intent with encoded }
+        else Error "Stored intent is not canonical")
   with
   | exn -> Error (Printexc.to_string exn)
 ;;

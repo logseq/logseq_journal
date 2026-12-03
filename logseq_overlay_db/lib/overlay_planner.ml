@@ -42,19 +42,19 @@ let append_children root parent =
   | None->Rrbvec.empty
 ;;
 
-let append_identity root =
+let append_identity ~page_component root =
   let buffer=Buffer.create 128 in
   let rec emit (node:Types.append_node) =
     Buffer.add_string buffer(Printf.sprintf "%s:%S:%s:" (Graph.Uuid.to_string node.uuid)node.title
       (Option.fold ~none:"none" ~some:Graph.Uuid.to_string node.task_status));
-    Option.iter (fun tag -> Buffer.add_string buffer ("bot:" ^ Graph.Uuid.to_string tag ^ ":")) node.bot_tag;
+    Buffer.add_string buffer (page_component node);
     Buffer.add_char buffer '[';
     Rrbvec.iteri(fun index child->if index>0 then Buffer.add_char buffer ';';emit child)node.children;
     Buffer.add_char buffer ']' in
   emit root;Buffer.contents buffer
 ;;
 
-let identity = function
+let identity_with_page_component ~page_component = function
   | Types.Set_asset_reference { mutation_id; block; previous; asset } ->
     Printf.sprintf
       "asset-reference:%s:%s:%s:%s"
@@ -85,7 +85,7 @@ let identity = function
          (Option.fold ~none:"append" ~some:Graph.Uuid.to_string asset.replace_reference))
   | Append_journal {mutation_id;page;title;journal_day;root} ->
     Printf.sprintf "append:%s:%s:%d:%S:%s" (Graph.Uuid.to_string mutation_id)
-      (Graph.Uuid.to_string page) journal_day title (append_identity root)
+      (Graph.Uuid.to_string page) journal_day title (append_identity ~page_component root)
   | Delete_blocks { mutation_id; root } ->
     Outliner.Delete_blocks.identity ~mutation_id ~root
   | Create_journal_page { mutation_id; page; title; journal_day } ->
@@ -96,8 +96,21 @@ let identity = function
     Outliner.Task_status.clear_identity ~mutation_id ~block
 ;;
 
-let fingerprint mutation =
-  Digestif.SHA256.digest_string (identity mutation) |> Digestif.SHA256.to_hex
+let identity = identity_with_page_component ~page_component:(fun (node : Types.append_node) ->
+  Option.fold ~none:"" ~some:(fun page -> "bot-page:" ^ Graph.Uuid.to_string page ^ ":") node.bot_page)
+;;
+
+let hash_identity identity =
+  Digestif.SHA256.digest_string identity |> Digestif.SHA256.to_hex
+;;
+
+let fingerprint mutation = hash_identity (identity mutation)
+
+let retired_append_fingerprint ~tag_by_block mutation =
+  identity_with_page_component mutation ~page_component:(fun (node : Types.append_node) ->
+    Option.fold ~none:"" ~some:(fun tag -> "bot:" ^ Graph.Uuid.to_string tag ^ ":")
+      (tag_by_block node.uuid))
+  |> hash_identity
 ;;
 
 let valid_day day =
@@ -115,8 +128,13 @@ let validate_append_tree ~page root =
     else
       let node,depth=Rrbvec.nth pending index in
       let id=Graph.Uuid.to_string node.Types.uuid in
+      let title_limit = match node.bot_page with
+        | None -> Logseq_db_types.Limits.maximum_request_bytes
+        | Some _ -> Logseq_db_types.Limits.maximum_block_title_bytes in
+      let title = Option.fold ~none:node.title
+        ~some:(fun page -> Graph.prepend_page_reference page node.title) node.bot_page in
       if depth>64 || Rrbvec.length node.children>1999 || node.uuid=page || Append_ids.mem id seen
-        || String.length node.title>Logseq_db_types.Limits.maximum_request_bytes
+        || String.length title>title_limit
       then Error "Append requires a bounded unique tree"
       else loop (Rrbvec.append pending (Rrbvec.map(fun child->child,depth+1)node.children))
         (index+1)(Append_ids.add id seen)

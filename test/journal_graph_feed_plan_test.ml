@@ -66,7 +66,7 @@ let previews_are_isolated () =
     let block : Feed.Graph.block =
       { uuid; title = "Example " ^ suffix; parent = page_id; page = page_id; order = suffix
       ; created_at_ms = 1_788_192_000_000L; updated_at_ms = 1_788_192_000_000L
-      ; refs = []; tags = []; properties = [] } in
+      ; refs = []; tags = []; properties = []; reactions = []; bot_authored = false } in
     { value = {block; task_status = None; rendered_page_title = page.title; tag_titles = []}
     ; revision = suffix; depth = 0; parent = page_id }
   in

@@ -247,6 +247,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     case timelineHost = "timeline-host"
     case timelineInteraction = "timeline-interaction"
     case timelineRow = "timeline-row"
+    case reactions
     case graphPicker = "graph-picker"
     case toolbarControl = "toolbar-control"
     case bottomBar = "bottom-bar"
@@ -291,6 +292,13 @@ struct JournalSheetDismissButton: SwiftUI.View {
       let seed = UInt32(id.prefix(8), radix: 16) ?? 0
       return Color(hue: Double(seed % 360) / 360, saturation: 0.48, brightness: 0.85)
     }
+  }
+
+  private struct Reaction: Decodable, Identifiable {
+    let emojiID: String
+    let count: Int
+
+    var id: String { emojiID }
   }
 
   private struct TimelineMetadata: SwiftUI.View {
@@ -388,6 +396,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let code: JournalCodeBlock.Source?
     let creator: TimelineCreator?
     let tags: [String]?
+    let reactions: [Reaction]?
     let runs: [TitleRun]?
     let quoted: Bool?
     let maxLines: Int?
@@ -512,7 +521,9 @@ struct JournalSheetDismissButton: SwiftUI.View {
     scheme == .dark ? Color(red: 0.59, green: 0.74, blue: 1) : Color(red: 0.12, green: 0.31, blue: 0.63)
   }
 
-  private struct FilterChipRows: Layout {
+  private struct ChipRows: Layout {
+    var lineSpacing: CGFloat = 0
+
     private func arrange(width: CGFloat, subviews: Subviews) -> ([CGRect], CGFloat) {
       var x: CGFloat = 0
       var y: CGFloat = 0
@@ -523,7 +534,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         let size = view.sizeThatFits(ProposedViewSize(width: min(width, ideal.width), height: nil))
         if x > 0 && x + size.width > width {
           x = 0
-          y += rowHeight
+          y += rowHeight + lineSpacing
           rowHeight = 0
         }
         frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
@@ -723,7 +734,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           Divider().padding(.vertical, 4)
         }
         heading("TAG · MATCH ANY")
-        FilterChipRows {
+        ChipRows {
           ForEach(choices.tags) { chip($0) }
           FilterChip(label: showsTags ? "Hide tags" : "+ Tags", selected: false) { showsTags.toggle() }
             .accessibilityIdentifier("journal-filter-add-tags")
@@ -734,14 +745,14 @@ struct JournalSheetDismissButton: SwiftUI.View {
             .focused($editing, equals: .tags)
             .accessibilityIdentifier("journal-filter-tag-input")
           if let message = properties.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
-          FilterChipRows { ForEach(choices.results) { chip($0) } }
+          ChipRows { ForEach(choices.results) { chip($0) } }
         }
         heading("STATUS · MATCH ANY")
-        FilterChipRows { ForEach(choices.statuses) { chip($0) } }
+        ChipRows { ForEach(choices.statuses) { chip($0) } }
         Text("Matches any selected tag or status.").font(.footnote).foregroundStyle(.secondary)
         Divider().padding(.vertical, 4)
         heading("RELATIVE TIME")
-        FilterChipRows { ForEach(choices.times) { chip($0) } }
+        ChipRows { ForEach(choices.times) { chip($0) } }
         if let custom = properties.custom {
           customControls(custom).fixedSize(horizontal: false, vertical: true)
             .id("filter-custom-controls")
@@ -1994,6 +2005,21 @@ struct JournalSheetDismissButton: SwiftUI.View {
           .animation(timelineModeAnimation, value: detailed)
         } else {
           timelineRowContent(enabled: properties?.enabled)
+        }
+      case .reactions:
+        ChipRows(lineSpacing: 3) {
+          ForEach(properties?.reactions ?? []) { reaction in
+            HStack(spacing: 4) {
+              Text(verbatim: JournalReactionEmoji.glyphs[reaction.emojiID] ?? reaction.emojiID)
+              if reaction.count > 1 { Text(reaction.count.formatted()) }
+            }
+            .font(.caption)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.primary.opacity(0.07), in: Capsule())
+            .accessibilityElement(children: .combine)
+          }
         }
       case .featureDemos:
         child(0).background {

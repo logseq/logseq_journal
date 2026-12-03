@@ -231,7 +231,7 @@ let view
           in
           V.column ~spacing:8. ~alignment:Leading
             ((text :: Journal_row.metadata ~status_name:status_name block)
-             @ fields)
+             @ fields @ Journal_row.reactions block)
           |> V.with_test_id (Ui.Test_id.string id)
           |> render_media
                ~known_images:(Option.fold ~none:[]
@@ -239,6 +239,7 @@ let view
                  (Journal_model.asset_file_type block))
                ~title:(Journal_model.source block)
                ~root:(Journal_model.id block)
+          |> Journal_row.bot_background block
           |> Journal_header.detail_row ~depth)
       (Journal_detail.rows detail)
   in

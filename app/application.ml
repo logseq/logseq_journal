@@ -259,7 +259,7 @@ type filter_tag_picker =
 
 type capture_bot_menu =
   { generation : int64
-  ; choices : (Journal_composer_view.bot_tag Rrbvec.t, string) result option
+  ; choices : (Journal_composer_view.bot_page Rrbvec.t, string) result option
   }
 
 type state =
@@ -2780,7 +2780,7 @@ type command =
   | Begin_online_recovery
   | Open_capture
   | Close_composer
-  | Pick_capture_bot of Journal_composer_view.bot_tag option
+  | Pick_capture_bot of Journal_composer_view.bot_page option
   | Reload_capture_bots
   | Capture_task_on
   | Capture_task_off
@@ -3201,7 +3201,7 @@ let composer_view
     | Save -> Ui.Event.Handler.Private.invoke on_save Ui.Event.Payload.Unit
     | Close -> Option.iter (fun handler ->
         Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit) on_close
-    | Select_bot tag -> on_edit.send (Pick_capture_bot tag)
+    | Select_bot page -> on_edit.send (Pick_capture_bot page)
     | Reload_bots -> on_edit.send Reload_capture_bots
     | Attach source -> Option.iter (fun assets -> assets.on_attach source) assets
     | Remove_attachment token -> Option.iter (fun assets -> assets.on_remove token) assets)
@@ -7247,22 +7247,23 @@ let start
   let prev_sync_error_key =
     graph_ref (fun () -> Option.map (fun notice -> notice.sequence) initial_state.sync_error)
   in
-  let read_tag_picker : type value. owner:Graph_service.timeline_scope option -> maximum_items:int ->
+  let read_picker : type value. owner:Graph_service.timeline_scope option -> label:string -> maximum_items:int ->
       value Wc.query -> ((value, string) result -> unit) -> unit =
-    fun ~owner ~maximum_items query finish ->
+    fun ~owner ~label ~maximum_items query finish ->
+      let unavailable = "Could not load " ^ label ^ "." in
       let failed error = finish (Error (Coordination_host.reply_error_message
-        ~fallback:"Could not load tags." error)) in
+        ~fallback:unavailable error)) in
       match owner, ensure_coordination () with
       | Some owner, Ok host ->
         (match Coordination_host.plan_query_when_available host ~owner ~maximum_items
           ~maximum_bytes:Worker_pure_data.maximum_response_bytes query with
-         | Error _ -> finish (Error "Could not load tags.")
+         | Error _ -> finish (Error unavailable)
          | Ok ticket -> Coordination_host.watch_read host ticket ~f:(fun origin reply ->
            run_owned (Some owner) (fun () -> Effect.of_thunk (fun () ->
              match origin, reply with
              | Some (session, _), Wc.Answered (Ok value)
                when Coordination_host.validate_session ~owner host session = Ok () -> finish (Ok value)
-             | _, Wc.Answered (Ok _) -> finish (Error "The graph changed. Retry tag search.")
+             | _, Wc.Answered (Ok _) -> finish (Error ("The graph changed. Reload " ^ label ^ "."))
              | _ -> failed reply))))
       | _ -> finish (Error "The graph is not ready.")
   in
@@ -7281,7 +7282,7 @@ let start
     in
     let rec load after collected =
       if current !state_ref then
-        read_tag_picker ~owner ~maximum_items:200 (Wc.Bot_tags after)
+        read_picker ~owner ~label:"bots" ~maximum_items:200 (Wc.Bot_pages after)
           (function
             | Error message -> publish (Error message)
             | Ok { items; next } ->
@@ -7304,7 +7305,7 @@ let start
       && state.filter_tag_picker.search_epoch = picker.search_epoch in
     let run () = run_owned owner (fun () -> Effect.of_thunk (fun () ->
       if current !state_ref then
-        read_tag_picker ~owner ~maximum_items:24 (Wc.Tag_search { prefix = picker.prefix; after })
+        read_picker ~owner ~label:"tags" ~maximum_items:24 (Wc.Tag_search { prefix = picker.prefix; after })
           (fun result -> Effect.run (set_state (fun state ->
             if not (current state) then state else
             let page = match result with Ok page -> Tag_results page | Error message -> Tag_failed message in
@@ -7317,7 +7318,7 @@ let start
       | uuid :: rest ->
         let state = !state_ref in
         if state.modal = Filters_sheet && state.filter_tag_picker.sheet_epoch = sheet_epoch then
-          read_tag_picker ~owner ~maximum_items:1 (Wc.Page { uuid; revision = None }) (fun result ->
+          read_picker ~owner ~label:"tag" ~maximum_items:1 (Wc.Page { uuid; revision = None }) (fun result ->
             (match result with
              | Ok (Worker_pure_data.V2_present_page { page; _ }) when not page.recycled ->
                Effect.run (set_state (fun state ->
@@ -7960,16 +7961,16 @@ let start
     | Close_composer -> update (fun state -> step_root state Capture_closed)
     | Reload_capture_bots when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
       set_state_and_effect load_capture_bots
-    | Pick_capture_bot tag when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
+    | Pick_capture_bot page when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
       update (fun state ->
         match state.direct_capture with
         | Some capture
-          when Option.for_all (fun (tag : Journal_composer_view.bot_tag) ->
+          when Option.for_all (fun (page : Journal_composer_view.bot_page) ->
             match state.capture_bot_menu with
-            | Some { choices = Some (Ok tags); _ } ->
-              Rrbvec.exists (fun (candidate : Journal_composer_view.bot_tag) -> candidate.uuid = tag.uuid) tags
-            | _ -> false) tag ->
-          let next = Journal_capture.select_bot capture tag in
+            | Some { choices = Some (Ok pages); _ } ->
+              Rrbvec.exists (fun (candidate : Journal_composer_view.bot_page) -> candidate.uuid = page.uuid) pages
+            | _ -> false) page ->
+          let next = Journal_capture.select_bot capture page in
           if next == capture then state else { state with direct_capture = Some next }
         | _ -> state)
     | Capture_attach value ->
@@ -8742,7 +8743,7 @@ let start
       List.fold_left(fun items (parent,capture)->Draft_store.{graph;parent=Some parent;capture}::items)
         items(Journal_routes.recovery_captures draft.append_drafts))saved []
     |> List.filter(fun(draft:Draft_store.draft)->Journal_capture.source draft.capture<>""
-      || Option.is_some (Journal_capture.bot_tag draft.capture)
+      || Option.is_some (Journal_capture.bot_page draft.capture)
       || Journal_capture.pending_attachments draft.capture<>[] || Journal_capture.retry_identity_locked draft.capture) in
   let same_draft_state left right =
     left.graph_state.graph_id=right.graph_state.graph_id

@@ -36,7 +36,7 @@ type capture =
   ; source : string
   ; task_state : Journal_model.task_state
   ; status_confirmation : bool
-  ; bot_tag : Logseq_db_types.Graph_types.Uuid.t option
+  ; bot_page : Logseq_db_types.Graph_types.Uuid.t option
   ; status_intent_revision : int64
   ; creation_time : Journal_time.t
   ; children : capture_child list
@@ -252,6 +252,9 @@ let block_in_context
           ~localtime:time_context.localtime
           block
           ~properties:value.properties
+        |> fun block ->
+        Journal_model.with_reactions_and_author
+          block ~reactions:value.reactions ~bot_authored:value.bot_authored
         |> fun block ->
         Journal_model.with_asset_file_type block ~asset_file_type:(asset_file_type value)
         |> fun block ->

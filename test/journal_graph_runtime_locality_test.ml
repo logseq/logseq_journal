@@ -271,6 +271,8 @@ let block : Graph.block =
   ; refs = []
   ; tags = []
   ; properties = []
+  ; reactions = []
+  ; bot_authored = false
   }
 ;;
 
@@ -2869,7 +2871,7 @@ let test_capture_failure_keeps_admitted_owner () =
   let request=Runtime.submit runtime(Capture{calendar_generation=1L;command={
     mutation_id="a1000000-0000-4000-a000-0000000000c1";block_id=Graph.Uuid.to_string block_uuid;
     sibling_order="a";source="Retained source";task_state=Journal_model.No_status;
-    creation_time;children=[];bot_tag=None;status_confirmation=false;status_intent_revision=0L}})
+    creation_time;children=[];bot_page=None;status_confirmation=false;status_intent_revision=0L}})
     |> fun output->only "atomic Capture root" output.requests in
   Runtime.fail_request runtime request ~message:"Admitted capture unavailable"
   |> expect_admitted_failure
@@ -2945,7 +2947,7 @@ let test_submit_rejections_keep_admitted_identity () =
            ; task_state = No_status
            ; creation_time
            ; children = []
-           ; bot_tag = None
+           ; bot_page = None
            ; status_confirmation = false
            ; status_intent_revision = 0L
            }
@@ -6278,7 +6280,7 @@ let test_invalid_status_precedes_insert () =
                   ; task_state
                   ; creation_time
                   ; children = []
-                  ; bot_tag = None
+                  ; bot_page = None
                   ; status_confirmation = false
                   ; status_intent_revision = 0L
                   }
@@ -6516,7 +6518,7 @@ let test_binding_preserves_construction_and_status_errors () =
     { mutation_id="a1000000-0000-4000-a000-000000000082";
       block_id="a1000000-0000-4000-9000-000000000082";
       sibling_order="a";source="Invalid revision capture";task_state=No_status;
-      bot_tag=None;status_confirmation=false;status_intent_revision=(-1L);children=[];
+      bot_page=None;status_confirmation=false;status_intent_revision=(-1L);children=[];
       creation_time=Journal_time.create ~instant_unix_ms:1_788_192_000_000L
         ~local_day:20260901 ~local_minute_of_day:0 |> Result.get_ok } in
   let valid_request = Runtime.submit runtime (Capture {calendar_generation=1L;command={command with status_intent_revision=0L}})
