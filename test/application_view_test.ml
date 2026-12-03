@@ -6053,7 +6053,14 @@ let test_favorite_page_uses_shared_reference_lookup () =
       consume (hooks.init 2 2 startup);
       wait "Favorites navigation mounts" (fun () -> Option.is_some (find "accessibility-label" "Favorites"));
       consume (hooks.dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Favorites"))));
-      wait "block proves shared lookup is populated" (fun () -> Option.is_some (find "text" "Block Resolved"));
+      wait "block proves shared lookup is populated" (fun () ->
+        Hashtbl.to_seq_values props |> Seq.exists (fun pairs ->
+          match List.assoc_opt "payload" pairs with
+          | Some (`String payload) ->
+            (match Yojson.Safe.from_string payload with
+             | `Assoc fields -> List.assoc_opt "text" fields = Some (`String "Block Resolved")
+             | _ | exception Yojson.Json_error _ -> false)
+          | _ -> false));
       wait "Favorite Page uses the same populated lookup" (fun () -> Option.is_some (find "text" "Page Resolved"));
       Alcotest.(check int) "shared target is queried once" 1 (Atomic.get target_reads))
 ;;
