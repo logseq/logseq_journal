@@ -1063,6 +1063,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         let reduceMotion:Bool
         let locale:Locale
         let timeZone:TimeZone
+        let readingFont:JournalReadingFont
         let inset:CGFloat?
         let frame:CGRect?
         init(_ environment:EnvironmentValues) {
@@ -1071,6 +1072,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           size=environment.dynamicTypeSize
           direction=environment.layoutDirection;reduceMotion=environment.accessibilityReduceMotion
           locale=environment.locale;timeZone=environment.timeZone
+          readingFont=environment.journalReadingFont
           inset=environment.journalContainerTopInset
           frame=environment.journalStartupContainerFrame
         }
@@ -1078,7 +1080,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           a.scene==b.scene && a.scheme==b.scheme && a.contrast==b.contrast && a.scale==b.scale
             && a.size==b.size && a.direction==b.direction
             && a.reduceMotion==b.reduceMotion && a.locale==b.locale && a.timeZone==b.timeZone
-            && a.inset==b.inset && a.frame==b.frame
+            && a.readingFont==b.readingFont && a.inset==b.inset && a.frame==b.frame
         }
       }
       @MainActor final class LoadingGate {
@@ -1157,6 +1159,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           .environment(\.journalStartupContainerFrame,environment.journalStartupContainerFrame)
           .environment(\.journalStartupClock,environment.journalStartupClock)
           .environment(\.journalGraphScrollOffsets,environment.journalGraphScrollOffsets)
+          .environment(\.journalReadingFont,environment.journalReadingFont)
           .environment(\.journalGraphScrollScope,JournalGraphScrollScope(pageID:owner,records:records))
           .environment(\.journalGraphPresentationNonce,coldNonce ?? initialNonce)
           .environment(\.journalGraphPresentationReady,presentationReady)
