@@ -416,7 +416,7 @@ module Insertion_machine = struct
       Worker.mutation_intent session ~mutation_id command
       |> Result.map(fun intent->Worker.Mutation_intent intent)
     |Unbound(Append{mutation_id;day;root})->
-      Worker.append_intent ?bot_tag:root.bot_tag session ~mutation_id ~block_id:root.block_id ~day ~title:root.title
+      Worker.append_intent ?bot_page:root.bot_page session ~mutation_id ~block_id:root.block_id ~day ~title:root.title
         ~task_status:root.task_status ~children:root.children
       |> Result.map(fun intent->Worker.Append_intent intent)
     |Bound(intent,_)->
@@ -473,13 +473,13 @@ module Insertion_machine = struct
     let day=Journal_time.local_day command.creation_time in
     if Graph.Uuid.to_string root.block_id<>String.lowercase_ascii command.block_id
        || root.title<>command.source || root.task_status<>resolved_status
-       || root.bot_tag<>command.bot_tag
+       || root.bot_page<>command.bot_page
        || not(Worker_pure_data.valid_append_node root)
        || Rrbvec.length root.children<>List.length command.children
        || not(Seq.for_all2 (fun (node:Worker_pure_data.append_node) (child:Journal_graph_projection.capture_child)->
            Graph.Uuid.to_string node.block_id=String.lowercase_ascii child.block_id
            && node.title=child.source && Rrbvec.is_empty node.children
-           && node.bot_tag=None
+           && node.bot_page=None
            && choice_matches child.task_state node.task_status)
            (Rrbvec.to_seq root.children)(List.to_seq command.children))
     then Error "The atomic Capture children do not match the admitted payload."
@@ -548,7 +548,7 @@ module Insertion_machine = struct
       && value.block.page=page.uuid && not page.recycled
       && Option.for_all
         (fun capture -> Option.for_all
-          (fun tag -> List.exists (Graph.Uuid.equal tag) value.block.tags) capture.Journal_graph_projection.bot_tag)
+          (fun page -> List.exists (Graph.Uuid.equal page) value.block.refs) capture.Journal_graph_projection.bot_page)
         t.capture
       && (match t.append_day with
         | Some day->value.block.parent=page.uuid && page.kind=Graph.Journal_page{journal_day=day}

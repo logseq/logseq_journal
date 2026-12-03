@@ -49,7 +49,7 @@ and append_node =
   { block_id : block_uuid
   ; title : string
   ; task_status : Uuid.t option
-  ; bot_tag : Uuid.t option
+  ; bot_page : Uuid.t option
   ; children : append_node Rrbvec.t
   }
 

@@ -36,7 +36,7 @@ type capture =
   ; source : string
   ; task_state : Journal_model.task_state
   ; status_confirmation : bool
-  ; bot_tag : Logseq_db_types.Graph_types.Uuid.t option
+  ; bot_page : Logseq_db_types.Graph_types.Uuid.t option
   ; status_intent_revision : int64
   ; creation_time : Journal_time.t
   ; children : capture_child list

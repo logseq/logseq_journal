@@ -130,7 +130,7 @@ let capture : Journal_graph_projection.capture =
         ~local_minute_of_day:0
       |> Result.get_ok
   ; children = []
-  ; bot_tag = None
+  ; bot_page = None
   ; status_confirmation = false
   ; status_intent_revision = 0L
 }

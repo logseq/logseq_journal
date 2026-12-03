@@ -4,7 +4,7 @@ module V = Ui.View
 type kind = Capture | Append
 
 type assets = { camera : bool }
-type bot_tag = Logseq_db_types.Graph_types.tag_summary
+type bot_page = Logseq_db_types.Graph_types.bot_page
 
 type props =
   { kind : kind
@@ -13,7 +13,7 @@ type props =
   ; enabled : bool
   ; error : string option
   ; assets : assets option
-  ; bots : (bot_tag Rrbvec.t, string) result option
+  ; bots : (bot_page Rrbvec.t, string) result option
   }
 
 type action =
@@ -21,7 +21,7 @@ type action =
   | Toggle_task of bool
   | Save
   | Close
-  | Select_bot of bot_tag option
+  | Select_bot of bot_page option
   | Reload_bots
   | Attach of Journal_asset_import.source
   | Remove_attachment of string
@@ -117,29 +117,29 @@ let content { kind; capture; saving; enabled; error; assets; bots } ~on_action =
                       ())
                  pending)))
   in
-  let selected_bot = Journal_capture.bot_tag capture in
+  let selected_bot = Journal_capture.bot_page capture in
   let bot =
     match kind with
     | Append -> []
     | Capture ->
       let can_select = enabled && not saving && not (Journal_capture.retry_identity_locked capture) in
-      let is_selected (tag : bot_tag) =
-        Option.exists (fun (selected : bot_tag) -> selected.uuid = tag.uuid) selected_bot
+      let is_selected (page : bot_page) =
+        Option.exists (fun (selected : bot_page) -> selected.uuid = page.uuid) selected_bot
       in
       let choices =
         match bots with
         | None -> [ V.Menu.action ~id:1L ~title:"Loading bots…" ~enabled:false () ]
         | Some (Error _) ->
           [ V.Menu.action ~id:1L ~title:"Retry loading bots" ~enabled:can_select () ]
-        | Some (Ok tags) when Rrbvec.is_empty tags ->
+        | Some (Ok pages) when Rrbvec.is_empty pages ->
           [ V.Menu.action ~id:1L ~title:"No bots found" ~enabled:false () ]
-        | Some (Ok tags) ->
+        | Some (Ok pages) ->
           Rrbvec.mapi
-            (fun index (tag : bot_tag) ->
-               V.Menu.action ~id:(Int64.of_int (index + 1)) ~title:tag.title
-                 ?icon:(if is_selected tag then Some "checkmark.circle" else None)
+            (fun index (page : bot_page) ->
+               V.Menu.action ~id:(Int64.of_int (index + 1)) ~title:page.title
+                 ?icon:(if is_selected page then Some "checkmark.circle" else None)
                  ~enabled:can_select ())
-            tags
+            pages
           |> Rrbvec.to_list
       in
       let choices =
@@ -151,9 +151,9 @@ let content { kind; capture; saving; enabled; error; assets; bots } ~on_action =
         | Ui.Event.Payload.Int64 0L when can_select -> on_action (Select_bot None)
         | Ui.Event.Payload.Int64 id when can_select && id > 0L ->
           (match bots with
-           | Some (Ok tags) when id <= Int64.of_int (Rrbvec.length tags) ->
-             let tag = Rrbvec.nth tags (Int64.to_int (Int64.pred id)) in
-             on_action (Select_bot (Some tag))
+           | Some (Ok pages) when id <= Int64.of_int (Rrbvec.length pages) ->
+             let page = Rrbvec.nth pages (Int64.to_int (Int64.pred id)) in
+             on_action (Select_bot (Some page))
            | Some (Error _) when id = 1L -> on_action Reload_bots
            | None | Some _ -> ())
         | _ -> ()) in
@@ -177,7 +177,7 @@ let content { kind; capture; saving; enabled; error; assets; bots } ~on_action =
       ?feedback:
         (let messages =
            Option.to_list error
-           @ (Option.map (fun (tag : bot_tag) -> "Bot: " ^ tag.title) selected_bot |> Option.to_list)
+           @ (Option.map (fun (page : bot_page) -> "Bot: " ^ page.title) selected_bot |> Option.to_list)
            @ if List.length pending >= Journal_capture.attachment_limit then
                [ "9 attachments maximum. Remove one to add another." ]
              else []

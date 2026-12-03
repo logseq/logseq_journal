@@ -1286,17 +1286,18 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
       ]);
   if not remote_day then (
     let module J = Transit_core.Json in
-    let tag entity title uuid =
+    let page entity title uuid class_ident =
       let add = T.status_add (J.String entity) in
       [ add "block/uuid" (J.Uuid (Uuid.to_string uuid))
       ; add "block/title" (J.String title)
       ; add "block/name" (J.String (String.lowercase_ascii title))
-      ; add "block/tags" (J.Keyword "logseq.class/Tag")
+      ; add "block/tags" (J.Keyword class_ident)
       ]
     in
     T.apply_test_transaction database ~cursor:2
-      (tag "bot-parent" "Bot" (T.mutation_uuid 7788) @ tag "bot-child" "Review" bot
-       @ [ T.status_add (J.String "bot-child") "logseq.property.class/extends" (J.String "bot-parent") ]));
+      (page "bot-tag" "Bot" (T.mutation_uuid 7788) "logseq.class/Tag"
+       @ page "bot-page" "Review" bot "logseq.class/Page"
+       @ [ T.status_add (J.String "bot-page") "block/tags" (J.String "bot-tag") ]));
   let owner =
     `Assoc
       [ "graph", `String (Uuid.to_string T.graph_uuid)
@@ -1313,19 +1314,21 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
   let root_status = if remote_day then None else Some (T.status_uuid 2) in
   let child_status = if remote_day then None else Some (T.status_uuid 3) in
   let root:Types.append_node={uuid=root_uuid;title="Atomic wire root";task_status=root_status;
-    bot_tag=(if remote_day then None else Some bot);
+    bot_page=(if remote_day then None else Some bot);
     children=Rrbvec.of_list
-      [{uuid=child_uuid;title="Atomic wire child";task_status=child_status;bot_tag=None;children=Rrbvec.empty};
-       {uuid=plain_uuid;title="Plain child";task_status=None;bot_tag=None;children=Rrbvec.empty}]} in
-  let check_tags database stage =
+      [{uuid=child_uuid;title="Atomic wire child";task_status=child_status;bot_page=None;children=Rrbvec.empty};
+       {uuid=plain_uuid;title="Plain child";task_status=None;bot_page=None;children=Rrbvec.empty}]} in
+  let check_bot_reference database stage =
     let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
     Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
       match Database.get_outline_blocks snapshot [root_uuid; child_uuid; plain_uuid]
             |> T.require_ok ~behavior with
       | [Present_block {value=root;_}; Present_block {value=child;_}; Present_block {value=plain;_}] ->
-        T.require (root.block.tags = List.sort Uuid.compare [task; bot]
+        T.require (root.block.title = "[[" ^ Uuid.to_string bot ^ "]] Atomic wire root"
+          && root.block.refs = [bot] && root.block.tags = [task]
+          && child.block.refs = [] && plain.block.refs = []
           && child.block.tags = [task] && plain.block.tags = [])
-          "%s: bot tag must stay on the root alongside Task, with child tags unchanged" stage
+          "%s: the root must start with its Bot page reference and retain its Task tag" stage
       | _ -> Alcotest.fail (stage ^ ": capture nodes missing"))
   in
   let check_creators database stage =
@@ -1359,10 +1362,10 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
     ~expected mutation |> T.require_ok ~behavior in
   let proof=Database.commit_local_intent database intent |> T.require_ok ~behavior in
   let local = Database.intent_commit_outcome proof in
-  if not remote_day then check_tags database "local commit";
+  if not remote_day then check_bot_reference database "local commit";
   check_creators database "local commit";
   let database = reopen database in
-  if not remote_day then check_tags database "reopened queue";
+  if not remote_day then check_bot_reference database "reopened queue";
   check_creators database "reopened queue";
   let earlier_root_uuid = T.mutation_uuid 7797 and tail_root_uuid = T.mutation_uuid 7795 in
   let resolved_page=if not remote_day then page else (
@@ -1445,7 +1448,7 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
         let fresh, next = read after None |> T.require_ok ~behavior in
         T.require (fresh = first && Option.is_some next && read ~limit:2 after next = Ok suffix)
           "fresh authoritative prefix and continuation changed logical results"));
-  if not remote_day then check_tags database "authoritative echo";
+  if not remote_day then check_bot_reference database "authoritative echo";
   check_creators database "authoritative echo";
   let snapshot=Database.current_snapshot database |> T.require_ok ~behavior in
   Fun.protect ~finally:(fun()->Database.release_snapshot snapshot)(fun()->
@@ -1497,7 +1500,7 @@ let atomic_append_queue_replans_actual_owners database =
   let roots=Rrbvec.init 128(fun index->T.mutation_uuid(80000+index)) in
   Rrbvec.iteri(fun index uuid->
     let slot=index mod 3 in
-    let root:Types.append_node={uuid;title=Printf.sprintf "Queued root %d" index;task_status=None;bot_tag=None;children=Rrbvec.empty} in
+    let root:Types.append_node={uuid;title=Printf.sprintf "Queued root %d" index;task_status=None;bot_page=None;children=Rrbvec.empty} in
     let mutation=Types.Append_journal{mutation_id=T.mutation_uuid(90000+index);page=T.mutation_uuid(79000+slot);
       title=Printf.sprintf "Day %d" slot;journal_day=20261101+slot;root} in
     ignore(T.commit_mutation database ~expected mutation ~behavior)) roots;
@@ -1549,7 +1552,7 @@ let atomic_append_tail_includes_later_submitted_shadow database =
     ignore(T.commit_mutation database ~expected ~behavior
       (Types.Append_journal{mutation_id=T.mutation_uuid(92100+index);page=T.mutation_uuid 92004;
         title="Unused candidate";journal_day=20261102;
-        root={uuid=T.mutation_uuid(92001+index);title="Queued append";task_status=None;bot_tag=None;children=Rrbvec.empty}})) in
+        root={uuid=T.mutation_uuid(92001+index);title="Queued append";task_status=None;bot_page=None;children=Rrbvec.empty}})) in
   append 0;
   let saved=match T.commit_mutation database ~expected:(T.delete_precondition database
     ~block:T.authoritative_block_uuid ~behavior) ~behavior
@@ -1593,7 +1596,7 @@ let submitted_append_page_shadow_stays_in_journal_index database =
   let record=match T.commit_mutation database ~expected ~behavior
     (Types.Append_journal{mutation_id=T.mutation_uuid 92900;page=T.mutation_uuid 92901;
       title="Unused candidate";journal_day=20261102;
-      root={uuid=T.mutation_uuid 92902;title="Submitted root";task_status=None;bot_tag=None;children=Rrbvec.empty}}) with
+      root={uuid=T.mutation_uuid 92902;title="Submitted root";task_status=None;bot_page=None;children=Rrbvec.empty}}) with
     |Local_committed record->record|_->Alcotest.fail "Append already existed" in
   let submitted=submit_one database record behavior in
   let own=server_transaction ~mutation_id:record.mutation_id ~operation:"append-journal" submitted in
@@ -4210,7 +4213,7 @@ let legacy_task_tag_submission ?(recovery = `Echo) ~append () =
         if append then
           Append_journal
             { mutation_id; page = T.mutation_uuid 7822; title = "Legacy day"; journal_day = 20261102
-            ; root = {uuid = block; title; task_status = Some (T.status_uuid 2); bot_tag = None; children = Rrbvec.empty}
+            ; root = {uuid = block; title; task_status = Some (T.status_uuid 2); bot_page = None; children = Rrbvec.empty}
             }
         else Clear_task_status {mutation_id; block}
       in
@@ -5135,7 +5138,7 @@ let queued_delete_survives_own_append_echo ?(existing_block=false) ?(remote_late
  let root=if existing_block then T.authoritative_block_uuid else T.mutation_uuid 9001 in
  let append=Types.Append_journal {mutation_id=T.mutation_uuid 9002;page=T.mutation_uuid 9003;
  title="2026-11-07";journal_day=20261107;
- root={uuid=root;title="Synthetic capture";task_status=None;bot_tag=None;children=Rrbvec.empty}} in
+ root={uuid=root;title="Synthetic capture";task_status=None;bot_page=None;children=Rrbvec.empty}} in
  let mutation = if existing_block then
    Types.Save_block {mutation_id=T.mutation_uuid 9002;block=root;title="Own saved title"}
    else append in

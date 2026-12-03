@@ -2107,28 +2107,30 @@ let graph_tag_search database =
     | _ -> Alcotest.fail "a renamed tag did not invalidate continuation")
 ;;
 
-let bot_tag_search database =
+let bot_page_search database =
   let module J = Transit_core.Json in
-  let behavior = "bot namespace tag search" in
+  let behavior = "Bot page picker search" in
   let uuid n = T.uuid (Printf.sprintf "77000000-0000-4000-8000-%012d" n) in
   let add n = T.status_add (J.Int (31000 + n)) in
-  let tag n title =
+  let page n title class_ident =
     [ add n "block/uuid" (J.Uuid (Graph.Uuid.to_string (uuid n)))
     ; add n "block/name" (J.String (String.lowercase_ascii title))
     ; add n "block/title" (J.String title)
-    ; add n "block/tags" (J.Keyword "logseq.class/Tag")
+    ; add n "block/tags" (J.Keyword class_ident)
     ]
   in
-  let extends child parent =
-    add child "logseq.property.class/extends" (T.status_lookup (uuid parent))
-  in
+  let tag n title = page n title "logseq.class/Tag" in
+  let ordinary n title = page n title "logseq.class/Page" in
+  let tagged_bot n = add n "block/tags" (T.status_lookup (uuid 1)) in
   T.apply_test_transaction database ~cursor:1
-    (tag 1 "Bot" @ tag 2 "Review" @ tag 3 "Writer" @ tag 4 "#Bot/Literal" @ tag 5 "Nested"
-     @ [ extends 2 1; extends 3 1; extends 5 2 ]);
+    (tag 1 "Bot" @ ordinary 2 "Review" @ ordinary 3 "Writer" @ tag 4 "#Bot/Literal"
+     @ ordinary 5 "Untagged" @ ordinary 6 "Recycled"
+     @ [ tagged_bot 2; tagged_bot 3; tagged_bot 6
+       ; add 6 "logseq.property/deleted-at" (J.Int 1) ]);
   let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
   Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
     let read_bots cursor =
-      Database.get_bot_tags snapshot ~limit:1 ~cursor |> T.require_ok ~behavior
+      Database.get_bot_pages snapshot ~limit:1 ~cursor |> T.require_ok ~behavior
     in
     let first, next = read_bots None in
     let second, finished = read_bots next in
@@ -2136,10 +2138,10 @@ let bot_tag_search database =
       Database.get_timeline_filter_tags snapshot ~prefix:"#bot/" ~limit:1 ~cursor:None
       |> T.require_ok ~behavior
     in
-    let ids = List.map (fun (tag : Graph.tag_summary) -> tag.uuid) in
+    let ids = List.map (fun (page : Graph.bot_page) -> page.uuid) in
     T.require (ids first = [uuid 2] && ids second = [uuid 3] && finished = None)
-      "bot search should page through direct child tags";
-    T.require (ids literal = [uuid 4])
+      "The picker should page through active pages tagged with Bot";
+    T.require (List.map (fun (tag : Graph.tag_summary) -> tag.uuid) literal = [uuid 4])
       "Timeline search should match the literal hashtag prefix")
 ;;
 
@@ -2149,8 +2151,8 @@ let () =
     ; "graph tag search",
       [ Alcotest.test_case "graph-wide stable paging" `Quick
           (fun () -> T.with_database ~behavior:"graph-wide tag search" graph_tag_search)
-      ; Alcotest.test_case "bot namespace" `Quick
-          (fun () -> T.with_database ~behavior:"bot namespace tag search" bot_tag_search)
+      ; Alcotest.test_case "Bot pages and literal tag search" `Quick
+          (fun () -> T.with_database ~behavior:"Bot page picker search" bot_page_search)
       ]
     ; "tag catalogue",
       [ Alcotest.test_case "prefix paging and cursor isolation" `Quick tag_catalog_paging

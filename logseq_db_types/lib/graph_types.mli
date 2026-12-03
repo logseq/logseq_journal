@@ -198,6 +198,12 @@ type tag_summary =
   }
 [@@deriving yojson]
 
+type bot_page =
+  { uuid : page_uuid
+  ; title : string
+  }
+[@@deriving yojson]
+
 type property_definition =
   { uuid : property_uuid
   ; ident : qualified_ident

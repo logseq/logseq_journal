@@ -1175,8 +1175,8 @@ let atomic_append_reuses_day_and_full_tree ?(remote=false) database =
   else ignore(Database.commit_local database ~expected:(journal_precondition database existing_page behavior)
     existing |> T.require_ok ~behavior);
   let root:Types.append_node={uuid=T.mutation_uuid 7702;title="Atomic root";
-    task_status=Some(T.status_uuid 2);bot_tag=None;children=Rrbvec.singleton
-      {uuid=T.mutation_uuid 7703;title="Nested status";task_status=Some(T.status_uuid 3);bot_tag=None;children=Rrbvec.empty}} in
+    task_status=Some(T.status_uuid 2);bot_page=None;children=Rrbvec.singleton
+      {uuid=T.mutation_uuid 7703;title="Nested status";task_status=Some(T.status_uuid 3);bot_page=None;children=Rrbvec.empty}} in
   let mutation=Types.Append_journal{mutation_id=T.mutation_uuid 7704;page=candidate;title="Fallback journal";journal_day=day;root} in
   let expected=Database.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> T.require_ok ~behavior in
   let intent=Database.persist_local_intent database ~namespace:(String.make 64 'a') ~payload:"atomic append complete payload"
@@ -1226,7 +1226,7 @@ let atomic_append_rejects_sparse_identity ~candidate database =
      T.status_add entity "block/title" (J.String "Existing sparse")];
   let expected=Database.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> T.require_ok ~behavior in
   let root:Types.append_node={uuid=(if candidate then T.mutation_uuid 7785 else occupied);title="Must not upsert";
-    task_status=None;bot_tag=None;children=Rrbvec.empty} in
+    task_status=None;bot_page=None;children=Rrbvec.empty} in
   let mutation=Types.Append_journal{mutation_id=T.mutation_uuid 7786;
     page=(if candidate then occupied else T.mutation_uuid 7785);title="Must not replace";journal_day=20261102;root} in
   let before=Database.inspect_sync database |> T.require_ok ~behavior in
@@ -1241,7 +1241,7 @@ let atomic_append_rejects_sparse_identity ~candidate database =
 let atomic_append_rejects_invalid_day database =
   let behavior="append validates a real Gregorian day" in
   let expected=Database.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> T.require_ok ~behavior in
-  let root:Types.append_node={uuid=T.mutation_uuid 7781;title="Invalid day";task_status=None;bot_tag=None;children=Rrbvec.empty} in
+  let root:Types.append_node={uuid=T.mutation_uuid 7781;title="Invalid day";task_status=None;bot_page=None;children=Rrbvec.empty} in
   let mutation=Types.Append_journal{mutation_id=T.mutation_uuid 7782;page=T.mutation_uuid 7783;title="Invalid day";
     journal_day=20260230;root} in
   T.require(Result.is_error(Database.persist_local_intent database ~namespace:(String.make 64 'e')
@@ -1250,9 +1250,9 @@ let atomic_append_rejects_invalid_day database =
 
 let atomic_append_keeps_existing_tree_budget database =
   let behavior="atomic append preserves the existing 2000-node protocol budget" in
-  let root:Types.append_node={uuid=T.mutation_uuid 30000;title="Large append";task_status=None;bot_tag=None;
+  let root:Types.append_node={uuid=T.mutation_uuid 30000;title="Large append";task_status=None;bot_page=None;
     children=Rrbvec.init 1999(fun index->{uuid=T.mutation_uuid(30001+index);title="Child";
-      task_status=None;bot_tag=None;children=Rrbvec.empty})} in
+      task_status=None;bot_page=None;children=Rrbvec.empty})} in
   let mutation=Types.Append_journal{mutation_id=T.mutation_uuid 33000;page=T.mutation_uuid 33001;
     title="Large day";journal_day=20261102;root} in
   let expected=Database.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> T.require_ok ~behavior in
@@ -1491,8 +1491,8 @@ let durable_intent_survives_restart_and_rollback ?(append=false) () =
                 ~expected
                 (if append then Types.Append_journal
                    {mutation_id=T.mutation_uuid 7610;page=T.mutation_uuid 7720;title="New atomic day";journal_day=20261102;
-                    root={uuid=T.mutation_uuid 7721;title="New atomic root";task_status=None;bot_tag=None;children=Rrbvec.singleton
-                      {uuid=T.mutation_uuid 7722;title="New atomic child";task_status=None;bot_tag=None;children=Rrbvec.empty}}}
+                    root={uuid=T.mutation_uuid 7721;title="New atomic root";task_status=None;bot_page=None;children=Rrbvec.singleton
+                      {uuid=T.mutation_uuid 7722;title="New atomic child";task_status=None;bot_page=None;children=Rrbvec.empty}}}
                  else Save_block {mutation_id=T.mutation_uuid 7610;block=T.authoritative_block_uuid;title="Atomic restart edit"})
               |> T.require_ok ~behavior
             in

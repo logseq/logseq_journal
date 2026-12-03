@@ -319,7 +319,7 @@ type _ query =
   | Tag_search :
       { prefix : string; after : Graph.tag_summary continuation option }
       -> Graph.tag_summary slice query
-  | Bot_tags : Graph.tag_summary continuation option -> Graph.tag_summary slice query
+  | Bot_pages : Graph.bot_page continuation option -> Graph.bot_page slice query
   | Task_statuses :
       Graph.task_status_definition continuation option
       -> task_status_catalog query
@@ -361,7 +361,7 @@ let query_result_equality : type a b. a query -> b query -> (a, b) equality opti
   | Tree _, Tree _ -> Some Refl
   | Favorites _, Favorites _ -> Some Refl
   | Tag_search _, Tag_search _ -> Some Refl
-  | Bot_tags _, Bot_tags _ -> Some Refl
+  | Bot_pages _, Bot_pages _ -> Some Refl
   | Task_statuses _, Task_statuses _ -> Some Refl
   | Task_status_definitions _, Task_status_definitions _ -> Some Refl
   | Asset_descriptors _, Asset_descriptors _ -> Some Refl
@@ -513,7 +513,7 @@ end
 let smaller_page_size : type a. a query -> int -> int option = fun query count ->
   match query with
   |Journals _|Block_summary _|Children _|Child_members _|Tree _|Favorites _
-  |Tag_search _|Bot_tags _|Task_statuses _|Assets _|Changes _->if count>1 then Some(max 1(count/2))else None
+  |Tag_search _|Bot_pages _|Task_statuses _|Assets _|Changes _->if count>1 then Some(max 1(count/2))else None
   |Timeline_read _|Timeline_check _|Graph_info|Admission|Journal _|Page _|Outline_block _|Task_status_definitions _|Asset_descriptors _->None
 ;;
 
@@ -542,7 +542,7 @@ let query_json : type a. read_budget -> a query -> Graph.Cursor.t option -> Yojs
     |Tree{page=root;maximum_depth;revision=version;_}->"Tree",page["page",Uuid.to_yojson root;"maximum_depth",integer maximum_depth;"revision",revision version]
     |Favorites _->"Favorites",page[]
     |Tag_search{prefix;_}->"Tag_search",page["prefix",text (Logseq_db_types.Tag_catalog.normalize prefix)]
-    |Bot_tags _->"Bot_tags",page[]
+    |Bot_pages _->"Bot_pages",page[]
     |Task_statuses _->"Task_statuses",page[]
     |Task_status_definitions statuses->"Task_status_definitions",["statuses",ids statuses]
     |Asset_descriptors assets->"Asset_descriptors",["assets",ids assets]
@@ -570,7 +570,7 @@ let query_cursor : type a. session -> read_budget -> a query -> (Graph.Cursor.t 
   |Tree{after;_}->check after
   |Favorites after->check after
   |Tag_search{after;_}->check after
-  |Bot_tags after->check after
+  |Bot_pages after->check after
   |Task_statuses after->check after
   |Assets{after;_}->check after
   |_->Ok None
@@ -588,7 +588,7 @@ let checked_query : type a. session -> read_budget -> a query -> (Graph.Cursor.t
   else if count>budget.maximum_items then Error(Invalid_input "Lookup exceeds item budget") else
   let valid=match query with
     |Tag_search{prefix;_}->String.length prefix <= 1024 && budget.maximum_items <= 200
-    |Bot_tags _->budget.maximum_items <= 200
+    |Bot_pages _->budget.maximum_items <= 200
     |Assets{roots;_}->List.compare_length_with roots Data.maximum_filter_values<=0
     |Tree{maximum_depth;_}->maximum_depth>=0 && maximum_depth<=Data.maximum_tree_depth
     |_->true in
@@ -647,7 +647,7 @@ let value_json : type a. a query -> a -> Yojson.Safe.t = fun query value->
     "favorites_page",json_optional Uuid.to_yojson value.favorites_page;"generation",`String value.generation;
     "projection_revision",`String value.projection_revision;"items",json_list Data.favorite_item_to_yojson value.items;"next",continuation_json value.next]
   |Tag_search _->slice_json Graph.tag_summary_to_yojson value
-  |Bot_tags _->slice_json Graph.tag_summary_to_yojson value
+  |Bot_pages _->slice_json Graph.bot_page_to_yojson value
   |Task_statuses _->`Assoc[
     "property_uuid",json_optional Uuid.to_yojson value.property_uuid;"default_status",json_optional Uuid.to_yojson value.default_status;
     "items",json_list Graph.task_status_definition_to_yojson value.items;"next",continuation_json value.next]
@@ -677,7 +677,7 @@ let validate_value : type a. session -> read_budget -> a query -> a -> (unit,err
     |Tree _->List.length value.items
     |Favorites _->List.length value.items
     |Tag_search _->List.length value.items
-    |Bot_tags _->List.length value.items
+    |Bot_pages _->List.length value.items
     |Task_statuses _->List.length value.items
     |Task_status_definitions _->List.length value
     |Asset_descriptors _->List.length value.items

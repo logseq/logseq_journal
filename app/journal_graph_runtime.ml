@@ -979,10 +979,10 @@ let capture_append_root t (command:Projection.capture) =
     let children=List.fold_left(fun result (child:Projection.capture_child)->
       bind result(fun nodes->bind(parse_uuid "child UUID" child.block_id)(fun block_id->
         bind(task_status_uuid t child.task_state)(fun task_status->
-          Ok(Rrbvec.push_back nodes Worker_pure_data.{block_id;title=child.source;task_status;bot_tag=None;children=Rrbvec.empty})))))
+          Ok(Rrbvec.push_back nodes Worker_pure_data.{block_id;title=child.source;task_status;bot_page=None;children=Rrbvec.empty})))))
       (Ok Rrbvec.empty)command.children in
     bind children(fun children->
-      let root:Worker_pure_data.append_node={block_id;title=command.source;task_status;bot_tag=command.bot_tag;children} in
+      let root:Worker_pure_data.append_node={block_id;title=command.source;task_status;bot_page=command.bot_page;children} in
       if not(Worker_pure_data.valid_append_node root) then Error "Capture tree has invalid or duplicate identities."
       else Ok root)))))
 ;;
