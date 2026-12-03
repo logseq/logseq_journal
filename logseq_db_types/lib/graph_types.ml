@@ -56,6 +56,24 @@ let prepend_page_reference page title =
   "[[" ^ Uuid.to_string page ^ "]] " ^ title
 ;;
 
+let rec drop_retired_append_bot_tags : Yojson.Safe.t -> Yojson.Safe.t = function
+  | `Assoc fields ->
+    let fields =
+      match List.assoc_opt "bot_tag" fields with
+      | Some (`String value)
+        when not (List.mem_assoc "bot_page" fields)
+          && Uuid.of_string value = Ok value ->
+        List.remove_assoc "bot_tag" fields
+      | _ -> fields
+    in
+    `Assoc
+      (List.map (function
+         | "children", `List children ->
+           "children", `List (List.map drop_retired_append_bot_tags children)
+         | field -> field) fields)
+  | json -> json
+;;
+
 type class_uuid = Uuid.t [@@deriving yojson]
 type property_uuid = Uuid.t [@@deriving yojson]
 type qualified_ident = string [@@deriving yojson]

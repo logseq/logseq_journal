@@ -162,6 +162,9 @@ let readback_target = function
 let restore ~origin ~user ~graph encoded =
   let invalid message=Error message in
   let field name=function `Assoc fields->(match List.assoc_opt name fields with Some value->Ok value|None->invalid("Missing stored "^name))|_->invalid "Invalid stored object"in
+  let replace_field name value = function
+    | `Assoc fields -> `Assoc (List.map (fun (key, old) -> key, if key = name then value else old) fields)
+    | json -> json in
   let text=function `String value->Ok value|_->invalid "Invalid stored string"in
   let integer=function `Int value->Ok value|_->invalid "Invalid stored day"in
   let id value=let* value=text value in Uuid.of_string value in
@@ -182,6 +185,18 @@ let restore ~origin ~user ~graph encoded =
     let* request_id=(let* value=field "request_id" request in id value) in
     let* command=field "command" request in
     let* tag,fields=match command with `List[`String tag;(`Assoc _ as fields)]->Ok(tag,fields)|_->invalid "Invalid stored command"in
+    let* normalized,fields =
+      if tag <> "V2_append_journal" then Ok (encoded, fields)
+      else
+        let* root = field "root" fields in
+        let current_root = Graph_types.drop_retired_append_bot_tags root in
+        if current_root = root then Ok (encoded, fields)
+        else if canonical json <> encoded then invalid "Stored mutation is not canonical"
+        else
+          let fields = replace_field "root" current_root fields in
+          let request = replace_field "command" (`List [`String tag; fields]) request in
+          Ok (canonical (replace_field "request" request json), fields)
+    in
     let get name decode=let* value=field name fields in decode value in
     let* mutation_id=get "mutation_id" id in
     if version<>`Int 2 || not(Uuid.equal mutation_id request_id)then invalid "Invalid stored mutation identity"else
@@ -190,7 +205,8 @@ let restore ~origin ~user ~graph encoded =
       |"V2_append_journal"->
         let* page=get "page" id in let* day=(let* value=get "journal_day" integer in Worker_pure_day.create value) in
         let* root=get "root" Data.append_node_of_yojson in
-        Result.map(fun intent->Append_intent intent)(create_append ~origin ~user ~graph ~mutation_id ~page ~day ~root)
+        Result.map (fun intent -> Append_intent intent)
+          (create_append ~origin ~user ~graph ~mutation_id ~page ~day ~root)
       |"V2_save_block"->let* block=get "block" id in let* title=get "title" text in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Save_block{block;title;preconditions})
       |"V2_insert_blocks"->let* parent=get "parent" id in let* roots=get "roots"(list Data.block_tree_of_yojson)in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Insert_blocks{parent;roots;preconditions})
       |"V2_delete_blocks"->let* root=get "root" id in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Delete_blocks{root;preconditions})
@@ -199,7 +215,10 @@ let restore ~origin ~user ~graph encoded =
       |"V2_clear_task_status"->let* block=get "block" id in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Clear_task_status{block;preconditions})
       |"V2_set_asset_reference"->let* block=get "block" id in let* asset=get "asset" id in let* previous=get "previous"(nullable id)in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Set_asset_reference{block;asset;previous;preconditions})
       |_->invalid "Not a supported durable mutation command"in
-    if encode intent=encoded then Ok intent else invalid "Stored mutation is not canonical"
+    if encode intent <> normalized then invalid "Stored mutation is not canonical"
+    else match intent with
+    | Append_intent append -> Ok (Append_intent { append with immutable = { append.immutable with encoded } })
+    | Mutation_intent _ -> Ok intent
   with exn->invalid(Printexc.to_string exn)
 
 type commit =
