@@ -140,6 +140,7 @@ let download_status (status : Journal_asset_policy.offline) =
   let files = Printf.sprintf "%d of %d attachments available offline" status.ready status.total in
   match status.enumeration with
   | Inactive -> "Waiting for attachment status"
+  | Disabled -> "Automatic downloads are off"
   | Enumerating -> files ^ ". Scanning attachments."
   | Paused -> files ^ ". Waiting for capacity."
   | Failed -> files ^ ". Could not discover all attachments."

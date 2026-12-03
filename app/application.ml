@@ -8687,6 +8687,11 @@ let start
     Option.iter (fun calendar->Journal_graph_runtime.set_calendar (!graph_runtime_cell) calendar) model.calendar;
     Effect.run eff;
     state_ref:=model;
+    if switched && model.graph_state.phase = Graph_open
+       && Option.is_some !started_graph_generation
+    then (
+      refresh_assets ~graph_generation:model.graph_state.generation model.calendar;
+      Effect.run (flush_media set_state));
     if visible then Option.iter (fun owner ->
       let key=owner_key owner in
       match Hashtbl.find_opt pending_change_notices key with
