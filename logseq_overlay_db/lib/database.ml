@@ -2444,8 +2444,7 @@ let bot_page_exists database uuid =
 let append_block_title (node : Types.append_node) =
   match node.bot_page with
   | None -> node.title
-  (* DB graphs store page references in titles by UUID. *)
-  | Some page -> "[[" ^ Graph.Uuid.to_string page ^ "]] " ^ node.title
+  | Some page -> Graph.prepend_page_reference page node.title
 ;;
 
 let page_of_database ?cache database uuid =
@@ -2730,7 +2729,7 @@ let read_outbox_with_sqlite sqlite =
 
 (* Global revision belongs to metadata. Frozen encodings are independent of it
    and of the mutable transport fields on live outbox records. *)
-let durable_outbox_rows records =
+let durable_outbox_rows ?stored records =
   List.fold_left
     (fun rows (record : outbox_record) ->
        let mutation_id = Graph.Uuid.to_string record.mutation_id in
@@ -2738,7 +2737,10 @@ let durable_outbox_rows records =
          Logseq_db_storage.Sync_outbox_store.
            { mutation_id
            ; sequence = record.sequence
-           ; record = Persistence_outbox_v16.encode ~sync_revision:0 record
+           ; record =
+               (match stored with
+                | Some stored -> Uuid_map.find mutation_id stored
+                | None -> Persistence_outbox_v16.encode ~sync_revision:0 record)
            }
          rows)
     Uuid_map.empty records
@@ -7419,7 +7421,16 @@ let open_owned ~sw dependencies inspection ~graph_name ownership =
                 -> Error (Types.Corrupt_outbox "non-canonical overlay outbox record")
               | Ok (outbox, legacy_revision) ->
                 let sync_revision = Option.value durable_revision ~default:legacy_revision in
-                let durable_outbox = durable_outbox_rows outbox in
+                let durable_outbox =
+                  match durable_revision with
+                  | None -> durable_outbox_rows outbox
+                  | Some _ ->
+                    let stored = List.fold_left2
+                      (fun stored (record : outbox_record) source ->
+                        Uuid_map.add (Graph.Uuid.to_string record.mutation_id) source stored)
+                      Uuid_map.empty outbox encoded in
+                    durable_outbox_rows ~stored outbox
+                in
                 let r_migrate =
                   match durable_revision with
                   | Some _ -> Ok ()

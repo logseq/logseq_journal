@@ -4110,6 +4110,76 @@ let stale_commit database mutation behavior =
   | Local_existing _ -> Alcotest.fail "Stale mutation fixture already exists"
 ;;
 
+let retired_capture_keeps_queued_content () =
+  let behavior = "retired Bot capture survives upgrade" in
+  let module J = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  let module Uuid = Logseq_db_types.Graph_types.Uuid in
+  let mutation_id = T.mutation_uuid 7950 in
+  let page = T.mutation_uuid 7951 in
+  let block = T.mutation_uuid 7952 in
+  let tag = T.mutation_uuid 7953 in
+  let title = "Queued capture" in
+  let task = T.uuid "00000002-1282-1814-5700-000000000000" in
+  (* Fingerprint captured from the retired append identity for this fixture. *)
+  let old_fingerprint = "34793225c6807835e2bea2439431b0d9d25e5dfc08e02a4095562d109a011180" in
+  T.with_temp_directory "overlay-retired-capture-" (fun support ->
+    let path = T.seed_mirror support in
+    let dependencies = T.dependencies ~behavior in
+    Eio_main.run (fun _ -> Eio.Switch.run (fun sw ->
+      let open_database () =
+        let inspection = Database.inspect_mirror ~application_support_directory:support
+            ~graph_id:T.graph_uuid |> T.require_ok ~behavior in
+        Database.open_ ~sw dependencies inspection ~graph_name:"oracle-graph"
+        |> T.require_ok ~behavior
+      in
+      let first = open_database () in
+      T.seed_task_statuses first;
+      let mutation =
+        Append_journal
+          { mutation_id; page; title = "Legacy day"; journal_day = 20261102
+          ; root = { uuid = block; title; task_status = Some (T.status_uuid 2)
+                   ; bot_page = None; children = Rrbvec.empty }
+          }
+      in
+      let local = stale_commit first mutation behavior in
+      Database.close first |> T.require_ok ~behavior;
+      let sqlite = Sqlite3.db_open ~mode:`NO_CREATE path in
+      Fun.protect ~finally:(fun () -> T.require (Sqlite3.db_close sqlite) "close retired fixture")
+        (fun () ->
+           let normalized = ref None in
+           Sqlite3.Rc.check
+             (Sqlite3.exec sqlite ~cb:(fun row _ -> normalized := row.(0))
+                "SELECT json_extract(record, '$.normalized_transaction') FROM sync_outbox");
+           let transaction =
+             match Codec.of_string (Option.get !normalized) with
+             | J.Array operations ->
+               let add_tag = J.Array
+                 [ J.Keyword "db/add"; J.String ("overlay-insert:" ^ Uuid.to_string block)
+                 ; J.Keyword "block/tags"; T.status_lookup tag ] in
+               Codec.to_string ~mode:Codec.Verbose (J.Array (add_tag :: operations))
+             | _ -> Alcotest.fail "expected an append transaction"
+           in
+           let statement = Sqlite3.prepare sqlite
+               "UPDATE sync_outbox SET record = json_set(record, '$.mutation[1].root.bot_tag', ?, '$.fingerprint', ?, '$.normalized_transaction', ?)" in
+           Fun.protect ~finally:(fun () -> Sqlite3.Rc.check (Sqlite3.finalize statement)) (fun () ->
+             Sqlite3.Rc.check (Sqlite3.bind_values statement
+               [ TEXT (Uuid.to_string tag); TEXT old_fingerprint; TEXT transaction ]);
+             T.require (Sqlite3.step statement = DONE && Sqlite3.changes sqlite = 1)
+               "rewrite exactly one retired Capture"));
+      let database = open_database () in
+      Fun.protect ~finally:(fun () -> Database.close database |> T.require_ok ~behavior) (fun () ->
+        let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+        let result = Database.get_outline_blocks snapshot [block] |> T.require_ok ~behavior in
+        Database.release_snapshot snapshot;
+        (match result with
+         | [Present_block {value; _}] ->
+           T.require (value.block.title = title && value.block.tags = [task] && value.block.refs = [])
+             "reopened Capture should preserve its content and Task status"
+         | _ -> Alcotest.fail "queued Capture missing after upgrade");
+        ignore (submit_one database local behavior)))))
+;;
+
 let clear_removes_only_builtin_task ?(stale = false) database =
   let behavior = "clear status and only the built-in Task tag" in
   let module J = Transit_core.Json in
@@ -5208,7 +5278,8 @@ let () =
       T.database_case "mixed-day queued prefix uses incremental owners" atomic_append_queue_replans_actual_owners;
       atomic_append_with_reopen "complete protected transaction echoes atomically" ~remote_day:false;
       atomic_append_with_reopen "queued append adopts remote day and follows its tail" ~remote_day:true;
-      T.database_case "journal catalog keeps submitted page shadow" submitted_append_page_shadow_stays_in_journal_index]
+      T.database_case "journal catalog keeps submitted page shadow" submitted_append_page_shadow_stays_in_journal_index;
+      Alcotest.test_case "retired Capture keeps queued content" `Quick retired_capture_keeps_queued_content]
     ; "task tags",
       [ T.database_case "clear preserves title and unrelated tags" (clear_removes_only_builtin_task ~stale:false)
       ; T.database_case "stale clear still removes Task when only status was cleared remotely" (clear_removes_only_builtin_task ~stale:true)

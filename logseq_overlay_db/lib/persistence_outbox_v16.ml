@@ -703,6 +703,69 @@ let optional_token parse = function
   | Some value -> Result.map Option.some (parse value)
 ;;
 
+module Block_ids = Map.Make (Graph.Uuid)
+
+let retired_capture_tags json =
+  let open Yojson.Safe.Util in
+  let rec collect tags node =
+    let* tags =
+      match member "bot_tag" node with
+      | `Null -> Ok tags
+      | `String tag ->
+        let* uuid = Graph.Uuid.of_yojson (member "uuid" node) in
+        let* tag = Graph.Uuid.of_string tag in
+        Ok (Block_ids.add uuid tag tags)
+      | _ -> Error "invalid retired Capture tag"
+    in
+    List.fold_left
+      (fun result child -> Result.bind result (fun tags -> collect tags child))
+      (Ok tags)
+      (to_list (member "children" node))
+  in
+  match member "mutation" json with
+  | `List [ `String "Append_journal"; append ] ->
+    collect Block_ids.empty (member "root" append)
+  | _ -> Ok Block_ids.empty
+;;
+
+let remove_retired_capture_tags tags source =
+  let module J = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  let tags_by_temp_id =
+    Block_ids.bindings tags
+    |> List.map (fun (uuid, tag) ->
+      "overlay-insert:" ^ Graph.Uuid.to_string uuid, Graph.Uuid.to_string tag)
+  in
+  match Codec.of_string source with
+  | J.Array operations ->
+    let operations = List.filter (function
+      | J.Array [ J.Keyword "db/add"; J.String temp_id; J.Keyword "block/tags";
+                  J.Array [ J.Keyword "block/uuid"; J.Uuid tag ] ] ->
+        List.assoc_opt temp_id tags_by_temp_id <> Some tag
+      | _ -> true) operations in
+    Ok (Codec.to_string ~mode:Codec.Verbose (J.Array operations))
+  | _ -> Error "invalid retired Capture transaction"
+;;
+
+let normalize_retired_capture json dto =
+  match dto.mutation with
+  | Types.Append_journal _ when dto.fingerprint <> Overlay_planner.fingerprint dto.mutation ->
+    let* tags = retired_capture_tags json in
+    if Block_ids.is_empty tags
+       || dto.fingerprint <> Overlay_planner.retired_append_fingerprint
+            ~tag_by_block:(fun uuid -> Block_ids.find_opt uuid tags) dto.mutation
+    then Error "invalid overlay append fingerprint"
+    else
+      (* A submitted transaction has its own frozen payload for matching the server echo. *)
+      let* normalized_transaction =
+        match dto.protected_transaction with
+        | Some _ -> Ok dto.normalized_transaction
+        | None -> remove_retired_capture_tags tags dto.normalized_transaction
+      in
+      Ok { dto with fingerprint = Overlay_planner.fingerprint dto.mutation; normalized_transaction }
+  | _ -> Ok dto
+;;
+
 let decode source =
   try
     let json = Yojson.Safe.from_string source in
@@ -724,6 +787,7 @@ let decode source =
       || Option.fold ~none:false ~some:(fun value -> value < 0) dto.submission_count
     then Error "invalid overlay outbox record"
     else
+      let* dto = normalize_retired_capture json dto in
       let* transport_state = transport_state_of_wire dto.state in
       let* blocked_prior_state =
         match dto.blocked_prior_state with

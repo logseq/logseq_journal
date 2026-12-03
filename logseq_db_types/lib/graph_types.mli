@@ -33,6 +33,10 @@ end
 
 type block_uuid = Uuid.t
 type page_uuid = Uuid.t
+
+(** Prefix a title with the native DB representation of a page reference. *)
+val prepend_page_reference : page_uuid -> string -> string
+
 type class_uuid = Uuid.t
 type property_uuid = Uuid.t
 type qualified_ident = string

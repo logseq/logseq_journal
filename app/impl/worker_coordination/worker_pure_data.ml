@@ -19,7 +19,7 @@ let default_page_size = 50
 let maximum_page_size = 200
 let maximum_tree_nodes = 2_000
 let maximum_tree_depth = 64
-let maximum_title_bytes = 65_536
+let maximum_title_bytes = Logseq_db_types.Limits.maximum_block_title_bytes
 let maximum_roots = 1_024
 let maximum_changed_uuids = Logseq_db_types.Limits.maximum_changed_uuids
 let maximum_property_values = 1_024
@@ -167,7 +167,9 @@ let valid_append_node root =
     else if index>=maximum_tree_nodes then false
     else let node,depth=Rrbvec.nth pending index in
       let id=Uuid.to_string node.block_id in
-      depth<=maximum_tree_depth && valid_title node.title
+      let title = Option.fold ~none:node.title
+        ~some:(fun page -> prepend_page_reference page node.title) node.bot_page in
+      depth<=maximum_tree_depth && valid_title title
       && Rrbvec.length node.children<maximum_tree_nodes && not(Append_ids.mem id seen)
       && visit(Rrbvec.append pending(Rrbvec.map(fun child->child,depth+1)node.children))
         (index+1)(Append_ids.add id seen) in

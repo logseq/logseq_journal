@@ -51,6 +51,11 @@ end
 
 type block_uuid = Uuid.t [@@deriving yojson]
 type page_uuid = Uuid.t [@@deriving yojson]
+
+let prepend_page_reference page title =
+  "[[" ^ Uuid.to_string page ^ "]] " ^ title
+;;
+
 type class_uuid = Uuid.t [@@deriving yojson]
 type property_uuid = Uuid.t [@@deriving yojson]
 type qualified_ident = string [@@deriving yojson]
