@@ -336,27 +336,29 @@ let fold_references source ~init ~f =
 
 let maximum_reference_depth = 16
 
-let render_references ~lookup source =
-  let remaining = ref 256 in
+let expand_references ~fold ~lookup ~maximum_bytes ~maximum_expansions ~fallback source =
+  let remaining = ref maximum_expansions in
   let rec expand path depth source =
     let output = Buffer.create (min 65536 (String.length source)) in
     let copied = ref 0
     and cyclic = ref false in
-    fold_references source ~init:() ~f:(fun () offset id ->
-      Buffer.add_substring output source !copied (offset - !copied);
+    fold source (fun start_pos end_pos id label ->
+      Buffer.add_substring output source !copied (start_pos - !copied);
       let replacement =
         if List.mem id path
         then (
           cyclic := true;
           None)
-        else if depth >= maximum_reference_depth || !remaining = 0
+        else if depth >= maximum_reference_depth
         then None
+        else if !remaining = 0
+        then fallback ()
         else (
           match lookup id with
           | None -> None
           | Some target ->
             decr remaining;
-            let result = expand (id :: path) (depth + 1) target in
+            let result = expand (id :: path) (depth + 1) (Option.value label ~default:target) in
             if Option.is_none result then cyclic := true;
             result)
       in
@@ -365,21 +367,28 @@ let render_references ~lookup source =
       let replacement =
         Option.bind replacement (fun text ->
           if
-            Buffer.length output + String.length text + String.length source - offset - 40
-            <= 65536
+            Buffer.length output + String.length text + String.length source - end_pos
+            <= maximum_bytes
           then Some text
-          else None)
+          else fallback ())
       in
       (match replacement with
        | Some text -> Buffer.add_string output text
-       | None -> Buffer.add_substring output source offset 40);
-      copied := offset + 40);
+       | None -> Buffer.add_substring output source start_pos (end_pos - start_pos));
+      copied := end_pos);
     Buffer.add_substring output source !copied (String.length source - !copied);
     if !cyclic && depth > 0 then None else Some (Buffer.contents output)
   in
   Option.value (expand [] 0 source) ~default:source
 ;;
 
+let render_references ~lookup source =
+  let fold source emit =
+    fold_references source ~init:() ~f:(fun () offset id -> emit offset (offset + 40) id None)
+  in
+  expand_references ~fold ~lookup ~maximum_bytes:65536 ~maximum_expansions:256
+    ~fallback:(fun () -> None) source
+;;
 
 (* Parse once per source, independently of graph identity. Resolved output is
    never cached: graph-session sources and their epoch fences remain authoritative. *)
@@ -762,3 +771,105 @@ module Title = struct
 end
 
 let reference_ids = Title.reference_ids
+
+let positioned_markdown = { Title.config with inline_type_with_pos = true }
+
+let copy_link_label token id =
+  let rec before_destination i =
+    if i > 1 && (token.[i] = ' ' || token.[i] = '\t')
+    then before_destination (i - 1)
+    else i
+  in
+  fold_references token ~init:None ~f:(fun label at target ->
+    if target <> id || at < 3
+    then label
+    else
+      let open_paren = before_destination (at - 1) in
+      if token.[open_paren] = '(' && token.[open_paren - 1] = ']'
+      then Some (String.sub token 1 (open_paren - 2))
+      else label)
+;;
+
+(* Edit only the source slices that mldoc identifies as references. Copy uses
+   the original bytes between those slices, including Markdown delimiters. *)
+let iter_copy_references source emit =
+  let length = String.length source in
+  let has_uuid = fold_references source ~init:false ~f:(fun _ _ _ -> true) in
+  let rec inlines depth offset limit =
+    if depth < maximum_reference_depth && offset < limit
+    then (
+      let text = String.sub source offset (limit - offset) in
+      let parsed = try Mldoc.Inline.parse_opt positioned_markdown text with _ -> None in
+      parsed
+      |> Option.iter (List.iter (function
+        | node, Some { Mldoc.Pos.start_pos; end_pos }
+          when start_pos >= 0 && start_pos < end_pos && end_pos <= limit - offset ->
+          let start_pos = offset + start_pos and end_pos = offset + end_pos in
+          let reference id label = emit start_pos end_pos id label in
+          (match node with
+           | Mldoc.Inline.Link { url = Page_ref target; label; _ }
+             when source.[start_pos] = '[' ->
+             Option.iter (fun id ->
+               match label with
+               | [] | [ Plain "" ] -> reference id None
+               | _ ->
+                 let token = String.sub source start_pos (end_pos - start_pos) in
+                 Option.iter (fun label -> reference id (Some label)) (copy_link_label token id))
+               (Title.reference_id target)
+           | Nested_link { content; _ } ->
+             Option.bind (Title.bracket_contents content) Title.reference_id
+             |> Option.iter (fun id -> reference id None)
+           | Emphasis _ ->
+             let marker = source.[start_pos] in
+             let rec leading i =
+               if i < end_pos && source.[i] = marker then leading (i + 1) else i
+             in
+             let rec trailing i =
+               if i > start_pos && source.[i - 1] = marker then trailing (i - 1) else i
+             in
+             inlines (depth + 1) (leading start_pos) (trailing end_pos)
+           | Tag _ -> inlines (depth + 1) (start_pos + 1) end_pos
+           | _ -> ())
+        | _ -> ())))
+  in
+  if has_uuid && Title.safe_to_parse source
+  then
+    if String.contains source '`' || String.contains source '~'
+    then (
+      let blocks = try Some (Mldoc.Parser.parse Title.config source) with _ -> None in
+      Option.iter
+        (fun blocks ->
+           let offset =
+             List.fold_left
+               (fun offset -> function
+                  | Mldoc.Type.Src _, { Mldoc.Pos.start_pos; end_pos }
+                    when offset <= start_pos && start_pos < end_pos && end_pos <= length ->
+                    inlines 0 offset start_pos;
+                    end_pos
+                  | _ -> offset)
+               0 blocks
+           in
+           inlines 0 offset length)
+        blocks)
+    else inlines 0 0 length
+;;
+
+let fold_copy_reference_ids source ~init ~f =
+  let acc = ref init in
+  let rec visit source =
+    iter_copy_references source (fun _ _ id label ->
+      acc := f !acc id;
+      Option.iter visit label)
+  in
+  visit source;
+  !acc
+;;
+
+let render_copy_references ~lookup ~maximum_bytes source =
+  let exception Expansion_limit in
+  try
+    Ok (expand_references ~fold:iter_copy_references ~lookup ~maximum_bytes
+          ~maximum_expansions:8192 ~fallback:(fun () -> raise Expansion_limit) source)
+  with
+  | Expansion_limit -> Error ()
+;;
