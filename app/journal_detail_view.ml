@@ -41,6 +41,11 @@ let live_region_text value =
 ;;
 
 module Detail_list = struct
+  let bot_row = function
+    | Journal_detail.Block { block; _ } -> Journal_model.bot_authored block
+    | More _ -> false
+  ;;
+
   let view
         ~key
         ~detail
@@ -50,49 +55,63 @@ module Detail_list = struct
         ~on_visible_range
         ~children
     =
-    let rows =
-      List.map2 (fun row label ->
-        let row_key = Ui.Key.string (Journal_detail.row_key row) in
-        let item =
-          match row with
-          | Journal_detail.More _ ->
-            V.Native_list.row ~key:row_key ~separator:Hidden label
-          | Block { block; _ } ->
-            let id = Journal_model.id block in
-            let delete = handler on_action (Delete_block id) in
-            let open_block = handler on_action (Open_block id) in
-            let context_menu =
-              V.Context_menu.create
-                ~actions:
-                  ((if id = Journal_model.page_id block then [] else [ V.Context_menu.action
-                      ~key:(Ui.Key.string "open")
-                      ~title:"Open block"
-                      ~symbol:"arrow.up.right.square"
-                      ~on_press:open_block
-                      ()
-                  ; V.Context_menu.action
-                      ~key:(Ui.Key.string "delete")
-                      ~enabled
-                      ~role:Destructive
-                      ~title:"Delete block and descendants"
-                      ~symbol:"trash"
-                      ~on_press:delete
-                      ()
-                  ]) @ [ V.Context_menu.action
-                      ~key:(Ui.Key.string "copy")
-                      ~enabled
-                      ~title:"Copy"
-                      ~symbol:"doc.on.doc"
-                      ~on_press:(handler on_action (Copy_block id))
-                      ()
-                  ])
-                ()
-            in
-            V.Native_list.row ~key:row_key ~separator:Hidden ~context_menu label
+    let row_item ?leading_rule row label =
+      let row_key = Ui.Key.string (Journal_detail.row_key row) in
+      match row with
+      | Journal_detail.More _ ->
+        V.Native_list.row ~key:row_key ~separator:Hidden label
+      | Block { block; _ } ->
+        let id = Journal_model.id block in
+        let delete = handler on_action (Delete_block id) in
+        let open_block = handler on_action (Open_block id) in
+        let context_menu =
+          V.Context_menu.create
+            ~actions:
+              ((if id = Journal_model.page_id block then [] else [ V.Context_menu.action
+                  ~key:(Ui.Key.string "open")
+                  ~title:"Open block"
+                  ~symbol:"arrow.up.right.square"
+                  ~on_press:open_block
+                  ()
+              ; V.Context_menu.action
+                  ~key:(Ui.Key.string "delete")
+                  ~enabled
+                  ~role:Destructive
+                  ~title:"Delete block and descendants"
+                  ~symbol:"trash"
+                  ~on_press:delete
+                  ()
+              ]) @ [ V.Context_menu.action
+                  ~key:(Ui.Key.string "copy")
+                  ~enabled
+                  ~title:"Copy"
+                  ~symbol:"doc.on.doc"
+                  ~on_press:(handler on_action (Copy_block id))
+                  ()
+              ])
+            ()
         in
-        item)
-        (Journal_detail.rows detail) children
+        V.Native_list.row ~key:row_key ~separator:Hidden ~context_menu ?leading_rule label
     in
+    let[@tail_mod_cons] rec make_rows previous_bot rows labels =
+      match rows, labels with
+      | [], [] -> []
+      | row :: rest, label :: remaining_labels ->
+        let is_bot = bot_row row in
+        let leading_rule =
+          if not is_bot then None
+          else
+            let next_bot = match rest with next :: _ -> bot_row next | [] -> false in
+            Some (match previous_bot, next_bot with
+              | false, false -> V.Native_list.Single
+              | false, true -> Start
+              | true, true -> Middle
+              | true, false -> End)
+        in
+        row_item ?leading_rule row label :: make_rows is_bot rest remaining_labels
+      | _ -> invalid_arg "Detail_list.view: rows and labels must match"
+    in
+    let rows = make_rows false (Journal_detail.rows detail) children in
     let scroll_request =
       Option.map
         (fun id ->
@@ -239,7 +258,6 @@ let view
                  (Journal_model.asset_file_type block))
                ~title:(Journal_model.source block)
                ~root:(Journal_model.id block)
-          |> Journal_row.bot_background block
           |> Journal_header.detail_row ~depth)
       (Journal_detail.rows detail)
   in

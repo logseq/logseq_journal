@@ -1527,6 +1527,19 @@ module View = struct
       | Visible -> "visible"
     ;;
 
+    type leading_rule =
+      | Single
+      | Start
+      | Middle
+      | End
+
+    let leading_rule_name = function
+      | Single -> "single"
+      | Start -> "start"
+      | Middle -> "middle"
+      | End -> "end"
+    ;;
+
     type row_kind =
       | Row
       | Disclosure of
@@ -1539,6 +1552,7 @@ module View = struct
       ; test_id : string option
       ; separator : separator
       ; context_menu : Context_menu.t option
+      ; leading_rule : leading_rule option
       ; kind : row_kind
       ; content : t
       ; on_expanded_changed : Event.handler option
@@ -1552,11 +1566,12 @@ module View = struct
       ; rows : row list
       }
 
-    let row ~key ?test_id ?(separator = Automatic) ?context_menu content =
+    let row ~key ?test_id ?(separator = Automatic) ?context_menu ?leading_rule content =
       { key
       ; test_id
       ; separator
       ; context_menu
+      ; leading_rule
       ; kind = Row
       ; content
       ; on_expanded_changed = None
@@ -1577,6 +1592,7 @@ module View = struct
       ; test_id
       ; separator
       ; context_menu
+      ; leading_rule = None
       ; kind = Disclosure { expanded; children }
       ; content = label
       ; on_expanded_changed = Some on_expanded_changed
@@ -1593,7 +1609,9 @@ module View = struct
       type menu = { actions : action list } [@@deriving yojson]
       type row =
         { row_type : string [@key "type"]; key : string; content_index : int; separator : string
-        ; test_id : string option [@default None]; context_menu : menu option [@default None]; expanded : bool option [@default None]; children : row list option [@default None] }
+        ; test_id : string option [@default None]; context_menu : menu option [@default None]
+        ; leading_rule : string option [@default None]
+        ; expanded : bool option [@default None]; children : row list option [@default None] }
       [@@deriving yojson]
       type section =
         { key : string; separator : string; header_index : int option [@default None]; footer_index : int option [@default None]; rows : row list }
@@ -1639,6 +1657,7 @@ module View = struct
         in
         { row_type; key = row.key; content_index; separator = separator_name row.separator
         ; test_id = row.test_id; context_menu = Option.map context_menu_wire row.context_menu
+        ; leading_rule = Option.map leading_rule_name row.leading_rule
         ; expanded; children }
       in
       let section_wire (section : section) : Json.section =

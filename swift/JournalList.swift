@@ -86,6 +86,13 @@ extension EnvironmentValues {
     var id: String { key }
   }
   struct ActionGroup: Decodable { let actions: [Action] }
+  enum LeadingRule: String, Decodable {
+    case single, start, middle, end
+
+    var startsGroup: Bool { self == .single || self == .start }
+    var endsGroup: Bool { self == .single || self == .end }
+  }
+
   struct Row: Decodable, Identifiable {
     let type: String
     let key: String
@@ -93,6 +100,7 @@ extension EnvironmentValues {
     let separator: String?
     let test_id: String?
     let context_menu: ActionGroup?
+    let leading_rule: LeadingRule?
     let expanded: Bool?
     let children: [Row]?
     var id: String { key }
@@ -936,6 +944,7 @@ extension EnvironmentValues {
           childContent(row.content_index)
         }
       }
+        .padding(.vertical, row.leading_rule == nil ? 0 : 6)
         .id(row.key)
         .listRowInsets(properties?.style == "detail"
           ? EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20) : nil)
@@ -949,6 +958,28 @@ extension EnvironmentValues {
           }
           .disabled(!actionInteractive(action))
         })
+    }
+
+    private struct LeadingRuleBackground: SwiftUI.View {
+      let rule: LeadingRule
+
+      var body: some SwiftUI.View {
+        let topRadius: CGFloat = rule.startsGroup ? 1 : 0
+        let bottomRadius: CGFloat = rule.endsGroup ? 1 : 0
+        Color.clear.overlay(alignment: .leading) {
+          UnevenRoundedRectangle(
+            topLeadingRadius: topRadius, bottomLeadingRadius: bottomRadius,
+            bottomTrailingRadius: bottomRadius, topTrailingRadius: topRadius
+          )
+          .fill(Color(red: 100.0 / 255, green: 133.0 / 255, blue: 95.0 / 255))
+          .frame(width: 2)
+          .padding(.top, rule.startsGroup ? 8 : 0)
+          .padding(.bottom, rule.endsGroup ? 8 : 0)
+          .padding(.leading, 12)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+      }
     }
 
     private struct RowContextMenuModifier<Item: SwiftUI.View>: ViewModifier {
@@ -994,6 +1025,8 @@ extension EnvironmentValues {
         } label: {
           content
         }.listRowSeparator(separatorVisibility(row.separator)))
+      } else if let rule = row.leading_rule {
+        content.listRowBackground(LeadingRuleBackground(rule: rule))
       } else {
         content
       }
@@ -1188,7 +1221,7 @@ extension EnvironmentValues {
     func body(content: Content) -> some SwiftUI.View {
       Group {
         if style == .detail {
-          content.listStyle(.plain).environment(\.defaultMinListRowHeight, 0)
+          content.listStyle(.plain).listRowSpacing(0).environment(\.defaultMinListRowHeight, 0)
         } else {
         #if os(macOS)
         if style == .plain {
