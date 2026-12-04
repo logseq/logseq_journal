@@ -283,7 +283,8 @@ private let platformRequest: PlatformRequestCallback = { data, length in
     #else
     let operatingSystem: Int32 = 2
     #endif
-    let payload = JournalTimelineFilterPreferences(defaults: .standard).wrapStartup(startupPayload)
+    let withFilters = JournalTimelineFilterPreferences(defaults: .standard).wrapStartup(startupPayload)
+    let payload = JournalAssetPreferences(defaults: .standard).wrapStartup(withFilters)
     let accepted = payload.withUnsafeBytes { bytes in
       luiOCamlStart(
         receivePatch,

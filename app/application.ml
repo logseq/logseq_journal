@@ -286,7 +286,7 @@ type state =
   ; capture_bot_menu : capture_bot_menu option
   ; draft_graph : Graph_service.graph_id option
   ; graph_drafts : graph_drafts Graph_drafts.t
-  ; asset_offline : (Journal_asset_policy.offline * Journal_asset_policy.offline) option
+  ; asset_offline : (int * Journal_asset_policy.offline * Journal_asset_policy.offline) option
   ; uploads : Journal_uploads.t
   ; asset_settings_open : bool
   ; task_catalog : Task_catalog.t
@@ -2768,7 +2768,7 @@ type command =
   | Graph_swipe_prepare
   | Graph_swipe_commit
   | Graph_swipe_cancel
-  | Open_asset_settings
+  | Open_settings
   | Open_feature_demos
   | Close_feature_demos
   | Capture_submit
@@ -2810,6 +2810,7 @@ type command =
   | Detail_retry
   | Detail_retry_child of int64
   | Asset_settings of string
+  | Retry_attachment_upload of int * Logseq_db_types.Graph_types.Uuid.t
   | Import_asset of string
   | Select_graph of string
   | Capture_attach of Journal_asset_import.source
@@ -3131,17 +3132,23 @@ let favorites_view
              (fun value ->
                 let favorite = Journal_graph_projection.favorite value in
                 let key = favorite.membership_id in
-                let title = render_title favorite.title in
-                let icon = match favorite.target with
-                  | Page _ -> V.symbol ~name:"doc.text" ()
+                let text = Journal_model.Title.plain (render_title favorite.title) in
+                let icon, title = match favorite.target with
+                  | Page _ ->
+                    V.symbol ~name:"doc.text" (),
+                    V.of_lui (Lui_elements.text ~grow:1. ~text_alignment:`start
+                      ~style_class:"single-line" ~value:text [])
                   | Block _ ->
-                    V.stack [ Journal_symbols.create ~size:6. Dot ]
-                    |> V.frame ~width:18. ~height:18. in
-                let label = V.label
-                  ~title:(V.of_lui (Lui_elements.text ~grow:1. ~text_alignment:`start
-                    ~style_class:"single-line" ~value:(Journal_model.Title.plain title) []))
-                  ~icon () in
-                key, label)
+                    let icon =
+                      V.stack [ Journal_symbols.create ~size:6. Dot ]
+                      |> V.frame ~width:18. ~height:18.
+                    in
+                    let plain : Journal_model.Title.run =
+                      { text; styles = []; url = None; reference = None }
+                    in
+                    icon, Journal_header.bounded_text ~max_lines:1 ~child:false [ plain ]
+                in
+                key, V.label ~title ~icon ())
              rows)
       in
       let footer =
@@ -3514,7 +3521,7 @@ let timeline_page
            (fun (action : Journal_header.account_action) ->
              on_account_action.send
                (match action with
-                | Open_asset_settings -> Open_asset_settings
+                | Open_settings -> Open_settings
                 | Open_diagnostics -> Open_diagnostics
                 | Switch_graph -> Switch_graph
                 | Open_feature_demos -> Open_feature_demos
@@ -3640,11 +3647,15 @@ let error_info_page ~sync_error ~operation_failure occurrences dispatch =
   |> V.Body.with_test_id (Ui.Test_id.string "journal-error-info-page")
 ;;
 
-let diagnostics_page ?(errors = []) ~snapshot ~graph ~admission diagnostics dispatch =
+let diagnostics_page ?(errors = []) ~snapshot ~(graph : Logseq_db_worker.graph_state)
+      ~admission ~offline ~uploads diagnostics dispatch =
   Journal_diagnostics_view.view
     { snapshot; graph; admission; diagnostics
     ; application_errors = application_error_rows errors
+    ; offline; uploads
     }
+    ~on_retry:(fun operation ->
+      bind_action dispatch (Retry_attachment_upload (graph.generation, operation)))
     ~on_close:(bind_action dispatch Close_diagnostics)
 ;;
 
@@ -4141,6 +4152,7 @@ let start
       ~defer_host_apply
       ~calendar_sampler
       ~filter_preferences
+      ~initial_asset_settings
       ~client
       ~platform_code
       ~host_code
@@ -4803,7 +4815,7 @@ let start
         asset_changes_cell := None;
         set_state(fun state->match generation with
           | Some generation when state.graph_state.generation=generation ->
-            {state with asset_offline=Some(recent,favorites)}
+            {state with asset_offline=Some(generation,recent,favorites)}
           | None -> {state with asset_offline=None}
           | Some _ -> state)) in
   let media_changes = !media_projection_changes in
@@ -5001,7 +5013,7 @@ let start
                  Journal_media_runtime.forget_request (!media_runtime_cell) request.request_id;owned)));
          true)
     | _->false);
-  let asset_settings = ref None in
+  let asset_settings = ref initial_asset_settings in
   let refresh_assets ~graph_generation calendar =
     Option.iter
       (fun (calendar, settings) ->
@@ -7538,7 +7550,7 @@ let start
       ignore (step_account_lifecycle Invalidate);
       Effect.bind (update (fun state -> {state with startup_presentation=
         step_startup_presentation state.startup_presentation Retry})) ~f:(fun () -> managed_startup)
-    | Open_asset_settings ->
+    | Open_settings ->
       update (fun state -> { state with asset_settings_open = true })
     | Open_feature_demos ->
       update (fun state ->
@@ -7556,31 +7568,8 @@ let start
        | None -> Effect.ignore
        | Some Dismissed ->
          update (fun state -> { state with asset_settings_open = false })
-       | Some (Retry_upload operation) ->
-           Effect.of_thunk (fun () ->
-             let uploads=Journal_uploads.sync !state_ref.uploads(upload_context !state_ref) in
-             if Journal_uploads.can_retry uploads operation then (
-               let fail message=set_state(fun state->report_ui_error state ~operation:"retryUpload" ~phase:"worker" ~message)() in
-               match coordinated_asset_context() with
-               |None->fail "The upload owner is not ready. Try again after the graph is ready."
-               |Some(owner,host,session)->
-                 let upload=List.find_map(fun notice->match Wc.asset_notice_data notice with
-                   |Graph_service.Upload_status value when Wc.Uuid.equal value.operation operation->Wc.upload_operation notice
-                   |_->None)(Coordination.session_asset_notices(Coordination_host.view host)session) in
-                 match upload with
-                 |None->fail "The current upload status is still loading. Try again after it refreshes."
-                 |Some upload->match Coordination_host.request host session(Wc.Retry_upload upload) with
-                   |Error error->fail(coordinated_error_message error)
-                   |Ok ticket->Coordination_host.watch host ticket ~f:(function
-                     |Wc.Answered(Ok())|Answered(Error Revoked_session)|Interrupted Cancelled|Interrupted Worker_stopped->()
-                     |_->if runtime_owner_is_live !state_ref owner then run_owned(Some owner)(fun()->
-                       set_state(fun state->report_ui_error state ~operation:"retryUpload" ~phase:"worker"
-                         ~message:"The upload retry did not finish. Check its status and retry the same attachment.")))))
        | Some (Days settings) ->
          Effect.bind (Effect.of_thunk (fun () ->
-           (* The extension re-emits its preference on every remount; only a
-              real change may refresh (each refresh republishes the model and
-              would loop under the full-remount view). *)
            if !asset_settings <> Some settings
            then (
              asset_settings := Some settings;
@@ -7590,6 +7579,40 @@ let start
                refresh_assets
                  ~graph_generation:current.graph_state.generation
                  current.calendar))) ~f:(fun()->flush_media set_state))
+    | Retry_attachment_upload (generation, operation) ->
+      Effect.of_thunk (fun () ->
+        let state = !state_ref in
+        let uploads = Journal_uploads.sync state.uploads (upload_context state) in
+        if state.modal = Diagnostics && state.graph_state.generation = generation
+           && Journal_uploads.can_retry uploads operation
+        then (
+          let report state message = report_ui_error state ~operation:"retryUpload" ~phase:"worker" ~message in
+          let fail message = set_state (fun state -> report state message) () in
+          match coordinated_asset_context () with
+          | None -> fail "The upload owner is not ready. Try again after the graph is ready."
+          | Some (owner, host, session) ->
+            let upload =
+              Coordination.session_asset_notices (Coordination_host.view host) session
+              |> List.find_map (fun notice ->
+                match Wc.asset_notice_data notice with
+                | Graph_service.Upload_status value when Wc.Uuid.equal value.operation operation ->
+                  Wc.upload_operation notice
+                | _ -> None)
+            in
+            (match upload with
+             | None -> fail "The current upload status is still loading. Try again after it refreshes."
+             | Some upload ->
+               (match Coordination_host.request host session (Wc.Retry_upload upload) with
+                | Error error -> fail (coordinated_error_message error)
+                | Ok ticket ->
+                  Coordination_host.watch host ticket ~f:(function
+                    | Wc.Answered (Ok ()) | Answered (Error Revoked_session)
+                    | Interrupted Cancelled | Interrupted Worker_stopped -> ()
+                    | _ ->
+                      if runtime_owner_is_live !state_ref owner then
+                        run_owned (Some owner) (fun () ->
+                          set_state (fun state ->
+                            report state "The upload retry did not finish. Check its status and retry the same attachment.")))))))
     | Native_payload (Ui.Event.Payload.Confirmation_response response) ->
       set_state_and_effect (fun state ->
         match state.modal with
@@ -8664,6 +8687,11 @@ let start
     Option.iter (fun calendar->Journal_graph_runtime.set_calendar (!graph_runtime_cell) calendar) model.calendar;
     Effect.run eff;
     state_ref:=model;
+    if switched && model.graph_state.phase = Graph_open
+       && Option.is_some !started_graph_generation
+    then (
+      refresh_assets ~graph_generation:model.graph_state.generation model.calendar;
+      Effect.run (flush_media set_state));
     if visible then Option.iter (fun owner ->
       let key=owner_key owner in
       match Hashtbl.find_opt pending_change_notices key with
@@ -9445,6 +9473,13 @@ let start
           current
       | Cache_reset_confirmation _ -> None
       | Diagnostics ->
+        let offline =
+          match state.asset_offline with
+          | Some (generation, recent, favorites)
+            when state.graph_state.phase = Graph_open && state.graph_state.generation = generation ->
+            Some (recent, favorites)
+          | _ -> None
+        in
         let diagnostics = match state.manager_attention with
           | None -> state.diagnostics
           | Some message ->
@@ -9457,6 +9492,8 @@ let start
              ~snapshot:state.manager
              ~graph:state.graph_state
              ~admission:(Admission_refresh.observation state.admission_refresh)
+             ~offline
+             ~uploads:(Journal_uploads.rows (Journal_uploads.sync state.uploads (upload_context state)))
              diagnostics
              dispatch)
       | Error_info ->
@@ -9522,16 +9559,9 @@ let start
     let settings =
       region
         "settings"
-        ~equal:(fun left right ->
-          left.uploads == right.uploads
-          && left.asset_offline = right.asset_offline
-          && left.asset_settings_open = right.asset_settings_open)
+        ~equal:(fun left right -> left.asset_settings_open = right.asset_settings_open)
         (fun current ->
            Journal_asset_settings.view
-             ~uploads:
-               (Journal_uploads.rows
-                  (Journal_uploads.sync current.uploads (upload_context current)))
-             ~offline:current.asset_offline
              ~presented:current.asset_settings_open
              ~on_event:(fun value -> dispatch.send (Asset_settings value))
              (V.empty ()))
@@ -9957,6 +9987,7 @@ let create
   let init platform_code host_code payload =
     latest_patch := "";
     Printexc.record_backtrace true;
+    let initial_asset_settings, payload = Journal_asset_settings.unwrap_startup payload in
     let filter_preferences, payload = Timeline_filter_preferences.unwrap_startup payload in
     (match decode_config (Bytes.of_string payload) with
      | Error source -> raise (Journal_bridge.initialization_failure Decode_startup source)
@@ -9976,6 +10007,7 @@ let create
                   ~defer_host_apply
                   ~calendar_sampler:(calendar_sampler ())
                   ~filter_preferences
+                  ~initial_asset_settings
                   ~client
                   ~platform_code
                   ~host_code);

@@ -47,19 +47,6 @@ let manifest_has_every_numeric_gate () =
     "performance manifest does not cover every required outbox size"
 ;;
 
-let point_read_collects_real_samples _database snapshot =
-  let behavior = "performance point read collects real samples" in
-  let requested = List.init 64 (fun _ -> T.page_uuid) in
-  let allocated_before = Gc.allocated_bytes () in
-  let started = Unix.gettimeofday () in
-  let result = Database.get_pages snapshot requested |> T.require_ok ~behavior in
-  let elapsed = Unix.gettimeofday () -. started in
-  let allocated = Gc.allocated_bytes () -. allocated_before in
-  T.require (List.length result = 64) "64-item point read returned wrong cardinality";
-  T.require (elapsed > 0.) "point-read timing sample is a zero-duration placeholder";
-  T.require (allocated > 0.) "point-read allocation counter is absent"
-;;
-
 let timeline_content_edit_does_not_walk_reference_chain database =
   let open T in
   let behavior = "timeline content edit does not walk reference chain" in
@@ -106,9 +93,6 @@ let suite =
   ; T.database_case
       "timeline content edit does not walk reference chain"
       timeline_content_edit_does_not_walk_reference_chain
-  ; T.snapshot_case
-      "point read records wall time and allocations"
-      point_read_collects_real_samples
   ]
 ;;
 

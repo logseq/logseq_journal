@@ -14,4 +14,9 @@ struct JournalAssetPreferences {
     defaults.set(recentDays, forKey: Self.recentDaysKey)
     return true
   }
+
+  func wrapStartup(_ payload: Data) -> Data {
+    let days = recentDays
+    return Data("JAS1".utf8) + Data([UInt8(truncatingIfNeeded: days), UInt8(days >> 8)]) + payload
+  }
 }

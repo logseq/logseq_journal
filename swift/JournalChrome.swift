@@ -1063,6 +1063,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         let reduceMotion:Bool
         let locale:Locale
         let timeZone:TimeZone
+        let readingFont:JournalReadingFont
         let inset:CGFloat?
         let frame:CGRect?
         init(_ environment:EnvironmentValues) {
@@ -1071,6 +1072,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           size=environment.dynamicTypeSize
           direction=environment.layoutDirection;reduceMotion=environment.accessibilityReduceMotion
           locale=environment.locale;timeZone=environment.timeZone
+          readingFont=environment.journalReadingFont
           inset=environment.journalContainerTopInset
           frame=environment.journalStartupContainerFrame
         }
@@ -1078,7 +1080,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           a.scene==b.scene && a.scheme==b.scheme && a.contrast==b.contrast && a.scale==b.scale
             && a.size==b.size && a.direction==b.direction
             && a.reduceMotion==b.reduceMotion && a.locale==b.locale && a.timeZone==b.timeZone
-            && a.inset==b.inset && a.frame==b.frame
+            && a.readingFont==b.readingFont && a.inset==b.inset && a.frame==b.frame
         }
       }
       @MainActor final class LoadingGate {
@@ -1157,6 +1159,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           .environment(\.journalStartupContainerFrame,environment.journalStartupContainerFrame)
           .environment(\.journalStartupClock,environment.journalStartupClock)
           .environment(\.journalGraphScrollOffsets,environment.journalGraphScrollOffsets)
+          .environment(\.journalReadingFont,environment.journalReadingFont)
           .environment(\.journalGraphScrollScope,JournalGraphScrollScope(pageID:owner,records:records))
           .environment(\.journalGraphPresentationNonce,coldNonce ?? initialNonce)
           .environment(\.journalGraphPresentationReady,presentationReady)
@@ -1505,6 +1508,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let text: AttributedString
     let id: String?
     let level: Int
+    @Environment(\.journalReadingFont) private var readingFont
     @ScaledMetric(relativeTo: .body) private var size: CGFloat = 17
     @ScaledMetric(relativeTo: .body) private var targetLineHeight: CGFloat = 27
 
@@ -1527,7 +1531,8 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
     @ViewBuilder var body: some SwiftUI.View {
       let label = Text(text)
-        .font(.system(size: size, weight: level == 0 ? .bold : level == 1 ? .semibold : .regular))
+        .font(.system(size: size, weight: level == 0 ? .bold : level == 1 ? .semibold : .regular,
+          design: readingFont.design))
         .foregroundStyle(.primary)
         .lineSpacing(lineSpacing)
         .multilineTextAlignment(.leading)
@@ -1903,6 +1908,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
   struct View: SwiftUI.View {
     let context: LUIAppleExtensionViewContext
     @Environment(\.journalTimelineDetails) private var timelineDetails
+    @Environment(\.journalReadingFont) private var readingFont
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsTimelineDetails = false
     #if os(iOS)
@@ -2150,7 +2156,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           maxLines > 0, context.childIDs.isEmpty {
           let attributed = JournalChrome.attributed(properties?.runs, fallback: text)
           let label = Text(attributed)
-            .font(properties?.level == 1 ? .subheadline : .body)
+            .font(.system(properties?.level == 1 ? .subheadline : .body, design: readingFont.design))
             .foregroundStyle(properties?.level == 1 ? .secondary : .primary)
             .multilineTextAlignment(.leading)
             .lineLimit(maxLines)

@@ -2124,6 +2124,7 @@ let run_favorites_native_visibility
     |> Result.get_ok
     |> Bytes.to_string
   in
+  let startup = if check_asset_scan_owner then "JAS1\007\000" ^ startup else startup in
   Fun.protect
     ~finally:(fun () ->
       Atomic.set initial_feed_release true;
@@ -2232,19 +2233,20 @@ let run_favorites_native_visibility
          send second second_epoch "apply";
          wait "current Apply closes the replacement" (fun () -> Option.is_none (sheet ())));
        if check_asset_scan_owner || (Option.is_some asset_change && asset_change<>Some `Unconfigured) then (
-         let settings=Option.get(find "_extension" "journal-asset-settings") in
-         hooks.extension_event settings "event"
-           (Yojson.Safe.to_string (`Assoc ["id",`Int 1;"payload",`String "days:7"])) |> consume;
-         wait "offline scan runs through mounted App" (fun()->Atomic.get offline_scans>=2);
-         wait "offline scans publish complete status" (fun()->
-           match Hashtbl.find_opt props settings with
-           | Some values->(match List.assoc_opt "payload" values with
-             | Some (`String payload)->let json=Yojson.Safe.from_string payload in
-               Yojson.Safe.Util.member "recent" json=`String "No managed attachments in this scope"
-               && Yojson.Safe.Util.member "favorites" json=`String "No managed attachments in this scope"
-             | _->false)
-           | None->false);
-         ());
+         if not check_asset_scan_owner then (
+           let settings = Option.get (find "_extension" "journal-asset-settings") in
+           hooks.extension_event settings "event"
+             (Yojson.Safe.to_string (`Assoc ["id", `Int 1; "payload", `String "days:7"])) |> consume);
+         wait "offline scan runs through mounted App" (fun () -> Atomic.get offline_scans >= 2);
+         if check_asset_scan_owner then (
+           dispatch (Lui_protocol.Press (Option.get (find "text" "Diagnostics")));
+           wait "startup preference produces an offline status in Diagnostics" (fun () ->
+             let completed_scopes =
+               Hashtbl.fold (fun _ values count ->
+                 if List.assoc_opt "text" values = Some (`String "No managed attachments in this scope")
+                 then count + 1 else count) props 0
+             in
+             Option.is_some (find "text" "Attachment transfers") && completed_scopes = 2)));
        if Option.is_some asset_change then (
          Atomic.set changes_acknowledged false;
          Atomic.set asset_change_armed true;
@@ -6051,7 +6053,14 @@ let test_favorite_page_uses_shared_reference_lookup () =
       consume (hooks.init 2 2 startup);
       wait "Favorites navigation mounts" (fun () -> Option.is_some (find "accessibility-label" "Favorites"));
       consume (hooks.dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Favorites"))));
-      wait "block proves shared lookup is populated" (fun () -> Option.is_some (find "text" "Block Resolved"));
+      wait "block proves shared lookup is populated" (fun () ->
+        Hashtbl.to_seq_values props |> Seq.exists (fun pairs ->
+          match List.assoc_opt "payload" pairs with
+          | Some (`String payload) ->
+            (match Yojson.Safe.from_string payload with
+             | `Assoc fields -> List.assoc_opt "text" fields = Some (`String "Block Resolved")
+             | _ | exception Yojson.Json_error _ -> false)
+          | _ -> false));
       wait "Favorite Page uses the same populated lookup" (fun () -> Option.is_some (find "text" "Page Resolved"));
       Alcotest.(check int) "shared target is queried once" 1 (Atomic.get target_reads))
 ;;
@@ -6091,12 +6100,17 @@ let test_favorites_compact_shared_titles () =
              | _ -> false)
            !ops
        in
-    Alcotest.(check bool) "shared mldoc title is plain text" true
-      (has TextValue (StringValue "Favorite [[Named page]]"));
-    Alcotest.(check int) "both title nodes use existing single-line policy" 2
-      (List.length (List.filter (function
-        | Lui_protocol.SetProp (_,StyleClass,StringValue "single-line") -> true
-        | _ -> false) !ops));
+    Alcotest.(check bool) "favorite block uses compact reading text" true
+      (List.exists (function
+        | Lui_protocol.SetExtensionProp (_, "payload", StringValue payload) ->
+          let json = Yojson.Safe.from_string payload in
+          let member name = Yojson.Safe.Util.member name json in
+          member "mode" = `String "bounded-text"
+          && member "text" = `String "Favorite [[Named page]]"
+          && member "maxLines" = `Int 1
+        | _ -> false) !ops);
+    Alcotest.(check bool) "page title keeps the single-line policy" true
+      (has StyleClass (StringValue "single-line"));
     Alcotest.(check bool) "status is omitted" false (has TextValue (StringValue "Todo"));
     Alcotest.(check bool) "page icon" true (has IconName (StringValue "app:doc-text"));
     let bullet = List.find_map (function

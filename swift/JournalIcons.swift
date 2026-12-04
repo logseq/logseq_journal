@@ -24,6 +24,7 @@ let journalIconNames: [String] = [
     "exclamationmark.circle",
     "exclamationmark.triangle",
     "folder",
+    "gearshape",
     "icloud.and.arrow.down",
     "lock.doc",
     "lock.shield",

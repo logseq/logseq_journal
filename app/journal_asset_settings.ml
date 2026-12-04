@@ -3,19 +3,10 @@ module Ui = Journal_view
 type event =
   | Days of Journal_asset_policy.settings
   | Dismissed
-  | Retry_upload of Logseq_db_types.Graph_types.Uuid.t
 
 let decode payload =
   if payload = "dismissed"
   then Some Dismissed
-  else if String.starts_with ~prefix:"retry:" payload
-  then (
-    match
-      Logseq_db_types.Graph_types.Uuid.of_string
-        (String.sub payload 6 (String.length payload - 6))
-    with
-    | Ok operation -> Some (Retry_upload operation)
-    | Error _ -> None)
   else if String.starts_with ~prefix:"days:" payload
   then (
     let value = String.sub payload 5 (String.length payload - 5) in
@@ -26,11 +17,17 @@ let decode payload =
   else None
 ;;
 
+let unwrap_startup payload =
+  if String.length payload >= 6 && String.starts_with ~prefix:"JAS1" payload
+  then (
+    let recent_days = String.get_uint16_le payload 4 in
+    ( Result.to_option (Journal_asset_policy.settings ~recent_days)
+    , String.sub payload 6 (String.length payload - 6) ))
+  else None, payload
+;;
+
 module Json = struct
-  type upload = { id : string; title : string; message : string; busy : bool; retry : bool }
-  [@@deriving yojson]
-  type props = { presented : bool; recent : string; favorites : string; uploads : upload list }
-  [@@deriving yojson]
+  type props = { presented : bool } [@@deriving yojson]
 end
 
 let extension =
@@ -41,34 +38,11 @@ let extension =
     ()
 ;;
 
-let describe (status : Journal_asset_policy.offline) =
-  let files =
-    Printf.sprintf "%d of %d attachments available offline" status.ready status.total
-  in
-  match status.enumeration with
-  | Inactive -> "Waiting for a graph"
-  | Enumerating -> "Scanning attachments; " ^ files
-  | Paused -> "Waiting for capacity; " ^ files
-  | Failed -> "Could not discover all attachments; " ^ files
-  | Complete when status.total = 0 -> "No managed attachments in this scope"
-  | Complete when status.ready = status.total -> "All attachments available offline"
-  | Complete when status.failed > 0 -> files ^ "; some downloads need attention"
-  | Complete -> files ^ "; downloads pending"
-;;
-
-let view ~uploads ~offline ~presented ~on_event child =
-  let recent, favorites =
-    match offline with
-    | None -> "Waiting for a graph", "Waiting for a graph"
-    | Some (recent, favorites) -> describe recent, describe favorites
-  in
+let view ~presented ~on_event child =
   Ui.Native_widget.widget
     extension
     ~key:(Ui.Key.string "asset-settings")
-    ~props:Json.
-      { presented; recent; favorites
-      ; uploads = List.map (fun (row : Journal_uploads.row) ->
-          { id = row.id; title = row.title; message = row.message; busy = row.busy; retry = row.retry }) uploads }
+    ~props:Json.{ presented }
     ~on_event
     ~children:[ child ]
     ()
