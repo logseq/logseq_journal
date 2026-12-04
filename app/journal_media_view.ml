@@ -14,6 +14,8 @@ module Json = struct
 
   type thumbnail = { path : string; width : int; height : int; accessibility_id : string }
   [@@deriving yojson]
+  type image_source = { path : string; checksum : string option } [@@deriving yojson]
+  type image_dimensions = { width : int; height : int } [@@deriving yojson]
   type transfer = { label : string; value : float option } [@@deriving yojson]
   type event = { event_type : string [@key "type"] } [@@deriving yojson]
   let dismissed payload =
@@ -209,7 +211,25 @@ let is_video_type value =
 ;;
 
 let is_thumbnail_type value = is_image_type value || is_video_type value
-let thumbnail_size ~gallery = if gallery then 190, 90 else 102, 102
+
+type image_preset = Square | Portrait | Landscape
+
+let image_preset (dimensions : Json.image_dimensions) =
+  let ratio = Float.of_int dimensions.width /. Float.of_int dimensions.height in
+  (* Adjacent crops retain the same area at the geometric mean of their ratios. *)
+  let squared_ratio = ratio *. ratio in
+  if squared_ratio < 0.75 then Portrait
+  else if squared_ratio > 4. /. 3. then Landscape
+  else Square
+;;
+
+let image_size ~gallery = function
+  | Square -> if gallery then 90, 90 else 102, 102
+  | Portrait -> if gallery then 68, 90 else 90, 120
+  | Landscape -> 120, 90
+;;
+
+let video_size ~gallery = if gallery then 190, 90 else 102, 102
 
 let asset_id (item : Journal_media_runtime.item) =
   Logseq_db_types.Graph_types.Uuid.to_string item.asset.uuid
@@ -227,13 +247,13 @@ let ordered_thumbnail_slots ~known thumbnails =
          then None
          else (
            Hashtbl.add known_ids id ();
-           Some (id, Hashtbl.find_opt by_id id)))
+           Some (id, file_type, Hashtbl.find_opt by_id id)))
       known
   in
   List.filter_map
     (fun item ->
        let id = asset_id item in
-       if Hashtbl.mem known_ids id then None else Some (id, Some item))
+       if Hashtbl.mem known_ids id then None else Some (id, item.file_type, Some item))
     thumbnails
   @ known_slots
 ;;
@@ -331,7 +351,7 @@ let view_content
               match preview_roots with
               | [] ->
                 List.filter_map
-                  (fun (_, candidate) ->
+                  (fun (_, _, candidate) ->
                      Option.bind candidate (fun (candidate : Journal_media_runtime.item) ->
                        let owner = asset_root candidate.token in
                        Option.map
@@ -355,7 +375,7 @@ let view_content
                          List.map (fun file_type -> owner, file_type) (Option.to_list file_type)
                        in
                        ordered_thumbnail_slots ~known thumbnails
-                       |> List.filter_map (fun (_, item) ->
+                       |> List.filter_map (fun (_, _, item) ->
                          Option.map (fun item -> owner, item) item))
                   roots
             in
@@ -423,27 +443,42 @@ let view_content
     let reactive_item (item : Journal_media_runtime.item) render =
       L.scoped (fun context ->
       let owner = asset_root item.token in
+      let find () = Store.item store owner item.token in
       let current =
-        Signal.state context.Lui_ui.ui_scheduler (Store.item store owner item.token)
+        Signal.state context.Lui_ui.ui_scheduler (find (), None)
+      in
+      let source = Signal.value current in
+      let metadata_key = function
+        | Some ({ presentation = File path; _ } as item : Journal_media_runtime.item) ->
+          Some (path, item.asset.current_checksum)
+        | _ -> None
       in
       let unsubscribe =
         Store.subscribe_item store owner item.token (fun () ->
-          Signal.set current (Store.item store owner item.token))
+          let next = find () in
+          Signal.update current (fun (previous, preset) ->
+            next, (if metadata_key previous = metadata_key next then preset else None)))
+      in
+      let publish_preset item preset =
+        let key = metadata_key (Some item) in
+        if key <> None && key = metadata_key (find ()) then
+          Signal.update current (fun (selected, previous) ->
+            selected, (if key = metadata_key selected then Some preset else previous))
       in
       Signal.on_dispose context.ui_scope (fun () ->
         unsubscribe ();
-        Signal.dispose_signal (Signal.value current));
+        Signal.dispose_signal source);
       L.dyn
         ~equal:( = )
-        (fun selected ->
+        (fun (selected, preset) ->
            on_region "media-item-build";
            let selected =
              Option.value
                selected
                ~default:{ item with presentation = Journal_media.Hidden; transfer = None }
            in
-           render { selected with file_type = item.file_type })
-        (Signal.value current))
+           render { selected with file_type = item.file_type } preset publish_preset)
+        source)
     in
     let transfer_bar = function
       | None -> []
@@ -466,10 +501,10 @@ let view_content
               ~background:"#FFFFFFDC" ~corner_radius:6 bars
           ]
     in
-    let render_item ~gallery (item : Journal_media_runtime.item) =
+    let render_item ?(size = (102, 102)) (item : Journal_media_runtime.item) =
       let visible _ = emit ~target_root:(asset_root item.token) ~asset:item.token Asset in
       let id = "journal-media:" ^ item.token in
-      let width, height = thumbnail_size ~gallery in
+      let width, height = size in
       match item.presentation with
       | Journal_media.File path when is_image_type item.file_type ->
         L.file_image
@@ -575,12 +610,27 @@ let view_content
           ~on_appear:visible
           []
     in
-    let render_slot ~gallery (id, (item : Journal_media_runtime.item option)) =
-      let width, height = thumbnail_size ~gallery in
-      let render_content (item : Journal_media_runtime.item option) =
+    let render_slot ~gallery (id, file_type, item) =
+      let is_image = is_image_type file_type in
+      let read_dimensions (item : Journal_media_runtime.item) path publish_preset =
+        let payload =
+          Json.image_source_to_yojson { path; checksum = item.asset.current_checksum }
+          |> Yojson.Safe.to_string
+        in
+        let on_event (event : Journal_lui_native.event) =
+          try
+            match Json.image_dimensions_of_yojson (Yojson.Safe.from_string event.payload) with
+            | Ok dimensions when dimensions.width > 0 && dimensions.height > 0 ->
+              publish_preset item (image_preset dimensions)
+            | _ -> ()
+          with Yojson.Json_error _ -> ()
+        in
+        Journal_lui_native.image_dimensions ~payload ~on_event
+      in
+      let render_content size (item : Journal_media_runtime.item option) =
         match item with
         | Some ({ presentation = File _ | External _; _ } as item) ->
-          render_item ~gallery item
+          render_item ~size item
         | Some item ->
           let message =
             match item.presentation with
@@ -623,20 +673,34 @@ let view_content
                 []
             ]
       in
-      let content =
-        match item with
-        | None -> render_content None
-        | Some item -> reactive_item item (fun current -> render_content (Some current))
+      let render item preset publish_preset =
+        let (width, height) as size =
+          if is_image
+          then image_size ~gallery (Option.value preset ~default:Square)
+          else video_size ~gallery
+        in
+        let content = render_content size item in
+        let children =
+          match item, preset with
+          | Some ({ presentation = File path; _ } as item), None when is_image ->
+            [ content; read_dimensions item path publish_preset ]
+          | _ -> [ content ]
+        in
+        L.column
+          ~key:("image-slot:" ^ id)
+          ~width
+          ~height
+          ~cross:`start
+          ~background:"#839B7F0B"
+          ~corner_radius:10
+          ~accessibility_identifier:("journal-image-slot:" ^ id)
+          children
       in
-      L.column
-        ~key:("image-slot:" ^ id)
-        ~width
-        ~height
-        ~cross:`start
-        ~background:"#839B7F0B"
-        ~corner_radius:10
-        ~accessibility_identifier:("journal-image-slot:" ^ id)
-        [ content ]
+      match item with
+      | None -> render None None (fun _ _ -> ())
+      | Some item ->
+        reactive_item item (fun selected preset publish_preset ->
+          render (Some selected) preset publish_preset)
     in
     let gallery =
       match thumbnail_slots with
@@ -659,7 +723,7 @@ let view_content
       | [] | _ :: _ :: _ -> Ui.mount child
     in
     let file_rows =
-      List.map (fun item -> reactive_item item (render_item ~gallery:false)) files
+      List.map (fun item -> reactive_item item (fun item _ _ -> render_item item)) files
     in
     let errors =
       match error with
