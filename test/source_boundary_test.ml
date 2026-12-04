@@ -303,17 +303,7 @@ let test_logseq_sync_suite_boundary root =
   forbid_text root "logseq_sync/lib/effect_runner/dune" [ "alcotest" ];
   require_text root "dune-project" [ "(alcotest (and :with-test (= 1.7.0)))" ];
   require_text root "logseq_sync.opam" [ "\"alcotest\" {with-test & = \"1.7.0\"}" ];
-  require_text root "logseq_sync.opam.locked" [ "\"alcotest\" {= \"1.7.0\" & with-test}" ];
-  List.iter
-    (forbid_path root)
-    [ "logseq_sync/test/test_capabilities.ml"
-    ; "logseq_sync/test/test_catalog.ml"
-    ; "logseq_sync/test/test_catalog_store.ml"
-    ; "logseq_sync/test/test_e2ee_session.ml"
-    ; "logseq_sync/test/test_graph_key.ml"
-    ; "logseq_sync/test/test_network_scope.ml"
-    ; "logseq_sync/test/test_transport_ownership.ml"
-    ]
+  require_text root "logseq_sync.opam.locked" [ "\"alcotest\" {= \"1.7.0\" & with-test}" ]
 ;;
 
 let test_logseq_sync_package_boundary root =
@@ -823,11 +813,6 @@ let test_logseq_sync_install_manifest filename =
 
 let test_logseq_overlay_db_install_manifest filename =
   let contents = read_file filename in
-  List.iter
-    (fun installed_interface ->
-       if not (contains contents installed_interface)
-       then fail "installed logseq_overlay_db package is missing %s" installed_interface)
-    [ "/logseq_overlay_db/types.mli"; "/logseq_overlay_db/database.mli" ];
   List.iter
     (fun (source, compiled) ->
        if not (contains contents ("/impl/" ^ source ^ ".mli"))

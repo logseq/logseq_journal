@@ -21,15 +21,19 @@ let snapshot_is_coherent _database snapshot =
 
 let explicit_pages_preserve_order _database snapshot =
   match
-    Database.get_pages snapshot [ T.missing_page_uuid; T.page_uuid ]
+    Database.get_pages snapshot [ T.page_uuid; T.missing_page_uuid; T.page_uuid ]
     |> T.require_ok ~behavior:"UUID page lookup order and missing values"
   with
-  | [ Missing_page { uuid = missing; _ }; Present_page { value; _ } ] ->
+  | [ Present_page { value = first; _ }
+    ; Missing_page { uuid = missing; _ }
+    ; Present_page { value = last; _ }
+    ] ->
     T.require
       (Graph.Uuid.equal missing T.missing_page_uuid)
       "missing page UUID was reordered";
     T.require
-      (Graph.Uuid.equal value.page.uuid T.page_uuid)
+      (Graph.Uuid.equal first.page.uuid T.page_uuid
+       && Graph.Uuid.equal last.page.uuid T.page_uuid)
       "present page UUID was reordered"
   | _ -> Alcotest.fail "explicit page lookup did not preserve Missing/Present order"
 ;;

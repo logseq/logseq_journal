@@ -382,7 +382,7 @@ let test_install_manifest root install_manifest =
       (fun public_module ->
          if not (contains contents public_module)
          then fail "install manifest does not expose %s" public_module)
-      [ "logseq_overlay_db/types.mli"; "logseq_overlay_db/database.mli" ];
+      [ "/logseq_overlay_db/types.mli"; "/logseq_overlay_db/database.mli" ];
     List.iter
       (fun private_module ->
          let compiled =
