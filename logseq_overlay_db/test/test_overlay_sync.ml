@@ -149,9 +149,8 @@ let empty_authoritative_mixed_batch database =
     "mixed batch failed to apply real operation"
 ;;
 
-let with_empty_authoritative_storage run =
-  let behavior = "empty authoritative durability" in
-  T.with_temp_directory "overlay-empty-authoritative-" (fun support ->
+let with_reopenable_mirror ~behavior run =
+  T.with_temp_directory "overlay-reopen-" (fun support ->
     let path = T.seed_mirror support in
     let dependencies = T.dependencies ~behavior in
     Eio_main.run (fun _ ->
@@ -169,7 +168,7 @@ let with_empty_authoritative_storage run =
               ~sw
               dependencies
               inspection
-              ~graph_name:"empty-authoritative-fixture"
+              ~graph_name:"overlay-reopen-fixture"
             |> T.require_ok ~behavior
           in
           handles := database :: !handles;
@@ -183,6 +182,10 @@ let with_empty_authoritative_storage run =
                  | _ -> ())
               !handles)
           (fun () -> run path open_database (open_database ())))))
+;;
+
+let with_empty_authoritative_storage =
+  with_reopenable_mirror ~behavior:"empty authoritative durability"
 ;;
 
 let empty_authoritative_survives_reopen () =
@@ -3419,6 +3422,95 @@ let accepted_delete_allows_server_normalized_order database =
     "normalized delete remained in the active outbox"
 ;;
 
+let accepted_delete_matches_normalized_reference_changes () =
+  let behavior = "accepted delete matches normalized reference changes" in
+  let module Transit = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  with_reopenable_mirror ~behavior (fun _path reopen database ->
+    let source = T.status_lookup T.reference_source_uuid in
+    let target = T.status_lookup T.authoritative_block_uuid in
+    let retained = T.status_lookup T.default_value_uuid in
+    T.apply_test_transaction database ~cursor:1
+      [ T.status_add source "block/refs" retained
+      ; T.status_add source "block/refs" (T.status_lookup T.property_holder_uuid)
+      ];
+    let mutation_id = T.mutation_uuid 334 in
+    let mutation = Delete_blocks { mutation_id; root = T.authoritative_block_uuid } in
+    let local =
+      match T.commit_mutation database
+              ~expected:(T.delete_precondition database ~block:T.authoritative_block_uuid ~behavior)
+              mutation ~behavior with
+      | Local_committed commit -> commit
+      | Local_existing _ -> Alcotest.fail "fresh delete already existed"
+    in
+    let submitted = submit_one database local behavior in
+    let barrier = { through = server_cursor 2; checksum = checksum "2323232323232323" } in
+    let inspect database = Database.inspect_sync database |> T.require_ok ~behavior in
+    let accepted, _ =
+      Database.begin_outbox_transition database ~expected:(sync_view_token (inspect database))
+        (Accept_group { batch_id = submission_batch_id submitted; barrier })
+      |> T.require_ok ~behavior
+    in
+    Database.apply_outbox_transition database accepted ~encrypted:None
+    |> T.require_ok ~behavior
+    |> ignore;
+    Database.close database |> T.require_ok ~behavior;
+    let database = reopen () in
+    let operations =
+      match Codec.of_string (server_transaction ~mutation_id ~operation:"delete-blocks" submitted) with
+      | Transit.Array operations ->
+        List.map
+          (function
+            | Transit.Array [ Keyword "db.fn/retractAttribute"; entity; Keyword "block/refs" ]
+              when entity = source ->
+              Transit.Array [ Keyword "db/retract"; source; Keyword "block/refs"; target; Int 1 ]
+            | operation -> operation)
+          operations
+      | _ -> Alcotest.fail "submitted delete was not a Transit array"
+    in
+    let through = server_cursor 3 in
+    let apply operations =
+      let transaction =
+        Codec.to_string ~mode:Codec.Verbose (Transit.Array operations)
+        |> encoded ~maximum_bytes:4_096
+      in
+      let batch =
+        authoritative_batch ~maximum_count:16 ~maximum_bytes:4_096
+          ~transactions:[ authoritative_transaction ~cursor:barrier.through ~transaction
+                        ; authoritative_transaction ~cursor:through ~transaction:(encoded "[]")
+                        ]
+          ~through ~checksum:(Some barrier.checksum)
+        |> T.require_ok ~behavior
+      in
+      let prepared, crypto =
+        Database.begin_authoritative database ~expected:(sync_view_token (inspect database)) batch
+        |> T.require_ok ~behavior
+      in
+      let decrypted = Option.map (fun request -> decrypt_submitted_request request behavior) crypto in
+      Database.apply_authoritative database prepared ~decrypted
+    in
+    let extra_retract =
+      Transit.Array [ Keyword "db/retract"; source; Keyword "block/refs"; retained; Int 1 ]
+    in
+    (match apply (operations @ [ extra_retract ]) with
+     | Error (Authoritative_integrity_failure _) -> ()
+     | Error _ -> Alcotest.fail "extra ref removal failed before integrity validation"
+     | Ok _ -> Alcotest.fail "delete echo removed a reference that should survive");
+    T.require (Server_cursor.equal (sync_view_checkpoint (inspect database)) (server_cursor 1))
+      "mismatched echo advanced the checkpoint";
+    (match apply operations with
+     | Ok (Authoritative_applied { terminal_receipts = [ { receipt = Applied_receipt receipt; _ } ]; _ })
+       when Graph.Uuid.equal receipt.mutation_id mutation_id -> ()
+     | Error (Authoritative_integrity_failure detail) -> Alcotest.fail detail
+     | _ -> Alcotest.fail "normalized delete did not settle");
+    Database.close database |> T.require_ok ~behavior;
+    let final_sync = inspect (reopen ()) in
+    T.require
+      (Server_cursor.equal (sync_view_checkpoint final_sync) through
+       && sync_view_submissions final_sync = [])
+      "normalized delete did not persist its checkpoint and settled outbox")
+;;
+
 let queued_delete_yields_to_remote_change_before_submission database =
   let behavior = "queued delete yields to remote change before submission" in
   let mutation =
@@ -5177,6 +5269,10 @@ let database_cases =
     ; T.database_case
         "accepted delete allows server normalized order"
         accepted_delete_allows_server_normalized_order
+    ; Alcotest.test_case
+        "accepted delete matches normalized reference changes"
+        `Quick
+        accepted_delete_matches_normalized_reference_changes
     ; T.database_case
         "queued delete yields to remote change before submission"
         queued_delete_yields_to_remote_change_before_submission

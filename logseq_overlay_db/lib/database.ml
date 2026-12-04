@@ -9172,16 +9172,14 @@ let expected_record_operations database (record : outbox_record) =
   | _ -> Ok (synchronized_record_operations record)
 ;;
 
-let expected_record_transaction_data database record =
+let expected_record_transaction_report database record =
   try
     Result.map
       (fun operations ->
-         (Datascript.transact
-            ~tx_meta:[ "skip-store?", Datascript.Bool true ]
-            database
-            operations
-          : Datascript.tx_report)
-           .tx_data)
+         Datascript.transact
+           ~tx_meta:[ "skip-store?", Datascript.Bool true ]
+           database
+           operations)
       (expected_record_operations database record)
   with
   | exn -> Error (simulation_failure_context exn)
@@ -9189,16 +9187,48 @@ let expected_record_transaction_data database record =
 
 let equal_transaction_data left right = List.sort compare left = List.sort compare right
 
-let transaction_matches_record_at_cursor record cursor root_before transaction_data =
+let delete_origin_datoms ~root_before ~root_after datoms =
+  (* db-sync can collapse a retract followed by a re-add of a surviving ref. *)
+  let refs = Hashtbl.create 16 in
+  let other_datoms =
+    List.fold_left
+      (fun other (datom : Datascript.datom) ->
+         if datom.a = "block/refs"
+         then (
+           Hashtbl.replace refs (datom.e, datom.v) datom;
+           other)
+         else datom :: other)
+      []
+      datoms
+  in
+  let present root (datom : Datascript.datom) =
+    Option.is_some (Datascript.find_datom root Datascript.Eavt ~e:datom.e ~a:datom.a ~v:datom.v ())
+  in
+  Hashtbl.fold
+    (fun _ datom result ->
+       if present root_before datom = present root_after datom then result else datom :: result)
+    refs
+    other_datoms
+;;
+
+let transaction_matches_record_at_cursor record cursor ~root_before ~root_after transaction_data =
   match expected_origin_cursor record with
   | Error _ -> false
   | Ok expected_cursor ->
     if not (Types.Server_cursor.equal cursor expected_cursor)
     then false
     else (
-      match expected_record_transaction_data root_before record with
+      match expected_record_transaction_report root_before record with
       | Error _ -> false
-      | Ok expected -> equal_transaction_data expected transaction_data)
+      | Ok expected ->
+        equal_transaction_data expected.tx_data transaction_data
+        ||
+        (match record.mutation with
+         | Delete_blocks _ ->
+           equal_transaction_data
+             (delete_origin_datoms ~root_before ~root_after:expected.db_after expected.tx_data)
+             (delete_origin_datoms ~root_before ~root_after transaction_data)
+         | _ -> false))
 ;;
 
 let integrity_record_context (record : outbox_record) =
@@ -9250,11 +9280,11 @@ let integrity_batch_source owner batch source =
   |> Authoritative_diagnostic.encode
 ;;
 
-let validate_active_transaction_origin owner cursor root_before transaction_data =
+let validate_active_transaction_origin owner cursor ~root_before ~root_after transaction_data =
   let matches =
     List.filter
       (fun record ->
-         transaction_matches_record_at_cursor record cursor root_before transaction_data)
+         transaction_matches_record_at_cursor record cursor ~root_before ~root_after transaction_data)
       owner.outbox
   in
   match matches with
@@ -9426,7 +9456,7 @@ let validate_active_transaction_origins owner batch transaction_data roots_after
           cursor_rest
           data_rest
           root_rest
-          ((cursor, data, previous) :: reversed)
+          ((cursor, data, previous, root_after) :: reversed)
       | [], [], [] -> List.rev reversed
       | _ -> invalid_arg "authoritative transaction origin context mismatch"
     in
@@ -9435,7 +9465,7 @@ let validate_active_transaction_origins owner batch transaction_data roots_after
     in
     let validated =
       List.fold_left
-        (fun result (cursor, data, root_before) ->
+        (fun result (cursor, data, root_before, root_after) ->
            Result.bind result (fun reversed ->
              Result.map
                (fun evidence ->
@@ -9443,7 +9473,7 @@ let validate_active_transaction_origins owner batch transaction_data roots_after
                     ~none:reversed
                     ~some:(fun value -> value :: reversed)
                     evidence)
-               (validate_active_transaction_origin owner cursor root_before data)))
+               (validate_active_transaction_origin owner cursor ~root_before ~root_after data)))
         (Ok [])
         contexts
     in
@@ -9489,18 +9519,19 @@ let validate_active_transaction_origins owner batch transaction_data roots_after
                    else (
                      let context =
                        List.find_opt
-                         (fun (cursor, _, _) -> Types.Server_cursor.equal cursor expected)
+                         (fun (cursor, _, _, _) -> Types.Server_cursor.equal cursor expected)
                          contexts
                      in
                      let reason, counts =
                        match context with
                        | None -> "expected-cursor-missing", []
-                       | Some (_, actual, root_before) ->
-                         (match expected_record_transaction_data root_before record with
+                       | Some (_, actual, root_before, _) ->
+                         (match expected_record_transaction_report root_before record with
                           | Error cause ->
                             ( "expected-simulation-failed"
                             , ("actualDatoms", string_of_int (List.length actual)) :: cause )
-                          | Ok expected_data ->
+                          | Ok report ->
+                            let expected_data = report.tx_data in
                             let rec operations_at_cursor cursors transactions =
                               match cursors, transactions with
                               | cursor :: rest, operations :: more ->
@@ -10127,7 +10158,8 @@ let prepare_authoritative_candidate preparation ~decrypted =
                        transaction_matches_record_at_cursor
                          record
                          cursor
-                         root_before
+                         ~root_before
+                         ~root_after
                          transaction_data
                      then Ok (`Deferred batch_id)
                      else (
