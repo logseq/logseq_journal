@@ -987,10 +987,49 @@ let test_detail_media_preserves_rendering_without_asset_actions () =
       "removing media actions lost existing attachment rendering")
 ;;
 
+let deliver_image_dimensions app ops path width height =
+  let reader =
+    List.find_map
+      (function
+        | Lui_protocol.SetExtensionProp (node, "payload", StringValue payload)
+          when (match Yojson.Safe.from_string payload with
+                | `Assoc [ "path", `String value; "checksum", _ ] -> String.equal value path
+                | _ -> false) ->
+          Some node
+        | _ -> None)
+      ops
+    |> Option.get
+  in
+  let values =
+    Lui_protocol.String_map.of_list
+      [ "id", Lui_protocol.IntValue 1
+      ; "payload", StringValue (Printf.sprintf {|{"width":%d,"height":%d}|} width height)
+      ]
+  in
+  ignore
+    (Lui_app.dispatch_event app
+       (Lui_protocol.ExtensionEvent (reader, "journal-image-dimensions", "event", values)));
+  ignore (Lui_app.flush app)
+;;
+
+let current_image_frame ops node =
+  let open Lui_protocol in
+  let property key =
+    List.fold_left
+      (fun value -> function
+         | SetProp (id, p, IntValue extent) when id = node && p = key -> Some extent
+         | RemoveProp (id, p) when id = node && p = key -> None
+         | _ -> value)
+      None
+      ops
+  in
+  property WidthValue, property HeightValue
+;;
+
 let test_single_image_beside_body () =
   with_mounted
     (media_view [ media_item 1 "jpg" (File "/tmp/portrait.jpg") None ])
-    (fun _ ops ->
+    (fun app ops ->
        let operations = ops () in
        let image =
          List.find_map
@@ -1013,7 +1052,7 @@ let test_single_image_beside_body () =
          "single image must be a compact right-hand thumbnail";
        require
          (value Lui_protocol.HeightValue = Some (Lui_protocol.IntValue 102))
-         "single thumbnail must have a square frame";
+         "single thumbnail reserves a square before dimensions arrive";
        let parent =
          List.find_map
            (function
@@ -1040,42 +1079,64 @@ let test_single_image_beside_body () =
          "single image and text must share a horizontal row";
        require
          (value Lui_protocol.ImageFitValue = Some (Lui_protocol.StringValue "fill"))
-         "thumbnail must use proportional crop")
+         "thumbnail must use proportional crop";
+       deliver_image_dimensions app operations "/tmp/portrait.jpg" 900 1600;
+       List.iter
+         (fun node ->
+           require
+             (current_image_frame (ops ()) node = (Some 90, Some 120))
+             "single portrait did not resize the original thumbnail and slot")
+         [ image; parent ])
 ;;
 
 let test_images_use_lui_gallery_and_preview () =
+  let cases =
+    [ "/tmp/gallery-square.jpg", (115, 100), 90
+    ; "/tmp/gallery-portrait.jpg", (900, 1600), 68
+    ; "/tmp/gallery-landscape.jpg", (116, 100), 120
+    ]
+  in
   let view =
     media_view
-      [ media_item 1 "jpg" (File "/tmp/sample-a.jpg") None
-      ; media_item 2 "jpg" (File "/tmp/sample-b.jpg") None
-      ]
+      (List.mapi (fun index (path, _, _) -> media_item (index + 1) "jpg" (File path) None) cases)
   in
   with_mounted view (fun app ops ->
+    let initial = ops () in
     let images =
       List.filter_map
         (function
           | Lui_protocol.CreateNode (node, FileImage) -> Some node
           | _ -> None)
-        (ops ())
+        initial
     in
     List.iter
-      (fun image ->
+      (fun (path, (width, height), expected_width) ->
+         let image =
+           List.find_map
+             (function
+               | Lui_protocol.SetProp (node, PathValue, StringValue value)
+                 when value = path && List.mem node images -> Some node
+               | _ -> None)
+             initial
+           |> Option.get
+         in
+         let slot =
+           List.find_map
+             (function
+               | Lui_protocol.InsertChild (slot, child, _) when child = image -> Some slot
+               | _ -> None)
+             initial
+           |> Option.get
+         in
+         deliver_image_dimensions app (ops ()) path width height;
          require
-           (List.exists
-              (function
-                | Lui_protocol.SetProp (node, WidthValue, IntValue 190) -> node = image
-                | _ -> false)
-              (ops ()))
-           "gallery tiles must be 190pt wide";
+           (current_image_frame (ops ()) image = (Some expected_width, Some 90))
+           "gallery thumbnail picked the wrong crop for %s" path;
          require
-           (List.exists
-              (function
-                | Lui_protocol.SetProp (node, HeightValue, IntValue 90) -> node = image
-                | _ -> false)
-              (ops ()))
-           "gallery tiles must be compact 90pt high")
-      images;
-    require (List.length images = 2) "real images do not use LUI file_image";
+           (current_image_frame (ops ()) slot = (Some expected_width, Some 90))
+           "gallery slot did not follow the new thumbnail size for %s" path)
+      cases;
+    require (List.length images = 3) "real images do not use LUI file_image";
     require
       (List.exists
          (function
@@ -1692,7 +1753,7 @@ let test_direct_image_children_share_parent_gallery () =
          require
            (List.exists
               (function
-                | Lui_protocol.SetProp (n, WidthValue, IntValue 190) -> n = node
+                | Lui_protocol.SetProp (n, WidthValue, IntValue 90) -> n = node
                 | _ -> false)
               initial)
            "aggregated child did not use gallery tile width";
@@ -1953,7 +2014,7 @@ let test_known_root_slot_survives_availability () =
 
 let test_known_gallery_slots_survive_separate_arrivals () =
   let entry, _, first, second = child_gallery_fixture () in
-  check_stable_image_slots ~entry ~images:[ first; second ] ~width:190 ~height:90
+  check_stable_image_slots ~entry ~images:[ first; second ] ~width:90 ~height:90
 ;;
 
 let test_native_list_payload_binds_nested_contents () =

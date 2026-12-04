@@ -135,9 +135,10 @@ enum JournalExtensionFingerprint {
   /// `BonsaiNativeEvent(id, payload)` contract. Returns delivery success.
   @discardableResult
   static func emit(
-    context: LUIAppleExtensionViewContext, id: Int = 1, payload: Data
+    context: LUIAppleExtensionViewContext, id: Int = 1, payload: Data,
+    requiresInteraction: Bool = true
   ) -> Bool {
-    guard context.isUserInteractionEnabled else { return false }
+    guard !requiresInteraction || context.isUserInteractionEnabled else { return false }
     do {
       try context.emit(name: "event", values: [
         "id": .int(id), "payload": .string(String(decoding: payload, as: UTF8.self)),
@@ -213,6 +214,41 @@ enum JournalExtensionFingerprint {
     }
   }
 
+  private struct ImageDimensionsReader: View {
+    private struct Source: Decodable, Equatable {
+      let path: String
+      let checksum: String?
+    }
+
+    let context: LUIAppleExtensionViewContext
+
+    var body: some View {
+      let _ = context.revision
+      let source = JournalExtensions.decode(Source.self, context: context)
+      Color.clear
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task(id: source) {
+          guard let source else { return }
+          let dimensions = await Task.detached(priority: .utility) {
+            JournalImageDimensions.read(path: source.path)
+          }.value
+          guard !Task.isCancelled, JournalExtensions.decode(Source.self, context: context) == source,
+            let dimensions,
+            let payload = try? JSONEncoder().encode(dimensions) else { return }
+          JournalExtensions.emit(context: context, payload: payload, requiresInteraction: false)
+        }
+    }
+  }
+
+  static func imageDimensionsExtension() -> LUIAppleExtension {
+    journalExtension(identifier: "journal-image-dimensions", profiles: appleProfiles,
+      standardChildren: false, events: true) { context in
+      AnyView(ImageDimensionsReader(context: context))
+    }
+  }
+
   private struct TransferProgress: Decodable {
     let label: String
     let value: Double?
@@ -274,6 +310,7 @@ enum JournalExtensionFingerprint {
       settingsExtension(),
       listExtension(),
       imagePreviewExtension(),
+      imageDimensionsExtension(),
       videoThumbnailExtension(),
       transferProgressExtension(),
     ] {
