@@ -1829,6 +1829,7 @@ let prepend_timeline_entry (state : t) (entry : Journal_graph_projection.timelin
     then replace_timeline_entry state entry
     else (
       let day = Journal_model.journal_day block in
+      let day_known = Days.mem day state.days in
       let state =
         { state with
           days =
@@ -1853,6 +1854,25 @@ let prepend_timeline_entry (state : t) (entry : Journal_graph_projection.timelin
         }
       in
       let slots = insert_entry state.slots entry in
+      let slots =
+        if day_known
+        then slots
+        else (
+          let index =
+            find_slot_index
+              (fun slot ->
+                 match slot_day slot with
+                 | Some candidate -> candidate < day
+                 | None -> true)
+              slots
+            |> Option.value ~default:(Rrbvec.length slots)
+          in
+          splice
+            slots
+            index
+            index
+            (Rrbvec.singleton (Day_continuation { day; after = None })))
+      in
       { state with slots } |> finish_change before)
   in
   { next with

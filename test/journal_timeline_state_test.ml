@@ -597,10 +597,13 @@ let test_prepend_first_today_entry_before_older_days () =
   let today = entry (block ~day:20260809 ~order:"0" 43) in
   let prepended = Timeline.prepend_timeline_entry state today in
   match retained_slots prepended with
-  | Timeline.Top_level actual :: Timeline.Day_heading older :: _ ->
+  | Timeline.Top_level actual :: Timeline.Day_continuation continuation :: Timeline.Day_heading older :: _ ->
     require
       (String.equal (Journal_model.id actual.block) (Journal_model.id today.block))
       "first today Capture did not become the first Timeline entry";
+    require
+      (continuation.day = 20260809 && continuation.after = None)
+      "first today Capture did not retain an initial day-pagination request";
     require (older.day = 20260808) "older day heading moved ahead of today's Capture"
   | _ -> fail "first today Capture was inserted outside the visible day ordering"
 ;;
@@ -1600,6 +1603,34 @@ let test_jump_down_loads_incomplete_day_before_scrolling () =
          , "block:" ^ id "block" 612
          , Ui.View.Native_list.Bottom ))
     "completed jump pagination did not scroll to the loaded last block"
+;;
+
+let test_jump_down_after_first_capture_loads_absent_day () =
+  let state =
+    Timeline.empty ~today:20260809
+    |> begin_and_apply_feed
+         ~generation:1L
+         ~before_day:None
+         (feed [ day_feed 20260808 "Older" [ block ~day:20260808 613 ] ])
+    |> fun state -> Timeline.prepend_timeline_entry state (entry (block ~day:20260809 ~order:"0" 614))
+  in
+  let state =
+    Timeline.complete_scroll
+      state
+      ~token:(Timeline.scroll_generation state)
+      ~outcome:Ui.Event.Payload.Succeeded
+    |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:1
+  in
+  let waiting = Timeline.request_jump_down state in
+  require
+    (Timeline.scroll_target waiting = None)
+    "first Capture jumped before establishing whether the new day was complete";
+  (match Timeline.next_request waiting with
+   | Some (Timeline.Day { day = 20260809; after = None }) -> ()
+   | Some (Timeline.Day { after = Some _; _ }) ->
+     fail "first Capture jump pagination did not start at the day's initial cursor"
+   | Some (Timeline.Day _) | Some (Timeline.Feed _) | None ->
+     fail "first Capture jump did not produce an initial day request")
 ;;
 
 let test_capture_scroll_commands_are_explicit () =
@@ -3065,6 +3096,7 @@ let () =
   test_capture_converges_with_later_pagination ();
   test_jump_down_targets_last_block_then_previous_day ();
   test_jump_down_loads_incomplete_day_before_scrolling ();
+  test_jump_down_after_first_capture_loads_absent_day ();
   test_capture_scroll_commands_are_explicit ();
   test_capture_scroll_terminal_ownership ();
   test_static_parent_never_requests_inline_children ();
