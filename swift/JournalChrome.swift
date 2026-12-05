@@ -251,6 +251,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     case graphPicker = "graph-picker"
     case toolbarControl = "toolbar-control"
     case bottomBar = "bottom-bar"
+    case detailBottomBar = "detail-bottom-bar"
     case capturePresentation = "capture-presentation"
     case detailText = "detail-text"
     case codeBlock = "code-block"
@@ -1697,6 +1698,9 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let favorites: Bool
     let captureEnabled: Bool
     let composerOpen: Bool
+    let detail: Bool
+    let scrollVisible: Bool
+    let feedback: String?
     let send: (String) -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -1761,32 +1765,62 @@ struct JournalSheetDismissButton: SwiftUI.View {
       }
     }
 
+    private func circularButton(systemName: String, label: String, identifier: String, enabled: Bool, action: String) -> some SwiftUI.View {
+      Button { send(action) } label: {
+        Image(systemName: systemName)
+          .font(.system(size: min(captureIcon, 42)))
+          .frame(width: height, height: height)
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .background {
+        if reduceTransparency { Circle().fill(Color(uiColor: .secondarySystemBackground)) }
+      }
+      .glassEffect(reduceTransparency ? .identity : .regular.interactive(), in: Circle())
+      .disabled(!enabled)
+      .accessibilityLabel(label)
+      .accessibilityIdentifier(identifier)
+      .scaleEffect(controlScale, anchor: .bottomTrailing)
+      .offset(y: -captureLift)
+    }
+
     private var controls: some SwiftUI.View {
       // The native tab bar can draw above its host when it includes the bottom
       // safe area. Give it room for hit testing while keeping its bottom fixed.
       let tabHeight = height + (composerOpen ? 0 : tabTopRoom)
       return HStack(alignment: .bottom, spacing: 0) {
-        NativeTabs(selection: favorites ? .favorites : .journals, send: send)
+        if detail {
+          Group {
+            if let feedback, !feedback.isEmpty {
+              Text(feedback)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+              Color.clear
+            }
+          }
           .frame(width: 190, height: tabHeight)
           .scaleEffect(controlScale, anchor: UnitPoint(x: 0, y: (tabHeight - captureLift) / tabHeight))
-        Spacer(minLength: 0)
+        } else {
+          NativeTabs(selection: favorites ? .favorites : .journals, send: send)
+            .frame(width: 190, height: tabHeight)
+            .scaleEffect(controlScale, anchor: UnitPoint(x: 0, y: (tabHeight - captureLift) / tabHeight))
+        }
         if !favorites {
-          Button { send("capture") } label: {
-            Image(systemName: "square.and.pencil")
-              .font(.system(size: min(captureIcon, 42)))
-              .frame(width: height, height: height)
-              .contentShape(Circle())
-          }
-          .buttonStyle(.plain)
-          .background {
-            if reduceTransparency { Circle().fill(Color(uiColor: .secondarySystemBackground)) }
-          }
-          .glassEffect(reduceTransparency ? .identity : .regular.interactive(), in: Circle())
-          .disabled(!captureEnabled)
-          .accessibilityLabel("Capture")
-          .accessibilityIdentifier("journal-capture-open")
-          .scaleEffect(controlScale, anchor: .bottomTrailing)
-          .offset(y: -captureLift)
+          Spacer(minLength: 0)
+          circularButton(systemName: "arrow.down.to.line", label: detail ? "Scroll to bottom" : "Jump downward in journal",
+            identifier: detail ? "journal-detail-scroll-down" : "journal-timeline-scroll-down", enabled: true, action: "scroll-down")
+            .opacity(scrollVisible ? 1 : 0)
+            .allowsHitTesting(scrollVisible)
+            .accessibilityHidden(!scrollVisible)
+            .animation(.easeOut(duration: 0.15), value: scrollVisible)
+          Spacer(minLength: 0)
+          circularButton(systemName: "square.and.pencil", label: "Capture",
+            identifier: "journal-capture-open", enabled: captureEnabled, action: "capture")
+        } else {
+          Spacer(minLength: 0)
         }
       }
       .foregroundStyle(Color.primary)
@@ -2204,7 +2238,20 @@ struct JournalSheetDismissButton: SwiftUI.View {
         if let favorites = properties?.active, let captureEnabled = properties?.controls,
           context.childIDs.count == 1 {
           BottomBar(content: child(0), favorites: favorites, captureEnabled: captureEnabled,
-                    composerOpen: properties?.composerOpen == true) { action in
+                    composerOpen: properties?.composerOpen == true, detail: false,
+                    scrollVisible: properties?.visible != false,
+                    feedback: nil) { action in
+            JournalExtensions.emit(context: context, payload: Data(action.utf8))
+          }
+        }
+        #endif
+      case .detailBottomBar:
+        #if os(iOS)
+        if let captureEnabled = properties?.controls, context.childIDs.count == 1 {
+          BottomBar(content: child(0), favorites: false, captureEnabled: captureEnabled,
+                    composerOpen: false, detail: true,
+                    scrollVisible: properties?.visible != false,
+                    feedback: properties?.text) { action in
             JournalExtensions.emit(context: context, payload: Data(action.utf8))
           }
         }

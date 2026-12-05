@@ -16,8 +16,8 @@ val view
   :  key:Ui.Key.t
   -> test_id:Ui.Test_id.t
   -> rows:row list
-  -> scroll_target:(int64 * string * string) option
-  -> ?scroll_target_signal:(int64 * string * string) option Signal.signal
+  -> scroll_target:(int64 * string * string * Journal_view.View.Native_list.anchor) option
+  -> ?scroll_target_signal:(int64 * string * string * Journal_view.View.Native_list.anchor) option Signal.signal
   -> ?on_sync:Ui.Event.Handler.t
   -> ?empty_state:Ui.View.t
   -> ?link_rows:bool
