@@ -6833,53 +6833,43 @@ let hard_delete_artifacts database context ~now root =
   (* db-sync expands deletion over raw block/parent descendants. Some of those
      descendants, such as generated property values, are not journal blocks. *)
   let descendants root =
-    let visited_uuids = Hashtbl.create 17 in
-    let visited_entities = Hashtbl.create 17 in
+    let visited = Hashtbl.create 17 in
     let rec loop pending acc =
       match pending with
       | [] -> acc
-      | `Uuid uuid :: rest ->
+      | uuid :: rest ->
         let key = Graph.Uuid.to_string uuid in
-        if Hashtbl.mem visited_uuids key
+        if Hashtbl.mem visited key
         then loop rest acc
         else (
-          Hashtbl.add visited_uuids key ();
+          Hashtbl.add visited key ();
           let pending =
             child_items context uuid
             |> List.fold_left
                  (fun pending (child : Types.child_member) ->
-                   `Uuid child.block.block.uuid :: pending)
+                   child.block.block.uuid :: pending)
                  rest
           in
           let pending =
             match cached_entity_of_uuid authoritative cache uuid with
-            | Some entity -> `Entity entity :: pending
             | None -> pending
+            | Some entity ->
+              Datascript.datoms
+                authoritative
+                Datascript.Avet
+                ~a:"block/parent"
+                ~v:(Datascript.Ref entity)
+                ()
+              |> Seq.fold_left
+                   (fun pending (datom : Datascript.datom) ->
+                     match cached_uuid_of_entity authoritative cache datom.e with
+                     | Some child -> child :: pending
+                     | None -> pending)
+                   pending
           in
           loop pending (uuid :: acc))
-      | `Entity entity :: rest ->
-        if Hashtbl.mem visited_entities entity
-        then loop rest acc
-        else (
-          Hashtbl.add visited_entities entity ();
-          let pending =
-            Datascript.datoms
-              authoritative
-              Datascript.Avet
-              ~a:"block/parent"
-              ~v:(Datascript.Ref entity)
-              ()
-            |> Seq.fold_left
-                 (fun pending (datom : Datascript.datom) ->
-                   let pending = `Entity datom.e :: pending in
-                   match cached_uuid_of_entity authoritative cache datom.e with
-                   | Some uuid -> `Uuid uuid :: pending
-                   | None -> pending)
-                 rest
-          in
-          loop pending acc)
     in
-    loop [ `Uuid root ] []
+    loop [ root ] []
     |> List.filter (fun uuid -> not (Graph.Uuid.equal uuid root))
   in
   let initial_frontier =
