@@ -59,7 +59,7 @@ int32_t journal_ocaml_platform_failure(const char *d,int32_t n) { platform_calls
          "-lLUIAppleBackend", "-Xlinker", "-rpath", "-Xlinker", str(work),
          "-module-cache-path", str(work / "modules"), str(ROOT / "swift/JournalSafeDiagnostic.swift"), str(ROOT / "swift/JournalPlatformWire.swift"),
          str(ROOT / "swift/JournalTimelineFilterPreferences.swift"), str(ROOT / "swift/JournalAssetPreferences.swift"),
-         str(ROOT / "swift/JournalRuntime.swift"),
+         str(ROOT / "swift/JournalShareLocation.swift"), str(ROOT / "swift/JournalRuntime.swift"),
          str(ROOT / "apple-tests/platform-services/JournalRuntimeFailureTests.swift"),
          str(work / "bridge.o"), "-o", str(executable)])
     failures = []

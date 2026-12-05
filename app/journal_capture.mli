@@ -121,6 +121,8 @@ val accepted_local_revision : t -> ID.Text_input.local_revision
 val update_mode : t -> Ui.Text_editing.update_mode
 val value : t -> Ui.Text_editing.Value.t
 val source : t -> string
+val shared_draft : t -> (string * Journal_time.t) option
+val with_shared_draft : t -> id:string -> time:Journal_time.t -> t
 val task_state : t -> Journal_model.task_state
 val can_save : t -> bool
 val completed_by : t -> Journal_model.t -> bool

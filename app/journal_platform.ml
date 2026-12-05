@@ -267,9 +267,11 @@ module Draft_store = struct
   module Wire = struct
     module Graph = Logseq_db_types.Graph_types
     type asset = { name : string; title : string; kind : string } [@@deriving yojson]
+    type share = { id : string; time : int64; day : int; minute : int } [@@deriving yojson]
     type draft =
       { graph : string; parent : string option; source : string; task : string option
       ; bot_page : Graph.bot_page option [@default None]
+      ; share : share option [@default None]
       ; interrupted : bool; assets : asset list }
     [@@deriving yojson { strict = false }]
     type snapshot = { version : int; origin : string; user : string; drafts : draft list }
@@ -345,6 +347,13 @@ module Draft_store = struct
           if count>0 then (output_bytes output (Bytes.sub buffer 0 count);loop(total+count)) in
         loop 0))
   let uuid text = Result.is_ok(Logseq_db_types.Graph_types.Uuid.of_string text)
+  let share_time (share : Wire.share) =
+    if not (uuid share.id) then fail "Shared draft identity is invalid.";
+    match Journal_time.create ~instant_unix_ms:share.time ~local_day:share.day
+      ~local_minute_of_day:share.minute with
+    | Ok value -> value
+    | Error _ -> fail "Shared draft date is invalid."
+
   let validate drafts =
     if List.length drafts>128 then fail "Draft recovery exceeds 128 drafts.";
     let keys=Hashtbl.create 128 in
@@ -359,6 +368,7 @@ module Draft_store = struct
       Hashtbl.add keys key ();
       if String.length draft.source>256*1024 || List.length draft.assets>Journal_capture.attachment_limit
       then fail "Draft text or attachment count exceeds its recovery limit.";
+      Option.iter (fun share -> ignore (share_time share : Journal_time.t)) draft.share;
       Option.iter(fun task->if task<>"default" && not(uuid task)
         then fail "Draft task identity is invalid.")draft.task;
       List.iter(fun(asset:Wire.asset)->
@@ -423,7 +433,10 @@ module Draft_store = struct
       let task=match Journal_capture.task_state capture with
         |Journal_model.No_status->None |Default_status->Some "default"
         |Status id->Some id |Invalid_status _->fail "Draft task status is invalid." in
-      Wire.{graph=draft.graph;parent=draft.parent;source=Journal_capture.source capture;task;
+      let share = Option.map (fun (id, time) ->
+        Wire.{id; time=Journal_time.instant_unix_ms time; day=Journal_time.local_day time;
+          minute=Journal_time.local_minute_of_day time}) (Journal_capture.shared_draft capture) in
+      Wire.{graph=draft.graph;parent=draft.parent;source=Journal_capture.source capture;task;share;
         bot_page=Journal_capture.bot_page capture;
         interrupted=Journal_capture.retry_identity_locked capture || Journal_capture.phase capture=Saving;assets})drafts in
     validate wire;
@@ -458,6 +471,15 @@ module Draft_store = struct
     let hex=String.concat "" (List.init 16(fun index->Printf.sprintf "%02x" (Char.code bytes.[index]))) in
     Printf.sprintf "%s-%s-4%s-8%s-%s" (String.sub hex 0 8)(String.sub hex 8 4)
       (String.sub hex 13 3)(String.sub hex 17 3)(String.sub hex 20 12)
+  let staged_file ~title ~kind ~path =
+    let selection=`Assoc["operation",`String(fresh_uuid());"asset",`String(fresh_uuid());
+      "localMutation",`String(fresh_uuid());"metadataMutation",`String(fresh_uuid());
+      "path",`String path;"title",`String title;"type",`String kind] in
+    let payload=Yojson.Safe.to_string(`Assoc["action",`String "picked";"selection",selection]) in
+    match Journal_asset_import.decode_event payload with
+    |Ok(Picked(staged,_))->staged
+    |_->fail "Draft attachment could not be recovered."
+
   let load t = protect(fun()->
     if not(exists(directory t)) then [] else (
       private_directory(parent t);private_directory(directory t);
@@ -472,6 +494,9 @@ module Draft_store = struct
           Journal_capture.initial { session_number = Int64.of_int (index + 1); source = draft.source }
           |> Result.get_ok
         in
+        let capture = match draft.share with
+          | None -> capture
+          | Some share -> Journal_capture.with_shared_draft capture ~id:share.id ~time:(share_time share) in
         let task=match draft.task with None->Journal_model.No_status
           |Some "default"->Default_status |Some id->Status id in
         let capture=(Journal_capture.step capture (Set_task_state task)).next in
@@ -480,13 +505,8 @@ module Draft_store = struct
           let temporary=Filename.temp_file "journal-import-recovered-" ".tmp" in
           staged_files:=temporary::!staged_files;
           copy(Filename.concat(directory t)asset.name)temporary;
-          let selection=`Assoc["operation",`String(fresh_uuid());"asset",`String(fresh_uuid());
-            "localMutation",`String(fresh_uuid());"metadataMutation",`String(fresh_uuid());
-            "path",`String temporary;"title",`String asset.title;"type",`String asset.kind] in
-          let payload=Yojson.Safe.to_string(`Assoc["action",`String "picked";"selection",selection]) in
-          match Journal_asset_import.decode_event payload with
-          |Ok(Picked(staged,_))->(Journal_capture.step capture (Add_attachment staged)).next
-          |_->fail "Draft attachment could not be recovered.")capture draft.assets in
+          let staged = staged_file ~title:asset.title ~kind:asset.kind ~path:temporary in
+          (Journal_capture.step capture (Add_attachment staged)).next)capture draft.assets in
         let capture =
           if draft.interrupted then
             let capture = (Journal_capture.step capture Lock_for_retry).next in
@@ -547,4 +567,128 @@ module Draft_store = struct
       Atomic.set writer.running false;
       Option.iter Thread.join writer.thread;writer.thread<-None;result
   end
+end
+
+module Share_inbox = struct
+  module Wire = struct
+    type destination = { account : string; graph : string } [@@deriving yojson]
+    type image = { name : string; title : string; kind : string } [@@deriving yojson]
+    type item =
+      { destination : destination; time : int64; day : int; minute : int
+      ; text : string; images : image list }
+    [@@deriving yojson]
+  end
+
+  type destination = Wire.destination
+  type item = { id : string; time : Journal_time.t; contents : Wire.item }
+
+  let unwrap_startup payload =
+    if not (String.starts_with ~prefix:"JSH1" payload) || String.length payload < 6
+    then None, payload
+    else
+      let length = Char.code payload.[4] + (Char.code payload.[5] lsl 8) in
+      if length = 0 || length > 4096 || length > String.length payload - 6
+      then None, payload
+      else
+        let path = String.sub payload 6 length in
+        let remaining = String.sub payload (6 + length) (String.length payload - 6 - length) in
+        let path =
+          if not (Filename.is_relative path) && not (String.contains path '\000')
+             && Filename.basename path = "ShareInbox-v1"
+          then Some path else None
+        in
+        path, remaining
+
+  let destination ~binding ~graph =
+    let account = Digest.to_hex (Digest.string (binding.managed_sync_origin ^ "\000" ^ binding.user_id)) in
+    Wire.{ account; graph }
+
+  let publish root value =
+    Draft_store.protect (fun () ->
+      let path = Filename.concat root "destination.json" in
+      match value with
+      | None -> if Draft_store.exists path then Unix.unlink path
+      | Some destination ->
+        Draft_store.private_directory root;
+        let json = Wire.destination_to_yojson destination |> Yojson.Safe.to_string in
+        Draft_store.atomic path (fun output -> output_string output json))
+
+  let id item = item.id
+  let for_destination destination item = item.contents.destination = destination
+
+  let valid_id name = String.length name = 36 && Draft_store.uuid name
+
+  let read_item root id =
+    let directory = Filename.concat root id in
+    Draft_store.private_directory directory;
+    let json = Draft_store.read (Filename.concat directory "item.json") (2 * 1024 * 1024)
+      |> Yojson.Safe.from_string in
+    let contents = match Wire.item_of_yojson json with
+      | Ok item -> item
+      | Error _ -> Draft_store.fail "Shared draft metadata is invalid." in
+    let time = Draft_store.share_time { id; time=contents.time; day=contents.day; minute=contents.minute } in
+    if String.length contents.text > 256 * 1024
+       || List.length contents.images > Journal_capture.attachment_limit
+       || (contents.text = "" && contents.images = [])
+    then Draft_store.fail "Shared draft exceeds the editor limits.";
+    let names = List.map (fun (image : Wire.image) -> image.name) contents.images in
+    if List.length (List.sort_uniq String.compare names) <> List.length names
+    then Draft_store.fail "Shared draft contains duplicate attachments.";
+    let total = List.fold_left (fun total (image : Wire.image) ->
+      if not (valid_id image.name) || String.length image.title > 4096
+         || String.length image.kind > 16 || image.kind = ""
+         || not (String.for_all (function 'a'..'z' | '0'..'9' -> true | _ -> false) image.kind)
+      then Draft_store.fail "Shared attachment metadata is invalid.";
+      total + Draft_store.regular (Filename.concat directory image.name) (32 * 1024 * 1024))
+      0 contents.images in
+    if total > 128 * 1024 * 1024 then Draft_store.fail "Shared attachments exceed 128 MiB.";
+    { id; time; contents }
+
+  let remove_consumed directory =
+    Draft_store.private_directory directory;
+    List.iter (fun name -> if name = "item.json" || valid_id name
+      then Unix.unlink (Filename.concat directory name)) (Draft_store.entries directory);
+    Unix.rmdir directory
+
+  let pending root =
+    Draft_store.protect (fun () ->
+      if not (Draft_store.exists root) then [], false
+      else
+        let items, invalid = List.fold_left (fun (items, invalid) name ->
+          if valid_id name then
+            match Draft_store.protect (fun () -> read_item root name) with
+            | Ok item -> item :: items, invalid
+            | Error _ -> items, true
+          else (
+            if String.starts_with ~prefix:".done-" name
+            then ignore (Draft_store.protect (fun () -> remove_consumed (Filename.concat root name)));
+            items, invalid)) ([], false) (Draft_store.entries root) in
+        List.sort (fun left right -> compare
+          (Journal_time.instant_unix_ms left.time, left.id)
+          (Journal_time.instant_unix_ms right.time, right.id)) items, invalid)
+
+  let stage root item ~session_number =
+    let paths = ref [] in
+    let result = Draft_store.protect (fun () ->
+      let capture = Journal_capture.initial { session_number; source=item.contents.text } |> Result.get_ok in
+      let capture = List.fold_left (fun capture (image : Wire.image) ->
+        let path = Filename.temp_file "journal-import-shared-" ("." ^ image.kind) in
+        paths := path :: !paths;
+        Draft_store.copy (Filename.concat (Filename.concat root item.id) image.name) path;
+        let staged = Draft_store.staged_file ~title:image.title ~kind:image.kind ~path in
+        (Journal_capture.step capture (Add_attachment staged)).next) capture item.contents.images in
+      Journal_capture.with_shared_draft capture ~id:item.id ~time:item.time)
+    in
+    (match result with Error _ -> List.iter (fun path -> try Unix.unlink path with Unix.Unix_error _ -> ()) !paths
+    | Ok _ -> ());
+    result
+
+  let acknowledge root item =
+    Draft_store.protect (fun () ->
+      let source = Filename.concat root item.id in
+      let consumed = Filename.concat root (".done-" ^ item.id) in
+      if Draft_store.exists source then Unix.rename source consumed;
+      if Draft_store.exists consumed then (
+        Draft_store.sync_directory root;
+        ignore (Draft_store.protect (fun () -> remove_consumed consumed))))
 end

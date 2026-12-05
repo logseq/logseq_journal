@@ -20,6 +20,7 @@ import tempfile
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[4]
+SHARE_GROUP = "group.com.logseq.journal"
 
 
 def fingerprint(value):
@@ -648,7 +649,7 @@ class Build:
         self.report["source_sha"] = self.run("git", "rev-parse", "HEAD")
         self.report["source_status"] = self.run("git", "status", "--porcelain")
         tools = {name: self.run("xcrun", "--sdk", sdk_name, "--find", name)
-                 for name in ("swift", "clang", "actool")}
+                 for name in ("swift", "swiftc", "clang", "actool")}
         toolchain = {"paths": tools, "hashes": {k: sha(v) for k, v in tools.items()},
                      "swift": self.run(tools["swift"], "--version"), "xcode": self.run("xcodebuild", "-version"),
                      "sdk": sdk, "sdk_version": self.run("xcrun", "--sdk", sdk_name, "--show-sdk-version"),
@@ -974,7 +975,8 @@ class Build:
     def verify_production_link(self, product):
         version = self.native_schema_version
         units = self.verify_ocaml_units(product, require_xmlm=version == 1)
-        text = self.link_map.read_text()
+        # ld can emit raw symbol bytes. Preserve them while checking the named providers.
+        text = self.link_map.read_text(encoding="utf-8", errors="surrogateescape")
         objects = {int(m[1]): m[2].strip() for line in text.splitlines()
                    if (m := re.match(r"^\[\s*(\d+)\]\s+(.+)$", line))}
         for symbol in ("_logseq_transport_dns_start", "_logseq_journal_crypto_call"):
@@ -998,32 +1000,84 @@ class Build:
 
     def device_signing(self):
         a = self.args
-        profile = plistlib.loads(self.run("security", "cms", "-D", "-i", a.provisioning_profile).encode())
-        if "iOS" not in profile.get("Platform", []):
-            raise ValueError("provisioning profile is not for iOS")
-        if profile["ExpirationDate"].replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
-            raise ValueError("provisioning profile expired")
         certificate = a.sign_identity.upper()
-        if certificate not in {hashlib.sha1(c).hexdigest().upper() for c in profile["DeveloperCertificates"]}:
-            raise ValueError("signing certificate is not in the provisioning profile")
         if certificate not in self.run("security", "find-identity", "-v", "-p", "codesigning"):
             raise ValueError("requested signing identity is unavailable")
-        self.device_entitlements = plistlib.loads(a.sign_entitlements.read_bytes())
-        self.team = profile["TeamIdentifier"][0]
-        if self.device_entitlements.get("application-identifier") != f"{self.team}.{self.info['CFBundleIdentifier']}":
-            raise ValueError("device entitlement application-identifier does not match team/bundle")
+
         def allowed(requested, grant):
             if isinstance(requested, list):
                 return isinstance(grant, list) and all(any(allowed(x, y) for y in grant) for x in requested)
             if isinstance(requested, str) and isinstance(grant, str):
                 return fnmatch.fnmatchcase(requested, grant)
             return requested == grant
-        grants = profile["Entitlements"]
-        if any(key not in grants or not allowed(value, grants[key]) for key, value in self.device_entitlements.items()):
-            raise ValueError("requested device entitlements exceed provisioning profile")
+
+        def profile_at(path):
+            profile = plistlib.loads(self.run("security", "cms", "-D", "-i", path).encode())
+            if "iOS" not in profile.get("Platform", []):
+                raise ValueError("provisioning profile is not for iOS")
+            if profile["ExpirationDate"].replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+                raise ValueError("provisioning profile expired")
+            if certificate not in {hashlib.sha1(c).hexdigest().upper() for c in profile["DeveloperCertificates"]}:
+                raise ValueError("signing certificate is not in the provisioning profile")
+            return profile
+
+        def validate(profile, entitlements, bundle):
+            grants = profile["Entitlements"]
+            if (self.team not in profile["TeamIdentifier"]
+                    or entitlements.get("application-identifier") != f"{self.team}.{bundle}"
+                    or SHARE_GROUP not in grants.get("com.apple.security.application-groups", [])
+                    or SHARE_GROUP not in entitlements.get("com.apple.security.application-groups", [])
+                    or any(key not in grants or not allowed(value, grants[key])
+                           for key, value in entitlements.items())):
+                raise ValueError(f"requested entitlements, team or App Group exceed provisioning profile for {bundle}")
+
+        profile = profile_at(a.provisioning_profile)
+        share_profile = profile_at(a.share_provisioning_profile)
+        self.team = profile["TeamIdentifier"][0]
+        self.device_entitlements = plistlib.loads(a.sign_entitlements.read_bytes())
+        bundle = self.info["CFBundleIdentifier"]
+        validate(profile, self.device_entitlements, bundle)
+        self.share_entitlements = plistlib.loads((self.entitlements / "ios-share.entitlements").read_bytes())
+        self.share_entitlements["application-identifier"] = f"{self.team}.{bundle}.share"
+        for key in ("com.apple.developer.team-identifier", "get-task-allow", "beta-reports-active"):
+            if key in share_profile["Entitlements"]:
+                self.share_entitlements[key] = share_profile["Entitlements"][key]
+        validate(share_profile, self.share_entitlements, bundle + ".share")
+        if self.share_entitlements.get("get-task-allow") != self.device_entitlements.get("get-task-allow"):
+            raise ValueError("app and share extension must use the same profile type")
         self.report["device_signing"] = {"team": self.team, "certificate": certificate, "profile_uuid": profile["UUID"],
+                                       "share_profile_uuid": share_profile["UUID"],
                                        "expires": profile["ExpirationDate"].isoformat()}
-        return {str(p.resolve()): sha(p) for p in (a.provisioning_profile, a.sign_entitlements)}
+        return {str(p.resolve()): sha(p) for p in
+                (a.provisioning_profile, a.share_provisioning_profile, a.sign_entitlements)}
+
+    def assemble_share_extension(self, app, info, sign_command):
+        sources = ROOT / "apple/ShareExtension"
+        extension = app / "PlugIns/JournalShare.appex"
+        extension.mkdir(parents=True)
+        plist = plistlib.loads((sources / "Info.plist").read_bytes())
+        plist.update(CFBundleIdentifier=info["CFBundleIdentifier"] + ".share",
+                     CFBundleShortVersionString=info["CFBundleShortVersionString"],
+                     CFBundleVersion=info["CFBundleVersion"], MinimumOSVersion=self.args.deployment_target)
+        (extension / "Info.plist").write_bytes(plistlib.dumps(plist))
+        executable = extension / plist["CFBundleExecutable"]
+        argv = [self.tools["swiftc"], "-swift-version", "6", "-application-extension",
+                "-target", self.triple, "-sdk", self.sdk, "-emit-executable", "-parse-as-library",
+                "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
+                "-O" if self.args.configuration == "release" else "-Onone"]
+        entitlements = self.run_dir / "share-entitlements.plist"
+        if self.args.platform == "ios-device":
+            entitlements.write_bytes(plistlib.dumps(self.share_entitlements))
+            shutil.copy2(self.args.share_provisioning_profile, extension / "embedded.mobileprovision")
+            sign_command = [*sign_command, "--entitlements", entitlements, "--generate-entitlement-der"]
+        else:
+            entitlements.write_bytes((self.entitlements / "ios-share.entitlements").read_bytes())
+            argv += ["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__entitlements",
+                     "-Xlinker", entitlements]
+        self.run(*argv, ROOT / "swift/JournalShareLocation.swift", sources / "ShareViewController.swift",
+                 "-o", executable)
+        self.verify_target(executable)
+        self.run(*sign_command, extension)
 
     def assemble(self, product, app):
         self.phase = "package"
@@ -1044,8 +1098,6 @@ class Build:
             info.update(JournalOCamlRuntimeOrigin="caller-supplied-probe", JournalCrossABIValidated=False,
                         JournalProductionSourceValidated=False)
         info["LSMinimumSystemVersion" if mac else "MinimumOSVersion"] = self.args.deployment_target
-        info.setdefault("CFBundleURLTypes", []).append({"CFBundleURLName": "com.logseq.journal.auth",
-                                                       "CFBundleURLSchemes": ["logseqjournal"]})
         plist.write_bytes(plistlib.dumps(info))
         shutil.copy2(product, executable)
         # SwiftPM resource bundles must travel with the executable.
@@ -1063,6 +1115,8 @@ class Build:
             raise RuntimeError("packaged icon declaration missing")
         self.phase = "sign"
         command = ["codesign", "--force", "--sign", self.args.sign_identity, "--timestamp=none"]
+        if not mac and self.report["mode"] != "probe-object":
+            self.assemble_share_extension(app, info, command)
         team = None
         if mac:
             ent = plistlib.loads((self.entitlements / "macos-debug-profile.entitlements").read_bytes())
@@ -1144,11 +1198,12 @@ def arguments():
     parser.add_argument("--build-number")
     parser.add_argument("--sign-identity", default="-", help="macOS identity; default adhoc, Simulator always adhoc")
     parser.add_argument("--provisioning-profile", type=Path, help="existing device profile; never downloaded")
+    parser.add_argument("--share-provisioning-profile", type=Path, help="existing profile for com.logseq.journal.share")
     parser.add_argument("--sign-entitlements", type=Path, help="existing device signing entitlements")
     a = parser.parse_args()
     if a.producer_only and (a.platform != "macos" or a.link_only or a.native_manifest or a.experimental_host_restamp
                            or a.probe_native_object or a.app_dir or a.app_directory or a.sign_identity != "-"
-                           or a.provisioning_profile or a.sign_entitlements):
+                           or a.provisioning_profile or a.share_provisioning_profile or a.sign_entitlements):
         parser.error("producer-only requires native macOS --switch inputs without App output/import/signing modes")
     if a.probe_native_object and (a.platform == "ios-device" or a.switch or a.link_only or a.native_manifest or a.experimental_host_restamp):
         parser.error("probe mode is isolated macOS/Simulator object import, separate from production/stub modes")
@@ -1168,8 +1223,9 @@ def arguments():
         parser.error("native macOS requires --switch; no implicit switch/pin changes")
     if a.platform == "ios-simulator" and a.sign_identity != "-":
         parser.error("Simulator requires adhoc signature; entitlements live in __TEXT")
-    if a.platform == "ios-device" and (not a.provisioning_profile or not a.sign_entitlements or not re.fullmatch(r"[0-9A-Fa-f]{40}", a.sign_identity)):
-        parser.error("device build requires --provisioning-profile, --sign-entitlements and certificate SHA1 --sign-identity")
+    if a.platform == "ios-device" and (not a.provisioning_profile or not a.share_provisioning_profile
+                                       or not a.sign_entitlements or not re.fullmatch(r"[0-9A-Fa-f]{40}", a.sign_identity)):
+        parser.error("device build requires both provisioning profiles, --sign-entitlements and certificate SHA1 --sign-identity")
     a.app_dir = a.app_dir or (Path(a.app_directory) if a.app_directory else None)
     if a.app_dir and a.app_dir.exists():
         parser.error(f"output exists; preserve it and choose a new path: {a.app_dir}")

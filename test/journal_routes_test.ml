@@ -6122,6 +6122,86 @@ let test_delayed_recovery_cannot_borrow_another_submission () =
 ;;
 let ()=test_delayed_recovery_cannot_borrow_another_submission()
 
+let test_shared_draft_durable_handoff () =
+  let module Inbox = Journal_platform.Share_inbox in
+  let module Store = Journal_platform.Draft_store in
+  let directory = Filename.temp_file "journal-share-test-" "" in
+  Unix.unlink directory;
+  Unix.mkdir directory 0o700;
+  let rec remove path =
+    if Sys.is_directory path then (
+      Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path);
+      Unix.rmdir path)
+    else Unix.unlink path in
+  let staged = ref [] in
+  Fun.protect ~finally:(fun () ->
+    List.iter Journal_asset_import.discard_staged_file !staged;
+    remove directory) (fun () ->
+    let binding : Journal_platform.local_account_binding =
+      {user_id="test-user"; managed_sync_origin="https://example.invalid"} in
+    let graph = "70000000-0000-4000-a000-000000000001" in
+    let id = "70000000-0000-4000-a000-000000000002" in
+    let image = "70000000-0000-4000-a000-000000000003" in
+    let root = Filename.concat directory "ShareInbox-v1" in
+    let destination = Inbox.destination ~binding ~graph in
+    Result.get_ok (Inbox.publish root (Some destination));
+    let folder = Filename.concat root id in
+    Unix.mkdir folder 0o700;
+    let write name contents = Out_channel.with_open_bin (Filename.concat folder name)
+      (fun channel -> output_string channel contents) in
+    let destination_json = In_channel.with_open_bin (Filename.concat root "destination.json")
+      In_channel.input_all in
+    let text = "Example\nhttps://example.invalid/shared" in
+    write image "synthetic photo";
+    write "item.json" (Printf.sprintf
+      {|{"destination":%s,"time":1796469000000,"day":20261205,"minute":1150,"text":%s,"images":[{"name":"%s","title":"Photo.png","kind":"png"}]}|}
+      destination_json (Yojson.Safe.to_string (`String text)) image);
+    let items, invalid = Result.get_ok (Inbox.pending root) in
+    require (List.length items = 1 && not invalid) "extension manifest was not accepted";
+    let item = List.hd items in
+    let other = Inbox.destination ~binding:{binding with user_id="different"} ~graph in
+    require (Inbox.for_destination destination item && not (Inbox.for_destination other item))
+      "share is not bound to the receiving account and graph";
+    let capture = Result.get_ok (Inbox.stage root item ~session_number:1L) in
+    staged := Journal_capture.pending_attachments capture;
+    let store = Store.create ~directory ~binding in
+    Result.get_ok (Store.save store [Store.{graph; parent=None; capture}]);
+    Result.get_ok (Inbox.acknowledge root item);
+    require (Result.get_ok (Inbox.pending root) = ([], false)) "acknowledged share was redelivered";
+    let restored = Result.get_ok (Store.load store) |> List.hd in
+    let assets = Journal_capture.pending_attachments restored.capture in
+    staged := assets @ !staged;
+    let recovered_id, time = Option.get (Journal_capture.shared_draft restored.capture) in
+    let media = In_channel.with_open_bin (Journal_asset_import.staged_path (List.hd assets))
+      In_channel.input_all in
+    require
+      (restored.graph = graph && recovered_id = id && Journal_time.local_day time = 20261205
+       && Journal_capture.phase restored.capture = Editing
+       && Journal_capture.source restored.capture = text && media = "synthetic photo")
+      "durable handoff lost the editable shared Capture after inbox cleanup")
+;;
+let () = test_shared_draft_durable_handoff ()
+
+let test_shared_capture_identity_lifetime () =
+  let module Capture = Journal_capture in
+  let shared =
+    Capture.initial { session_number = 1L; source = "Shared text" }
+    |> Result.get_ok
+    |> Capture.with_shared_draft ~id:"70000000-0000-4000-a000-000000000002"
+         ~time:(creation_time 60)
+  in
+  let step capture event = (Capture.step capture event).next in
+  let cleared = step shared (Replace_source "") in
+  let saved = step shared Begin_submission |> fun saving ->
+    step saving (Replace_source "Next entry") in
+  let follow_up = step saved Finish_submission in
+  require (Capture.source follow_up = "Next entry") "confirming the share lost the next entry";
+  require
+    (List.filter_map Capture.shared_draft [cleared; follow_up] = [])
+    "an emptied or confirmed share kept ownership of the Capture"
+;;
+let () = test_shared_capture_identity_lifetime ()
+
 let test_restart_draft_store () =
   let module S = Journal_platform.Draft_store in
   let root = Filename.temp_file "journal-drafts-test-" "" in

@@ -24,8 +24,11 @@ bash .agents/skills/journal-build/scripts/build_journal_apple.sh ios-device --ex
   --native-manifest ../native-input.json --lui-package /path/to/lui/platform/apple \
   --cache-dir ../journal-build-cache --sign-identity CERTIFICATE_SHA1 \
   --provisioning-profile /path/to/device.mobileprovision \
+  --share-provisioning-profile /path/to/share-device.mobileprovision \
   --sign-entitlements /path/to/device.entitlements --build-number 1.2.3
 ```
+
+The app and Share Extension device profiles must both grant `group.com.logseq.journal`.
 
 To produce native evidence without an unrelated macOS App build:
 
