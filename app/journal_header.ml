@@ -263,6 +263,7 @@ type presentation =
   ; local_deletion_available : bool
   ; capture_enabled : bool
   ; composer_open : bool
+  ; scroll_visible : bool
   }
 
 let sync_active = function
@@ -300,6 +301,7 @@ let view_impl
       ; local_deletion_available
       ; capture_enabled
       ; composer_open = false
+      ; scroll_visible
       }
   in
   let dynamic ~equal build =
@@ -553,7 +555,8 @@ let view_impl
         ~key:(Ui.Key.string "journal-native-bottom-bar")
         ~props_for:(fun presentation ->
           props ~mode:"bottom-bar" ~active:(context = Context.Favorites)
-            ~controls:presentation.capture_enabled ~composerOpen:presentation.composer_open ~visible:scroll_visible ())
+            ~controls:presentation.capture_enabled ~composerOpen:presentation.composer_open
+            ~visible:presentation.scroll_visible ())
         ~on_event:(fun action ->
           let invoke handler =
             Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit

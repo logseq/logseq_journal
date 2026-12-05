@@ -27,6 +27,7 @@ type presentation =
   ; local_deletion_available : bool
   ; capture_enabled : bool
   ; composer_open : bool
+  ; scroll_visible : bool
   }
 
 (** Set [composer_open] while the inline composer occupies the bottom of the

@@ -9785,7 +9785,8 @@ let start
     ; error_available=error_info_available state
     ; local_deletion_available=local_deletion_available state
     ; capture_enabled=state.write_enabled && state.pending_delete=None && state.pending_status=None && not(capture_saving state)
-    ; composer_open=(state.modal = Capture_sheet || state.modal = Append_sheet) }
+    ; composer_open=(state.modal = Capture_sheet || state.modal = Append_sheet)
+    ; scroll_visible=Journal_timeline_state.jump_down_available state.timeline }
   in
   let view context model_signal _send =
     let materialized=ref [] in
