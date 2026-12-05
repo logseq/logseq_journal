@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Resolve/pin locked CI checkouts or describe their native switch cache identity."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -333,21 +334,25 @@ def main():
     if not packages:
         raise ValueError("no locked Git dependencies found")
 
-    checkouts = {}
+    def resolve(source):
+        repository, separator, ref = source.rpartition("#")
+        if not separator or not repository.startswith("https://github.com/"):
+            raise ValueError(f"expected an explicit public GitHub ref: {source}")
+        name = repository.rsplit("/", 1)[-1].removesuffix(".git")
+        directory = Path(".ci-deps") / (name + "-" + hashlib.sha256(source.encode()).hexdigest()[:10])
+        directory.mkdir(parents=True, exist_ok=True)
+        run("git", "init", "--quiet", str(directory))
+        run("git", "-C", str(directory), "fetch", "--quiet", "--depth", "1", repository, ref)
+        run("git", "-C", str(directory), "checkout", "--quiet", "--detach", "FETCH_HEAD")
+        sha = subprocess.check_output(["git", "-C", str(directory), "rev-parse", "HEAD"], text=True).strip()
+        return directory, sha
+
+    ordered = sorted(packages.items())
+    sources = list(dict.fromkeys(source for _, source in ordered))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        checkouts = dict(zip(sources, pool.map(resolve, sources)))
     records = []
-    for package, source in sorted(packages.items()):
-        if source not in checkouts:
-            repository, separator, ref = source.rpartition("#")
-            if not separator or not repository.startswith("https://github.com/"):
-                raise ValueError(f"expected an explicit public GitHub ref: {source}")
-            name = repository.rsplit("/", 1)[-1].removesuffix(".git")
-            directory = Path(".ci-deps") / (name + "-" + hashlib.sha256(source.encode()).hexdigest()[:10])
-            directory.mkdir(parents=True, exist_ok=True)
-            run("git", "init", "--quiet", str(directory))
-            run("git", "-C", str(directory), "fetch", "--quiet", "--depth", "1", repository, ref)
-            run("git", "-C", str(directory), "checkout", "--quiet", "--detach", "FETCH_HEAD")
-            sha = subprocess.check_output(["git", "-C", str(directory), "rev-parse", "HEAD"], text=True).strip()
-            checkouts[source] = (directory, sha)
+    for package, source in ordered:
         directory, sha = checkouts[source]
         records.append({"package": package, "source": "git+" + source, "resolved_sha": sha, "checkout": str(directory)})
     report.parent.mkdir(parents=True, exist_ok=True)
