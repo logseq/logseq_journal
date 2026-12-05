@@ -110,6 +110,11 @@ val session_id : t -> ID.Text_input.session_id
 val composer_revision : t -> int64
 val reveal_id : t -> string option
 
+(** Monotonic native scroll token paired with [reveal_id]. Bottom jumps and
+    child reveal commands share this sequence because the native list accepts
+    only strictly increasing tokens. *)
+val reveal_token : t -> int64 option
+
 (** Active native scroll-to-bottom command as a token and native row key. *)
 val bottom_scroll : t -> (int64 * string) option
 

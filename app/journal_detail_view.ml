@@ -130,18 +130,19 @@ module Detail_list = struct
              ~animated:true
              ())
       | None ->
-        Option.map
-          (fun id ->
-             V.Native_list.scroll_request
-               ~token:(Journal_detail.composer_revision detail)
-               ~target:
-                 (V.Native_list.target
-                    ~section:(Ui.Key.string "outline")
-                    ~row_path:[ Ui.Key.string ("block:" ^ id) ])
-               ~anchor:Bottom
-               ~animated:false
-               ())
-          (Journal_detail.reveal_id detail)
+        (match Journal_detail.reveal_id detail, Journal_detail.reveal_token detail with
+         | Some id, Some token ->
+           Some
+             (V.Native_list.scroll_request
+                ~token
+                ~target:
+                  (V.Native_list.target
+                     ~section:(Ui.Key.string "outline")
+                     ~row_path:[ Ui.Key.string ("block:" ^ id) ])
+                ~anchor:Bottom
+                ~animated:false
+                ())
+         | Some _, None | None, Some _ | None, None -> None)
     in
     V.Native_list.vertical
       ~key

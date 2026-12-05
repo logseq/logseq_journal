@@ -888,7 +888,7 @@ let test_timeline_options_menu () =
     ~context:Journal_header.Context.journals ~sync_phase:None ~sync_error:None
     ~on_error_info:None ~on_account_action:(Some (fun action -> actions := action :: !actions))
     ~local_deletion_available:true ~filter_control:None ~on_journals:ignored ~on_favorites:ignored
-    ~on_capture:ignored ~on_scroll_down:None ~capture_enabled:true ~capture_expanded:None
+    ~on_capture:ignored ~scroll_visible:true ~on_scroll_down:None ~capture_enabled:true ~capture_expanded:None
     ~body:(V.Body.static (V.text "content")) in
   with_mounted (V.Body.Private.to_widget view) (fun app ops ->
     let trigger = List.find_map (function
@@ -1450,6 +1450,52 @@ let test_detail_bottom_scroll_state () =
   require
     (Journal_detail.bottom_scroll completed = None)
     "Detail bottom scroll completion did not retire its command"
+;;
+
+let test_detail_reveal_token_survives_bottom_scroll () =
+  let root = block ~child_count:0 () in
+  let detail =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 1L
+         ; projection = { root; children = { blocks = []; continuation = None } }
+         })
+  in
+  let bottomed = (Journal_detail.Test.step detail Journal_detail.Request_bottom).next in
+  let bottom_token, _ = Option.get (Journal_detail.bottom_scroll bottomed) in
+  let bottom_completed =
+    Journal_detail.complete_reveal bottomed ~token:bottom_token ~outcome:Ui.Event.Payload.Succeeded
+  in
+  let edited =
+    (Journal_detail.Test.step bottom_completed (Journal_detail.Edit_child_source "Appended")).next
+  in
+  let saving, request =
+    Journal_detail.admit_child
+      edited
+      ~mutation_id:"20000000-0000-4000-9000-000000000002"
+      ~calendar_generation:2L
+      ~block_id:"20000000-0000-4000-a000-000000000002"
+      ~sibling_order:"000000000002"
+      ~creation_time
+  in
+  require (Option.is_some request) "Detail child admission did not emit its create request";
+  let child =
+    block
+      ~id:"20000000-0000-4000-a000-000000000002"
+      ~parent_id:(Journal_model.id root)
+      ~source:"Appended"
+      ~child_count:0
+      ()
+  in
+  let parent = block ~child_count:1 () in
+  let created =
+    (Journal_detail.Test.step saving (Journal_detail.Child_created { child; parent })).next
+  in
+  match Journal_detail.reveal_token created with
+  | Some token when token > bottom_token -> ()
+  | Some token ->
+    fail "append reveal token %Ld did not exceed bottom scroll token %Ld" token bottom_token
+  | None -> fail "append completion did not publish a reveal token"
 ;;
 
 let test_reference_body_and_summary () =
@@ -3412,6 +3458,7 @@ let tests =
   ; "shared mldoc title runs", test_mldoc_titles_share_runs
   ; "graph tags choose block presentation", test_tags_choose_block_presentation
   ; "detail bottom scroll state", test_detail_bottom_scroll_state
+  ; "detail reveal token survives bottom scroll", test_detail_reveal_token_survives_bottom_scroll
   ; "UUID reference body and summary", test_reference_body_and_summary
   ; "status and tags mount", test_status_and_tags_mount
   ; "preloaded Timeline creator", test_preloaded_timeline_creator_survives_presentation_reset

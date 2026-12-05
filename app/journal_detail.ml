@@ -55,10 +55,11 @@ type t =
   ; child_error : string option
   ; composer_revision : int64
   ; reveal_id : string option
+  ; reveal_token : int64 option
   ; reveal_outcome : Ui.View.Native_list.outcome option
+  ; scroll_revision : int64
   ; at_bottom : bool
   ; bottom_scroll : (int64 * string) option
-  ; next_bottom_scroll : int64
   }
 
 type child_admission =
@@ -126,6 +127,7 @@ let equal_presentation (left : t) (right : t) =
       && left.child_error = right.child_error
       && left.composer_revision = right.composer_revision
       && left.reveal_id = right.reveal_id
+      && left.reveal_token = right.reveal_token
       && left.at_bottom = right.at_bottom
       && left.bottom_scroll = right.bottom_scroll)
 ;;
@@ -239,10 +241,11 @@ let initial { session_number; projection = detail } : (t, init_error) result =
   ; child_error = None
   ; composer_revision = 0L
   ; reveal_id = None
+  ; reveal_token = None
   ; reveal_outcome = None
+  ; scroll_revision = Int64.add (Int64.mul session_number 1_000_000L) 500_000L
   ; at_bottom = false
   ; bottom_scroll = None
-  ; next_bottom_scroll = Int64.add (Int64.mul session_number 1_000_000L) 500_000L
   }
 ;;
 
@@ -258,6 +261,7 @@ let mode (t : t) = t.mode
 let session_id (t : t) = ID.Text_input.Session_id.of_int64 t.session_number
 let composer_revision (t : t) = t.composer_revision
 let reveal_id (t : t) = t.reveal_id
+let reveal_token (t : t) = t.reveal_token
 let bottom_scroll (t : t) = t.bottom_scroll
 let at_bottom (t : t) = t.at_bottom
 let child_capture (t : t) = t.child_capture
@@ -658,7 +662,9 @@ let complete_child (t : t) ~child ~parent =
       ; child_error = None
       ; composer_revision = Int64.succ t.composer_revision
       ; reveal_id = Some id
+      ; reveal_token = Some (Int64.succ t.scroll_revision)
       ; reveal_outcome = None
+      ; scroll_revision = Int64.succ t.scroll_revision
       })
   else t
 ;;
@@ -680,11 +686,11 @@ let step (t : t) = function
     (match last_key with
      | None -> no_effect t
      | Some key ->
-       let token = Int64.succ t.next_bottom_scroll in
+       let token = Int64.succ t.scroll_revision in
        no_effect
          { t with
            bottom_scroll = Some (token, key)
-         ; next_bottom_scroll = token
+         ; scroll_revision = token
          })
   | Append_failed (block_id, message) ->
     no_effect (if pending_child t.pending block_id then fail_child_attempt t message else t)
@@ -1045,8 +1051,8 @@ let complete_reveal t ~token ~outcome =
   | Some (active, _) when active = token ->
     { t with bottom_scroll = None }
   | Some _ | None ->
-    if t.reveal_id <> None && token = t.composer_revision
-    then { t with reveal_id = None; reveal_outcome = Some outcome }
+    if t.reveal_id <> None && t.reveal_token = Some token
+    then { t with reveal_id = None; reveal_token = None; reveal_outcome = Some outcome }
     else t
 ;;
 
@@ -1344,6 +1350,8 @@ struct
       && current.continuation = None
       && next.child_error = None
       && next.reveal_id = Some child_id
+      && next.reveal_token = Some (Int64.succ t.scroll_revision)
+      && next.scroll_revision = Int64.succ t.scroll_revision
       && next.composer_revision = Int64.succ t.composer_revision
       && next.session_number =
          Int64.succ
@@ -1364,7 +1372,8 @@ struct
     && (match event with Observe_visible_range _ -> true | _ -> t.visible_range = next.visible_range)
     && (match event with Observe_bottom _ -> true | _ -> t.at_bottom = next.at_bottom)
     && (match event with Request_bottom -> true | _ -> t.bottom_scroll = next.bottom_scroll)
-    && (match event with Request_bottom -> true | _ -> t.next_bottom_scroll = next.next_bottom_scroll)
+    && (match event with Request_bottom | Child_created _ -> true | _ -> t.scroll_revision = next.scroll_revision)
+    && (match event with Child_created _ -> true | _ -> t.reveal_token = next.reveal_token)
     && (match event with
         | Observe_visible_range (first, last) ->
           let first = max 0L first in
@@ -1379,12 +1388,18 @@ struct
           (match last_key with
            | None -> unchanged
            | Some key ->
-             let token = Int64.succ t.next_bottom_scroll in
+             let token = Int64.succ t.scroll_revision in
              effects = []
              && next.bottom_scroll = Some (token, key)
-             && next.next_bottom_scroll = token
+             && next.scroll_revision = token
              && same_outline t next
-             && same_composer t next)
+             && next.mode = t.mode
+             && next.pending = t.pending
+             && next.child_capture == t.child_capture
+             && next.child_error = t.child_error
+             && next.composer_revision = t.composer_revision
+             && next.reveal_id = t.reveal_id
+             && next.reveal_outcome = t.reveal_outcome)
         | Load_next ->
           (match next_automatic_load t with
            | Some id -> check_load t next effects ~automatic:true id
