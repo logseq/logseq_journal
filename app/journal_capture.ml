@@ -148,6 +148,7 @@ type t =
   ; retry_identity_locked : bool
   ; retained_chain : Journal_graph_mutation_confirmation.Pure_insertion.t option
   ; pending_attachments : Journal_asset_import.staged list
+  ; shared_draft : (string * Journal_time.t) option
   }
 
 type transition = { next : t; effects : output_instruction list }
@@ -163,6 +164,7 @@ let initial ({ session_number; source } : config) : (t, init_error) result =
     ; retry_identity_locked = false
     ; retained_chain = None
     ; pending_attachments = []
+    ; shared_draft = None
     }
 ;;
 
@@ -172,6 +174,8 @@ let accepted_local_revision t = Editor.accepted_local_revision t.editor
 let update_mode t = Editor.update_mode t.editor
 let value t = Editor.value t.editor
 let source t = Editor.source t.editor
+let shared_draft t = t.shared_draft
+let with_shared_draft t ~id ~time = { t with shared_draft = Some (id, time) }
 let task_state t = t.task_state
 let bot_page t = t.bot_page
 let bot_page_uuid t =
@@ -512,6 +516,7 @@ module Test : Stm_spec.TEST
     && expected.retry_identity_locked = actual.retry_identity_locked
     && Option.equal ( == ) expected.retained_chain actual.retained_chain
     && expected.pending_attachments = actual.pending_attachments
+    && expected.shared_draft = actual.shared_draft
   ;;
 
   let normalized_edit t (edit : Ui.Event.Payload.text_edit) =

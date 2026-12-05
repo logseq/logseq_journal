@@ -19,6 +19,7 @@ existing Fastlane lanes. Required environment variables:
   RELEASE_CACHE             reusable, exclusively owned archive cache
   RELEASE_STATE             durable TestFlight attempt state directory
   EXISTING_APPSTORE_PROFILE existing Journal App Store provisioning profile
+  EXISTING_SHARE_APPSTORE_PROFILE existing Journal Share Extension provisioning profile
   EXISTING_CERTIFICATE_SHA1 existing Apple Distribution certificate SHA1
 
 Optional: VERSION (defaults to apple/Info.plist), WAIT_TIMEOUT (default 3600).
@@ -37,7 +38,7 @@ if [[ "${1:-}" == '--help' || "${1:-}" == '-h' ]]; then
   exit 0
 fi
 
-required=(MAIN_WORKTREE DEVICE_RECEIPT LUI_PACKAGE RELEASE_DIR RELEASE_CACHE RELEASE_STATE EXISTING_APPSTORE_PROFILE EXISTING_CERTIFICATE_SHA1)
+required=(MAIN_WORKTREE DEVICE_RECEIPT LUI_PACKAGE RELEASE_DIR RELEASE_CACHE RELEASE_STATE EXISTING_APPSTORE_PROFILE EXISTING_SHARE_APPSTORE_PROFILE EXISTING_CERTIFICATE_SHA1)
 for name in "${required[@]}"; do
   [[ -n "${!name:-}" ]] || fail "missing required environment variable $name"
 done
@@ -57,6 +58,7 @@ RELEASE_DIR=$(absolute_path "$RELEASE_DIR")
 RELEASE_CACHE=$(absolute_path "$RELEASE_CACHE")
 RELEASE_STATE=$(absolute_path "$RELEASE_STATE")
 EXISTING_APPSTORE_PROFILE=$(absolute_path "$EXISTING_APPSTORE_PROFILE")
+EXISTING_SHARE_APPSTORE_PROFILE=$(absolute_path "$EXISTING_SHARE_APPSTORE_PROFILE")
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
@@ -80,6 +82,7 @@ assert_external "$RELEASE_STATE" 'RELEASE_STATE must stay outside the automation
 [[ -f "$DEVICE_RECEIPT" ]] || fail 'DEVICE_RECEIPT does not exist'
 [[ -d "$LUI_PACKAGE" ]] || fail 'LUI_PACKAGE does not exist'
 [[ -f "$EXISTING_APPSTORE_PROFILE" ]] || fail 'EXISTING_APPSTORE_PROFILE does not exist'
+[[ -f "$EXISTING_SHARE_APPSTORE_PROFILE" ]] || fail 'EXISTING_SHARE_APPSTORE_PROFILE does not exist'
 [[ ! -e "$RELEASE_DIR" ]] || fail 'RELEASE_DIR already exists; use an unused release directory'
 [[ "$EXISTING_CERTIFICATE_SHA1" =~ ^[0-9A-Fa-f]{40}$ ]] || fail 'EXISTING_CERTIFICATE_SHA1 must be a certificate SHA1'
 
@@ -149,7 +152,7 @@ run_step archive bundle exec fastlane ios archive \
 
 run_step export bundle exec fastlane ios export \
   "prepared:$RELEASE_DIR/prepared" "archive:$RELEASE_DIR/Journal.xcarchive" \
-  "output:$RELEASE_DIR/export" "profile:$EXISTING_APPSTORE_PROFILE" \
+  "output:$RELEASE_DIR/export" "profile:$EXISTING_APPSTORE_PROFILE" "share_profile:$EXISTING_SHARE_APPSTORE_PROFILE" \
   "identity:$EXISTING_CERTIFICATE_SHA1"
 
 IPA="$RELEASE_DIR/export/Journal.ipa"

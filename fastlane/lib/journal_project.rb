@@ -15,6 +15,12 @@ module JournalRelease
       settings['TARGETED_DEVICE_FAMILY']=='1' && settings['PRODUCT_BUNDLE_IDENTIFIER']==BUNDLE && settings['OTHER_LDFLAGS']==expected_flags
     end
     raise Failure, 'Prepared project target or native link inputs changed' unless valid
+    share=project.targets.find { |t| t.name=='JournalShare' }
+    raise Failure, 'Prepared project is missing the Journal share extension' unless share &&
+      share.product_type=='com.apple.product-type.app-extension' &&
+      share.build_configurations.all? { |config| config.build_settings['PRODUCT_BUNDLE_IDENTIFIER']==SHARE_BUNDLE } &&
+      target.copy_files_build_phases.any? { |phase| phase.dst_subfolder_spec=='13' &&
+        phase.files.any? { |file| file.file_ref==share.product_reference } }
     info=Plist.parse_xml(File.read(File.join(prepared,'Info.plist')),marshal: false)
     validate_info!(info.merge('CFBundleIdentifier'=>BUNDLE,'DTPlatformName'=>'iphoneos'),version: inputs.fetch('version'),build: inputs.fetch('build'),source_sha: inputs.fetch('source_sha'),experimental: inputs.fetch('experimental'))
     [prepared,inputs]
@@ -50,7 +56,6 @@ module JournalRelease
     raise Failure, 'Source encryption declaration missing or changed' unless info['ITSAppUsesNonExemptEncryption']==false
     info.merge!('CFBundleExecutable'=>'$(EXECUTABLE_NAME)','CFBundleIdentifier'=>'$(PRODUCT_BUNDLE_IDENTIFIER)',
       'CFBundleShortVersionString'=>version,'CFBundleVersion'=>build,'UIDeviceFamily'=>[1],
-      'CFBundleURLTypes'=>[{'CFBundleURLName'=>'com.logseq.journal.auth','CFBundleURLSchemes'=>['logseqjournal']}],
       'JournalSourceRevision'=>manifest.fetch('source_sha'),'JournalBuildMode'=>'experimental-host-restamp',
       'JournalCrossABIValidated'=>false,'JournalOCamlRuntimeOrigin'=>'host-arm64-restamp',
       'JournalNativeConfiguration'=>manifest.fetch('inputs').fetch('flags').fetch('configuration'),'JournalArchiveConfiguration'=>'Release')
@@ -82,6 +87,7 @@ module JournalRelease
         'SDKROOT'=>'iphoneos','SUPPORTED_PLATFORMS'=>'iphoneos','ARCHS'=>'arm64',
         'IPHONEOS_DEPLOYMENT_TARGET'=>'26.0','TARGETED_DEVICE_FAMILY'=>'1','SWIFT_VERSION'=>'6.0',
         'INFOPLIST_FILE'=>File.join(output,'Info.plist'),'GENERATE_INFOPLIST_FILE'=>'NO',
+        'CODE_SIGN_ENTITLEMENTS'=>File.join(root,'config/entitlements/ios-release.entitlements'),
         'MARKETING_VERSION'=>version,'CURRENT_PROJECT_VERSION'=>build,'CODE_SIGNING_ALLOWED'=>'NO',
         'CODE_SIGN_STYLE'=>'Manual','SKIP_INSTALL'=>'NO','DEBUG_INFORMATION_FORMAT'=>'dwarf-with-dsym',
         'SWIFT_OPTIMIZATION_LEVEL'=>(config.name=='Release' ? '-O' : '-Onone'),
@@ -89,6 +95,25 @@ module JournalRelease
         'LD_GENERATE_MAP_FILE'=>'YES','COPY_PHASE_STRIP'=>'NO','STRIP_INSTALLED_PRODUCT'=>'NO',
         'OTHER_LDFLAGS'=>['$(inherited)',manifest.fetch('native_object').fetch('path'),manifest.fetch('production_link').fetch('target_c').fetch('path'),'-lsqlite3'])
     end
+    share=project.new_target(:app_extension,'JournalShare',:ios,'26.0')
+    share.add_file_references([
+      group.new_file(File.join(root,'apple/ShareExtension/ShareViewController.swift')),
+      group.files.find { |ref| ref.path.end_with?('/swift/JournalShareLocation.swift') }
+    ])
+    share.build_configurations.each do |config|
+      config.build_settings.merge!('PRODUCT_NAME'=>'JournalShare','PRODUCT_BUNDLE_IDENTIFIER'=>SHARE_BUNDLE,
+        'SDKROOT'=>'iphoneos','SUPPORTED_PLATFORMS'=>'iphoneos','ARCHS'=>'arm64',
+        'IPHONEOS_DEPLOYMENT_TARGET'=>'26.0','TARGETED_DEVICE_FAMILY'=>'1','SWIFT_VERSION'=>'6.0',
+        'INFOPLIST_FILE'=>File.join(root,'apple/ShareExtension/Info.plist'),'GENERATE_INFOPLIST_FILE'=>'NO',
+        'CODE_SIGN_ENTITLEMENTS'=>File.join(root,'config/entitlements/ios-share.entitlements'),
+        'MARKETING_VERSION'=>version,'CURRENT_PROJECT_VERSION'=>build,'CODE_SIGNING_ALLOWED'=>'NO',
+        'CODE_SIGN_STYLE'=>'Manual','SKIP_INSTALL'=>'YES','APPLICATION_EXTENSION_API_ONLY'=>'YES',
+        'SUPPORTS_MACCATALYST'=>'NO')
+    end
+    target.add_dependency(share)
+    embed=target.new_copy_files_build_phase('Embed App Extensions')
+    embed.dst_subfolder_spec='13'
+    embed.add_file_reference(share.product_reference).settings={'ATTRIBUTES'=>['RemoveHeadersOnCopy']}
     project.save
     scheme=Xcodeproj::XCScheme.new; scheme.add_build_target(target); scheme.set_launch_target(target)
     scheme.archive_action.build_configuration='Release'; scheme.save_as(project.path,'Journal',true)

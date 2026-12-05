@@ -105,3 +105,18 @@ module Draft_store : sig
     val close : t -> (unit, string) result
   end
 end
+
+(** Local handoff from the iOS share extension. Acknowledge only after the
+    account's Capture snapshot has been flushed successfully. *)
+module Share_inbox : sig
+  type destination
+  type item
+  val unwrap_startup : string -> string option * string
+  val destination : binding:local_account_binding -> graph:string -> destination
+  val publish : string -> destination option -> (unit, string) result
+  val id : item -> string
+  val for_destination : destination -> item -> bool
+  val pending : string -> (item list * bool, string) result
+  val stage : string -> item -> session_number:int64 -> (Journal_capture.t, string) result
+  val acknowledge : string -> item -> (unit, string) result
+end

@@ -302,6 +302,8 @@ type state =
   ; capture_error : capture_failure option
   ; capture_error_owner : composer_owner option
   ; timeline_notice : timeline_notice option
+  ; pending_shares : int
+  ; share_error : string option
   ; detail_copy_feedback : detail_copy_feedback option
   ; write_enabled : bool
   ; graph_ready : bool
@@ -504,6 +506,8 @@ let root_startup_state =
   ; capture_error = None
   ; capture_error_owner = None
   ; timeline_notice = None
+  ; pending_shares = 0
+  ; share_error = None
   ; detail_copy_feedback = None
   ; write_enabled = false
   ; graph_ready = false
@@ -4153,6 +4157,7 @@ let start
       ~calendar_sampler
       ~filter_preferences
       ~initial_asset_settings
+      ~share_inbox
       ~client
       ~platform_code
       ~host_code
@@ -6747,6 +6752,7 @@ let start
   in
   let flush_restart_drafts = ref (fun () -> ()) in
   let calendar_foreground = ref true in
+  let refresh_share_inbox = ref true in
   let sample_calendar () =
     Effect.of_thunk (fun () -> Journal_calendar.Sampler.sample calendar_sampler)
   in
@@ -6761,6 +6767,7 @@ let start
         ~f:(fun () -> send_manager (Graph_service.Set_foreground false))
     | Ok (Foreground_resumed _) ->
       calendar_foreground := true;
+      refresh_share_inbox := true;
       Effect.bind (set_state (fun state -> {state with startup_presentation=
         step_startup_presentation state.startup_presentation (Foreground true)}))
       ~f:(fun () -> Effect.bind (sample_calendar ()) ~f:(function
@@ -7503,7 +7510,11 @@ let start
                  })
              | Ok calendar ->
                Journal_graph_runtime.set_calendar (!graph_runtime_cell) calendar;
-               let creation_time = Journal_time.of_calendar calendar |> Result.get_ok in
+               let creation_time =
+                 match Journal_capture.shared_draft capture with
+                 | Some (_, time) -> time
+                 | None -> Journal_time.of_calendar calendar |> Result.get_ok
+               in
                let number = snapshot.next_local_sequence in
                let admission =
                  with_block_identity
@@ -8772,6 +8783,7 @@ let start
         items(Journal_routes.recovery_captures draft.append_drafts))saved []
     |> List.filter(fun(draft:Draft_store.draft)->Journal_capture.source draft.capture<>""
       || Option.is_some (Journal_capture.bot_page draft.capture)
+      || Option.is_some (Journal_capture.shared_draft draft.capture)
       || Journal_capture.pending_attachments draft.capture<>[] || Journal_capture.retry_identity_locked draft.capture) in
   let same_draft_state left right =
     left.graph_state.graph_id=right.graph_state.graph_id
@@ -8843,6 +8855,104 @@ let start
     |Some _->match flush_drafts () with
       |Ok()->()
       |Error cause->send_action(Update(fun state->draft_failure state cause,Effect.ignore)));
+  let reconcile_shares =
+    let module Inbox = Journal_platform.Share_inbox in
+    let destination = ref None in
+    let pending = ref [] in
+    let error = ref None in
+    let failed = ref false in
+    let report_error message =
+      error := Some message;
+      failed := true in
+    let capture_available state =
+      state.write_enabled
+      && not state.graph_picker_open
+      && not state.asset_settings_open
+      && not state.capture_picker_armed
+      && (state.modal = No_modal || state.modal = Capture_sheet) in
+    let present_capture state =
+      let state =
+        if Journal_routes.destination state.routes = Journals then state
+        else select_destination state Journals in
+      { state with routes = route_state state.routes Pop_to_root; modal = Capture_sheet } in
+    let empty_draft capture =
+      Journal_capture.phase capture = Editing
+      && Journal_capture.source capture = ""
+      && Journal_capture.pending_attachments capture = []
+      && Journal_capture.task_state capture = No_status
+      && Option.is_none (Journal_capture.bot_page capture)
+      && Option.is_none (Journal_capture.shared_draft capture)
+      && not (Journal_capture.retry_identity_locked capture) in
+    fun state ->
+      match share_inbox with
+      | None -> state
+      | Some root ->
+        let scope =
+          match !coordination_account, state.graph_state.graph_id, state.manager with
+          | Some (Some user_id), Some graph, Some manager
+            when manager.selected_graph = Some graph
+              && manager.startup.local_access = Local_available
+              && not (Account_pure_lifecycle.waiting !account_lifecycle) ->
+            let binding : Journal_platform.local_account_binding =
+              { user_id; managed_sync_origin = !managed_sync_origin } in
+            Some (Inbox.destination ~binding ~graph:(Logseq_db_types.Graph_types.Uuid.to_string graph))
+          | _ -> None in
+        if !refresh_share_inbox || !destination <> Some scope then (
+          refresh_share_inbox := false;
+          destination := Some scope;
+          pending := [];
+          error := None;
+          failed := false;
+          (match Inbox.publish root scope with
+           | Ok () -> ()
+           | Error _ -> report_error "Journal couldn’t update the share destination.");
+          match scope with
+          | None -> ()
+          | Some scope ->
+            (match Inbox.pending root with
+             | Error _ -> report_error "Journal couldn’t read pending shares."
+             | Ok (items, invalid) ->
+               pending := List.filter (Inbox.for_destination scope) items;
+               if invalid then error := Some "Journal couldn’t read a shared draft."));
+        let acknowledge item =
+          match Inbox.acknowledge root item with
+          | Ok () -> pending := List.filter (fun next -> Inbox.id next <> Inbox.id item) !pending
+          | Error _ -> report_error "Journal couldn’t clear the prepared share." in
+        let state =
+          match !pending, !draft_writer with
+          | item :: _, Some _ when !calendar_foreground && not !failed && not !draft_storage_blocked ->
+            let resumed = Option.fold ~none:false ~some:(fun capture ->
+              match Journal_capture.shared_draft capture with
+              | Some (id, _) -> id = Inbox.id item
+              | None -> false) state.direct_capture in
+            if resumed then (
+              (* A restart may have happened after the snapshot commit and before acknowledgment. *)
+              (match flush_drafts () with
+               | Ok () -> acknowledge item
+               | Error _ -> report_error "Journal couldn’t recover the prepared share.");
+              if capture_available state then present_capture state else state)
+            else if capture_available state && Option.fold ~none:true ~some:empty_draft state.direct_capture then (
+              match Inbox.stage root item ~session_number:state.next_local_sequence with
+              | Error _ ->
+                report_error "Journal couldn’t prepare the shared draft.";
+                state
+              | Ok capture ->
+                let prepared =
+                  { state with direct_capture = Some capture
+                  ; capture_error = None; capture_error_owner = None; capture_bot_menu = None }
+                  |> present_capture |> track_capture_session |> checkpoint_drafts in
+                (match flush_drafts () with
+                 | Ok () -> acknowledge item; prepared
+                 | Error _ ->
+                   List.iter Journal_asset_import.discard_staged_file
+                     (Journal_capture.pending_attachments capture);
+                   last_draft_state := None;
+                   report_error "Journal couldn’t save the shared draft locally.";
+                   state))
+            else state
+          | _ -> state in
+        { state with pending_shares = List.length !pending; share_error = !error }
+  in
   before_transition_effect := (fun before next->
     let previous=draft_snapshot before in
     let submitting=List.exists(fun(draft:Draft_store.draft)->
@@ -8864,7 +8974,7 @@ let start
       |Some _->Error "Draft recovery is blocked for this account."));
   let update_without_checkpoint = update in
   let update state action =
-    let next=checkpoint_drafts(update_without_checkpoint state action) in
+    let next=update_without_checkpoint state action |> checkpoint_drafts |> reconcile_shares in
     state_ref:=next;
     (* A stationary native list may have reported its range while offline.
        Keep the bounds, then resolve them against the latest permitted catalog. *)
@@ -8899,6 +9009,8 @@ let start
   in
   let equal_capture_presentation left right =
     left.direct_capture == right.direct_capture
+    && left.pending_shares = right.pending_shares
+    && left.share_error = right.share_error
     && left.capture_bot_menu == right.capture_bot_menu
     && current_composer_owner left = current_composer_owner right
     && (let owner = current_composer_owner left in
@@ -9177,6 +9289,22 @@ let start
       | Capture_sheet when state.environment.platform = "ios" ->
         Option.map
           (fun content ->
+             let extra =
+               match Option.bind state.direct_capture Journal_capture.shared_draft with
+               | None -> []
+               | Some (_, time) ->
+                 let day = Journal_time.local_day time in
+                 [V.feedback_banner ~message:(Printf.sprintf "Journal date: %04d-%02d-%02d"
+                   (day / 10000) (day / 100 mod 100) (day mod 100)) ()] in
+             let share_status =
+               match state.share_error, state.pending_shares with
+               | Some message, _ -> [V.feedback_banner ~kind:`error ~message ()]
+               | None, 0 -> []
+               | None, count -> [V.feedback_banner ~message:(Printf.sprintf
+                   "%d pending %s" count (if count = 1 then "share" else "shares")) ()] in
+             let content = match extra, share_status with
+               | [], [] -> content
+               | _ -> V.column ~spacing:0. (extra @ share_status @ [content]) in
              V.of_lui
                (Journal_lui_native.mount ~key:"journal-capture-presentation"
                   ~payload:{|{"mode":"capture-presentation"}|}
@@ -9329,11 +9457,22 @@ let start
         "feedback"
         ~equal:(fun left right ->
           left.timeline_notice = right.timeline_notice
+          && left.pending_shares = right.pending_shares
+          && left.share_error = right.share_error
           && left.failed_capture_imports == right.failed_capture_imports)
         (fun current ->
            (* Keep the same inset/body owner while its visibility changes.
               Wrapping retained root content lets native safe-area layout
               reserve room for Capture and navigation above the feedback. *)
+           let root =
+             match current.share_error, current.pending_shares with
+             | None, 0 -> root
+             | error, count ->
+               let banner = match error with
+                 | Some message -> V.feedback_banner ~kind:`error ~message ()
+                 | None -> V.feedback_banner ~message:(Printf.sprintf
+                     "%d pending %s" count (if count = 1 then "share" else "shares")) () in
+               V.column ~spacing:0. [banner; root] in
            operation_feedback ~scope:"root" ~state:current dispatch (V.Body.static root))
     in
     let navigator =
@@ -9989,6 +10128,7 @@ let create
     Printexc.record_backtrace true;
     let initial_asset_settings, payload = Journal_asset_settings.unwrap_startup payload in
     let filter_preferences, payload = Timeline_filter_preferences.unwrap_startup payload in
+    let share_inbox, payload = Journal_platform.Share_inbox.unwrap_startup payload in
     (match decode_config (Bytes.of_string payload) with
      | Error source -> raise (Journal_bridge.initialization_failure Decode_startup source)
      | Ok config ->
@@ -10008,6 +10148,7 @@ let create
                   ~calendar_sampler:(calendar_sampler ())
                   ~filter_preferences
                   ~initial_asset_settings
+                  ~share_inbox
                   ~client
                   ~platform_code
                   ~host_code);

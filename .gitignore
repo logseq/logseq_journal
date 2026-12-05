@@ -16,7 +16,8 @@
 /_bisect_ppx_coverage/
 
 # Generated SwiftUI hosts and native artifact staging
-/apple/
+/apple/*
+!/apple/ShareExtension/
 /.bonsai-swiftui/
 /swift/.build/
 

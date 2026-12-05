@@ -48,12 +48,13 @@ platform :ios do
     prepared_inputs(o)
     app=File.join(archive,'Products/Applications/JournalApp.app')
     JournalRelease.validate_info!(JournalRelease.read_plist(File.join(app,'Info.plist')),version: inputs.fetch('version'),build: inputs.fetch('build'),source_sha: inputs.fetch('source_sha'),experimental: true)
+    JournalRelease.share_extension!(app,version: inputs.fetch('version'),build: inputs.fetch('build'))
     executable=File.join(app,'JournalApp'); symbols=File.join(archive,'dSYMs/JournalApp.app.dSYM')
     ids=->(path) { JournalRelease.run!('xcrun','dwarfdump','--uuid',path).scan(/UUID: ([0-9A-F-]+) \(([^)]+)\)/).sort }
     UI.user_error!('Archive dSYM UUID mismatch') unless !ids.call(executable).empty? && ids.call(executable)==ids.call(symbols)
   end
 
-  desc 'Export using an existing Journal App Store profile and identity; never create signing credentials'
+  desc 'Export using existing App Store profiles for Journal and its share extension'
   lane :export do |o|
     prepared,inputs=prepared_inputs(o)
     archive=required_path(o,:archive); output=required_path(o,:output)
@@ -61,11 +62,15 @@ platform :ios do
     UI.user_error!('Expected a certificate SHA1, not a private key or password') unless identity.match?(/\A[0-9A-F]{40}\z/)
     profile=Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl','smime','-inform','der','-verify','-noverify','-in',profile_path),marshal: false)
     JournalRelease.validate_profile!(profile,profile.fetch('Entitlements'),identity)
+    share_profile_path=File.expand_path(o.fetch(:share_profile))
+    share_profile=Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl','smime','-inform','der','-verify','-noverify','-in',share_profile_path),marshal: false)
+    JournalRelease.validate_profile!(share_profile,share_profile.fetch('Entitlements'),identity,bundle: JournalRelease::SHARE_BUNDLE)
     identities=JournalRelease.run!('security','find-identity','-v','-p','codesigning')
     UI.user_error!('Existing Apple Distribution identity is unavailable') unless identities.lines.any? { |line| line.include?(identity) && line.include?('Apple Distribution:') }
     UI.user_error!('Export directory already exists; preserve it') if File.exist?(output)
     app=File.join(archive,'Products/Applications/JournalApp.app')
     JournalRelease.validate_info!(JournalRelease.read_plist(File.join(app,'Info.plist')),version: inputs.fetch('version'),build: inputs.fetch('build'),source_sha: inputs.fetch('source_sha'),experimental: true)
+    JournalRelease.share_extension!(app,version: inputs.fetch('version'),build: inputs.fetch('build'))
     original_path=ENV['PATH']
     begin
       # Xcode's /usr/bin/rsync delegates to `rsync` from PATH; Homebrew rsync rejects its legacy export flags.
@@ -75,7 +80,8 @@ platform :ios do
         buildlog_path: File.join(output,'logs'),export_method: 'app-store',skip_profile_detection: true,xcodebuild_formatter: '',
         export_options: {method: 'app-store-connect',destination: 'export',signingStyle: 'manual',
           teamID: JournalRelease::TEAM,signingCertificate: identity,
-          provisioningProfiles: {JournalRelease::BUNDLE=>profile.fetch('UUID')},
+          provisioningProfiles: {JournalRelease::BUNDLE=>profile.fetch('UUID'),
+            JournalRelease::SHARE_BUNDLE=>share_profile.fetch('UUID')},
           manageAppVersionAndBuildNumber: false,uploadSymbols: true})
     ensure
       ENV['PATH']=original_path

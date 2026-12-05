@@ -10,6 +10,8 @@ require 'plist'
 module JournalRelease
   class Failure < StandardError; end
   BUNDLE = 'com.logseq.journal'.freeze
+  SHARE_BUNDLE = "#{BUNDLE}.share".freeze
+  SHARE_GROUP = 'group.com.logseq.journal'.freeze
   TEAM = 'K378MFWK59'.freeze
   APP_ID = '6824952205'.freeze
   ACCOUNT = 'dev@logseq.com'.freeze
@@ -48,12 +50,13 @@ module JournalRelease
     true
   end
 
-  def self.validate_profile!(profile, entitlements, certificate_sha1)
+  def self.validate_profile!(profile, entitlements, certificate_sha1, bundle: BUNDLE)
     grants = profile.fetch('Entitlements')
-    identity = {'application-identifier'=>"#{TEAM}.#{BUNDLE}",
+    identity = {'application-identifier'=>"#{TEAM}.#{bundle}",
       'com.apple.developer.team-identifier'=>TEAM, 'get-task-allow'=>false, 'beta-reports-active'=>true}
     valid = profile['TeamIdentifier']==[TEAM] && profile['ExpirationDate'].to_time > Time.now &&
       !profile.key?('ProvisionedDevices') && !profile['ProvisionsAllDevices'] &&
+      Array(entitlements['com.apple.security.application-groups']).include?(SHARE_GROUP) &&
       identity.all? { |key,value| grants[key]==value && entitlements[key]==value }
     certs = profile.fetch('DeveloperCertificates').map { |cert| Digest::SHA1.hexdigest(cert.respond_to?(:string) ? cert.string : cert).upcase }
     valid &&= certs.include?(certificate_sha1.upcase)

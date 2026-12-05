@@ -16,6 +16,21 @@
   <string>1.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.logseq.journal.auth</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>logseqjournal</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.logseq.journal.share</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>logseqjournal-share</string></array>
+    </dict>
+  </array>
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
   <key>MinimumOSVersion</key>
