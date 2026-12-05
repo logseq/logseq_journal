@@ -6830,12 +6830,61 @@ let replace_all = Outliner.References.replace_all
 let hard_delete_artifacts database context ~now root =
   let authoritative = authoritative_database database in
   let cache = Lazy.force context.metadata in
-  let rec subtree parent =
-    child_items context parent
-    |> List.concat_map (fun (child : Types.child_member) ->
-      child.block.block.uuid :: subtree child.block.block.uuid)
+  (* db-sync expands deletion over raw block/parent descendants. Some of those
+     descendants, such as generated property values, are not journal blocks. *)
+  let descendants root =
+    let visited_uuids = Hashtbl.create 17 in
+    let visited_entities = Hashtbl.create 17 in
+    let rec loop pending acc =
+      match pending with
+      | [] -> acc
+      | `Uuid uuid :: rest ->
+        let key = Graph.Uuid.to_string uuid in
+        if Hashtbl.mem visited_uuids key
+        then loop rest acc
+        else (
+          Hashtbl.add visited_uuids key ();
+          let pending =
+            child_items context uuid
+            |> List.fold_left
+                 (fun pending (child : Types.child_member) ->
+                   `Uuid child.block.block.uuid :: pending)
+                 rest
+          in
+          let pending =
+            match cached_entity_of_uuid authoritative cache uuid with
+            | Some entity -> `Entity entity :: pending
+            | None -> pending
+          in
+          loop pending (uuid :: acc))
+      | `Entity entity :: rest ->
+        if Hashtbl.mem visited_entities entity
+        then loop rest acc
+        else (
+          Hashtbl.add visited_entities entity ();
+          let pending =
+            Datascript.datoms
+              authoritative
+              Datascript.Avet
+              ~a:"block/parent"
+              ~v:(Datascript.Ref entity)
+              ()
+            |> Seq.fold_left
+                 (fun pending (datom : Datascript.datom) ->
+                   let pending = `Entity datom.e :: pending in
+                   match cached_uuid_of_entity authoritative cache datom.e with
+                   | Some uuid -> `Uuid uuid :: pending
+                   | None -> pending)
+                 rest
+          in
+          loop pending acc)
+    in
+    loop [ `Uuid root ] []
+    |> List.filter (fun uuid -> not (Graph.Uuid.equal uuid root))
   in
-  let initial_frontier = root :: subtree root |> List.sort_uniq Graph.Uuid.compare in
+  let initial_frontier =
+    List.sort_uniq Graph.Uuid.compare (root :: descendants root)
+  in
   let frontier_entities =
     List.filter_map
       (fun uuid ->
@@ -6880,7 +6929,7 @@ let hard_delete_artifacts database context ~now root =
     comment_sources
     |> List.filter is_orphaned_comment_area
     |> List.filter_map (cached_uuid_of_entity authoritative cache)
-    |> List.concat_map (fun uuid -> uuid :: subtree uuid)
+    |> List.concat_map (fun uuid -> uuid :: descendants uuid)
   in
   let frontier =
     List.sort_uniq Graph.Uuid.compare (initial_frontier @ comment_frontier)
