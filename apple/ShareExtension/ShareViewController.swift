@@ -12,6 +12,7 @@ final class ShareViewController: UIViewController {
     let providers = items.flatMap { $0.attachments ?? [] }
     let child = UIHostingController(rootView: ShareDraftView(
       providers: providers,
+      itemText: items.compactMap { $0.attributedContentText?.string },
       title: items.count == 1 ? items.first?.attributedTitle?.string : nil,
       openJournal: { [weak self] completion in
         guard let self else { completion(false); return }
@@ -43,6 +44,7 @@ final class ShareViewController: UIViewController {
 
 private struct ShareDraftView: View {
   let providers: [NSItemProvider]
+  let itemText: [String]
   let title: String?
   let openJournal: @MainActor (@escaping @MainActor (Bool) -> Void) -> Void
   let complete: @MainActor () -> Void
@@ -76,7 +78,7 @@ private struct ShareDraftView: View {
       guard !started else { return }
       started = true
       do {
-        let draft = try await ShareDraft.prepare(providers, title: title)
+        let draft = try await ShareDraft.prepare(providers, itemText: itemText, title: title)
         try Task.checkCancellation()
         try draft.commit()
         saved = true
@@ -153,7 +155,9 @@ private final class ShareDraft {
     return destination
   }
 
-  @MainActor static func prepare(_ providers: [NSItemProvider], title: String?) async throws -> ShareDraft {
+  @MainActor static func prepare(
+    _ providers: [NSItemProvider], itemText: [String], title: String?
+  ) async throws -> ShareDraft {
     guard let root = JournalShareLocation.inbox() else { throw Failure.setup }
     let destination = try destination(root)
     let id = UUID().uuidString.lowercased()
@@ -166,6 +170,10 @@ private final class ShareDraft {
     var keep = false
     defer { if !keep { try? manager.removeItem(at: temporary) } }
     var strings: [String] = []
+    for body in itemText {
+      let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !text.isEmpty && !strings.contains(text) { strings.append(text) }
+    }
     var images: [Image] = []
     var total = 0
     guard providers.count <= 20 else { throw Failure.limit }
