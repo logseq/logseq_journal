@@ -8875,6 +8875,12 @@ let start
         if Journal_routes.destination state.routes = Journals then state
         else select_destination state Journals in
       { state with routes = route_state state.routes Pop_to_root; modal = Capture_sheet } in
+    let ensure_capture_bots state =
+      if Option.is_some state.capture_bot_menu then state
+      else
+        let state, load = load_capture_bots state in
+        Journal_pump.enqueue pump (fun () -> Effect.run load);
+        state in
     let empty_draft capture =
       Journal_capture.phase capture = Editing
       && not (Journal_capture.can_save capture)
@@ -8928,7 +8934,7 @@ let start
               (match flush_drafts () with
                | Ok () -> acknowledge item
                | Error _ -> report_error "Journal couldn’t recover the prepared share.");
-              if capture_available state then present_capture state else state)
+              if capture_available state then present_capture state |> ensure_capture_bots else state)
             else if capture_available state && Option.fold ~none:true ~some:empty_draft state.direct_capture then (
               match Inbox.stage root item ~session_number:state.next_local_sequence with
               | Error _ ->
@@ -8940,7 +8946,9 @@ let start
                   ; capture_error = None; capture_error_owner = None; capture_bot_menu = None }
                   |> present_capture |> track_capture_session |> checkpoint_drafts in
                 (match flush_drafts () with
-                 | Ok () -> acknowledge item; prepared
+                 | Ok () ->
+                   acknowledge item;
+                   ensure_capture_bots prepared
                  | Error _ ->
                    List.iter Journal_asset_import.discard_staged_file
                      (Journal_capture.pending_attachments capture);
