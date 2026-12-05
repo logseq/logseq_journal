@@ -6167,7 +6167,7 @@ let test_root_capture_placement () =
               ~context:(if favorites then Journal_header.Context.favorites else Journal_header.Context.journals)
               ~sync_phase:None ~sync_error:None ~on_error_info:None ~on_account_action:None
               ~local_deletion_available:false ~filter_control:None ~on_journals:noop ~on_favorites:noop
-              ~on_capture:noop ~on_scroll_down:None ~capture_enabled ~capture_expanded:None
+              ~on_capture:noop ~scroll_visible:true ~on_scroll_down:None ~capture_enabled ~capture_expanded:None
               ~body:(Journal_view.View.text "Root body"))) in
         Fun.protect ~finally:(fun () -> ignore (Lui_app.dispose app)) (fun () ->
           Alcotest.(check bool) "root header mounts" true (Lui_app.start app);
@@ -6359,6 +6359,7 @@ let test_reactive_header_current_controls () =
               ~on_journals:noop
               ~on_favorites:noop
               ~on_capture:(handler (fun () -> incr capture_count))
+              ~scroll_visible:true
               ~on_scroll_down:None
               ~capture_enabled:false
               ~capture_expanded:None

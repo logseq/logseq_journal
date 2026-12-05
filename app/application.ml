@@ -3541,6 +3541,7 @@ let timeline_page
     ~on_journals:(destination_action 0L)
     ~on_favorites:(destination_action 1L)
     ~on_capture:(bind_action on_capture_event Open_capture)
+    ~scroll_visible:(Journal_timeline_state.jump_down_available timeline_state)
     ~on_scroll_down
     ~capture_enabled
     ~capture_expanded

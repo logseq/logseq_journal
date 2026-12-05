@@ -1633,6 +1633,24 @@ let test_jump_down_after_first_capture_loads_absent_day () =
      fail "first Capture jump did not produce an initial day request")
 ;;
 
+let test_jump_down_availability_reflects_empty_timeline () =
+  let empty = Timeline.empty ~today:20260809 in
+  require
+    (not (Timeline.jump_down_available empty))
+    "empty Timeline offered an unavailable downward jump";
+  let populated =
+    Timeline.empty ~today:20260809
+    |> begin_and_apply_feed
+         ~generation:1L
+         ~before_day:None
+         (feed [ day_feed 20260809 "Today" [ block 620 ] ])
+    |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:1
+  in
+  require
+    (Timeline.jump_down_available populated)
+    "populated Timeline hid an available downward jump"
+;;
+
 let test_capture_scroll_commands_are_explicit () =
   let initial =
     Timeline.empty ~today:20260809
@@ -3097,6 +3115,7 @@ let () =
   test_jump_down_targets_last_block_then_previous_day ();
   test_jump_down_loads_incomplete_day_before_scrolling ();
   test_jump_down_after_first_capture_loads_absent_day ();
+  test_jump_down_availability_reflects_empty_timeline ();
   test_capture_scroll_commands_are_explicit ();
   test_capture_scroll_terminal_ownership ();
   test_static_parent_never_requests_inline_children ();

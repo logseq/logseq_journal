@@ -45,6 +45,7 @@ val view
   -> on_journals:Journal_view.Event.Handler.t
   -> on_favorites:Journal_view.Event.Handler.t
   -> on_capture:Journal_view.Event.Handler.t
+  -> scroll_visible:bool
   -> on_scroll_down:Journal_view.Event.Handler.t option
   -> capture_enabled:bool
   -> capture_expanded:Journal_view.View.t option
@@ -65,6 +66,7 @@ val reactive_view
   -> on_journals:Journal_view.Event.Handler.t
   -> on_favorites:Journal_view.Event.Handler.t
   -> on_capture:Journal_view.Event.Handler.t
+  -> scroll_visible:bool
   -> on_scroll_down:Journal_view.Event.Handler.t option
   -> capture_enabled:bool
   -> capture_expanded:Journal_view.View.t option

@@ -63,6 +63,9 @@ include
 
 val next_request : t -> request option
 val pending_request : t -> (int64 * request) option
+
+(** Whether a downward jump currently has a pagination or native-scroll action. *)
+val jump_down_available : t -> bool
 val day_error : t -> day:int -> string option
 
 (**

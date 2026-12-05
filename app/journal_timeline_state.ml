@@ -1767,6 +1767,12 @@ let request_jump_down (state : t) =
     | Jump_none -> state)
 ;;
 
+let jump_down_available (state : t) =
+  if Option.is_some state.scroll_target || Option.is_some state.jump_day
+  then false
+  else jump_decision state (visible_primary_day state) <> Jump_none
+;;
+
 let continue_jump (state : t) =
   match state.jump_day with
   | None -> state

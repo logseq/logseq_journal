@@ -203,6 +203,7 @@ let test_ios_capsules_mount_outside_toolbars () =
                 ~on_journals:(handler "Journals")
                 ~on_favorites:(handler "Favorites")
                 ~on_capture:(handler "Capture")
+                ~scroll_visible:true
                 ~on_scroll_down:None
                 ~capture_enabled
                 ~capture_expanded

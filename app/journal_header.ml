@@ -284,6 +284,7 @@ let view_impl
       ~on_journals
       ~on_favorites
       ~on_capture
+      ~scroll_visible
       ~on_scroll_down
       ~capture_enabled
       ~capture_expanded
@@ -552,7 +553,7 @@ let view_impl
         ~key:(Ui.Key.string "journal-native-bottom-bar")
         ~props_for:(fun presentation ->
           props ~mode:"bottom-bar" ~active:(context = Context.Favorites)
-            ~controls:presentation.capture_enabled ~composerOpen:presentation.composer_open ())
+            ~controls:presentation.capture_enabled ~composerOpen:presentation.composer_open ~visible:scroll_visible ())
         ~on_event:(fun action ->
           let invoke handler =
             Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit
@@ -575,7 +576,7 @@ let view_impl
         (V.row ~spacing:16.
            ([ destinations; V.spacer () ]
             @ (match context, on_scroll_down with
-               | Context.Journals, Some on_scroll_down ->
+               | Context.Journals, Some on_scroll_down when scroll_visible ->
                  [ V.buttons
                      ~actions:
                        [ V.buttons_action
@@ -588,7 +589,7 @@ let view_impl
                    |> V.semantics
                         ~properties:(Ui.Semantics.create ~label:"Jump downward in journal" ())
                  ; capture ]
-               | Context.Journals, None -> [ capture ]
+               | Context.Journals, Some _ | Context.Journals, None -> [ capture ]
                | Context.Favorites, _ -> []))
          |> test_id "journal-bottom-controls")
       body
@@ -607,6 +608,7 @@ let view
       ~on_journals
       ~on_favorites
       ~on_capture
+      ~scroll_visible
       ~on_scroll_down
       ~capture_enabled
       ~capture_expanded
@@ -626,6 +628,7 @@ let view
     ~on_journals
     ~on_favorites
     ~on_capture
+    ~scroll_visible
     ~on_scroll_down
     ~capture_enabled
     ~capture_expanded
@@ -646,6 +649,7 @@ let reactive_view
       ~on_journals
       ~on_favorites
       ~on_capture
+      ~scroll_visible
       ~on_scroll_down
       ~capture_enabled
       ~capture_expanded
@@ -665,6 +669,7 @@ let reactive_view
     ~on_journals
     ~on_favorites
     ~on_capture
+    ~scroll_visible
     ~on_scroll_down
     ~capture_enabled
     ~capture_expanded

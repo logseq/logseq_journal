@@ -2238,7 +2238,8 @@ struct JournalSheetDismissButton: SwiftUI.View {
         if let favorites = properties?.active, let captureEnabled = properties?.controls,
           context.childIDs.count == 1 {
           BottomBar(content: child(0), favorites: favorites, captureEnabled: captureEnabled,
-                    composerOpen: properties?.composerOpen == true, detail: false, scrollVisible: true,
+                    composerOpen: properties?.composerOpen == true, detail: false,
+                    scrollVisible: properties?.visible != false,
                     feedback: nil) { action in
             JournalExtensions.emit(context: context, payload: Data(action.utf8))
           }
