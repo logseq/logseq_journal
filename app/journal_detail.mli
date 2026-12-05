@@ -23,6 +23,8 @@ type child_admission =
 
 type input_event =
   | Observe_visible_range of int64 * int64
+  | Observe_bottom of bool
+  | Request_bottom
   | Load_next
   | Load_initial_next
   | Load_more of string
@@ -107,6 +109,13 @@ val mode : t -> mode
 val session_id : t -> ID.Text_input.session_id
 val composer_revision : t -> int64
 val reveal_id : t -> string option
+
+(** Active native scroll-to-bottom command as a token and native row key. *)
+val bottom_scroll : t -> (int64 * string) option
+
+(** Latest native viewport bottom-edge observation. *)
+val at_bottom : t -> bool
+
 val child_capture : t -> Journal_capture.t option
 
 (** Update the owned draft only while editable; an admitted child remains frozen. *)

@@ -19,6 +19,7 @@ type props =
   ; import_completion : (string * string option) option
   ; render_title : string -> Journal_model.Title.t
   ; status_name : Journal_model.task_state -> string
+  ; platform : string
   }
 
 type action =
@@ -29,6 +30,8 @@ type action =
   | Load_more of string
   | Retry
   | Visible_range of int64 * int64
+  | Bottom_changed of bool
+  | Jump_bottom
   | Import_asset of string
 
 let handler on_action action =
@@ -53,6 +56,7 @@ module Detail_list = struct
         ~on_action
         ~on_scroll_completed
         ~on_visible_range
+        ~on_bottom_changed
         ~children
     =
     let row_item ?leading_rule row label =
@@ -113,19 +117,31 @@ module Detail_list = struct
     in
     let rows = make_rows false (Journal_detail.rows detail) children in
     let scroll_request =
-      Option.map
-        (fun id ->
-           V.Native_list.scroll_request
-             ~token:(Journal_detail.composer_revision detail)
+      match Journal_detail.bottom_scroll detail with
+      | Some (token, key) ->
+        Some
+          (V.Native_list.scroll_request
+             ~token
              ~target:
                (V.Native_list.target
                   ~section:(Ui.Key.string "outline")
-                  ~row_path:
-                    [ Ui.Key.string ("block:" ^ id) ])
+                  ~row_path:[ Ui.Key.string key ])
              ~anchor:Bottom
-             ~animated:false
+             ~animated:true
              ())
-        (Journal_detail.reveal_id detail)
+      | None ->
+        Option.map
+          (fun id ->
+             V.Native_list.scroll_request
+               ~token:(Journal_detail.composer_revision detail)
+               ~target:
+                 (V.Native_list.target
+                    ~section:(Ui.Key.string "outline")
+                    ~row_path:[ Ui.Key.string ("block:" ^ id) ])
+               ~anchor:Bottom
+               ~animated:false
+               ())
+          (Journal_detail.reveal_id detail)
     in
     V.Native_list.vertical
       ~key
@@ -133,6 +149,7 @@ module Detail_list = struct
       ?scroll_request
       ~on_scroll_completed
       ~on_visible_range
+      ~on_bottom_changed
       [ V.Native_list.section ~key:(Ui.Key.string "outline") ~separator:Hidden rows ]
     |> V.Viewport.Vertical.with_test_id (Ui.Test_id.string "journal-detail-outline")
     |> V.Body.Vertical.fill
@@ -142,7 +159,7 @@ end
 
 let view
       { content = presentation; scope; enabled; copy_enabled; copy_feedback
-      ; import_request; import_completion; render_title; status_name }
+      ; import_request; import_completion; render_title; status_name; platform }
       ~render_media ~on_scroll_completed ~on_action
   =
   let detail = match presentation with Ready detail -> Some detail | _ -> None in
@@ -275,6 +292,10 @@ let view
              | Ui.Event.Payload.Visible_range range ->
                on_action (Visible_range (range.first_index, range.last_exclusive))
              | _ -> ()))
+        ~on_bottom_changed:
+          (Ui.Event.Handler.create (function
+             | Ui.Event.Payload.Bool value -> on_action (Bottom_changed value)
+             | _ -> ()))
         ~children:(rows detail)
     | None ->
       (match presentation with
@@ -300,6 +321,10 @@ let view
   let actions_enabled = enabled && Option.is_some detail && not saving in
   content
   |> Journal_header.detail
+       ~platform
+       ~on_scroll_down:(bind Jump_bottom)
+       ~scroll_visible:
+         (Option.fold ~none:false ~some:(fun detail -> not (Journal_detail.at_bottom detail)) detail)
        ~capture_enabled:actions_enabled
        ~on_capture:(bind Append)
        ~copy_enabled

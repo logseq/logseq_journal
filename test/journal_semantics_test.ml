@@ -592,8 +592,8 @@ let test_timeline_return_targets_presented_first_date () =
         let target = property "scroll_request" |> member "target" in
         let expected_day = if today_nonempty then future else today in
         if capture then (
-          let _, expected_day, expected_row = Option.get capture_target in
-          require (member "section" target = `String (string_of_int expected_day)) "Capture date was remapped";
+          let _, expected_capture_day, expected_row, _ = Option.get capture_target in
+          require (member "section" target = `String expected_capture_day) "Capture date was remapped";
           require (member "row_path" target = `List [ `String expected_row ])
             "Capture lost its direct row target")
         else (
@@ -888,7 +888,7 @@ let test_timeline_options_menu () =
     ~context:Journal_header.Context.journals ~sync_phase:None ~sync_error:None
     ~on_error_info:None ~on_account_action:(Some (fun action -> actions := action :: !actions))
     ~local_deletion_available:true ~filter_control:None ~on_journals:ignored ~on_favorites:ignored
-    ~on_capture:ignored ~capture_enabled:true ~capture_expanded:None
+    ~on_capture:ignored ~on_scroll_down:None ~capture_enabled:true ~capture_expanded:None
     ~body:(V.Body.static (V.text "content")) in
   with_mounted (V.Body.Private.to_widget view) (fun app ops ->
     let trigger = List.find_map (function
@@ -1409,7 +1409,7 @@ let test_tags_choose_block_presentation () =
       { content = Ready detail; scope = "tagged-block"; enabled = true; copy_enabled = false
       ; copy_feedback = None; import_request = Journal_asset_import.file_request ~id:1
       ; import_completion = None; render_title = Journal_model.Title.render
-      ; status_name = (fun state -> Journal_model.status_name state) }
+      ; status_name = (fun state -> Journal_model.status_name state); platform = "test" }
       ~render_media:(fun ~known_images:_ ~title:_ ~root:_ child -> child)
       ~on_scroll_completed:(Ui.Event.Handler.create ignore) ~on_action:ignore
       |> V.Body.Private.to_widget in
@@ -1422,6 +1422,34 @@ let test_tags_choose_block_presentation () =
     ; [], "```\none\n```", `Null, false
     ; [], "> Markdown quote", `Null, false
     ]
+;;
+
+
+let test_detail_bottom_scroll_state () =
+  let root = block ~child_count:0 () in
+  let detail =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 1L
+         ; projection = { root; children = { blocks = []; continuation = None } }
+         })
+  in
+  let requested = (Journal_detail.Test.step detail Journal_detail.Request_bottom).next in
+  let token, key = Option.get (Journal_detail.bottom_scroll requested) in
+  require
+    (key = "block:" ^ Journal_model.id root)
+    "Detail downward scroll did not target the final outline row";
+  require
+    (not (Journal_detail.at_bottom requested))
+    "Detail initially treated an unobserved viewport as bottom";
+  let observed = (Journal_detail.Test.step requested (Journal_detail.Observe_bottom true)).next in
+  require (Journal_detail.at_bottom observed) "Detail bottom visibility did not update";
+  let completed =
+    Journal_detail.complete_reveal observed ~token ~outcome:Ui.Event.Payload.Succeeded
+  in
+  require
+    (Journal_detail.bottom_scroll completed = None)
+    "Detail bottom scroll completion did not retire its command"
 ;;
 
 let test_reference_body_and_summary () =
@@ -3298,7 +3326,7 @@ let test_local_error_views_have_no_retry () =
   check "local Detail" (Journal_detail_view.view
     {content=Failed "Synthetic local read failed";scope="synthetic-detail";enabled=true;copy_enabled=false;
      copy_feedback=None;import_request=Journal_asset_import.file_request ~id:1;import_completion=None;
-     render_title=(fun source->Journal_model.Title.render source);status_name=(fun _->"")}
+     render_title=(fun source->Journal_model.Title.render source);status_name=(fun _->"");platform="test"}
     ~render_media:(fun ~known_images:_ ~title:_ ~root:_ body->body)
     ~on_scroll_completed:(Ui.Event.Handler.create ignore) ~on_action:noop |> V.Body.Private.to_widget);
   check "local status catalog" (Journal_status_view.view
@@ -3383,6 +3411,7 @@ let tests =
   ; "rich title reference navigation", test_rich_title_reference_navigation
   ; "shared mldoc title runs", test_mldoc_titles_share_runs
   ; "graph tags choose block presentation", test_tags_choose_block_presentation
+  ; "detail bottom scroll state", test_detail_bottom_scroll_state
   ; "UUID reference body and summary", test_reference_body_and_summary
   ; "status and tags mount", test_status_and_tags_mount
   ; "preloaded Timeline creator", test_preloaded_timeline_creator_survives_presentation_reset

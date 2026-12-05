@@ -15,6 +15,7 @@ type props =
   ; import_completion : (string * string option) option
   ; render_title : string -> Journal_model.Title.t
   ; status_name : Journal_model.task_state -> string
+  ; platform : string
   }
 
 type action =
@@ -25,6 +26,8 @@ type action =
   | Load_more of string
   | Retry
   | Visible_range of int64 * int64
+  | Bottom_changed of bool
+  | Jump_bottom
   | Import_asset of string
 
 val view

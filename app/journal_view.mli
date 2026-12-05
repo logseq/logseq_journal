@@ -701,6 +701,9 @@ module View : sig
       -> ?scroll_request_signal:scroll_request option Signal.signal
       -> ?on_scroll_completed:Event.handler
       -> ?on_visible_range:Event.handler
+      (** [on_bottom_changed] receives native Boolean payloads when the list's
+          bottom edge enters or leaves the viewport. *)
+      -> ?on_bottom_changed:Event.handler
       -> ?on_sync:Event.handler
       -> ?retention_key:string
       -> section list

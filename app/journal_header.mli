@@ -45,6 +45,7 @@ val view
   -> on_journals:Journal_view.Event.Handler.t
   -> on_favorites:Journal_view.Event.Handler.t
   -> on_capture:Journal_view.Event.Handler.t
+  -> on_scroll_down:Journal_view.Event.Handler.t option
   -> capture_enabled:bool
   -> capture_expanded:Journal_view.View.t option
   -> body:Journal_view.View.Body.t
@@ -64,6 +65,7 @@ val reactive_view
   -> on_journals:Journal_view.Event.Handler.t
   -> on_favorites:Journal_view.Event.Handler.t
   -> on_capture:Journal_view.Event.Handler.t
+  -> on_scroll_down:Journal_view.Event.Handler.t option
   -> capture_enabled:bool
   -> capture_expanded:Journal_view.View.t option
   -> body:Journal_view.View.Body.t
@@ -102,7 +104,10 @@ val code_block : Journal_model.t -> Journal_view.View.t option
 val detail_row : depth:int -> Journal_view.View.t -> Journal_view.View.t
 
 val detail
-  :  capture_enabled:bool
+  :  ?platform:string
+  -> ?on_scroll_down:Journal_view.Event.Handler.t
+  -> ?scroll_visible:bool
+  -> capture_enabled:bool
   -> on_capture:Journal_view.Event.Handler.t
   -> copy_enabled:bool
   -> on_copy:Journal_view.Event.Handler.t

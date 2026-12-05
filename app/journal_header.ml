@@ -24,12 +24,12 @@ module Json = struct
     { mode : string; title : string option [@default None]; connecting : bool option [@default None]; controls : bool option [@default None]
     ; text : string option [@default None]; id : string option [@default None]; level : int option [@default None]
     ; canChoose : bool option [@default None]; loading : bool option [@default None]; initial : bool option [@default None]; active : bool option [@default None]; value : float option [@default None]; message : string option [@default None]
-    ; composerOpen : bool option [@default None] }
+    ; composerOpen : bool option [@default None]; visible : bool option [@default None] }
   [@@deriving yojson]
 end
 
-let props ~mode ?title ?connecting ?controls ?text ?id ?level ?canChoose ?loading ?initial ?active ?value ?message ?composerOpen () : Json.props =
-  { mode; title; connecting; controls; text; id; level; canChoose; loading; initial; active; value; message; composerOpen }
+let props ~mode ?title ?connecting ?controls ?text ?id ?level ?canChoose ?loading ?initial ?active ?value ?message ?composerOpen ?visible () : Json.props =
+  { mode; title; connecting; controls; text; id; level; canChoose; loading; initial; active; value; message; composerOpen; visible }
 ;;
 
 let chrome =
@@ -42,6 +42,7 @@ let chrome =
       | 1, "favorites" -> Ok `Favorites
       | 1, "choose-graph" -> Ok `Choose_graph
       | 1, "capture" -> Ok `Capture
+      | 1, "scroll-down" -> Ok `Scroll_down
       | _ -> Error "Unknown Journal chrome event")
     ()
 ;;
@@ -181,7 +182,17 @@ let detail_row ~depth body =
        ~margin_bottom:4 [ Ui.mount body ])
 ;;
 
-let detail ~capture_enabled ~on_capture ~copy_enabled ~on_copy ~copy_feedback body =
+let detail
+      ?(platform = "")
+      ?on_scroll_down
+      ?(scroll_visible = true)
+      ~capture_enabled
+      ~on_capture
+      ~copy_enabled
+      ~on_copy
+      ~copy_feedback
+      body
+  =
   let capture =
     capture_control ~enabled:(fun () -> capture_enabled) ~on_capture
     |> test_id "journal-detail-capture-open"
@@ -195,22 +206,46 @@ let detail ~capture_enabled ~on_capture ~copy_enabled ~on_copy ~copy_feedback bo
             | _ -> ()))
           [ V.Menu.action ~id:1L ~title:"Copy" ~icon:"doc.on.doc" ~enabled:copy_enabled () ] ] ()
   in
-  Ui.Native_widget.widget
-    chrome
-    ~key:(Ui.Key.string "journal-detail-header")
-    ~props:(props ~mode:"detail" ~title:"" ())
-    ~on_event:(fun _ -> ())
-    ~children:[ V.Body.Private.to_widget body; options ]
-    ()
-  |> V.Body.static
-  |> bottom_controls
-       ~key:"journal-detail-bottom-controls"
-       ~controls:(V.row ~spacing:16.
-         [ (match copy_feedback with
-            | None -> V.spacer ()
-            | Some message ->
-              V.text message |> V.semantics ~properties:(Ui.Semantics.create ~live_region:true ()) )
-         ; V.spacer (); capture ])
+  let content =
+    Ui.Native_widget.widget
+      chrome
+      ~key:(Ui.Key.string "journal-detail-header")
+      ~props:(props ~mode:"detail" ~title:"" ())
+      ~on_event:(fun _ -> ())
+      ~children:[ V.Body.Private.to_widget body; options ]
+      ()
+    |> V.Body.static
+  in
+  match platform, on_scroll_down with
+  | "ios", Some on_scroll_down ->
+    let invoke handler = Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit in
+    Ui.Native_widget.widget
+      chrome
+      ~key:(Ui.Key.string "journal-detail-native-bottom-bar")
+      ~props:
+        (props
+           ~mode:"detail-bottom-bar"
+           ~controls:capture_enabled
+           ~visible:scroll_visible
+           ?text:copy_feedback
+           ())
+      ~on_event:(function
+        | `Capture -> if capture_enabled then invoke on_capture
+        | `Scroll_down -> invoke on_scroll_down
+        | `Journals | `Favorites | `Choose_graph -> ())
+      ~children:[ V.Body.Private.to_widget content ]
+      ()
+    |> V.Body.static
+  | _ ->
+    bottom_controls
+      ~key:"journal-detail-bottom-controls"
+      ~controls:(V.row ~spacing:16.
+        [ (match copy_feedback with
+           | None -> V.spacer ()
+           | Some message ->
+             V.text message |> V.semantics ~properties:(Ui.Semantics.create ~live_region:true ()) )
+        ; V.spacer (); capture ])
+      content
 ;;
 
 type account_action =
@@ -249,6 +284,7 @@ let view_impl
       ~on_journals
       ~on_favorites
       ~on_capture
+      ~on_scroll_down
       ~capture_enabled
       ~capture_expanded
       ~body
@@ -527,7 +563,8 @@ let view_impl
           | `Favorites -> invoke on_favorites
           | `Capture ->
             let current = Option.fold ~none:initial ~some:Signal.sample presentation_signal in
-            if context = Context.Journals && current.capture_enabled then invoke on_capture)
+            if context = Context.Journals && current.capture_enabled then invoke on_capture
+          | `Scroll_down -> Option.iter invoke on_scroll_down)
         ~children:[ V.Body.Private.to_widget body ]
         ()
       |> V.Body.static
@@ -537,7 +574,22 @@ let view_impl
       ~controls:
         (V.row ~spacing:16.
            ([ destinations; V.spacer () ]
-            @ (match context with Context.Journals -> [ capture ] | Favorites -> []))
+            @ (match context, on_scroll_down with
+               | Context.Journals, Some on_scroll_down ->
+                 [ V.buttons
+                     ~actions:
+                       [ V.buttons_action
+                           ~label:"Jump downward in journal"
+                           ~icon:"arrow.down.to.line"
+                           ~on_press:on_scroll_down
+                           ()
+                       ]
+                     ()
+                   |> V.semantics
+                        ~properties:(Ui.Semantics.create ~label:"Jump downward in journal" ())
+                 ; capture ]
+               | Context.Journals, None -> [ capture ]
+               | Context.Favorites, _ -> []))
          |> test_id "journal-bottom-controls")
       body
 ;;
@@ -555,6 +607,7 @@ let view
       ~on_journals
       ~on_favorites
       ~on_capture
+      ~on_scroll_down
       ~capture_enabled
       ~capture_expanded
       ~body
@@ -573,6 +626,7 @@ let view
     ~on_journals
     ~on_favorites
     ~on_capture
+    ~on_scroll_down
     ~capture_enabled
     ~capture_expanded
     ~body
@@ -592,6 +646,7 @@ let reactive_view
       ~on_journals
       ~on_favorites
       ~on_capture
+      ~on_scroll_down
       ~capture_enabled
       ~capture_expanded
       ~body
@@ -610,6 +665,7 @@ let reactive_view
     ~on_journals
     ~on_favorites
     ~on_capture
+    ~on_scroll_down
     ~capture_enabled
     ~capture_expanded
     ~body

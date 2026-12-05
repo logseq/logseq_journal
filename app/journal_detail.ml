@@ -56,6 +56,9 @@ type t =
   ; composer_revision : int64
   ; reveal_id : string option
   ; reveal_outcome : Ui.View.Native_list.outcome option
+  ; at_bottom : bool
+  ; bottom_scroll : (int64 * string) option
+  ; next_bottom_scroll : int64
   }
 
 type child_admission =
@@ -68,6 +71,8 @@ type child_admission =
 
 type input_event =
   | Observe_visible_range of int64 * int64
+  | Observe_bottom of bool
+  | Request_bottom
   | Load_next
   | Load_initial_next
   | Load_more of string
@@ -120,7 +125,9 @@ let equal_presentation (left : t) (right : t) =
       && left.mode = right.mode
       && left.child_error = right.child_error
       && left.composer_revision = right.composer_revision
-      && left.reveal_id = right.reveal_id)
+      && left.reveal_id = right.reveal_id
+      && left.at_bottom = right.at_bottom
+      && left.bottom_scroll = right.bottom_scroll)
 ;;
 
 let pending_child pending block_id =
@@ -233,6 +240,9 @@ let initial { session_number; projection = detail } : (t, init_error) result =
   ; composer_revision = 0L
   ; reveal_id = None
   ; reveal_outcome = None
+  ; at_bottom = false
+  ; bottom_scroll = None
+  ; next_bottom_scroll = Int64.add (Int64.mul session_number 1_000_000L) 500_000L
   }
 ;;
 
@@ -248,6 +258,8 @@ let mode (t : t) = t.mode
 let session_id (t : t) = ID.Text_input.Session_id.of_int64 t.session_number
 let composer_revision (t : t) = t.composer_revision
 let reveal_id (t : t) = t.reveal_id
+let bottom_scroll (t : t) = t.bottom_scroll
+let at_bottom (t : t) = t.at_bottom
 let child_capture (t : t) = t.child_capture
 let child_error (t : t) = t.child_error
 let has_child_request (t:t) command = t.pending=Some(Journal_graph_request.Create_child command)
@@ -651,11 +663,29 @@ let complete_child (t : t) ~child ~parent =
   else t
 ;;
 
+let row_key = function
+  | Block { block; _ } -> "block:" ^ Journal_model.id block
+  | More { parent_id; _ } -> "more:" ^ parent_id
+;;
+
 let step (t : t) = function
   | Observe_visible_range (first, last) ->
     let first = Int64.max 0L first in
     let range = Some (first, Int64.max first last) in
     no_effect (if range = t.visible_range then t else { t with visible_range = range })
+  | Observe_bottom value ->
+    no_effect (if value = t.at_bottom then t else { t with at_bottom = value })
+  | Request_bottom ->
+    let last_key = List.fold_left (fun _ row -> Some (row_key row)) None (rows t) in
+    (match last_key with
+     | None -> no_effect t
+     | Some key ->
+       let token = Int64.succ t.next_bottom_scroll in
+       no_effect
+         { t with
+           bottom_scroll = Some (token, key)
+         ; next_bottom_scroll = token
+         })
   | Append_failed (block_id, message) ->
     no_effect (if pending_child t.pending block_id then fail_child_attempt t message else t)
   | Edit_child_source source -> no_effect (replace_child_source t source)
@@ -768,11 +798,6 @@ let step (t : t) = function
           t.branches
       in
       no_effect (invalidate_rows { t with branches }))
-;;
-
-let row_key = function
-  | Block { block; _ } -> "block:" ^ Journal_model.id block
-  | More { parent_id; _ } -> "more:" ^ parent_id
 ;;
 
 let admit_child
@@ -1016,9 +1041,13 @@ let remove_block (t : t) ~block_id =
 let reveal_outcome t = t.reveal_outcome
 
 let complete_reveal t ~token ~outcome =
-  if t.reveal_id <> None && token = t.composer_revision
-  then { t with reveal_id = None; reveal_outcome = Some outcome }
-  else t
+  match t.bottom_scroll with
+  | Some (active, _) when active = token ->
+    { t with bottom_scroll = None }
+  | Some _ | None ->
+    if t.reveal_id <> None && token = t.composer_revision
+    then { t with reveal_id = None; reveal_outcome = Some outcome }
+    else t
 ;;
 
 let child_chain (t:t) ~command =
@@ -1038,6 +1067,8 @@ let retain_retained_child_chain draft ~command chain =
 
 let show_input_event = function
   | Observe_visible_range _ -> "Observe_visible_range"
+  | Observe_bottom _ -> "Observe_bottom"
+  | Request_bottom -> "Request_bottom"
   | Load_next -> "Load_next"
   | Load_initial_next -> "Load_initial_next"
   | Load_more _ -> "Load_more"
@@ -1095,7 +1126,8 @@ struct
     | Loaded (_, detail) -> List.length detail.children.blocks <= page_limit
     | Admit_child _ -> can_admit t
     | Retry_child -> can_retry t
-    | Observe_visible_range _ | Load_failed _ | Append_failed _
+    | Observe_visible_range _ | Observe_bottom _ | Request_bottom
+    | Load_failed _ | Append_failed _
     | Edit_child_source _ | Edit_child _ | Set_child_task _ | Toggle_child_task _
     | Child_created _ -> true
 
@@ -1330,6 +1362,9 @@ struct
     t.root_id = next.root_id
     && (match event with Child_created _ -> true | _ -> t.session_number = next.session_number)
     && (match event with Observe_visible_range _ -> true | _ -> t.visible_range = next.visible_range)
+    && (match event with Observe_bottom _ -> true | _ -> t.at_bottom = next.at_bottom)
+    && (match event with Request_bottom -> true | _ -> t.bottom_scroll = next.bottom_scroll)
+    && (match event with Request_bottom -> true | _ -> t.next_bottom_scroll = next.next_bottom_scroll)
     && (match event with
         | Observe_visible_range (first, last) ->
           let first = max 0L first in
@@ -1337,6 +1372,19 @@ struct
           && next.visible_range = Some (first, max first last)
           && same_outline t next
           && same_composer t next
+        | Observe_bottom value ->
+          effects = [] && next.at_bottom = value && same_outline t next && same_composer t next
+        | Request_bottom ->
+          let last_key = List.fold_left (fun _ row -> Some (row_key row)) None (rows t) in
+          (match last_key with
+           | None -> unchanged
+           | Some key ->
+             let token = Int64.succ t.next_bottom_scroll in
+             effects = []
+             && next.bottom_scroll = Some (token, key)
+             && next.next_bottom_scroll = token
+             && same_outline t next
+             && same_composer t next)
         | Load_next ->
           (match next_automatic_load t with
            | Some id -> check_load t next effects ~automatic:true id

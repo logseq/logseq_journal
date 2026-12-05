@@ -22,6 +22,7 @@ module Timeline = struct
   let prepend_timeline_entry state entry = advance state (Prepend_timeline_entry entry)
   let observe_visible_range state ~first_index ~last_exclusive =
     advance state (Observe_visible_range { first_index; last_exclusive })
+  let request_jump_down state = advance state Request_jump_down
   let complete_scroll state ~token ~outcome = advance state (Complete_scroll { token; outcome })
 end
 
@@ -1531,6 +1532,76 @@ let test_parent_insertion_preserves_all_loaded_rows () =
     "parent insertion discarded loaded rows"
 ;;
 
+
+let test_jump_down_targets_last_block_then_previous_day () =
+  let today_first = block ~order:"a" ~source:"Today first" 601 in
+  let today_last = block ~order:"z" ~source:"Today last" 602 in
+  let older_first = block ~day:20260808 ~order:"a" ~source:"Older first" 603 in
+  let state =
+    Timeline.empty ~today:20260809
+    |> begin_and_apply_feed
+         ~generation:1L
+         ~before_day:None
+         (feed
+            [ day_feed 20260809 "Today" [ today_first; today_last ]
+            ; day_feed 20260808 "Older" [ older_first ]
+            ])
+    |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:1
+  in
+  let jumped = Timeline.request_jump_down state in
+  let token = Timeline.scroll_generation jumped in
+  require
+    (Timeline.scroll_target jumped
+     = Some (token, "20260809", "block:" ^ id "block" 602, Ui.View.Native_list.Bottom))
+    "first downward jump did not target the current day's last block at the bottom";
+  let completed = Timeline.complete_scroll jumped ~token ~outcome:Ui.Event.Payload.Succeeded in
+  let visible =
+    Timeline.observe_visible_range completed ~first_index:0 ~last_exclusive:2
+  in
+  let older = Timeline.request_jump_down visible in
+  require
+    (Timeline.scroll_target older
+     = Some
+         ( Timeline.scroll_generation older
+         , "20260808"
+         , "block:" ^ id "block" 603
+         , Ui.View.Native_list.Top ))
+    "second downward jump did not target the previous day's first block"
+;;
+
+let test_jump_down_loads_incomplete_day_before_scrolling () =
+  let first = block ~order:"a" ~source:"Today first" 611 in
+  let state =
+    Timeline.empty ~today:20260809
+    |> begin_and_apply_feed
+         ~generation:1L
+         ~before_day:None
+         (feed [ day_feed ~more:true 20260809 "Today" [ first ] ])
+    |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:1
+  in
+  let waiting = Timeline.request_jump_down state in
+  require
+    (Timeline.scroll_target waiting = None)
+    "incomplete day jumped before its last block was loaded";
+  let request =
+    require_day_request (Timeline.next_request waiting) ~day:20260809 "jump pagination"
+  in
+  let second = block ~order:"z" ~source:"Today last" 612 in
+  let loaded =
+    Timeline.begin_request waiting ~generation:2L request
+    |> fun state ->
+    Timeline.apply_feed state ~generation:2L (feed [ day_feed 20260809 "Today" [ second ] ])
+  in
+  require
+    (Timeline.scroll_target loaded
+     = Some
+         ( Timeline.scroll_generation loaded
+         , "20260809"
+         , "block:" ^ id "block" 612
+         , Ui.View.Native_list.Bottom ))
+    "completed jump pagination did not scroll to the loaded last block"
+;;
+
 let test_capture_scroll_commands_are_explicit () =
   let initial =
     Timeline.empty ~today:20260809
@@ -1553,7 +1624,7 @@ let test_capture_scroll_commands_are_explicit () =
     "Capture did not reset pagination visibility to the top";
   require
     (Timeline.scroll_target captured
-     = Some (Timeline.scroll_generation captured, 20260809, "block:" ^ id "block" 0))
+     = Some (Timeline.scroll_generation captured, "20260809", "block:" ^ id "block" 0, Ui.View.Native_list.Top))
     "Capture must target the first Journal row, not its chronologically later insertion";
   let observed =
     Timeline.observe_visible_range captured ~first_index:0 ~last_exclusive:10
@@ -2992,6 +3063,8 @@ let () =
   test_partial_day_parent_restore ();
   test_parent_only_cards_and_point_updates ();
   test_capture_converges_with_later_pagination ();
+  test_jump_down_targets_last_block_then_previous_day ();
+  test_jump_down_loads_incomplete_day_before_scrolling ();
   test_capture_scroll_commands_are_explicit ();
   test_capture_scroll_terminal_ownership ();
   test_static_parent_never_requests_inline_children ();
