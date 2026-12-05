@@ -6182,6 +6182,26 @@ let test_shared_draft_durable_handoff () =
 ;;
 let () = test_shared_draft_durable_handoff ()
 
+let test_shared_capture_identity_lifetime () =
+  let module Capture = Journal_capture in
+  let shared =
+    Capture.initial { session_number = 1L; source = "Shared text" }
+    |> Result.get_ok
+    |> Capture.with_shared_draft ~id:"70000000-0000-4000-a000-000000000002"
+         ~time:(creation_time 60)
+  in
+  let step capture event = (Capture.step capture event).next in
+  let cleared = step shared (Replace_source "") in
+  let saved = step shared Begin_submission |> fun saving ->
+    step saving (Replace_source "Next entry") in
+  let follow_up = step saved Finish_submission in
+  require (Capture.source follow_up = "Next entry") "confirming the share lost the next entry";
+  require
+    (List.filter_map Capture.shared_draft [cleared; follow_up] = [])
+    "an emptied or confirmed share kept ownership of the Capture"
+;;
+let () = test_shared_capture_identity_lifetime ()
+
 let test_restart_draft_store () =
   let module S = Journal_platform.Draft_store in
   let root = Filename.temp_file "journal-drafts-test-" "" in

@@ -8877,11 +8877,9 @@ let start
       { state with routes = route_state state.routes Pop_to_root; modal = Capture_sheet } in
     let empty_draft capture =
       Journal_capture.phase capture = Editing
-      && Journal_capture.source capture = ""
-      && Journal_capture.pending_attachments capture = []
+      && not (Journal_capture.can_save capture)
       && Journal_capture.task_state capture = No_status
       && Option.is_none (Journal_capture.bot_page capture)
-      && Option.is_none (Journal_capture.shared_draft capture)
       && not (Journal_capture.retry_identity_locked capture) in
     fun state ->
       match share_inbox with

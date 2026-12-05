@@ -219,6 +219,14 @@ let source_is_blank source =
   loop 0
 ;;
 
+let clear_empty_share t =
+  if Option.is_some t.shared_draft
+     && t.phase = Editing && not t.retry_identity_locked
+     && t.pending_attachments = [] && source_is_blank (source t)
+  then { t with shared_draft = None }
+  else t
+;;
+
 let can_save t =
   t.phase = Editing && t.submitted_source=None && ((not (source_is_blank (source t))) || t.pending_attachments <> [])
 ;;
@@ -302,7 +310,7 @@ let change_editor t edit =
     match edit t.editor with
     | None -> t
     | Some editor when Option.is_some t.submitted_source -> { t with editor }
-    | Some editor -> { (replace_attempt t) with editor }
+    | Some editor -> clear_empty_share { (replace_attempt t) with editor }
 ;;
 
 let completed_by t block =
@@ -383,9 +391,9 @@ let step t event =
         (fun staged -> not (String.equal (Journal_asset_import.staged_token staged) token))
         t.pending_attachments
     in
-    state { t with pending_attachments }
+    state (clear_empty_share { t with pending_attachments })
   | Clear_attachments when t.pending_attachments <> [] ->
-    state { t with pending_attachments = [] }
+    state (clear_empty_share { t with pending_attachments = [] })
   | Save_requested save when can_save t ->
     let request = make_request t save in
     { next = { (begin_attempt t) with pending = Some request }
@@ -404,7 +412,8 @@ let step t event =
   | Finish_submission ->
     (match t.submitted_source with
      | Some submitted when not (String.equal submitted (source t)) ->
-       state { (release_attempt t) with pending_attachments = []; bot_page = None }
+       state { (release_attempt t) with
+         pending_attachments = []; bot_page = None; shared_draft = None }
      | _ -> { next = t; effects = [ Discard_draft ] })
   | Fail message
     when Option.is_some t.pending || Option.is_some t.submitted_source || t.retry_identity_locked ->
@@ -538,7 +547,7 @@ module Test : Stm_spec.TEST
         | Failed _, None -> Editing, None
         | _ -> before.phase, before.pending
       in
-      valid && only { before with editor = next.editor; phase; pending }
+      valid && only (clear_empty_share { before with editor = next.editor; phase; pending })
     in
     let blocked_editor =
       before.submitted_source = None && (before.phase = Saving || before.retry_identity_locked)
@@ -549,11 +558,11 @@ module Test : Stm_spec.TEST
         ; retry_identity_locked = true }
         next
     in
-    let released attachments bot_page =
+    let released ?(shared_draft = before.shared_draft) attachments bot_page =
       only
         { before with phase = Editing; pending = None; retained_chain = None
         ; submitted_source = None; retry_identity_locked = false
-        ; pending_attachments = attachments; bot_page }
+        ; pending_attachments = attachments; bot_page; shared_draft }
     in
     let failed message =
       only { before with phase = Failed message; retry_identity_locked = true }
@@ -633,10 +642,10 @@ module Test : Stm_spec.TEST
     | Remove_attachment token ->
       if Option.is_some before.submitted_source
       then unchanged
-      else only { before with pending_attachments =
+      else only (clear_empty_share { before with pending_attachments =
         List.filter (fun staged -> Journal_asset_import.staged_token staged <> token)
-          before.pending_attachments }
-    | Clear_attachments -> only { before with pending_attachments = [] }
+          before.pending_attachments })
+    | Clear_attachments -> only (clear_empty_share { before with pending_attachments = [] })
     | Save_requested save ->
       if before.phase <> Editing || Option.is_some before.submitted_source
          || (source_is_blank (source before) && before.pending_attachments = [])
@@ -675,7 +684,7 @@ module Test : Stm_spec.TEST
       else only { before with phase = Saving; retry_identity_locked = true }
     | Finish_submission ->
       if Option.exists (fun submitted -> submitted <> source before) before.submitted_source
-      then released [] None
+      then released ~shared_draft:None [] None
       else next == before && effects = [ Discard_draft ]
     | Fail message ->
       if before.retry_identity_locked || Option.is_some before.submitted_source || Option.is_some before.pending
