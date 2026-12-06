@@ -26,6 +26,7 @@ let journalIconNames: [String] = [
     "folder",
     "gearshape",
     "icloud.and.arrow.down",
+    "link",
     "lock.doc",
     "lock.shield",
     "minus.circle",
