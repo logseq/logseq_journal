@@ -35,6 +35,11 @@ module Store = struct
     ; mutable pending : string option
     }
 
+  type image_dimension_cache =
+    { entries : (string, Json.image_dimensions) Hashtbl.t
+    ; mutable order : string list
+    }
+
   type t =
     { views : (string, Runtime.view) Hashtbl.t
     ; structure : (string, (int, listener) Hashtbl.t) Hashtbl.t
@@ -45,7 +50,10 @@ module Store = struct
     ; mutable interactive : bool
     ; interactions : (int, unit -> unit) Hashtbl.t
     ; mutable serial : int
+    ; image_dimensions : image_dimension_cache
     }
+
+  let image_dimension_capacity = 100
 
   let create ?(observe = fun _ -> ()) () =
     { views = Hashtbl.create 64
@@ -57,7 +65,44 @@ module Store = struct
     ; interactive = true
     ; interactions = Hashtbl.create 8
     ; serial = 0
+    ; image_dimensions = { entries = Hashtbl.create image_dimension_capacity; order = [] }
     }
+  ;;
+
+  let promote_image_dimensions cache key =
+    cache.order <- key :: List.filter (fun existing -> not (String.equal existing key)) cache.order
+  ;;
+
+  let evict_oldest_image_dimensions cache =
+    let rec loop kept = function
+      | [] -> ()
+      | [ oldest ] ->
+        Hashtbl.remove cache.entries oldest;
+        cache.order <- List.rev kept
+      | key :: rest -> loop (key :: kept) rest
+    in
+    loop [] cache.order
+  ;;
+
+  let rec trim_image_dimensions cache =
+    if List.length cache.order > image_dimension_capacity
+    then (
+      evict_oldest_image_dimensions cache;
+      trim_image_dimensions cache)
+  ;;
+
+  let cached_image_dimensions t key =
+    match Hashtbl.find_opt t.image_dimensions.entries key with
+    | Some dimensions ->
+      promote_image_dimensions t.image_dimensions key;
+      Some dimensions
+    | None -> None
+  ;;
+
+  let remember_image_dimensions t key dimensions =
+    Hashtbl.replace t.image_dimensions.entries key dimensions;
+    promote_image_dimensions t.image_dimensions key;
+    trim_image_dimensions t.image_dimensions
   ;;
 
   let find t root = Hashtbl.find_opt t.views root
@@ -233,6 +278,20 @@ let video_size ~gallery = if gallery then 190, 90 else 102, 102
 
 let asset_id (item : Journal_media_runtime.item) =
   Logseq_db_types.Graph_types.Uuid.to_string item.asset.uuid
+;;
+
+let asset_dimension_key (item : Journal_media_runtime.item) =
+  let module Asset = Logseq_db_types.Asset_descriptor in
+  let version_key =
+    match item.asset.source with
+    | Asset.Managed (Some version) -> "managed:" ^ version.checksum
+    | Asset.Managed None ->
+      (match item.asset.current_checksum with
+       | Some checksum -> "current:" ^ checksum
+       | None -> "unversioned")
+    | Asset.External url -> "external:" ^ url
+  in
+  Printf.sprintf "%s\031%s\031%s" (asset_id item) item.file_type version_key
 ;;
 
 let ordered_thumbnail_slots ~known thumbnails =
@@ -444,26 +503,32 @@ let view_content
       L.scoped (fun context ->
       let owner = asset_root item.token in
       let find () = Store.item store owner item.token in
+      let metadata_key = function
+        | Some (item : Journal_media_runtime.item) -> Some (asset_dimension_key item)
+        | None -> None
+      in
+      let cached_preset item =
+        Option.bind item (fun item ->
+          Option.map image_preset
+            (Store.cached_image_dimensions store (asset_dimension_key item)))
+      in
+      let initial = find () in
       let current =
-        Signal.state context.Lui_ui.ui_scheduler (find (), None)
+        Signal.state context.Lui_ui.ui_scheduler (initial, cached_preset initial)
       in
       let source = Signal.value current in
-      let metadata_key = function
-        | Some ({ presentation = File path; _ } as item : Journal_media_runtime.item) ->
-          Some (path, item.asset.current_checksum)
-        | _ -> None
-      in
       let unsubscribe =
         Store.subscribe_item store owner item.token (fun () ->
           let next = find () in
           Signal.update current (fun (previous, preset) ->
-            next, (if metadata_key previous = metadata_key next then preset else None)))
+            next, (if metadata_key previous = metadata_key next then preset else cached_preset next)))
       in
-      let publish_preset item preset =
+      let publish_preset item dimensions =
         let key = metadata_key (Some item) in
-        if key <> None && key = metadata_key (find ()) then
+        if key <> None && key = metadata_key (find ()) then (
+          Store.remember_image_dimensions store (asset_dimension_key item) dimensions;
           Signal.update current (fun (selected, previous) ->
-            selected, (if key = metadata_key selected then Some preset else previous))
+            selected, (if key = metadata_key selected then Some (image_preset dimensions) else previous)))
       in
       Signal.on_dispose context.ui_scope (fun () ->
         unsubscribe ();
@@ -621,7 +686,7 @@ let view_content
           try
             match Json.image_dimensions_of_yojson (Yojson.Safe.from_string event.payload) with
             | Ok dimensions when dimensions.width > 0 && dimensions.height > 0 ->
-              publish_preset item (image_preset dimensions)
+              publish_preset item dimensions
             | _ -> ()
           with Yojson.Json_error _ -> ()
         in

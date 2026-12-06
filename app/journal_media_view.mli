@@ -15,7 +15,8 @@ module Store : sig
   val set_active : t -> bool -> unit
   val set_interactive : t -> bool -> unit
 
-  (* Reset presentation and fence subscribers from the previous graph/session. *)
+  (* Reset presentation and fence subscribers from the previous graph/session.
+     The bounded in-memory image dimension cache is not graph data and is kept. *)
   val reset : t -> unit
 end
 
