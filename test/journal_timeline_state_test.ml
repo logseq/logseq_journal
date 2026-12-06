@@ -1579,7 +1579,7 @@ let test_jump_down_targets_last_block_then_previous_day () =
   let older_token = Timeline.scroll_generation older in
   let sparse_visible =
     Timeline.complete_scroll older ~token:older_token ~outcome:Ui.Event.Payload.Succeeded
-    |> Timeline.observe_visible_range ~first_index:3 ~last_exclusive:7
+    |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:7
   in
   let sparse_last = Timeline.request_jump_down sparse_visible in
   require

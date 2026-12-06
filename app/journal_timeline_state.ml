@@ -75,6 +75,7 @@ type t =
   ; scroll_target : (int64 * string * string * Journal_view.View.Native_list.anchor * bool) option
   ; jump_day : int option
   ; jump_reached_key : string option
+  ; jump_entered_key : string option
   ; scroll_outcome : Journal_view.View.Native_list.outcome option
   ; visible_demand : request list option
   ; pending : (int64 * request) option
@@ -102,6 +103,7 @@ let empty ~today =
   ; scroll_target = None
   ; jump_day = None
   ; jump_reached_key = None
+  ; jump_entered_key = None
   ; scroll_outcome = None
   ; visible_demand = None
   ; pending = None
@@ -118,6 +120,7 @@ let reset (state : t) ~today =
   ; scroll_target = state.scroll_target
   ; jump_day = None
   ; jump_reached_key = None
+  ; jump_entered_key = None
   ; scroll_outcome = state.scroll_outcome
   }
 ;;
@@ -1673,18 +1676,19 @@ let visible_primary_day (state : t) =
       (Rrbvec.nth_opt state.slots (min state.visible_first (max 0 (Rrbvec.length state.slots - 1))))
 ;;
 
+let jump_key_day (state : t) key =
+  Rrbvec.find_map
+    (fun slot -> if String.equal (slot_key slot) key then slot_day slot else None)
+    state.slots
+;;
+
 let jump_primary_day (state : t) =
-  match state.jump_reached_key with
-  | Some key ->
-    (match
-       Rrbvec.find_map
-         (fun slot ->
-            if String.equal (slot_key slot) key then slot_day slot else None)
-         state.slots
-     with
+  match Option.bind state.jump_reached_key (jump_key_day state) with
+  | Some day -> day
+  | None ->
+    (match Option.bind state.jump_entered_key (jump_key_day state) with
      | Some day -> day
      | None -> visible_primary_day state)
-  | None -> visible_primary_day state
 ;;
 
 let older_jump_target (state : t) day =
@@ -1756,6 +1760,7 @@ let scroll_jump (state : t) section key anchor =
     ; scroll_outcome = None
     ; jump_day = None
     ; jump_reached_key = None
+    ; jump_entered_key = None
     }
 ;;
 
@@ -1805,7 +1810,7 @@ let cancel_scroll (state : t) =
   match state.scroll_target with
   | None -> state
   | Some _ ->
-    { state with scroll_target = None; scroll_outcome = Some Cancelled; jump_day = None; jump_reached_key = None }
+    { state with scroll_target = None; scroll_outcome = Some Cancelled; jump_day = None; jump_reached_key = None; jump_entered_key = None }
 ;;
 
 let prepend_timeline_entry (state : t) (entry : Journal_graph_projection.timeline_entry) =
@@ -1967,8 +1972,8 @@ let observe_visible_range (state : t) ~first_index ~last_exclusive =
     | Some request when not (List.mem request requests) -> request :: requests
     | Some _ | None -> requests
   in
-  let jump_reached_key =
-    match state.jump_reached_key with
+  let retain_visible key =
+    match key with
     | None -> None
     | Some key ->
       (match find_slot_index (fun slot -> String.equal (slot_key slot) key) state.slots with
@@ -1979,7 +1984,8 @@ let observe_visible_range (state : t) ~first_index ~last_exclusive =
     visible_first = first_index
   ; visible_last_exclusive = last_exclusive
   ; visible_demand = Some requests
-  ; jump_reached_key
+  ; jump_reached_key = retain_visible state.jump_reached_key
+  ; jump_entered_key = retain_visible state.jump_entered_key
   }
 ;;
 
@@ -2074,14 +2080,17 @@ let scroll_outcome (state : t) = state.scroll_outcome
 
 let complete_scroll state ~token ~outcome =
   match state.scroll_target with
-  | Some (current, _, key, anchor, _) when current = token ->
-    let jump_reached_key =
-      match outcome, anchor with
-      | Journal_view.Event.Payload.Succeeded, Journal_view.View.Native_list.Center
-      | Journal_view.Event.Payload.Succeeded, Journal_view.View.Native_list.Bottom -> Some key
-      | _ -> None
+  | Some (current, _, key, anchor, animated) when current = token ->
+    let jump_reached_key, jump_entered_key =
+      match outcome, anchor, animated with
+      | Journal_view.Event.Payload.Succeeded, Journal_view.View.Native_list.Center, _
+      | Journal_view.Event.Payload.Succeeded, Journal_view.View.Native_list.Bottom, _ ->
+        Some key, None
+      | Journal_view.Event.Payload.Succeeded, Journal_view.View.Native_list.Top, true ->
+        None, Some key
+      | _ -> None, None
     in
-    { state with scroll_target = None; scroll_outcome = Some outcome; jump_reached_key }
+    { state with scroll_target = None; scroll_outcome = Some outcome; jump_reached_key; jump_entered_key }
   | None | Some _ -> state
 ;;
 
