@@ -1554,7 +1554,7 @@ let test_jump_down_targets_last_block_then_previous_day () =
             ; day_feed 20260808 "Older" [ older_first ]
             ; day_feed 20260807 "Oldest" oldest_blocks
             ])
-    |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:3
+    |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:1
   in
   let jumped = Timeline.request_jump_down state in
   let token = Timeline.scroll_generation jumped in
@@ -1581,22 +1581,7 @@ let test_jump_down_targets_last_block_then_previous_day () =
     Timeline.complete_scroll older ~token:older_token ~outcome:Ui.Event.Payload.Succeeded
     |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:7
   in
-  let sparse_last = Timeline.request_jump_down sparse_visible in
-  require
-    (Timeline.scroll_target sparse_last
-     = Some
-         ( Timeline.scroll_generation sparse_last
-         , "20260808"
-         , "block:" ^ id "block" 603
-         , Ui.View.Native_list.Center
-         , true ))
-    "a sparse visible day was skipped instead of centering its last block";
-  let sparse_token = Timeline.scroll_generation sparse_last in
-  let sparse_reached =
-    Timeline.complete_scroll sparse_last ~token:sparse_token ~outcome:Ui.Event.Payload.Succeeded
-    |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:7
-  in
-  let oldest = Timeline.request_jump_down sparse_reached in
+  let oldest = Timeline.request_jump_down sparse_visible in
   require
     (Timeline.scroll_target oldest
      = Some
@@ -1605,7 +1590,22 @@ let test_jump_down_targets_last_block_then_previous_day () =
          , "block:" ^ id "block" 604
          , Ui.View.Native_list.Top
          , true ))
-    "the next older day was not targeted after the sparse day's last block"
+    "a visible sparse day did not advance directly to the next older day";
+  let oldest_token = Timeline.scroll_generation oldest in
+  let oldest_visible =
+    Timeline.complete_scroll oldest ~token:oldest_token ~outcome:Ui.Event.Payload.Succeeded
+    |> Timeline.observe_visible_range ~first_index:5 ~last_exclusive:7
+  in
+  let oldest_last = Timeline.request_jump_down oldest_visible in
+  require
+    (Timeline.scroll_target oldest_last
+     = Some
+         ( Timeline.scroll_generation oldest_last
+         , "20260807"
+         , "block:" ^ id "block" 606
+         , Ui.View.Native_list.Center
+         , true ))
+    "an entered longer day did not center its invisible last block"
 ;;
 
 let test_jump_down_loads_incomplete_day_before_scrolling () =
@@ -1684,8 +1684,8 @@ let test_jump_down_availability_reflects_empty_timeline () =
     |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:1
   in
   require
-    (Timeline.jump_down_available populated)
-    "populated Timeline hid an available downward jump"
+    (not (Timeline.jump_down_available populated))
+    "a fully visible final journal offered an unavailable downward jump"
 ;;
 
 let test_capture_scroll_commands_are_explicit () =
