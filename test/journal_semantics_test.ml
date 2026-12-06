@@ -594,10 +594,12 @@ let test_timeline_return_targets_presented_first_date () =
         let target = property "scroll_request" |> member "target" in
         let expected_day = if today_nonempty then future else today in
         if capture then (
-          let _, expected_capture_day, expected_row, _ = Option.get capture_target in
+          let _, expected_capture_day, expected_row, _, expected_animated = Option.get capture_target in
           require (member "section" target = `String expected_capture_day) "Capture date was remapped";
           require (member "row_path" target = `List [ `String expected_row ])
-            "Capture lost its direct row target")
+            "Capture lost its direct row target";
+          require (property "scroll_request" |> member "animated" = `Bool expected_animated)
+            "Capture lost its explicit animation policy")
         else (
           require (first = `String (string_of_int expected_day)) "future-date fixture did not expose expected first section";
           require (member "section" target = first && member "row_path" target = `List [])
