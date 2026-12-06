@@ -1673,6 +1673,20 @@ let visible_primary_day (state : t) =
       (Rrbvec.nth_opt state.slots (min state.visible_first (max 0 (Rrbvec.length state.slots - 1))))
 ;;
 
+let jump_primary_day (state : t) =
+  match state.jump_reached_key with
+  | Some key ->
+    (match
+       Rrbvec.find_map
+         (fun slot ->
+            if String.equal (slot_key slot) key then slot_day slot else None)
+         state.slots
+     with
+     | Some day -> day
+     | None -> visible_primary_day state)
+  | None -> visible_primary_day state
+;;
+
 let older_jump_target (state : t) day =
   let found = ref None in
   Rrbvec.iter
@@ -1749,7 +1763,7 @@ let request_jump_down (state : t) =
   if Option.is_some state.scroll_target || Option.is_some state.jump_day
   then state
   else (
-    let day = visible_primary_day state in
+    let day = jump_primary_day state in
     match jump_decision state day with
     | Jump_scroll (section, key, anchor) -> scroll_jump state section key anchor
     | Jump_load (day, after) -> enqueue_jump_load state day after
@@ -1759,7 +1773,7 @@ let request_jump_down (state : t) =
 let jump_down_available (state : t) =
   if Option.is_some state.scroll_target || Option.is_some state.jump_day
   then false
-  else jump_decision state (visible_primary_day state) <> Jump_none
+  else jump_decision state (jump_primary_day state) <> Jump_none
 ;;
 
 let continue_jump (state : t) =
