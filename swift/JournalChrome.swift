@@ -1816,6 +1816,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
             .allowsHitTesting(scrollVisible)
             .accessibilityHidden(!scrollVisible)
             .animation(.easeOut(duration: 0.15), value: scrollVisible)
+            .padding(.trailing, 20)
           Spacer(minLength: 0)
           circularButton(systemName: "square.and.pencil", label: "Capture",
             identifier: "journal-capture-open", enabled: captureEnabled, action: "capture")
