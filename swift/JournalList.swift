@@ -694,6 +694,7 @@ extension EnvironmentValues {
     @StateObject private var prepared: PreparedState
     @State private var scrollProxy: ScrollViewProxy?
     @State private var pendingScroll: (request: ScrollRequest, id: String, anchor: UnitPoint)?
+    @State private var animatedScrollCompletion: (token: Int64, task: Task<Void, Never>)?
     @StateObject private var topScroll = TopScroll()
     @State private var pullEligible = false
     @State private var pullHint = 0
@@ -826,11 +827,25 @@ extension EnvironmentValues {
       emit(Event(type: "scroll_completed", token: token, outcome: outcome))
     }
 
+    private func cancelAnimatedScrollCompletion(report: Bool = true) {
+      guard let completion = animatedScrollCompletion else { return }
+      animatedScrollCompletion = nil
+      completion.task.cancel()
+      if report { completeScroll(completion.token, "cancelled") }
+    }
+
+    private func finishAnimatedScroll(token: Int64) {
+      guard animatedScrollCompletion?.token == token else { return }
+      animatedScrollCompletion = nil
+      completeScroll(token, "succeeded")
+    }
+
     private func observeScrollRequests() {
       prepared.onScrollRequest = { request in
         if let request { applyScrollRequest(request) }
         else {
           if pendingScroll != nil { pendingScroll = nil }
+          cancelAnimatedScrollCompletion()
           topScroll.cancel()
         }
       }
@@ -856,6 +871,7 @@ extension EnvironmentValues {
 
     private func applyScrollRequest(_ request: ScrollRequest) {
       guard let properties, topScroll.accept(request.token) else { return }
+      cancelAnimatedScrollCompletion()
       restorationY = nil
       restoringPosition = false
       if request.target.row_path.isEmpty {
@@ -896,11 +912,27 @@ extension EnvironmentValues {
     private func performPendingScroll() {
       guard topScroll.active, let pending = pendingScroll,
         pending.request.token == topScroll.handledToken, let proxy = scrollProxy else { return }
-      withoutAnimation { proxy.scrollTo(pending.id, anchor: pending.anchor) }
+      let animated = pending.request.animated == true && !reduceMotion
+      if animated {
+        withAnimation(.easeInOut(duration: 0.45)) {
+          proxy.scrollTo(pending.id, anchor: pending.anchor)
+        }
+      } else {
+        withoutAnimation { proxy.scrollTo(pending.id, anchor: pending.anchor) }
+      }
       if !pending.request.target.row_path.isEmpty {
         pendingScroll = nil
         if properties?.track_scroll_completion == true {
-          completeScroll(pending.request.token, "succeeded")
+          if animated {
+            let token = pending.request.token
+            animatedScrollCompletion = (token, Task { @MainActor in
+              try? await Task.sleep(for: .milliseconds(450))
+              guard !Task.isCancelled else { return }
+              finishAnimatedScroll(token: token)
+            })
+          } else {
+            completeScroll(pending.request.token, "succeeded")
+          }
         }
       }
     }
@@ -1053,6 +1085,7 @@ extension EnvironmentValues {
       let wasTracking = previous == .tracking || previous == .interacting
       let tracking = phase == .tracking || phase == .interacting
       if tracking && !wasTracking {
+        cancelAnimatedScrollCompletion()
         restorationY = nil
         restoringPosition = false
         pullEligible = properties?.sync_enabled == true && topScroll.atTop
