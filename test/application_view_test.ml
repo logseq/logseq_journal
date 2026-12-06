@@ -3549,9 +3549,9 @@ let run_favorites_native_visibility
        then (
          (* The pure Copy owner verifies traversal. This boundary verifies the
             mounted menus and Worker cancellation ownership before clipboard I/O. *)
-         let send_copy list row =
+         let send_copy ?(key = "copy") list row =
            let payload =
-             Yojson.Safe.to_string (`Assoc [ "key", `String "copy"; "row", `String row ])
+             Yojson.Safe.to_string (`Assoc [ "key", `String key; "row", `String row ])
            in
            let action =
              Yojson.Safe.to_string
@@ -3563,10 +3563,10 @@ let run_favorites_native_visibility
              (Yojson.Safe.to_string (`Assoc [ "id", `Int 1; "payload", `String action ]))
            |> consume
          in
-         let check_copy_text list row text =
+         let check_clipboard text send =
            clipboard_requests := [];
-           send_copy list row;
-           wait "menu reaches clipboard" (fun () -> !clipboard_requests <> []);
+           send ();
+           wait ("menu copies " ^ text) (fun () -> !clipboard_requests <> []);
            let request = List.hd !clipboard_requests in
            let json =
              Bytes.sub_string request 32 (Bytes.length request - 32)
@@ -3579,7 +3579,9 @@ let run_favorites_native_visibility
          in
          let list = Option.get (find "_extension" "journal-list") in
          let row = "block:" ^ G.Uuid.to_string (uuid 2) in
-         check_copy_text list row "Timeline fixture 1";
+         let reference = "[[" ^ G.Uuid.to_string (uuid 2) ^ "]]" in
+         check_clipboard "Timeline fixture 1" (fun () -> send_copy list row);
+         check_clipboard reference (fun () -> send_copy ~key:"copy-reference" list row);
          clipboard_requests := [];
          send_copy list row;
          send_copy list row;
@@ -3595,6 +3597,9 @@ let run_favorites_native_visibility
          let copy=Option.get (find ~accept:(below favorite_row_node) "text" "Copy") in
          dispatch (Lui_protocol.Press copy);
          wait "LUI Favorites menu reaches clipboard" (fun () -> !clipboard_requests<>[]);
+         let copy_reference = Option.get
+           (find ~accept:(below favorite_row_node) "text" "Copy reference") in
+         check_clipboard reference (fun () -> dispatch (Lui_protocol.Press copy_reference));
          let page_row=Option.get (find "accessibility-identifier"
            ("favorite-open:" ^ G.Uuid.to_string (uuid 1000))) in
          Alcotest.(check bool) "page favorite has no Copy menu" false
@@ -3625,7 +3630,8 @@ let run_favorites_native_visibility
              None
            |> Option.get
          in
-         check_copy_text detail_list row "Timeline fixture 1";
+         check_clipboard "Timeline fixture 1" (fun () -> send_copy detail_list row);
+         check_clipboard reference (fun () -> send_copy ~key:"copy-reference" detail_list row);
          (* Copy's pure reducer cannot reproduce the Detail toolbar binding or
             host acknowledgement feedback. Exercise their public app boundary. *)
          let current_root = ref (uuid 1) in
@@ -6225,7 +6231,7 @@ let test_timeline_relative_date_headers () =
       ~day_presentation:(fun day -> Journal_calendar.present_journal_day day |> Result.to_option)
       ~on_visible_range:noop ~on_scroll_completed:noop ~on_retry_day:noop
       ~on_open_block:noop ~delete_enabled:false ~actions_enabled:false
-      ~on_status:noop ~on_delete:noop ~on_copy:noop ()
+      ~on_status:noop ~on_delete:noop ~on_copy:noop ~on_copy_reference:noop ()
       |> Journal_view.View.Body.Private.to_widget
     in
     with_chrome_payloads state build (fun app payloads ->

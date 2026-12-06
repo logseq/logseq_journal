@@ -112,7 +112,7 @@ let operation_failure = function
       , message
       , "The block keeps its current status. Open its Status menu to try again." )
   | Some (Copy_failed message) ->
-    Some ("Copy failed", message, "Select Copy to try again.")
+    Some ("Copy failed", message, "Select the same menu action to try again.")
   | Some (Import_failed message) ->
     Some
       ( "Attachment not added"
@@ -215,9 +215,12 @@ type detail_copy_phase =
   | Copied
   | Copy_failed_detail of string
 
+type copy_format = Subtree | Block_reference
+
 type detail_copy_feedback =
   { copy_scope : string
   ; copy_owner : int * int64
+  ; copy_format : copy_format
   ; copy_phase : detail_copy_phase
   }
 
@@ -2831,8 +2834,8 @@ type command =
   | Status_sheet_select of string
   | Timeline_delete of string
   | Detail_delete of string
-  | Copy_block of string
-  | Favorite_copy of string
+  | Copy_block of copy_format * string
+  | Favorite_copy of copy_format * string
   | Timeline_open_block of string
   | Favorite_open_block of string
   | Media of string * Journal_media_view.event
@@ -3041,6 +3044,7 @@ module Favorites_list = struct
         ~on_visible_range
         ~on_open
         ~on_copy
+        ~on_copy_reference
         ~children
     =
     let block_keys = Keys.of_list block_keys in
@@ -3057,6 +3061,10 @@ module Favorites_list = struct
                [Lui_elements.context_menu_item ~text:"Copy" ~icon:(`app "doc-on-doc")
                   ~disabled:(not actions_enabled)
                   ~on_press:(fun _ -> Ui.Event.Handler.Private.invoke on_copy
+                    (Ui.Event.Payload.Text key)) ()
+               ; Lui_elements.context_menu_item ~text:"Copy reference" ~icon:(`app "link")
+                  ~disabled:(not actions_enabled)
+                  ~on_press:(fun _ -> Ui.Event.Handler.Private.invoke on_copy_reference
                     (Ui.Event.Payload.Text key)) ()]]
              else [] in
            Lui_elements.list_section_item ~key ~separator:`hidden
@@ -3105,6 +3113,7 @@ let favorites_view
       ~on_retry:_
       ~on_open_favorite
       ~on_copy
+      ~on_copy_reference
   =
   let module F = Journal_routes.Favorites in
   (* The native list widget consumes wire lists; paginated business state is Rrbvec. *)
@@ -3175,6 +3184,7 @@ let favorites_view
                 | Block _ -> Some favorite.membership_id)
              rows)
         ~on_copy
+        ~on_copy_reference
         ~on_open:on_open_favorite
         ~on_visible_range
         ~children:(children @ [ footer ]))
@@ -3403,7 +3413,9 @@ let timeline_page
       ~on_status
       ~on_delete
       ~on_copy
+      ~on_copy_reference
       ~on_copy_favorite
+      ~on_copy_favorite_reference
       ~error_info_available
       ~on_error_info
       ~account_menu_available
@@ -3455,6 +3467,7 @@ let timeline_page
         ~on_status
         ~on_delete
         ~on_copy
+        ~on_copy_reference
         ~on_visible_range
         ~on_retry_day
         ~on_scroll_completed
@@ -3473,7 +3486,8 @@ let timeline_page
         ~on_visible_range:on_favorites_visible_range
         ~on_retry:on_favorites_retry
         ~on_open_favorite
-        ~on_copy:on_copy_favorite)
+        ~on_copy:on_copy_favorite
+        ~on_copy_reference:on_copy_favorite_reference)
     else timeline ()
   in
   let filter_control =
@@ -3738,10 +3752,12 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
     ; copy_enabled = state.graph_ready && Option.is_some detail
     ; copy_feedback = Option.bind state.detail_copy_feedback (fun feedback ->
         if feedback.copy_scope <> scope then None else Some
-          (match feedback.copy_phase with
-           | Copying -> "Copying block and descendants…"
-           | Copied -> "Copied block and descendants"
-           | Copy_failed_detail message -> "Copy failed: " ^ message))
+          (match feedback.copy_format, feedback.copy_phase with
+           | Subtree, Copying -> "Copying block and descendants…"
+           | Subtree, Copied -> "Copied block and descendants"
+           | Block_reference, Copying -> "Copying block reference…"
+           | Block_reference, Copied -> "Copied block reference"
+           | _, Copy_failed_detail message -> "Copy failed: " ^ message))
     ; import_request = Journal_asset_import.file_request ~id:0
     ; import_completion = state.import_completion
     ; render_title = Journal_model.Title.render ~reference_style:Linked
@@ -3761,7 +3777,8 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
       | Append -> local Open_append
       | Open_block id -> local (Detail_open id)
       | Delete_block id -> local (Detail_delete id)
-      | Copy_block id -> local (Copy_block id)
+      | Copy_block id -> local (Copy_block (Subtree, id))
+      | Copy_reference id -> local (Copy_block (Block_reference, id))
       | Load_more id -> local (Detail_more id)
       | Retry -> local Detail_retry
       | Visible_range (first, last) ->
@@ -4630,6 +4647,26 @@ let start
         | Wc.Bootstrap_failed _|Binding_revoked _->Coordination_host.post host Coordination.Retry_bootstrap
         | _->await view)
   in
+  let write_clipboard owner text =
+    if not (copy_current owner)
+    then Effect.ignore
+    else
+      match Journal_platform.copy_text_request ~text with
+      | Error message -> copy_error owner message
+      | Ok request ->
+        platform_request request ~f:(fun result ->
+          if not (copy_current owner)
+          then Effect.ignore
+          else (
+            match Result.bind result Journal_platform.decode_copy_text_response with
+            | Ok () -> set_state (fun state ->
+                match state.detail_copy_feedback with
+                | Some feedback when feedback.copy_owner = owner ->
+                  { state with detail_copy_feedback = Some
+                      { feedback with copy_phase = Copied } }
+                | _ -> state)
+            | Error message -> copy_error owner message))
+  in
   let rec copy_transition owner event =
     if !copy_owner <> Some owner
     then Effect.ignore
@@ -4643,31 +4680,13 @@ let start
       Effect.many (List.map (copy_action owner) effects))
   and copy_action owner = function
     | Copy.Failed message -> copy_error owner message
-    | Copied text ->
-      (match Journal_platform.copy_text_request ~text with
-       | Error message -> copy_error owner message
-       | Ok request ->
-         if not (copy_current owner)
-         then Effect.ignore
-         else
-           platform_request request ~f:(fun result ->
-             if not (copy_current owner)
-             then Effect.ignore
-             else (
-               match Result.bind result Journal_platform.decode_copy_text_response with
-               | Ok () -> set_state (fun state ->
-                   match state.detail_copy_feedback with
-                   | Some feedback when feedback.copy_owner = owner ->
-                     { state with detail_copy_feedback = Some
-                         { feedback with copy_phase = Copied } }
-                   | _ -> state)
-               | Error message -> copy_error owner message)))
+    | Copied text -> write_clipboard owner text
     | Read(ticket,query,outcome)->
       let completed result=if copy_current owner then Effect.run(copy_transition owner
         (match result with Ok result->Copy.Completed(ticket,result)|Error message->Copy.Read_failed(ticket,message))) in
       schedule_copy_read owner query outcome completed
   in
-  let begin_copy block_id =
+  let begin_copy copy_format block_id =
     match Logseq_db_types.Graph_types.Uuid.of_string block_id with
     | Error _ -> Effect.ignore
     | Ok root ->
@@ -4680,9 +4699,11 @@ let start
             { state with detail_copy_feedback =
                 Option.map (fun _ ->
                   { copy_scope = Detail_outline.scope state.routes; copy_owner = owner
-                  ; copy_phase = Copying })
+                  ; copy_format; copy_phase = Copying })
                   (Journal_routes.detail state.routes) })
-        ; copy_transition owner (Start root) ]
+        ; (match copy_format with
+           | Subtree -> copy_transition owner (Start root)
+           | Block_reference -> write_clipboard owner (Journal_model.reference root)) ]
   in
   let media_projection_changes=ref(fun (_:Worker_pure_data.change_window list)->()) in
   let graph_runtime_cell = graph_ref (fun () ->
@@ -8496,14 +8517,14 @@ let start
                timeline_notice = None }
              (Journal_graph_request.Delete_subtree request))
        | _ -> Effect.ignore)
-    | Copy_block block_id ->
+    | Copy_block (format, block_id) ->
       let exists =
         match Journal_routes.detail snapshot.routes with
         | Some detail -> Option.is_some (Journal_detail.find_block detail ~block_id)
         | None -> Option.is_some (block_in_timeline snapshot.timeline block_id)
       in
-      if exists && snapshot.graph_ready then begin_copy block_id else Effect.ignore
-    | Favorite_copy membership_id ->
+      if exists && snapshot.graph_ready then begin_copy format block_id else Effect.ignore
+    | Favorite_copy (format, membership_id) when snapshot.graph_ready ->
       (match
          Rrbvec.find_opt
            (fun (item : Worker_pure_data.favorite_item) ->
@@ -8513,7 +8534,7 @@ let start
        with
        | Some item ->
          (match (Journal_graph_projection.favorite item).target with
-          | Block id -> begin_copy id
+          | Block id -> begin_copy format id
           | Page _ -> Effect.ignore)
        | None -> Effect.ignore)
     | Timeline_open_block value -> open_block ~cancel_scroll:true value
@@ -9408,8 +9429,11 @@ let start
             ~interaction_enabled:interactive
             ~on_status:(prefix_action dispatch (fun value -> Timeline_status value))
             ~on_delete:(prefix_action dispatch (fun value -> Timeline_delete value))
-            ~on_copy:(prefix_action dispatch (fun value -> Copy_block value))
-            ~on_copy_favorite:(prefix_action dispatch (fun value -> Favorite_copy value))
+            ~on_copy:(prefix_action dispatch (fun id -> Copy_block (Subtree, id)))
+            ~on_copy_reference:(prefix_action dispatch (fun id -> Copy_block (Block_reference, id)))
+            ~on_copy_favorite:(prefix_action dispatch (fun id -> Favorite_copy (Subtree, id)))
+            ~on_copy_favorite_reference:
+              (prefix_action dispatch (fun id -> Favorite_copy (Block_reference, id)))
             ~error_info_available:
               (error_info_available state)
             ~on_error_info:(bind_action dispatch Open_error_info)
@@ -10385,7 +10409,9 @@ module For_testing = struct
       ~on_status:handler
       ~on_delete:handler
       ~on_copy:handler
+      ~on_copy_reference:handler
       ~on_copy_favorite:handler
+      ~on_copy_favorite_reference:handler
       ~error_info_available:true
       ~on_error_info:handler
       ~account_menu_available:true

@@ -248,6 +248,7 @@ let view
       ~on_status
       ~on_delete
       ~on_copy
+      ~on_copy_reference
       ()
   =
   let slots = Timeline.fold_slots (fun acc slot -> slot :: acc) [] state |> List.rev in
@@ -398,6 +399,7 @@ let view
     ~on_status
     ~on_delete
     ~on_copy
+    ~on_copy_reference
     ~children
     ()
   in
