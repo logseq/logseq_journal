@@ -932,23 +932,29 @@ let media_item n file_type presentation size =
   { Journal_media_runtime.token = string_of_int n; asset; file_type; presentation; transfer = None }
 ;;
 
-let seeded_media_store views =
-  let store = Journal_media_view.Store.create () in
+let seed_media_store store views =
   List.iter
     (fun (root, view) -> Journal_media_view.Store.update store ~root (Some view))
-    views;
+    views
+;;
+
+let seeded_media_store views =
+  let store = Journal_media_view.Store.create () in
+  seed_media_store store views;
   store
 ;;
 
-let media_view items =
+let media_view_with_store store items =
+  seed_media_store store [ block_id, { Journal_media_runtime.items; more = false; error = None } ];
   Journal_media_view.view
     ~scope:"fixture"
     ~root:block_id
-    ~store:
-      (seeded_media_store
-         [ block_id, { Journal_media_runtime.items; more = false; error = None } ])
+    ~store
     ~on_event:(fun _ -> ())
     (V.text "Example body")
+;;
+
+let media_view items = media_view_with_store (Journal_media_view.Store.create ()) items
 ;;
 
 let test_detail_media_preserves_rendering_without_asset_actions () =
@@ -1089,6 +1095,94 @@ let test_single_image_beside_body () =
              (current_image_frame (ops ()) node = (Some 90, Some 120))
              "single portrait did not resize the original thumbnail and slot")
          [ image; parent ])
+;;
+
+let test_image_dimension_cache_survives_remount_and_evicts_oldest () =
+  let image_and_slot operations =
+    let image =
+      List.find_map
+        (function
+          | Lui_protocol.CreateNode (node, FileImage) -> Some node
+          | _ -> None)
+        operations
+      |> Option.get
+    in
+    let slot =
+      List.find_map
+        (function
+          | Lui_protocol.InsertChild (slot, child, _) when child = image -> Some slot
+          | _ -> None)
+        operations
+      |> Option.get
+    in
+    image, slot
+  in
+  let path = "/tmp/cache-portrait.png" in
+  let item = media_item 131 "png" (File path) None in
+  let store = Journal_media_view.Store.create () in
+  with_mounted (media_view_with_store store [ item ]) (fun app ops ->
+    deliver_image_dimensions app (ops ()) path 900 1600;
+    let image, slot = image_and_slot (ops ()) in
+    List.iter
+      (fun node ->
+         require
+           (current_image_frame (ops ()) node = (Some 90, Some 120))
+           "measured portrait did not reach its image slot")
+      [ image; slot ]);
+  with_mounted (media_view_with_store store [ item ]) (fun _ ops ->
+    let operations = ops () in
+    let image, slot = image_and_slot operations in
+    List.iter
+      (fun node ->
+         require
+           (current_image_frame operations node = (Some 90, Some 120))
+           "remount did not reuse the cached portrait dimensions")
+      [ image; slot ];
+    require
+      (not
+         (List.exists
+            (function
+              | Lui_protocol.CreateExtension (_, "journal-image-dimensions", _) -> true
+              | _ -> false)
+            operations))
+      "cached remount still mounted a dimension reader");
+  let eviction_store = Journal_media_view.Store.create () in
+  let entries =
+    List.init 101 (fun index ->
+      let path = Printf.sprintf "/tmp/cache-cap-%d.png" index in
+      path, media_item (300 + index) "png" (File path) None)
+  in
+  with_mounted (media_view_with_store eviction_store (List.map snd entries)) (fun app ops ->
+    List.iter
+      (fun (entry_path, _) -> deliver_image_dimensions app (ops ()) entry_path 900 1600)
+      entries);
+  let _, last = List.nth entries 100 in
+  with_mounted (media_view_with_store eviction_store [ last ]) (fun _ ops ->
+    let operations = ops () in
+    let image, slot = image_and_slot operations in
+    List.iter
+      (fun node ->
+         require
+           (current_image_frame operations node = (Some 90, Some 120))
+           "newest cached dimension was not retained")
+      [ image; slot ]);
+  let first_path, first = List.hd entries in
+  with_mounted (media_view_with_store eviction_store [ first ]) (fun _ ops ->
+    let operations = ops () in
+    let image, slot = image_and_slot operations in
+    List.iter
+      (fun node ->
+         require
+           (current_image_frame operations node = (Some 102, Some 102))
+           "oldest dimension survived past the 100-entry LRU cache")
+      [ image; slot ];
+    require
+      (List.exists
+         (function
+           | Lui_protocol.CreateExtension (_, "journal-image-dimensions", _) -> true
+           | _ -> false)
+         operations)
+      "evicted dimension did not mount a reader for %s" first_path)
 ;;
 
 let test_images_use_lui_gallery_and_preview () =
@@ -3447,6 +3541,8 @@ let tests =
     , test_reactive_media_subscription_disposal_and_epoch )
   ; ( "detail media without asset actions"
     , test_detail_media_preserves_rendering_without_asset_actions )
+  ; ( "image dimension cache remount and LRU eviction"
+    , test_image_dimension_cache_survives_remount_and_evicts_oldest )
     ; ( "native list nested content bindings"
       , test_native_list_payload_binds_nested_contents )
   ; "known single image stable slot", test_known_single_slot_survives_availability
