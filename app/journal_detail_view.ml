@@ -27,6 +27,7 @@ type action =
   | Open_block of string
   | Delete_block of string
   | Copy_block of string
+  | Copy_reference of string
   | Load_more of string
   | Retry
   | Visible_range of int64 * int64
@@ -91,6 +92,13 @@ module Detail_list = struct
                   ~title:"Copy"
                   ~symbol:"doc.on.doc"
                   ~on_press:(handler on_action (Copy_block id))
+                  ()
+              ; V.Context_menu.action
+                  ~key:(Ui.Key.string "copy-reference")
+                  ~enabled
+                  ~title:"Copy reference"
+                  ~symbol:"link"
+                  ~on_press:(handler on_action (Copy_reference id))
                   ()
               ])
             ()

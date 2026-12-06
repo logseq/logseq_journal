@@ -23,6 +23,7 @@ type action =
   | Open_block of string
   | Delete_block of string
   | Copy_block of string
+  | Copy_reference of string
   | Load_more of string
   | Retry
   | Visible_range of int64 * int64

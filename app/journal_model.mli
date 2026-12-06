@@ -72,6 +72,10 @@ val tag_titles : t -> string list
 val has_tag : t -> name:string -> bool
 
 val with_tag_titles : t -> tag_titles:string list -> t
+
+(** Format a graph UUID as an inline Logseq reference. *)
+val reference : Logseq_db_types.Graph_types.Uuid.t -> string
+
 val maximum_reference_depth : int
 val reference_ids : string -> string list
 val render_references : lookup:(string -> string option) -> string -> string

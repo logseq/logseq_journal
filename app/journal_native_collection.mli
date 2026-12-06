@@ -28,6 +28,7 @@ val view
   -> on_status:Ui.Event.Handler.t
   -> on_delete:Ui.Event.Handler.t
   -> on_copy:Ui.Event.Handler.t
+  -> on_copy_reference:Ui.Event.Handler.t
   -> children:Ui.View.t list
   -> unit
   -> Ui.View.Viewport.Vertical.t

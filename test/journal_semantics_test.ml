@@ -453,6 +453,7 @@ let test_timeline_has_no_chevron () =
       ~on_status:handler
       ~on_delete:handler
       ~on_copy:handler
+      ~on_copy_reference:handler
       ~children:[ V.text "Body" ]
       ()
     |> V.Body.Private.to_widget
@@ -533,6 +534,7 @@ let timeline_action_view ~enabled received =
     ~on_status:(handler "status")
     ~on_delete:(handler "delete")
     ~on_copy:(handler "copy")
+    ~on_copy_reference:(handler "copy-reference")
     ~children:[ V.text "Action target" ]
     ()
   |> V.Body.Private.to_widget
@@ -580,7 +582,7 @@ let test_timeline_return_targets_presented_first_date () =
         ~state ~day_presentation:(fun _ -> None) ~on_visible_range:handler
         ~on_scroll_completed:handler ~on_retry_day:handler ~on_open_block:handler
         ~delete_enabled:true ~actions_enabled:true ~on_status:handler
-        ~on_delete:handler ~on_copy:handler () |> V.Body.Private.to_widget in
+        ~on_delete:handler ~on_copy:handler ~on_copy_reference:handler () |> V.Body.Private.to_widget in
       with_mounted view (fun _ ops ->
         let node = native_list_node (ops ()) in
         let property name = List.find_map (function
@@ -644,7 +646,7 @@ let test_timeline_native_status_delete_callbacks () =
       |> to_list
       |> List.map (fun action -> action |> member "key" |> to_string)
     in
-    require (keys = [ "status"; "delete"; "copy" ]) "Timeline context menu changed")
+    require (keys = [ "status"; "delete"; "copy"; "copy-reference" ]) "Timeline context menu changed")
 ;;
 
 let test_native_row_actions_ignore_disabled_missing_and_malformed () =
@@ -1210,7 +1212,7 @@ let test_preloaded_timeline_creator_survives_presentation_reset () =
     ~state ~day_presentation:(fun _ -> None) ~on_visible_range:handler
     ~on_scroll_completed:handler ~on_retry_day:handler ~on_open_block:handler
     ~delete_enabled:true ~actions_enabled:true ~on_status:handler
-    ~on_delete:handler ~on_copy:handler () |> V.Body.Private.to_widget
+    ~on_delete:handler ~on_copy:handler ~on_copy_reference:handler () |> V.Body.Private.to_widget
   in
   with_mounted view (fun _ ops ->
     let open Yojson.Basic.Util in
@@ -3347,7 +3349,8 @@ let test_native_sync_entry_is_bound_and_scoped () =
       ~rows:[] ~scroll_target:None
       ?on_sync:(if enabled then Some (Ui.Event.Handler.create (fun _ -> incr calls)) else None)
       ~on_scroll_completed:no_op ~actions_enabled:true ~on_visible_range:no_op
-      ~on_open:no_op ~on_status:no_op ~on_delete:no_op ~on_copy:no_op ~children:[] ()
+      ~on_open:no_op ~on_status:no_op ~on_delete:no_op ~on_copy:no_op
+      ~on_copy_reference:no_op ~children:[] ()
       |> V.Body.Private.to_widget in
     with_mounted view (fun app ops ->
       let node = native_list_node (ops ()) in
