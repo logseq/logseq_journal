@@ -2906,23 +2906,27 @@ let run_favorites_native_visibility
                      ("detail-block:" ^ G.Uuid.to_string (uuid (n + 1)))))
             in
             let open_capture () =
-              let scope = find "accessibility-identifier" "journal-detail-capture-open" in
+              let bar =
+                Hashtbl.fold
+                  (fun id values found ->
+                     match found, List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
+                     | None, Some (`String "journal-chrome"), Some (`String payload) ->
+                       let json = Yojson.Safe.from_string payload in
+                       if Yojson.Safe.Util.member "mode" json = `String "detail-bottom-bar"
+                       then Some (id, json)
+                       else None
+                     | _ -> found)
+                  props
+                  None
+              in
               Alcotest.(check bool)
-                "Detail has its own bottom Capture control"
+                "Detail has its own native bottom Capture control"
                 true
-                (Option.is_some scope);
-              let rec inside id root =
-                id = root
-                || Option.fold
-                     ~none:false
-                     ~some:(fun parent -> inside parent root)
-                     (Hashtbl.find_opt parents id)
-              in
-              let label =
-                all "accessibility-label" "Capture"
-                |> List.find (fun id -> inside id (Option.get scope))
-              in
-              dispatch (Lui_protocol.Press label);
+                (match bar with
+                 | Some (_, json) -> Yojson.Safe.Util.member "controls" json = `Bool true
+                 | None -> false);
+              let id, _ = Option.get bar in
+              hooks.extension_event id "event" {|{"id":1,"payload":"capture"}|} |> consume;
               wait "Detail expands the shared Composer" (fun () ->
                 Option.is_some (find "accessibility-identifier" "journal-append-composer"))
             in
@@ -6163,7 +6167,7 @@ let test_root_capture_placement () =
               ~context:(if favorites then Journal_header.Context.favorites else Journal_header.Context.journals)
               ~sync_phase:None ~sync_error:None ~on_error_info:None ~on_account_action:None
               ~local_deletion_available:false ~filter_control:None ~on_journals:noop ~on_favorites:noop
-              ~on_capture:noop ~capture_enabled ~capture_expanded:None
+              ~on_capture:noop ~scroll_visible:true ~on_scroll_down:None ~capture_enabled ~capture_expanded:None
               ~body:(Journal_view.View.text "Root body"))) in
         Fun.protect ~finally:(fun () -> ignore (Lui_app.dispose app)) (fun () ->
           Alcotest.(check bool) "root header mounts" true (Lui_app.start app);
@@ -6331,6 +6335,7 @@ let test_reactive_header_current_controls () =
     ; local_deletion_available = false
     ; capture_enabled = true
     ; composer_open = false
+    ; scroll_visible = true
     }
   in
   let app =
@@ -6355,6 +6360,8 @@ let test_reactive_header_current_controls () =
               ~on_journals:noop
               ~on_favorites:noop
               ~on_capture:(handler (fun () -> incr capture_count))
+              ~scroll_visible:true
+              ~on_scroll_down:None
               ~capture_enabled:false
               ~capture_expanded:None
               ~body:(Journal_view.View.text "Persistent header body")))

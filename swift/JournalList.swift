@@ -133,6 +133,7 @@ extension EnvironmentValues {
     var outcome: String? = nil
     var key: String? = nil
     var expanded: Bool? = nil
+    var at_bottom: Bool? = nil
     var payload: String? = nil
   }
 
@@ -141,6 +142,7 @@ extension EnvironmentValues {
     let sections: [SectionModel]
     let track_visible_range: Bool?
     let track_scroll_completion: Bool?
+    let track_bottom: Bool?
     let sync_enabled: Bool?
     let retention_key: String?
   }
@@ -1115,6 +1117,15 @@ extension EnvironmentValues {
             let hint = offset <= -72 ? 2 : offset <= -20 ? 1 : 0
             if pullHint != hint { pullHint = hint }
           }
+        }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+          let maximum = max(0, geometry.contentSize.height - geometry.containerSize.height
+            + geometry.contentInsets.top + geometry.contentInsets.bottom)
+          return geometry.contentOffset.y + geometry.contentInsets.top >= maximum - 2
+        } action: { _, atBottom in
+          guard scrollMounted, boundScrollIdentity == scrollIdentity,
+            properties?.track_bottom == true else { return }
+          emit(Event(type: "bottom_changed", at_bottom: atBottom))
         }
         .onScrollPhaseChange { previous, phase in
           scrollPhaseChanged(from: previous, to: phase)

@@ -2820,8 +2820,11 @@ type command =
   | Capture_attach of Journal_asset_import.source
   | Capture_asset of Journal_asset_import.event
   | Timeline_retry of string
+  | Timeline_jump_down
   | Detail_open of string
   | Detail_visible_range of int64 * int64
+  | Detail_bottom_changed of bool
+  | Detail_jump_bottom
   | Detail_more of string
   | Detail_task_intent of string
   | Detail_submit of int64
@@ -3393,6 +3396,7 @@ let timeline_page
       ~capture_enabled
       ~on_capture_event
       ~capture_expanded
+      ~on_scroll_down
       ~on_visible_range
       ~on_retry_day
       ~on_open_block
@@ -3537,6 +3541,8 @@ let timeline_page
     ~on_journals:(destination_action 0L)
     ~on_favorites:(destination_action 1L)
     ~on_capture:(bind_action on_capture_event Open_capture)
+    ~scroll_visible:(Journal_timeline_state.jump_down_available timeline_state)
+    ~on_scroll_down
     ~capture_enabled
     ~capture_expanded
     ~body:content
@@ -3748,6 +3754,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
         ~lookup:(fun id -> Reference_sources.find_opt id sources)
     ; status_name = Journal_status_view.status_name
         ~lookup:(fun id -> Reference_sources.find_opt id statuses)
+    ; platform = state.environment.platform
     }
   in
   let local command = dispatch.send (Detail_action (scope, command)) in
@@ -3767,6 +3774,8 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
       | Visible_range (first, last) ->
         local (Detail_visible_range (first, last));
         dispatch.send (Media_range (media_scope, first, last))
+      | Bottom_changed value -> local (Detail_bottom_changed value)
+      | Jump_bottom -> local Detail_jump_bottom
       | Import_asset payload -> local (Import_asset payload))
 ;;
 
@@ -7686,6 +7695,10 @@ let start
        | _ -> Effect.ignore)
     | Select_journals ->
       update (fun state -> step_root state (Select Journal_routes.Journals))
+    | Timeline_jump_down ->
+      update (fun state ->
+        let timeline = advance_timeline state.timeline Request_jump_down in
+        if timeline == state.timeline then state else { state with timeline })
     | Select_favorites ->
       update (fun state -> step_root state (Select Journal_routes.Favorites))
     | Favorites_retry -> update (fun state -> favorites_event state Retry)
@@ -8300,6 +8313,8 @@ let start
     | Detail_open value -> open_block ~cancel_scroll:true value
     | Detail_visible_range (first, last) ->
       detail_event (Observe_visible_range (first, last))
+    | Detail_bottom_changed value -> detail_event (Observe_bottom value)
+    | Detail_jump_bottom -> detail_event Request_bottom
     | Detail_more value -> detail_event (Load_more value)
     | Detail_task_intent value -> update_draft ~toggle:true value
     | Detail_retry ->
@@ -9397,6 +9412,7 @@ let start
                && not (capture_saving state))
             ~on_capture_event:dispatch
             ~capture_expanded:None
+            ~on_scroll_down:(Some (bind_action dispatch Timeline_jump_down))
             ~on_visible_range:dispatch.native
             ~on_retry_day:(prefix_action dispatch (fun value -> Timeline_retry value))
             ~on_open_block:
@@ -9769,7 +9785,8 @@ let start
     ; error_available=error_info_available state
     ; local_deletion_available=local_deletion_available state
     ; capture_enabled=state.write_enabled && state.pending_delete=None && state.pending_status=None && not(capture_saving state)
-    ; composer_open=(state.modal = Capture_sheet || state.modal = Append_sheet) }
+    ; composer_open=(state.modal = Capture_sheet || state.modal = Append_sheet)
+    ; scroll_visible=Journal_timeline_state.jump_down_available state.timeline }
   in
   let view context model_signal _send =
     let materialized=ref [] in
@@ -10375,6 +10392,7 @@ module For_testing = struct
       ~capture_enabled:false
       ~on_capture_event:(ignore_dispatch handler)
       ~capture_expanded:None
+      ~on_scroll_down:None
       ~on_visible_range:handler
       ~on_retry_day:handler
       ~on_open_block:handler

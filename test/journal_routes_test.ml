@@ -816,7 +816,7 @@ let test_append_restarts_partial_children_without_reusing_cursor () =
          block ~revision:"after-append" ~child_count:(if partial then 3 else 2) ()
        in
        let created = (Journal_detail.Test.step saving (Child_created { child = appended; parent })).next in
-       let token = D.composer_revision created in
+       let token = Option.get (D.reveal_token created) in
        let stale =
          D.complete_reveal created ~token:(Int64.pred token) ~outcome:Succeeded
        in

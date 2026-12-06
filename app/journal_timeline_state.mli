@@ -30,6 +30,7 @@ type input_event =
       { page : Journal_graph_projection.page; value : Journal_graph_projection.timeline_entry_page }
   | Prepend_timeline_entry of Journal_graph_projection.timeline_entry
   | Observe_visible_range of { first_index : int; last_exclusive : int }
+  | Request_jump_down
   | Request_top
   | Cancel_scroll
   | Complete_scroll of { token : int64; outcome : Journal_view.View.Native_list.outcome }
@@ -62,16 +63,23 @@ include
 
 val next_request : t -> request option
 val pending_request : t -> (int64 * request) option
+
+(** Whether a downward jump currently has a pagination or native-scroll action. *)
+val jump_down_available : t -> bool
 val day_error : t -> day:int -> string option
 
 (**
     [Request_top] requests the first date and coalesces with an outstanding scroll.
     A capture replaces the target and advances the correlation token. A native
     completion applies only to the active token. [Cancel_scroll] clears the
-    target and records cancellation while leaving the generation unchanged. *)
+    target and records cancellation while leaving the generation unchanged.
+    [Request_jump_down] chooses the last block of the primary visible journal
+    day, loading that day first when incomplete, or the first block of the next
+    older day after the current day's last block was already reached. Scroll
+    targets are a correlation token, native section key, row key and anchor. *)
 
 val scroll_generation : t -> int64
-val scroll_target : t -> (int64 * int * string) option
+val scroll_target : t -> (int64 * string * string * Journal_view.View.Native_list.anchor) option
 val scroll_outcome : t -> Journal_view.View.Native_list.outcome option
 
 type slot =
