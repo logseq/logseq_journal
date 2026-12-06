@@ -162,7 +162,7 @@ let view
   in
   let scroll_request target =
     Option.map
-      (fun (token, section, row, anchor) ->
+      (fun (token, section, row, anchor, animated) ->
          let date = String.equal row ("day:" ^ section) in
          V.Native_list.scroll_request
            ~token
@@ -171,11 +171,7 @@ let view
                 ~section:(Ui.Key.string section)
                 ~row_path:(if date then [] else [ Ui.Key.string row ]))
            ~anchor
-           ~animated:
-             (date
-              || (match anchor with
-                  | Journal_view.View.Native_list.Bottom -> true
-                  | Journal_view.View.Native_list.Top | Journal_view.View.Native_list.Center -> false))
+           ~animated:(animated || date)
            ())
       target
   in

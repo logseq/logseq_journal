@@ -25,7 +25,7 @@ module Store = struct
     ; creator_sources : (string, creator_source) Hashtbl.t
     ; listeners : (string, (int, listener) Hashtbl.t) Hashtbl.t
     ; scroll_listeners : (int, listener) Hashtbl.t
-    ; mutable scroll_target : (int64 * string * string * Journal_view.View.Native_list.anchor) option
+    ; mutable scroll_target : (int64 * string * string * Journal_view.View.Native_list.anchor * bool) option
     ; observe : string -> unit
     ; mutable last : Timeline.t option
     ; mutable shape : (int * shape list) option
@@ -371,15 +371,15 @@ let view
   in
   let rows, children = List.split presented in
   let scroll_target target =
-    Option.bind target (fun (token, section, row, anchor) ->
+    Option.bind target (fun (token, section, row, anchor, animated) ->
       if String.equal row ("day:" ^ section) then
         (* Empty Today can be synthesized before future slots. Resolve the
            top intent from the actual presentation, preserving Capture rows. *)
         (match rows with
          | [] -> None
          | (first : Journal_native_collection.row) :: _ ->
-           Some (token, first.section, "day:" ^ first.section, anchor))
-      else Some (token, section, row, anchor))
+           Some (token, first.section, "day:" ^ first.section, anchor, animated))
+      else Some (token, section, row, anchor, animated))
   in
   let collection ?scroll_target_signal target =
     Journal_native_collection.view

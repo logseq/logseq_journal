@@ -73,13 +73,14 @@ val day_error : t -> day:int -> string option
     A capture replaces the target and advances the correlation token. A native
     completion applies only to the active token. [Cancel_scroll] clears the
     target and records cancellation while leaving the generation unchanged.
-    [Request_jump_down] chooses the last block of the primary visible journal
-    day, loading that day first when incomplete, or the first block of the next
-    older day after the current day's last block was already reached. Scroll
-    targets are a correlation token, native section key, row key and anchor. *)
+    [Request_jump_down] centers the last block of the primary visible journal
+    day, loading that day first when incomplete, or chooses the first block of
+    the next older day after the current day's last block was already reached.
+    Scroll targets are a correlation token, native section key, row key, anchor
+    and whether native scrolling may animate. *)
 
 val scroll_generation : t -> int64
-val scroll_target : t -> (int64 * string * string * Journal_view.View.Native_list.anchor) option
+val scroll_target : t -> (int64 * string * string * Journal_view.View.Native_list.anchor * bool) option
 val scroll_outcome : t -> Journal_view.View.Native_list.outcome option
 
 type slot =
