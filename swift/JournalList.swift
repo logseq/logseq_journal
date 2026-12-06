@@ -896,7 +896,13 @@ extension EnvironmentValues {
     private func performPendingScroll() {
       guard topScroll.active, let pending = pendingScroll,
         pending.request.token == topScroll.handledToken, let proxy = scrollProxy else { return }
-      withoutAnimation { proxy.scrollTo(pending.id, anchor: pending.anchor) }
+      if pending.request.animated == true && !reduceMotion {
+        withAnimation(.easeInOut(duration: 0.45)) {
+          proxy.scrollTo(pending.id, anchor: pending.anchor)
+        }
+      } else {
+        withoutAnimation { proxy.scrollTo(pending.id, anchor: pending.anchor) }
+      }
       if !pending.request.target.row_path.isEmpty {
         pendingScroll = nil
         if properties?.track_scroll_completion == true {
