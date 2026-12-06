@@ -5146,6 +5146,142 @@ let stale_cases =
     ]
 ;;
 
+(* Server deletion recursively removes every UUID-bearing block/parent
+   descendant, including generated property-value entities outside the ordinary
+   block projection. The accepted echo must therefore match that complete
+   deletion frontier. *)
+let accepted_delete_includes_hidden_property_value_descendant database =
+  let behavior = "accepted delete includes hidden property value descendants" in
+  let module J = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  let child = T.mutation_uuid 350 in
+  let hidden = T.mutation_uuid 351 in
+  let root_ref = T.status_lookup T.authoritative_block_uuid in
+  let page_ref = T.status_lookup T.page_uuid in
+  T.apply_test_transaction
+    database
+    ~cursor:1
+    [ T.status_add
+        (J.String "hidden-child")
+        "block/uuid"
+        (J.Uuid (Graph.Uuid.to_string child))
+    ; T.status_add (J.String "hidden-child") "block/title" (J.String "Visible child")
+    ; T.status_add (J.String "hidden-child") "block/parent" root_ref
+    ; T.status_add (J.String "hidden-child") "block/page" page_ref
+    ; T.status_add (J.String "hidden-child") "block/order" (J.String "a000000011")
+    ; T.status_add (J.String "hidden-child") "block/created-at" (J.Int 1_704_067_200_000)
+    ; T.status_add (J.String "hidden-child") "block/updated-at" (J.Int 1_704_067_200_000)
+    ; T.status_add
+        (J.String "hidden-child")
+        "test.property/default"
+        (J.String "hidden-property-value")
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/uuid"
+        (J.Uuid (Graph.Uuid.to_string hidden))
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/parent"
+        (J.String "hidden-child")
+    ; T.status_add (J.String "hidden-property-value") "block/page" page_ref
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/order"
+        (J.String "a000000012")
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/created-at"
+        (J.Int 1_704_067_200_000)
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/updated-at"
+        (J.Int 1_704_067_200_000)
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "logseq.property/created-from-property"
+        (J.Keyword "test.property/default")
+    ; T.status_add (J.String "hidden-property-value") "logseq.property/value" (J.Int 42)
+    ; T.status_add (J.String "hidden-property-value") "block/tx-id" (J.Int 1)
+    ; T.status_add (J.String "hidden-property-value") "logseq.property/created-by-ref" page_ref
+    ];
+  let mutation =
+    Types.Delete_blocks
+      { mutation_id = T.mutation_uuid 352; root = T.authoritative_block_uuid }
+  in
+  let local =
+    match
+      T.commit_mutation
+        database
+        ~expected:(T.delete_precondition database ~block:T.authoritative_block_uuid ~behavior)
+        mutation
+        ~behavior
+    with
+    | Local_committed commit -> commit
+    | Local_existing _ -> Alcotest.fail "fresh hidden-delete fixture already existed"
+  in
+  let submitted = submit_one database local behavior in
+  let server_wire =
+    server_transaction
+      ~mutation_id:local.mutation_id
+      ~operation:"delete-blocks"
+      submitted
+  in
+  (match Codec.of_string server_wire with
+   | J.Array operations ->
+     let hidden_lookup = T.status_lookup hidden in
+     T.require
+       (List.exists
+          (function
+            | J.Array [ J.Keyword "db/retractEntity"; entity ] -> entity = hidden_lookup
+            | _ -> false)
+          operations)
+       "delete wire omitted the hidden property-value descendant"
+   | _ -> Alcotest.fail "hidden-delete submission was not a transaction array");
+  let wire = encoded ~maximum_bytes:16_384 server_wire in
+  let barrier = { through = server_cursor 2; checksum = checksum "2424242424242424" } in
+  let sync = Database.inspect_sync database |> T.require_ok ~behavior in
+  let accepted, _crypto =
+    Database.begin_outbox_transition
+      database
+      ~expected:(sync_view_token sync)
+      (Accept_group { batch_id = submission_batch_id submitted; barrier })
+    |> T.require_ok ~behavior
+  in
+  Database.apply_outbox_transition database accepted ~encrypted:None
+  |> T.require_ok ~behavior
+  |> ignore;
+  let batch =
+    authoritative_batch
+      ~maximum_count:16
+      ~maximum_bytes:16_384
+      ~transactions:[ authoritative_transaction ~cursor:barrier.through ~transaction:wire ]
+      ~through:barrier.through
+      ~checksum:(Some barrier.checksum)
+    |> T.require_ok ~behavior
+  in
+  let sync = Database.inspect_sync database |> T.require_ok ~behavior in
+  let prepared, crypto =
+    Database.begin_authoritative database ~expected:(sync_view_token sync) batch
+    |> T.require_ok ~behavior
+  in
+  let decrypted = Option.map (fun request -> decrypt_submitted_request request behavior) crypto in
+  match Database.apply_authoritative database prepared ~decrypted with
+  | Ok (Authoritative_applied commit) ->
+    T.require
+      (List.exists
+         (fun (terminal : terminal_receipt) ->
+            match terminal.receipt with
+            | Applied_receipt value -> Graph.Uuid.equal value.mutation_id local.mutation_id
+            | _ -> false)
+         commit.terminal_receipts)
+      "hidden descendant delete did not acknowledge its accepted mutation"
+  | Ok (Authoritative_deferred _) ->
+    Alcotest.fail "hidden descendant delete unexpectedly deferred authoritative echo"
+  | Error (Authoritative_integrity_failure detail) ->
+    Alcotest.failf "hidden descendant delete failed integrity validation: %s" detail
+  | Error _ -> Alcotest.fail "hidden descendant delete failed before integrity validation"
+;;
+
 let database_cases =
   stale_cases
   @ [ T.database_case
@@ -5194,6 +5330,9 @@ let database_cases =
     ; T.database_case
         "delete submission freezes complete wire footprint"
         delete_submission_freezes_complete_wire_footprint
+    ; T.database_case
+        "accepted delete includes hidden property value descendants"
+        accepted_delete_includes_hidden_property_value_descendant
     ; T.database_case
         "admission charges plaintext and protected bytes"
         admission_charges_plaintext_and_protected_bytes
