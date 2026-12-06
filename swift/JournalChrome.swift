@@ -1810,7 +1810,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
         if !favorites {
           Spacer(minLength: 0)
-          circularButton(systemName: "arrow.down.to.line", label: detail ? "Scroll to bottom" : "Jump downward in journal",
+          circularButton(systemName: "arrow.down", label: detail ? "Scroll to bottom" : "Jump downward in journal",
             identifier: detail ? "journal-detail-scroll-down" : "journal-timeline-scroll-down", enabled: true, action: "scroll-down")
             .opacity(scrollVisible ? 1 : 0)
             .allowsHitTesting(scrollVisible)
