@@ -3422,6 +3422,41 @@ let accepted_delete_allows_server_normalized_order database =
     "normalized delete remained in the active outbox"
 ;;
 
+let accepted_default_property_delete_settles_holder_replacement database =
+  let behavior = "accepted default-property delete settles holder replacement" in
+  let mutation_id = T.mutation_uuid 4901 in
+  let mutation = Delete_blocks { mutation_id; root = T.default_value_uuid } in
+  let local =
+    match T.commit_mutation database
+            ~expected:(T.delete_precondition database ~block:T.default_value_uuid ~behavior)
+            mutation ~behavior
+    with
+    | Local_committed commit -> commit
+    | Local_existing _ -> Alcotest.fail "fresh property-value delete already existed"
+  in
+  let submitted = submit_one database local behavior in
+  let cursor = server_cursor 1 in
+  let barrier = { through = cursor; checksum = checksum "2323232323232323" } in
+  let inspect () = Database.inspect_sync database |> T.require_ok ~behavior in
+  let accepted, _ =
+    Database.begin_outbox_transition database ~expected:(sync_view_token (inspect ()))
+      (Accept_group { batch_id = submission_batch_id submitted; barrier })
+    |> T.require_ok ~behavior
+  in
+  Database.apply_outbox_transition database accepted ~encrypted:None
+  |> T.require_ok ~behavior
+  |> ignore;
+  let wire = server_transaction ~mutation_id ~operation:"delete-blocks" submitted in
+  let committed = commit_plain_authoritative database ~cursor wire behavior in
+  (match committed.terminal_receipts with
+   | [ { receipt = Applied_receipt receipt; _ } ]
+     when Graph.Uuid.equal receipt.mutation_id mutation_id -> ()
+   | _ -> Alcotest.fail "holder replacement did not settle the accepted delete");
+  let sync = inspect () in
+  T.require (Server_cursor.equal (sync_view_checkpoint sync) cursor && sync_view_submissions sync = [])
+    "accepted property-value delete did not advance the cursor and clear the outbox"
+;;
+
 let accepted_delete_replays_server_cleanup_after_reopen () =
   let behavior = "accepted delete replays server cleanup after reopen" in
   let module Transit = Transit_core.Json in
@@ -5408,6 +5443,9 @@ let database_cases =
     ; T.database_case
         "accepted delete allows server normalized order"
         accepted_delete_allows_server_normalized_order
+    ; T.database_case
+        "accepted default-property delete settles holder replacement"
+        accepted_default_property_delete_settles_holder_replacement
     ; Alcotest.test_case
         "accepted delete replays server cleanup after reopen"
         `Quick
