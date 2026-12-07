@@ -8533,6 +8533,22 @@ let promised_bot_page_satisfied (node : Types.append_node) (value : Types.block_
   Option.for_all (fun page -> List.exists (Graph.Uuid.equal page) value.block.refs) node.bot_page
 ;;
 
+let delete_requirement_satisfied database ~root (record : outbox_record) =
+  match record.delete_artifacts with
+  | Some { property_guard = Some guard; property_patches; _ } ->
+    (match entity_of_uuid database guard.replacement_uuid with
+     | None -> false
+     | Some replacement ->
+       List.for_all
+         (fun (patch : delete_property_patch) ->
+            entity_of_uuid database patch.holder_uuid
+            |> option_satisfies (fun holder ->
+              one database holder patch.property_ident = Some (Datascript.Ref replacement)))
+         property_patches)
+  | Some _ -> Option.is_none (entity_of_uuid database root)
+  | None -> false
+;;
+
 let authoritative_satisfies_record database (record : outbox_record) =
   let tag_satisfied =
     promised_task_tag_satisfied database (record_changes_task_tag ~submitted:true record)
@@ -8572,7 +8588,7 @@ let authoritative_satisfies_record database (record : outbox_record) =
   | Insert_blocks { parent; tree; asset; _ } ->
     authoritative_tree_is_present database ~parent tree
     && authoritative_import_matches database ~parent tree asset
-  | Delete_blocks { root; _ } -> Option.is_none (block_of_database database root)
+  | Delete_blocks { root; _ } -> delete_requirement_satisfied database ~root record
   | Create_journal_page { page; title; journal_day; _ } ->
     page_of_database database page
     |> option_satisfies (fun (record : Types.page_record) ->
@@ -9257,17 +9273,24 @@ let transaction_matches_record_at_cursor record cursor ~root_before ~root_after 
     if not (Types.Server_cursor.equal cursor expected_cursor)
     then false
     else (
-      match expected_record_transaction_report root_before record with
-      | Error _ -> false
-      | Ok expected ->
-        equal_transaction_data expected.tx_data transaction_data
-        ||
-        (match record.mutation with
-         | Delete_blocks _ ->
-           equal_transaction_data
-             (delete_origin_datoms ~root_before ~root_after:expected.db_after expected.tx_data)
-             (delete_origin_datoms ~root_before ~root_after transaction_data)
-         | _ -> false))
+      match record.transport_state, record.mutation with
+      | Types.Accepted_pending_authoritative _, Delete_blocks { root; _ } ->
+        (* The ACK identifies this singleton submission. Check that its intended
+           effect landed at the expected cursor, allowing server-side cleanup. *)
+        not (delete_requirement_satisfied root_before ~root record)
+        && delete_requirement_satisfied root_after ~root record
+      | _ ->
+        (match expected_record_transaction_report root_before record with
+         | Error _ -> false
+         | Ok expected ->
+           equal_transaction_data expected.tx_data transaction_data
+           ||
+           (match record.mutation with
+            | Delete_blocks _ ->
+              equal_transaction_data
+                (delete_origin_datoms ~root_before ~root_after:expected.db_after expected.tx_data)
+                (delete_origin_datoms ~root_before ~root_after transaction_data)
+            | _ -> false)))
 ;;
 
 let integrity_record_context (record : outbox_record) =
