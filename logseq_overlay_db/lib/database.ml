@@ -9257,17 +9257,24 @@ let transaction_matches_record_at_cursor record cursor ~root_before ~root_after 
     if not (Types.Server_cursor.equal cursor expected_cursor)
     then false
     else (
-      match expected_record_transaction_report root_before record with
-      | Error _ -> false
-      | Ok expected ->
-        equal_transaction_data expected.tx_data transaction_data
-        ||
-        (match record.mutation with
-         | Delete_blocks _ ->
-           equal_transaction_data
-             (delete_origin_datoms ~root_before ~root_after:expected.db_after expected.tx_data)
-             (delete_origin_datoms ~root_before ~root_after transaction_data)
-         | _ -> false))
+      match record.transport_state, record.mutation with
+      | Types.Accepted_pending_authoritative _, Delete_blocks { root; _ } ->
+        (* The ACK identifies this singleton submission. Check that its target
+           disappeared at the expected cursor, allowing server-side cleanup. *)
+        Option.is_some (entity_of_uuid root_before root)
+        && Option.is_none (entity_of_uuid root_after root)
+      | _ ->
+        (match expected_record_transaction_report root_before record with
+         | Error _ -> false
+         | Ok expected ->
+           equal_transaction_data expected.tx_data transaction_data
+           ||
+           (match record.mutation with
+            | Delete_blocks _ ->
+              equal_transaction_data
+                (delete_origin_datoms ~root_before ~root_after:expected.db_after expected.tx_data)
+                (delete_origin_datoms ~root_before ~root_after transaction_data)
+            | _ -> false)))
 ;;
 
 let integrity_record_context (record : outbox_record) =
