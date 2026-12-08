@@ -1327,11 +1327,19 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
       match Database.get_outline_blocks snapshot [root_uuid; child_uuid; plain_uuid]
             |> T.require_ok ~behavior with
       | [Present_block {value=root;_}; Present_block {value=child;_}; Present_block {value=plain;_}] ->
+        let collapsed (value : Types.block_record) =
+          match List.find_opt (fun (property : Logseq_db_types.Graph_types.property_summary) ->
+            property.ident = "block/collapsed?") value.block.properties with
+          | Some property -> property.values
+          | None -> []
+        in
         T.require (root.block.title = "[[" ^ Uuid.to_string bot ^ "]] Atomic wire root"
           && root.block.refs = [bot] && root.block.tags = [task]
+          && collapsed root = [Logseq_db_types.Graph_types.Checkbox_value true]
           && child.block.refs = [] && plain.block.refs = []
+          && collapsed child = [] && collapsed plain = []
           && child.block.tags = [task] && plain.block.tags = [])
-          "%s: the root must start with its Bot page reference and retain its Task tag" stage
+          "%s: the root must start with its Bot page reference, be collapsed, and retain its Task tag" stage
       | _ -> Alcotest.fail (stage ^ ": capture nodes missing"))
   in
   let check_creators database stage =
