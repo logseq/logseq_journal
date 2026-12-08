@@ -3685,10 +3685,21 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                 let inserted=inserted_block ?cache authoritative ~target:uuid ~parent ~page
                   ~orders:(match cache with Some cache->cached_insert_orders cache record|None->assigned_orders record)
                   ~now:record.intent_time_ms leaf |> Option.get in
-                let properties=match node.task_status with None->inserted.block.properties
-                  |Some status->(match status_entity authoritative (Types.Status_uuid status) with None->inserted.block.properties
+                let properties =
+                  if Graph.Uuid.equal parent page && Option.is_some node.bot_page
+                  then
+                    set_property_values
+                      ?cache
+                      authoritative
+                      "block/collapsed?"
+                      [ Datascript.Bool true ]
+                      inserted.block.properties
+                  else inserted.block.properties
+                in
+                let properties=match node.task_status with None->properties
+                  |Some status->(match status_entity authoritative (Types.Status_uuid status) with None->properties
                     |Some entity->set_property_values ?cache authoritative "logseq.property/status"
-                      [Datascript.Ref entity] inserted.block.properties) in
+                      [Datascript.Ref entity] properties) in
                 let properties =
                   match record.append_creator with
                   | None -> properties
@@ -6251,7 +6262,7 @@ let rec local_operations
         ~intent_time_ms ~next_tx ~orders ~effect_footprint ~delete_artifacts:None mutation in
       let creation=if append_create then run(Types.Create_journal_page{mutation_id;page;title;journal_day}) else [] in
       let creator_ref = Option.map uuid_lookup append_creator in
-      let rec add_tree parent_ref (node:Types.append_node) =
+      let rec add_tree root_node parent_ref (node:Types.append_node) =
         let node_ref=Datascript.Temp_id (insert_temp_id node.uuid) in
         let fields=Datascript.[
           Add(node_ref,"block/uuid",Uuid(Graph.Uuid.to_string node.uuid));Add(node_ref,"block/title",String (append_block_title node));
@@ -6266,7 +6277,13 @@ let rec local_operations
         in
         let fields = match node.bot_page with
           | None -> fields
-          | Some page -> Datascript.Add (node_ref, "block/refs", Ref_to (uuid_lookup page)) :: fields
+          | Some page ->
+            let fields =
+              if root_node
+              then Datascript.Add (node_ref, "block/collapsed?", Datascript.Bool true) :: fields
+              else fields
+            in
+            Datascript.Add (node_ref, "block/refs", Ref_to (uuid_lookup page)) :: fields
         in
         let fields = match node.task_status with
           | None -> fields
@@ -6274,8 +6291,8 @@ let rec local_operations
             Datascript.Add (node_ref, "block/tags", Ref_to (Ident task_class_ident)) :: fields
           | Some _ -> fields
         in
-        Seq.append(List.to_seq fields)(Rrbvec.to_seq node.children |> Seq.flat_map(add_tree node_ref)) in
-      let insertion=add_tree(uuid_lookup page)root |> List.of_seq in
+        Seq.append(List.to_seq fields)(Rrbvec.to_seq node.children |> Seq.flat_map(add_tree false node_ref)) in
+      let insertion=add_tree true (uuid_lookup page)root |> List.of_seq in
       let statuses=Overlay_planner.append_nodes root |> Rrbvec.to_seq
         |> Seq.flat_map(fun(node:Types.append_node)->match node.task_status with
           |None->Seq.empty
