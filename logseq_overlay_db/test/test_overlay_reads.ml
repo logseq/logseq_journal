@@ -328,7 +328,7 @@ let structure_cursors_accept_request_shape_reuse_and_reject_projection database 
     let expected = T.insert_precondition database ~parent:T.page_uuid ~behavior in
     let mutation =
       Insert_blocks
-        { asset = None
+        { initial_task_status = None; asset = None
         ; mutation_id = T.mutation_uuid ordinal
         ; parent = T.page_uuid
         ; tree = { uuid; title = Printf.sprintf "Child %d" ordinal; children = [] }
@@ -1788,7 +1788,7 @@ let timeline_overlay_roots_follow_remote_page_metadata database =
      T.status_add (J.String "empty-timeline-page") "block/title" (J.String "Empty page");
      T.status_add (J.String "empty-timeline-page") "block/name" (J.String "empty-timeline-page")];
   let expected = T.insert_precondition database ~parent:page ~behavior in
-  let mutation = Insert_blocks {mutation_id=T.mutation_uuid 982;parent=page;asset=None;
+  let mutation = Insert_blocks {mutation_id=T.mutation_uuid 982;parent=page;initial_task_status = None ; asset=None;
     tree={uuid=T.block_uuid;title="Local-only root";children=[]}} in
   ignore (T.commit_mutation database ~expected mutation ~behavior);
   let sync = Database.inspect_sync database |> T.require_ok ~behavior in

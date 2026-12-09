@@ -313,7 +313,7 @@ let local_asset_import database =
       { mutation_id = T.mutation_uuid 990
       ; parent = id 0
       ; tree = { uuid = id 90; title = "Local image"; children = [] }
-      ; asset = Some { replace_reference = None; version; size = 7L }
+      ; initial_task_status = None ; asset = Some { replace_reference = None; version; size = 7L }
       }
   in
   let expected = T.insert_precondition database ~parent:(id 0) ~behavior:"import asset" in
@@ -400,7 +400,7 @@ let local_page_asset_import database =
           { mutation_id = T.mutation_uuid 1201
           ; parent = page
           ; tree = { uuid = text; title = "Local capture"; children = [] }
-          ; asset = None
+          ; initial_task_status = None ; asset = None
           })
      |> get);
   let expected =
@@ -430,7 +430,7 @@ let local_page_asset_import database =
       { mutation_id = T.mutation_uuid 1202
       ; parent = text
       ; tree = { uuid = asset; title = "Pending local PNG"; children = [] }
-      ; asset = Some { replace_reference = None; version; size = 11L }
+      ; initial_task_status = None ; asset = Some { replace_reference = None; version; size = 11L }
       }
   in
   ignore (D.commit_local database ~expected mutation |> get);
@@ -678,7 +678,7 @@ let replace_asset_binary database =
       { mutation_id = T.mutation_uuid 997
       ; parent
       ; tree = { uuid = id 91; title = "Replacement PDF"; children = [] }
-      ; asset = Some { version; size = 5L; replace_reference = Some (id 4) }
+      ; initial_task_status = None ; asset = Some { version; size = 5L; replace_reference = Some (id 4) }
       }
   in
   let stale =

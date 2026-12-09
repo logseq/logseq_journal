@@ -567,7 +567,7 @@ let request_tree_boundaries ()=
   let node index children:Data.block_tree={uuid=uuid(Printf.sprintf "10000000-0000-4000-8000-%012d"index);title="Node";children}in
   let origin=Uri.of_string "https://example.invalid"and graph=uuid native_id in
   let insert roots=M.create_mutation ~origin ~user:"synthetic" ~graph ~mutation_id:graph
-    (M.Insert_blocks{parent=graph;roots;preconditions={blocks=[];pages=[];scopes=[]}})in
+    (M.Insert_blocks{parent=graph;roots;initial_task_status=None;preconditions={blocks=[];pages=[];scopes=[]}})in
   let rec chain depth=node depth(if depth=0 then []else[chain(depth-1)])in
   T.require(Result.is_ok(insert[chain Data.maximum_tree_depth])) "maximum-depth tree rejected";
   T.require(Result.is_error(insert[chain(Data.maximum_tree_depth+1)])) "over-depth tree accepted";

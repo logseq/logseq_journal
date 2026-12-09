@@ -344,7 +344,7 @@ let shadow_insert db =
        expected
        (T.Insert_blocks
           { mutation_id = mid 22
-          ; asset = None
+          ; initial_task_status = None ; asset = None
           ; parent = page
           ; tree = T.{ uuid = mid 501; title = "Before shadow removal"; children = [] }
           }));
@@ -367,7 +367,7 @@ let shadow_insert db =
        expected
        (T.Insert_blocks
           { mutation_id = mid 21
-          ; asset = None
+          ; initial_task_status = None ; asset = None
           ; parent = page
           ; tree = T.{ uuid = mid 500; title = "After shadow"; children = [] }
           }));
@@ -449,7 +449,7 @@ let structural_eligibility db =
        expected
        (T.Insert_blocks
           { mutation_id = mid 31
-          ; asset = None
+          ; initial_task_status = None ; asset = None
           ; parent = page
           ; tree = T.{ uuid = mid 603; title = "After incomplete sibling"; children = [] }
           }));
@@ -500,7 +500,7 @@ let selected db =
        db
        "Insert_blocks/10"
        expected
-       (T.Insert_blocks { mutation_id = mid 5; tree; asset = None; parent = page }));
+       (T.Insert_blocks { mutation_id = mid 5; tree; initial_task_status = None ; asset = None; parent = page }));
   metadata_gate "insert";
   gate "insert one sibling enumeration" (calls "datoms:Avet:*:block/parent:value" = 1);
   gate "insert no full sibling payload scan" (calls "seek:Eavt:entity:*" = 0);
@@ -547,7 +547,7 @@ let selected db =
        db
        "Insert_blocks/additional-scopes"
        expected
-       (T.Insert_blocks { mutation_id = mid 8; tree; asset = None; parent = page }));
+       (T.Insert_blocks { mutation_id = mid 8; tree; initial_task_status = None ; asset = None; parent = page }));
   metadata_gate "insert extra scopes";
   if !allocated_work >= 400_000_000.
   then
@@ -571,6 +571,7 @@ let selected db =
            { mutation_id = mid 9
            ; tree = { tree with uuid = mid 301 }
            ; asset = None
+           ; initial_task_status = None
            ; parent = page
            }))
   in

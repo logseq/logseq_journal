@@ -347,6 +347,9 @@ type mutation_command = Worker_effect_authority.mutation_command =
   | Insert_blocks of
       { parent : Uuid.t
       ; roots : Worker_pure_data.block_tree list
+      ; initial_task_status : Uuid.t option
+        (** Sets the inserted root's task status. Eligible Bot follow-ups also
+            receive the Task tag and default to the graph's TODO when omitted. *)
       ; preconditions : Worker_pure_data.preconditions
       }
   | Delete_blocks of

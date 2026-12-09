@@ -11,6 +11,7 @@ type mutation_command =
   | Insert_blocks of
       { parent : Uuid.t
       ; roots : Worker_pure_data.block_tree list
+      ; initial_task_status : Uuid.t option
       ; preconditions : Worker_pure_data.preconditions
       }
   | Delete_blocks of
@@ -76,9 +77,10 @@ let option encode=function None->`Null|Some value->encode value
 let persisted_command = function
   |Save_block{block;title;preconditions}->"V2_save_block",[
     "block",uuid block;"title",`String title;"preconditions",Data.preconditions_to_yojson preconditions]
-  |Insert_blocks{parent;roots;preconditions}->"V2_insert_blocks",[
-    "parent",uuid parent;"roots",`List(List.map Data.block_tree_to_yojson roots);
-    "preconditions",Data.preconditions_to_yojson preconditions]
+  |Insert_blocks{parent;roots;initial_task_status;preconditions}->"V2_insert_blocks",
+    (["parent",uuid parent;"roots",`List(List.map Data.block_tree_to_yojson roots);
+      "preconditions",Data.preconditions_to_yojson preconditions]
+     @ Option.to_list (Option.map (fun status -> "initial_task_status",uuid status) initial_task_status))
   |Delete_blocks{root;preconditions}->"V2_delete_blocks",[
     "root",uuid root;"preconditions",Data.preconditions_to_yojson preconditions]
   |Create_journal{page;day;title;preconditions}->"V2_create_journal_page",[
@@ -208,7 +210,14 @@ let restore ~origin ~user ~graph encoded =
         Result.map (fun intent -> Append_intent intent)
           (create_append ~origin ~user ~graph ~mutation_id ~page ~day ~root)
       |"V2_save_block"->let* block=get "block" id in let* title=get "title" text in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Save_block{block;title;preconditions})
-      |"V2_insert_blocks"->let* parent=get "parent" id in let* roots=get "roots"(list Data.block_tree_of_yojson)in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Insert_blocks{parent;roots;preconditions})
+      |"V2_insert_blocks"->
+        let* parent=get "parent" id in
+        let* roots=get "roots"(list Data.block_tree_of_yojson)in
+        let* preconditions=get "preconditions" Data.preconditions_of_yojson in
+        let* initial_task_status=match fields with
+          | `Assoc fields -> nullable id (Option.value (List.assoc_opt "initial_task_status" fields) ~default:`Null)
+          | _ -> assert false in
+        finish(Insert_blocks{parent;roots;initial_task_status;preconditions})
       |"V2_delete_blocks"->let* root=get "root" id in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Delete_blocks{root;preconditions})
       |"V2_create_journal_page"->let* page=get "page" id in let* day=(let* value=get "journal_day" integer in Worker_pure_day.create value) in let* title=get "title" text in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Create_journal{page;day;title;preconditions})
       |"V2_set_task_status"->let* block=get "block" id in let* status=get "status" id in let* preconditions=get "preconditions" Data.preconditions_of_yojson in finish(Set_task_status{block;status;preconditions})

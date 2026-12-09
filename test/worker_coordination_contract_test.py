@@ -199,7 +199,7 @@ let route runner event registered_owner broadcast drop =
 let operations session id uuid preconditions title status =
   let commands = [
     W.Save_block {block=uuid;title;preconditions};
-    W.Insert_blocks {parent=uuid;roots=[{W.Data.uuid;title;children=[]}];preconditions};
+    W.Insert_blocks {parent=uuid;roots=[{W.Data.uuid;title;children=[]}];initial_task_status=Some uuid;preconditions};
     W.Delete_blocks {root=uuid;preconditions};
     W.Create_journal {page=uuid;day=(Result.get_ok(W.journal_day 20261101));title;preconditions};
     W.Set_task_status {block=uuid;status;preconditions};

@@ -1195,15 +1195,14 @@ let submit_unowned t (request : Journal_graph_request.t) =
     let reject message = responses[response(Child_not_admitted{command;message})]in
     if not (calendar_generation_is_current t command.calendar_generation)
     then reject "The local calendar changed before child admission."
-    else if Result.is_error (task_status_uuid t command.task_state)
-    then reject (Result.get_error (task_status_uuid t command.task_state))
     else (
       match
         ( mutation_context t command.mutation_id
         , parse_uuid "child UUID" command.block_id
         , parse_uuid "parent UUID" command.parent_block_id )
+      , task_status_uuid t command.task_state
       with
-      | Ok mutation_id, Ok child, Ok parent ->
+      | (Ok mutation_id, Ok child, Ok parent), Ok initial_task_status ->
         let page =
           Hashtbl.to_seq_values t.children_interests
           |> Seq.find_map (fun interest ->
@@ -1225,6 +1224,7 @@ let submit_unowned t (request : Journal_graph_request.t) =
                        { parent
                        ; roots =
                            [ { uuid = child; title = command.source; children = [] } ]
+                       ; initial_task_status
                        ; preconditions =
                            preconditions
                              ~blocks:(if Graph.Uuid.equal parent page.uuid then []
@@ -1235,7 +1235,8 @@ let submit_unowned t (request : Journal_graph_request.t) =
                              ()
                        }})
                 ]))
-      | Error message, _, _ | _, Error message, _ | _, _, Error message -> reject message))
+      | (Error message, _, _), _ | (_, Error message, _), _ | (_, _, Error message), _
+      | _, Error message -> reject message))
   | Delete_subtree command ->
     (match
        mutation_context t command.mutation_id, parse_uuid "block UUID" command.block_id
@@ -3062,17 +3063,15 @@ let bind_mutation t request ~presentation ~intent =
             {pending with operation=Capture_chain{chain;projection=None;command};planned=Stage};Ok ())
      | _->Error (Worker.Invalid_input "The capture request does not contain an append plan."))
   | Some ({operation=Child_insert(command,page);delivery=Dispatched;_} as pending) ->
-    (match task_status_uuid t command.task_state with
-     | Error message->Error (Worker.Invalid_input message)
-     | Ok resolved_status->
-       (match pending.planned with Mutation{command=insert;_}->
-       (match Child.initial (Create_child {command;page;resolved_status;insert}) with
+    (match pending.planned with
+     | Mutation{command=(Worker.Insert_blocks{initial_task_status;_} as insert);_}->
+       (match Child.initial (Create_child {command;page;resolved_status=initial_task_status;insert}) with
         | Error message->Error (Worker.Invalid_input message)
         | Ok chain->
           (match binding_result (Child.step chain (Bind { index = 0; round = 1L; intent; presentation })) with
            | Error error->Error error
            | Ok chain->Hashtbl.replace t.pending key {pending with operation=Child_chain{chain;projection=None};planned=Stage};Ok ()))
-       |_->Error (Worker.Invalid_input "The child request does not contain an insertion plan.")))
+     |_->Error (Worker.Invalid_input "The child request does not contain an insertion plan."))
   | Some {operation=Child_write{root;index;round};delivery=Dispatched;_} ->
     (match child_root t root with
      | None->Error (Worker.Invalid_input "The child chain no longer owns this write request.")

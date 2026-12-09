@@ -2395,6 +2395,7 @@ let test_host_durable_recovery_confirmation_ack () =
          ~local_minute_of_day:0 |> Result.get_ok} in
     let insert=W.Insert_blocks{parent=Test_support.authoritative_block_uuid;
       roots=[{uuid=child;title=command.source;children=[]}];
+      initial_task_status=Some status;
       preconditions={blocks=[Test_support.authoritative_block_uuid,parent_revision];pages=[];
         scopes=[Worker_pure_data.V2_children_scope Test_support.authoritative_block_uuid,parent_summary.scope_revision]}} in
     let initial=Child.initial (Create_child {command;page;resolved_status=Some status;insert}) |> Result.get_ok in
@@ -2446,7 +2447,7 @@ let test_host_durable_recovery_confirmation_ack () =
       | [action] -> drive (fuel-1) next action
       | _ -> failwith "actual Child returned unexpected instructions" in
     ignore(drive 24 initial (Child.Write (0,1L)));
-    require(!writes=2 && !acks=2) "real Child bypassed Insert/Status or per-stage ACK";
+    require(!writes=1 && !acks=1) "real Child must commit and acknowledge its initial status in one write";
     let final=value(call(W.Query(budget,W.Outline_block{uuid=child;revision=None}))) in
     require(match final with Worker_pure_data.V2_present_block{value;_}->value.block.title=command.source && value.task_status=Some status|_->false)
       "real Child chain did not preserve source/status";
@@ -3570,7 +3571,7 @@ let test_canonical_target_summary_query ()=
               { mutation_id = Test_support.mutation_uuid 15999
               ; parent = Test_support.page_uuid
               ; tree = { uuid = target; title = "Canonical target"; children }
-              ; asset = None
+              ; initial_task_status = None ; asset = None
               })
          |> Result.get_ok
          |> ignore)
@@ -4107,6 +4108,7 @@ let test_service_empty_observation_is_retained () =
        require(match call(mutation_request _client !baseline owner registration ~request_id:(rid 5005) ~mutation_id:(rid 5006)
          (W.Insert_blocks{parent=Test_support.page_uuid;
            roots=[{uuid=target;title="First observed block";children=[]}];
+           initial_task_status=None;
            preconditions={blocks=[];pages=[Test_support.page_uuid,page_revision];
              scopes=[Worker_pure_data.V2_children_scope Test_support.page_uuid,scope_revision]}})) with
          |Completed(Service.Coordination_mutation_result{outcome=Logseq_db_worker_contract.Worker_pure_mutation.Committed _;_})->true
@@ -4282,8 +4284,8 @@ let test_service_unknown_recovery_is_read_only ?(large=false) () =
         let root=Worker_pure_data.{uuid=uuid "9f000000-0000-4000-8000-000000000909";title="Never automatically replay";children} in
         let tree=Types.{uuid=root.uuid;title=root.title;children=List.map(fun (child:Worker_pure_data.block_tree)->
           {uuid=child.uuid;title=child.title;children=[]})children} in
-        Wire.Insert_blocks{parent=Test_support.authoritative_block_uuid;roots=[root];preconditions},
-        Types.Insert_blocks{mutation_id;parent=Test_support.authoritative_block_uuid;tree;asset=None})
+        Wire.Insert_blocks{parent=Test_support.authoritative_block_uuid;roots=[root];initial_task_status=None;preconditions},
+        Types.Insert_blocks{mutation_id;parent=Test_support.authoritative_block_uuid;tree;asset=None;initial_task_status=None})
       else Wire.Save_block{block=Test_support.authoritative_block_uuid;title="Never automatically replay";preconditions},
         Types.Save_block{mutation_id;block=Test_support.authoritative_block_uuid;title="Never automatically replay"} in
       let wire=Wire.create_mutation ~mutation_id ~origin:(Uri.of_string "https://api.logseq.io") ~user:"user-1" ~graph:Test_support.graph_uuid command
@@ -4326,7 +4328,8 @@ let prepare_reusable_asset support =
       ignore(D.commit_local database ~expected(O.Insert_blocks{
         mutation_id=Test_support.mutation_uuid 981;parent;
         tree={uuid=Test_support.mutation_uuid 980;title="Reusable attachment";children=[]};
-        asset=Some{replace_reference=None;version;size=4L}}) |> Result.get_ok))))
+        initial_task_status = None
+        ; asset=Some{replace_reference=None;version;size=4L}}) |> Result.get_ok))))
 ;;
 
 let test_service_durable_recovery_and_ack () =
@@ -4556,7 +4559,7 @@ let test_service_changefeed_has_one_owner () =
       let roots=[Worker_pure_data.{uuid=id 3400;title="Resync tree";
         children=List.init 32(fun n->{uuid=id(3401+n);title="Child";children=[]})}] in
       require(match call(mutation_request client !baseline owner replacement ~request_id:(id 3440) ~mutation_id:(id 3440)
-        (W.Insert_blocks{parent;roots;preconditions={blocks=[];pages=[parent,page_revision];
+        (W.Insert_blocks{parent;roots;initial_task_status=None;preconditions={blocks=[];pages=[parent,page_revision];
           scopes=[Worker_pure_data.V2_children_scope parent,scope_revision]}}))with
         |Completed(Service.Coordination_mutation_result{outcome=Logseq_db_worker_contract.Worker_pure_mutation.Committed _;_})->true
         |_->false) "oversized publication insertion failed";

@@ -131,7 +131,7 @@ let duplicate_insert_tree_is_rejected database =
   let duplicate = T.mutation_uuid 9_001 in
   let mutation =
     Types.Insert_blocks
-      { asset = None
+      { initial_task_status = None; asset = None
       ; mutation_id = T.mutation_uuid 9_002
       ; parent = T.page_uuid
       ; tree =
@@ -191,7 +191,7 @@ let pending_block_can_receive_an_inserted_child database =
      |> require_new_commit behavior);
   let mutation =
     Types.Insert_blocks
-      { asset = None
+      { initial_task_status = None; asset = None
       ; mutation_id = T.mutation_uuid 13
       ; parent = T.block_uuid
       ; tree = { uuid = T.child_uuid; title = "Nested"; children = [] }
@@ -341,7 +341,7 @@ let delete_uses_root_revision_and_latest_local_subtree database =
        database
        (insert_precondition database T.page_uuid behavior)
        (Insert_blocks
-          { asset = None
+          { initial_task_status = None; asset = None
           ; mutation_id = T.mutation_uuid 42
           ; parent = T.page_uuid
           ; tree =
@@ -364,7 +364,7 @@ let delete_uses_root_revision_and_latest_local_subtree database =
             database
             (block_insert_precondition database T.child_uuid behavior)
             (Insert_blocks
-               { asset = None
+               { initial_task_status = None; asset = None
                ; mutation_id = T.mutation_uuid 44
                ; parent = T.child_uuid
                ; tree =
@@ -459,7 +459,7 @@ let same_id_different_payload_conflicts database =
      |> require_new_commit behavior);
   let different =
     Types.Insert_blocks
-      { asset = None
+      { initial_task_status = None; asset = None
       ; mutation_id = T.mutation_uuid 60
       ; parent = T.page_uuid
       ; tree = { uuid = T.child_uuid; title = "Different"; children = [] }
@@ -640,7 +640,7 @@ let deterministic_model_projection_matches_naive_oracle database =
     let uuid = next_uuid ordinal in
     let mutation =
       Types.Insert_blocks
-        { asset = None
+        { initial_task_status = None; asset = None
         ; mutation_id = T.mutation_uuid (1_000 + ordinal)
         ; parent = T.page_uuid
         ; tree = { uuid; title = Printf.sprintf "Model block %d" ordinal; children = [] }
@@ -676,7 +676,7 @@ let deterministic_model_projection_matches_naive_oracle database =
       | 3 ->
         let uuid = next_uuid ordinal in
         ( Types.Insert_blocks
-            { asset = None
+            { initial_task_status = None; asset = None
             ; mutation_id = T.mutation_uuid (1_000 + ordinal)
             ; parent = target.uuid
             ; tree =
@@ -712,7 +712,7 @@ let append_tree database ~parent ~ordinal tree =
   commit
     database
     expected
-    (Insert_blocks { mutation_id = T.mutation_uuid ordinal; parent; tree; asset = None })
+    (Insert_blocks { mutation_id = T.mutation_uuid ordinal; parent; tree; initial_task_status = None ; asset = None })
     behavior
   |> require_new_commit behavior
 ;;

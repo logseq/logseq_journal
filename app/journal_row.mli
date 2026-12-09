@@ -21,9 +21,10 @@ val view
   -> Journal_graph_projection.timeline_entry
   -> Journal_view.View.t
 
-(** Status and tag presentation for Block Detail. *)
+(** Shared row status and inline tags. Timeline shows its tags in a separate rail. *)
 val metadata
   :  ?status_name:(Journal_model.task_state -> string)
+  -> ?show_tags:bool
   -> Journal_model.t
   -> Journal_view.View.t list
 

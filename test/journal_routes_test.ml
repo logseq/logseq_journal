@@ -4956,11 +4956,12 @@ module Child_chain_fixture = struct
     let page:G.page={uuid=uuid "70000000-0000-4000-b000-000020260809";name="Child fixture";title="Child fixture";
       kind=(if append then Journal_page{journal_day=20260809} else Ordinary_page);created_at_ms=1L;updated_at_ms=1L;tags=[];properties=[];recycled=false} in
     let parent=(if append then page.uuid else uuid command.parent_block_id) and child=uuid command.block_id in
+    let resolved_status=match task_state with Journal_model.Status id->Some(uuid id)|_->None in
     let insert=W.Insert_blocks {parent;
       roots=[{uuid=child;title=command.source;children=[]}];
+      initial_task_status=resolved_status;
       preconditions={blocks=[parent,command.expected_parent_revision];pages=[];
         scopes=[Worker_pure_data.V2_children_scope parent,"children-state:v1:frozen"]}} in
-    let resolved_status=match task_state with Journal_model.Status id->Some(uuid id)|_->None in
     let initial,action=if not append then C.start ~command ~page ~resolved_status ~insert |> Result.get_ok
       else let capture:Journal_graph_projection.capture={mutation_id=command.mutation_id;block_id=command.block_id;
         source=command.source;sibling_order=command.sibling_order;creation_time=command.creation_time;children=[];bot_page=None;
@@ -5001,6 +5002,14 @@ module Child_chain_fixture = struct
   let confirm fixture state action =
     let state,index,round,intent=bind fixture state action in
     C.receive state ~index ~round (fixture.confirm index intent fixture.presentation)
+  let select_status state task_state =
+    let current=C.command state in
+    let command={current with task_state;status_confirmation=true;
+      status_intent_revision=Int64.succ current.status_intent_revision} in
+    let resolved_status=match task_state with
+      | Journal_model.Status id -> Some(G.Uuid.of_string id |> Result.get_ok)
+      | _ -> None in
+    C.retarget state ~command ~resolved_status |> Result.get_ok
   let applied fixture state action =
     let round=match action with C.Read_parent(round,_)->round|_->fail "expected canonical parent read" in
     let ready,action=C.projection_ready state ~round in
@@ -5200,6 +5209,7 @@ let child_unknown_stages fixture =
   let bound,index,round,_=F.bind fixture fixture.initial fixture.action in
   let initial,_=C.receive bound ~index ~round F.W.Outcome_unknown in
   let inserted,action=F.confirm fixture fixture.initial fixture.action in
+  let inserted=F.select_status inserted child_status_b in
   let inserted,status=F.flush_prefix fixture inserted action in
   let bound,index,round,_=F.bind fixture inserted status in
   let unknown_status,_=C.receive bound ~index ~round F.W.Outcome_unknown in
@@ -5295,14 +5305,13 @@ let test_child_chain_frozen_unknown_choice () =
   let old,action=C.receive retried ~index:insert_index ~round:insert_round F.W.Outcome_unknown in
   require(old==retried && action=C.Ignore) "old insertion callback changed the retried phase";
   let inserted,parent=F.confirm fixture retried retry in
+  let inserted=F.select_status inserted child_status_a in
   let inserted,status_a=F.flush_prefix fixture inserted parent in
   require(match status_a with C.Write(1,_)->true|_->false)
-    "equal status skipped its own mutation proof";
+    "new choice skipped its own mutation proof";
   let active,index,round,_=F.bind fixture inserted status_a in
   let active,_=C.receive active ~index ~round F.W.Outcome_unknown in
-  let command_b={fixture.command with task_state=child_status_b;status_intent_revision=1L} in
-  let status_b=match child_status_b with Journal_model.Status id->Some(F.G.Uuid.of_string id |> Result.get_ok)|_->None in
-  let selected=C.retarget active ~command:command_b ~resolved_status:status_b |> Result.get_ok in
+  let selected=F.select_status active child_status_b in
   let selected,retry_a=C.retry selected in
   child_equal (let _,_,wire=F.write fixture inserted status_a in wire) (let _,_,wire=F.write fixture selected retry_a in wire)
     "new choice replaced an unresolved status payload";
@@ -5311,9 +5320,9 @@ let test_child_chain_frozen_unknown_choice () =
   require(match write_b with C.Write(1,_)->true|_->false) "old status did not settle before the new choice";
   let active,index,round,_=F.bind fixture after_a write_b in
   let active,_=C.receive active ~index ~round F.W.Outcome_unknown in
-  let command_a2={fixture.command with status_intent_revision=2L} in
+  let selected=F.select_status active child_status_a in
+  let command_a2=C.command selected in
   let status_a_uuid=match child_status_a with Journal_model.Status id->Some(F.G.Uuid.of_string id |> Result.get_ok)|_->None in
-  let selected=C.retarget active ~command:command_a2 ~resolved_status:status_a_uuid |> Result.get_ok in
   let selected,retry_b=C.retry selected in
   let after_b,parent=F.confirm fixture selected retry_b in
   let after_b,write_a2=F.flush_prefix fixture after_b parent in
@@ -5327,6 +5336,7 @@ let test_child_chain_ack_failure_keeps_proofs () =
   let module F=Child_chain_fixture in let module C=F.C in
   let fixture=F.make ~task_state:child_status_a () in
   let inserted,parent=F.confirm fixture fixture.initial fixture.action in
+  let inserted=F.select_status inserted child_status_b in
   let inserted,status=F.flush_prefix fixture inserted parent in
   let confirmed,parent=F.confirm fixture inserted status in
   let applied,ack=F.applied fixture confirmed parent in
@@ -5415,6 +5425,7 @@ let test_child_rejected_status_rebound_canonical () =
   let module F=Child_chain_fixture in let module C=F.C in
   let fixture=F.make ~task_state:child_status_a () in
   let inserted,parent=F.confirm fixture fixture.initial fixture.action in
+  let inserted=F.select_status inserted child_status_b in
   let inserted,status=F.flush_prefix fixture inserted parent in
   let bound,index,round,_=F.bind fixture inserted status in
   let rejected,read=C.receive bound ~index ~round (F.W.Rejected(Service_failed "Known status rejection")) in
@@ -5825,6 +5836,7 @@ let test_insertion_recovery_budgets_follow_stages () =
   let fixture=F.make ~task_state:child_status_a () in
   let bound,index,round,_=F.bind fixture fixture.initial fixture.action in
   let recovering,wire=C.receive bound ~index ~round F.W.Outcome_unknown in
+  let recovering=F.select_status recovering child_status_b in
   let confirmed,parent=F.confirm fixture recovering wire in
   let applied,ack=F.applied fixture confirmed parent in
   let index,round=match ack with C.Acknowledge(index,round,_,_)->index,round|_->fail "missing insertion ACK" in
@@ -6142,6 +6154,7 @@ let test_delayed_recovery_cannot_borrow_another_submission () =
     block_id="70000000-0000-4000-a000-000000005604"}in
   let parent=F.G.Uuid.of_string command.parent_block_id |> Result.get_ok in
   let insert=F.W.Insert_blocks{parent;roots=[{uuid=F.G.Uuid.of_string command.block_id |> Result.get_ok;title=command.source;children=[]}];
+    initial_task_status=None;
     preconditions={blocks=[parent,command.expected_parent_revision];pages=[];
       scopes=[Worker_pure_data.V2_children_scope parent,"children-state:v1:frozen"]}} in
   let initial,action=C.start ~command ~page:(C.page fixture.initial) ~resolved_status:None ~insert |> Result.get_ok in

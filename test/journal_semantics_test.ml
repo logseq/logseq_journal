@@ -369,6 +369,17 @@ let has_text ops expected =
     ops
 ;;
 
+let has_row_metadata ops field expected =
+  List.exists
+    (function
+      | Lui_protocol.SetExtensionProp (_, "payload", StringValue json) ->
+        let payload = Yojson.Basic.from_string json in
+        let member = Yojson.Basic.Util.member in
+        member "mode" payload = `String "row-metadata" && member field payload = expected
+      | _ -> false)
+    ops
+;;
+
 (* Loading layout is owned by the mounted shared component, not a reducer.
    Check its public wire output alongside the source-boundary contract. *)
 let test_loading_keeps_indicator_and_message () =
@@ -1359,7 +1370,7 @@ let test_status_and_tags_mount () =
             with_mounted view (fun _ ops ->
               let ops = ops () in
               require
-                (has_text ops "Doing"
+                (has_row_metadata ops "status" (`String "Doing")
                  = (task_state
                     = Journal_model.Status "00000002-1840-1229-0800-000000000000"))
                 "status presence changed with tags";
@@ -1400,7 +1411,8 @@ let test_status_and_tags_mount () =
     (V.column (Journal_row.metadata detail))
     (fun _ ops ->
        require
-         (has_text (ops ()) "#one  #two  #three  #four")
+         (has_row_metadata (ops ()) "tags"
+            (`List [`String "one"; `String "two"; `String "three"; `String "four"]))
          "Block Detail lost tags")
 ;;
 
@@ -1792,12 +1804,13 @@ let test_detail_preserves_named_properties_and_independent_status () =
            ; (if yes then "Yes" else "No")
            ; "GitHub URL"
            ; "https://example.com/issue"
-           ; Journal_model.status_name (Status "00000002-1870-0014-4300-000000000000")
            ; "Priority"
            ; "High"
            ; "Related note"
            ; "See [[" ^ value_id ^ "]] for context"
            ];
+      let status = Journal_model.status_name (Status "00000002-1870-0014-4300-000000000000") in
+      require (has_row_metadata (ops ()) "status" (`String status)) "Detail lost its status";
       require (not (has_text (ops ()) "Property")) "typed URL reference lost its owning property name";
       require (not (has_text (ops ()) "hidden value")) "Detail exposes hidden property";
       require (not (has_text (ops ()) ("[[" ^ mutation_id ^ "]]")))
@@ -3159,7 +3172,8 @@ let test_detail_three_tiers_keep_deep_order_and_plain_rows () =
       require (Yojson.Basic.Util.member "type" row = `String "row") "Detail retains disclosure nesting";
       require (Yojson.Basic.Util.member "separator" row = `String "hidden") "Detail retains hierarchy separators") rows;
     let labels = List.filter (fun p -> Yojson.Basic.Util.member "mode" p = `String "detail-text") payloads in
-    require (has_text (ops ()) "#周末  #trip") "Detail drops owned tags";
+    require (has_row_metadata (ops ()) "tags" (`List [`String "周末"; `String "trip"]))
+      "Detail drops owned tags";
     let expected = [ root, 0; child, 1; grandchild, 2; deep, 2; deeper, 2; sibling, 1 ]
       @ List.map (fun block -> block, 2) tail in
     List.iter (fun (block, level) ->

@@ -82,6 +82,7 @@ type insert_blocks_v16 =
   ; parent : string
   ; tree : block_tree_v16
   ; asset : asset_metadata_v16 option
+  ; initial_task_status : string option [@default None]
   }
 [@@deriving yojson]
 
@@ -191,11 +192,12 @@ let mutation_to_wire = function
       ; mutation_id = Graph.Uuid.to_string mutation_id
       ; title
       }
-  | Insert_blocks { mutation_id; tree; parent; asset } ->
+  | Insert_blocks { mutation_id; tree; parent; asset; initial_task_status } ->
     Insert_blocks
       { mutation_id = Graph.Uuid.to_string mutation_id
       ; parent = Graph.Uuid.to_string parent
       ; tree = block_tree_to_dto tree
+      ; initial_task_status = Option.map Graph.Uuid.to_string initial_task_status
       ; asset =
           Option.map
             (fun (asset : Types.asset_metadata) ->
@@ -263,6 +265,11 @@ let mutation_of_wire = function
     let* mutation_id = Graph.Uuid.of_string value.mutation_id in
     let* parent = Graph.Uuid.of_string value.parent in
     let* tree = block_tree_of_dto value.tree in
+    let* initial_task_status =
+      match value.initial_task_status with
+      | None -> Ok None
+      | Some text -> Result.map Option.some (Graph.Uuid.of_string text)
+    in
     let* asset =
       match value.asset with
       | None -> Ok None
@@ -281,7 +288,7 @@ let mutation_of_wire = function
         then Ok (Some Types.{ replace_reference; version; size = asset.size })
         else Error "Invalid persisted asset size"
     in
-    Ok (Types.Insert_blocks { mutation_id; tree; parent; asset })
+    Ok (Types.Insert_blocks { mutation_id; tree; parent; asset; initial_task_status })
   | Delete_blocks value ->
     let* mutation_id = Graph.Uuid.of_string value.mutation_id in
     let* root = Graph.Uuid.of_string value.root in
