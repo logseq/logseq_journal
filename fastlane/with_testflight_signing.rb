@@ -53,25 +53,32 @@ module JournalTestFlightSigning
   def self.with_signing(dir, command)
     keychain = File.join(dir, 'release.keychain-db')
     profile_path = File.join(dir, 'Journal.mobileprovision')
+    share_profile_path = File.join(dir, 'JournalShare.mobileprovision')
     p12_path = File.join(dir, 'distribution.p12')
     keychain_password = SecureRandom.hex(32)
-    installed_profile = nil
+    installed_profiles = {}
     login_intermediate_was_missing = false
     keychain_created = false
 
     profile_b64 = signing_secret!('JOURNAL_IOS_APPSTORE_PROFILE_BASE64')
+    share_profile_b64 = signing_secret!('JOURNAL_IOS_SHARE_APPSTORE_PROFILE_BASE64')
     p12_b64 = signing_secret!('JOURNAL_IOS_DISTRIBUTION_P12_BASE64')
     p12_password = signing_secret!('JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD')
     File.binwrite(profile_path, Base64.strict_decode64(profile_b64.gsub(/\s+/, '')))
+    File.binwrite(share_profile_path, Base64.strict_decode64(share_profile_b64.gsub(/\s+/, '')))
     profile = Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl', 'smime', '-inform', 'der', '-verify', '-noverify', '-in', profile_path), marshal: false)
     uuid = profile.fetch('UUID')
     raise JournalRelease::Failure, 'Expected an iOS App Store provisioning profile' unless JournalRelease.apple_uuid?(uuid) && Array(profile['Platform']).include?('iOS')
+    share_profile = Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl', 'smime', '-inform', 'der', '-verify', '-noverify', '-in', share_profile_path), marshal: false)
+    share_uuid = share_profile.fetch('UUID')
+    raise JournalRelease::Failure, 'Expected an iOS Share Extension profile' unless JournalRelease.apple_uuid?(share_uuid) && Array(share_profile['Platform']).include?('iOS')
     entitlements = {
       'application-identifier' => "#{JournalRelease::TEAM}.#{JournalRelease::BUNDLE}",
       'com.apple.developer.team-identifier' => JournalRelease::TEAM,
       'get-task-allow' => false,
       'beta-reports-active' => true,
       'keychain-access-groups' => ["#{JournalRelease::TEAM}.#{JournalRelease::BUNDLE}"],
+      'com.apple.security.application-groups' => [JournalRelease::SHARE_GROUP],
     }
     certs = profile.fetch('DeveloperCertificates').map { |cert| Digest::SHA1.hexdigest(cert.string).upcase }
     JournalRelease.validate_profile!(profile, entitlements, certs.fetch(0))
@@ -121,26 +128,31 @@ module JournalTestFlightSigning
     end
     JournalRelease.run!('/usr/bin/codesign', '--verify', '--strict', probe)
 
-    destination = File.join(XCODE_PROFILES, "#{uuid}.mobileprovision")
-    begin
-      install_profile!(profile_path, destination)
-      installed_profile = destination
-    rescue Errno::EEXIST
-      raise JournalRelease::Failure, 'Xcode already has a different profile with the same UUID' unless FileUtils.compare_file(profile_path, destination)
+    JournalRelease.validate_profile!(share_profile, share_profile.fetch('Entitlements'), fingerprint,
+                                     bundle: JournalRelease::SHARE_BUNDLE)
+    {profile_path => uuid, share_profile_path => share_uuid}.each do |source, profile_uuid|
+      destination = File.join(XCODE_PROFILES, "#{profile_uuid}.mobileprovision")
+      begin
+        install_profile!(source, destination)
+        installed_profiles[destination] = source
+      rescue Errno::EEXIST
+        raise JournalRelease::Failure, 'Xcode already has a different profile with the same UUID' unless FileUtils.compare_file(source, destination)
+      end
     end
 
     puts 'Journal TestFlight profile and Apple Distribution identity verified.'
     $stdout.flush
     run_command({
       'EXISTING_APPSTORE_PROFILE' => profile_path,
+      'EXISTING_SHARE_APPSTORE_PROFILE' => share_profile_path,
       'EXISTING_CERTIFICATE_SHA1' => fingerprint,
       'JOURNAL_IOS_SIGN_ENTITLEMENTS' => entitlements_path,
     }, command)
   ensure
     begin
-      [profile_b64, p12_b64, p12_password, keychain_password].each { |value| JournalRelease.wipe(value) if value }
-      if installed_profile && File.file?(installed_profile) && FileUtils.compare_file(profile_path, installed_profile)
-        File.unlink(installed_profile)
+      [profile_b64, share_profile_b64, p12_b64, p12_password, keychain_password].each { |value| JournalRelease.wipe(value) if value }
+      installed_profiles.each do |destination, source|
+        File.unlink(destination) if File.file?(destination) && FileUtils.compare_file(source, destination)
       end
     ensure
       begin

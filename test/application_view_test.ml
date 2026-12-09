@@ -2124,6 +2124,7 @@ let run_favorites_native_visibility
     |> Result.get_ok
     |> Bytes.to_string
   in
+  let startup = if check_asset_scan_owner then "JAS1\007\000" ^ startup else startup in
   Fun.protect
     ~finally:(fun () ->
       Atomic.set initial_feed_release true;
@@ -2232,19 +2233,20 @@ let run_favorites_native_visibility
          send second second_epoch "apply";
          wait "current Apply closes the replacement" (fun () -> Option.is_none (sheet ())));
        if check_asset_scan_owner || (Option.is_some asset_change && asset_change<>Some `Unconfigured) then (
-         let settings=Option.get(find "_extension" "journal-asset-settings") in
-         hooks.extension_event settings "event"
-           (Yojson.Safe.to_string (`Assoc ["id",`Int 1;"payload",`String "days:7"])) |> consume;
-         wait "offline scan runs through mounted App" (fun()->Atomic.get offline_scans>=2);
-         wait "offline scans publish complete status" (fun()->
-           match Hashtbl.find_opt props settings with
-           | Some values->(match List.assoc_opt "payload" values with
-             | Some (`String payload)->let json=Yojson.Safe.from_string payload in
-               Yojson.Safe.Util.member "recent" json=`String "No managed attachments in this scope"
-               && Yojson.Safe.Util.member "favorites" json=`String "No managed attachments in this scope"
-             | _->false)
-           | None->false);
-         ());
+         if not check_asset_scan_owner then (
+           let settings = Option.get (find "_extension" "journal-asset-settings") in
+           hooks.extension_event settings "event"
+             (Yojson.Safe.to_string (`Assoc ["id", `Int 1; "payload", `String "days:7"])) |> consume);
+         wait "offline scan runs through mounted App" (fun () -> Atomic.get offline_scans >= 2);
+         if check_asset_scan_owner then (
+           dispatch (Lui_protocol.Press (Option.get (find "text" "Diagnostics")));
+           wait "startup preference produces an offline status in Diagnostics" (fun () ->
+             let completed_scopes =
+               Hashtbl.fold (fun _ values count ->
+                 if List.assoc_opt "text" values = Some (`String "No managed attachments in this scope")
+                 then count + 1 else count) props 0
+             in
+             Option.is_some (find "text" "Attachment transfers") && completed_scopes = 2)));
        if Option.is_some asset_change then (
          Atomic.set changes_acknowledged false;
          Atomic.set asset_change_armed true;
@@ -2904,23 +2906,27 @@ let run_favorites_native_visibility
                      ("detail-block:" ^ G.Uuid.to_string (uuid (n + 1)))))
             in
             let open_capture () =
-              let scope = find "accessibility-identifier" "journal-detail-capture-open" in
+              let bar =
+                Hashtbl.fold
+                  (fun id values found ->
+                     match found, List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
+                     | None, Some (`String "journal-chrome"), Some (`String payload) ->
+                       let json = Yojson.Safe.from_string payload in
+                       if Yojson.Safe.Util.member "mode" json = `String "detail-bottom-bar"
+                       then Some (id, json)
+                       else None
+                     | _ -> found)
+                  props
+                  None
+              in
               Alcotest.(check bool)
-                "Detail has its own bottom Capture control"
+                "Detail has its own native bottom Capture control"
                 true
-                (Option.is_some scope);
-              let rec inside id root =
-                id = root
-                || Option.fold
-                     ~none:false
-                     ~some:(fun parent -> inside parent root)
-                     (Hashtbl.find_opt parents id)
-              in
-              let label =
-                all "accessibility-label" "Capture"
-                |> List.find (fun id -> inside id (Option.get scope))
-              in
-              dispatch (Lui_protocol.Press label);
+                (match bar with
+                 | Some (_, json) -> Yojson.Safe.Util.member "controls" json = `Bool true
+                 | None -> false);
+              let id, _ = Option.get bar in
+              hooks.extension_event id "event" {|{"id":1,"payload":"capture"}|} |> consume;
               wait "Detail expands the shared Composer" (fun () ->
                 Option.is_some (find "accessibility-identifier" "journal-append-composer"))
             in
@@ -3547,9 +3553,9 @@ let run_favorites_native_visibility
        then (
          (* The pure Copy owner verifies traversal. This boundary verifies the
             mounted menus and Worker cancellation ownership before clipboard I/O. *)
-         let send_copy list row =
+         let send_copy ?(key = "copy") list row =
            let payload =
-             Yojson.Safe.to_string (`Assoc [ "key", `String "copy"; "row", `String row ])
+             Yojson.Safe.to_string (`Assoc [ "key", `String key; "row", `String row ])
            in
            let action =
              Yojson.Safe.to_string
@@ -3561,10 +3567,10 @@ let run_favorites_native_visibility
              (Yojson.Safe.to_string (`Assoc [ "id", `Int 1; "payload", `String action ]))
            |> consume
          in
-         let check_copy_text list row text =
+         let check_clipboard text send =
            clipboard_requests := [];
-           send_copy list row;
-           wait "menu reaches clipboard" (fun () -> !clipboard_requests <> []);
+           send ();
+           wait ("menu copies " ^ text) (fun () -> !clipboard_requests <> []);
            let request = List.hd !clipboard_requests in
            let json =
              Bytes.sub_string request 32 (Bytes.length request - 32)
@@ -3577,7 +3583,9 @@ let run_favorites_native_visibility
          in
          let list = Option.get (find "_extension" "journal-list") in
          let row = "block:" ^ G.Uuid.to_string (uuid 2) in
-         check_copy_text list row "Timeline fixture 1";
+         let reference = "[[" ^ G.Uuid.to_string (uuid 2) ^ "]]" in
+         check_clipboard "Timeline fixture 1" (fun () -> send_copy list row);
+         check_clipboard reference (fun () -> send_copy ~key:"copy-reference" list row);
          clipboard_requests := [];
          send_copy list row;
          send_copy list row;
@@ -3593,6 +3601,9 @@ let run_favorites_native_visibility
          let copy=Option.get (find ~accept:(below favorite_row_node) "text" "Copy") in
          dispatch (Lui_protocol.Press copy);
          wait "LUI Favorites menu reaches clipboard" (fun () -> !clipboard_requests<>[]);
+         let copy_reference = Option.get
+           (find ~accept:(below favorite_row_node) "text" "Copy reference") in
+         check_clipboard reference (fun () -> dispatch (Lui_protocol.Press copy_reference));
          let page_row=Option.get (find "accessibility-identifier"
            ("favorite-open:" ^ G.Uuid.to_string (uuid 1000))) in
          Alcotest.(check bool) "page favorite has no Copy menu" false
@@ -3623,7 +3634,8 @@ let run_favorites_native_visibility
              None
            |> Option.get
          in
-         check_copy_text detail_list row "Timeline fixture 1";
+         check_clipboard "Timeline fixture 1" (fun () -> send_copy detail_list row);
+         check_clipboard reference (fun () -> send_copy ~key:"copy-reference" detail_list row);
          (* Copy's pure reducer cannot reproduce the Detail toolbar binding or
             host acknowledgement feedback. Exercise their public app boundary. *)
          let current_root = ref (uuid 1) in
@@ -6051,7 +6063,14 @@ let test_favorite_page_uses_shared_reference_lookup () =
       consume (hooks.init 2 2 startup);
       wait "Favorites navigation mounts" (fun () -> Option.is_some (find "accessibility-label" "Favorites"));
       consume (hooks.dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Favorites"))));
-      wait "block proves shared lookup is populated" (fun () -> Option.is_some (find "text" "Block Resolved"));
+      wait "block proves shared lookup is populated" (fun () ->
+        Hashtbl.to_seq_values props |> Seq.exists (fun pairs ->
+          match List.assoc_opt "payload" pairs with
+          | Some (`String payload) ->
+            (match Yojson.Safe.from_string payload with
+             | `Assoc fields -> List.assoc_opt "text" fields = Some (`String "Block Resolved")
+             | _ | exception Yojson.Json_error _ -> false)
+          | _ -> false));
       wait "Favorite Page uses the same populated lookup" (fun () -> Option.is_some (find "text" "Page Resolved"));
       Alcotest.(check int) "shared target is queried once" 1 (Atomic.get target_reads))
 ;;
@@ -6091,12 +6110,17 @@ let test_favorites_compact_shared_titles () =
              | _ -> false)
            !ops
        in
-    Alcotest.(check bool) "shared mldoc title is plain text" true
-      (has TextValue (StringValue "Favorite [[Named page]]"));
-    Alcotest.(check int) "both title nodes use existing single-line policy" 2
-      (List.length (List.filter (function
-        | Lui_protocol.SetProp (_,StyleClass,StringValue "single-line") -> true
-        | _ -> false) !ops));
+    Alcotest.(check bool) "favorite block uses compact reading text" true
+      (List.exists (function
+        | Lui_protocol.SetExtensionProp (_, "payload", StringValue payload) ->
+          let json = Yojson.Safe.from_string payload in
+          let member name = Yojson.Safe.Util.member name json in
+          member "mode" = `String "bounded-text"
+          && member "text" = `String "Favorite [[Named page]]"
+          && member "maxLines" = `Int 1
+        | _ -> false) !ops);
+    Alcotest.(check bool) "page title keeps the single-line policy" true
+      (has StyleClass (StringValue "single-line"));
     Alcotest.(check bool) "status is omitted" false (has TextValue (StringValue "Todo"));
     Alcotest.(check bool) "page icon" true (has IconName (StringValue "app:doc-text"));
     let bullet = List.find_map (function
@@ -6149,7 +6173,7 @@ let test_root_capture_placement () =
               ~context:(if favorites then Journal_header.Context.favorites else Journal_header.Context.journals)
               ~sync_phase:None ~sync_error:None ~on_error_info:None ~on_account_action:None
               ~local_deletion_available:false ~filter_control:None ~on_journals:noop ~on_favorites:noop
-              ~on_capture:noop ~capture_enabled ~capture_expanded:None
+              ~on_capture:noop ~scroll_visible:true ~on_scroll_down:None ~capture_enabled ~capture_expanded:None
               ~body:(Journal_view.View.text "Root body"))) in
         Fun.protect ~finally:(fun () -> ignore (Lui_app.dispose app)) (fun () ->
           Alcotest.(check bool) "root header mounts" true (Lui_app.start app);
@@ -6211,7 +6235,7 @@ let test_timeline_relative_date_headers () =
       ~day_presentation:(fun day -> Journal_calendar.present_journal_day day |> Result.to_option)
       ~on_visible_range:noop ~on_scroll_completed:noop ~on_retry_day:noop
       ~on_open_block:noop ~delete_enabled:false ~actions_enabled:false
-      ~on_status:noop ~on_delete:noop ~on_copy:noop ()
+      ~on_status:noop ~on_delete:noop ~on_copy:noop ~on_copy_reference:noop ()
       |> Journal_view.View.Body.Private.to_widget
     in
     with_chrome_payloads state build (fun app payloads ->
@@ -6317,6 +6341,7 @@ let test_reactive_header_current_controls () =
     ; local_deletion_available = false
     ; capture_enabled = true
     ; composer_open = false
+    ; scroll_visible = true
     }
   in
   let app =
@@ -6341,6 +6366,8 @@ let test_reactive_header_current_controls () =
               ~on_journals:noop
               ~on_favorites:noop
               ~on_capture:(handler (fun () -> incr capture_count))
+              ~scroll_visible:true
+              ~on_scroll_down:None
               ~capture_enabled:false
               ~capture_expanded:None
               ~body:(Journal_view.View.text "Persistent header body")))

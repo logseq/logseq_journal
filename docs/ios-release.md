@@ -74,6 +74,7 @@ RELEASE_DIR="$RELEASE_DIR" \
 RELEASE_CACHE="$RELEASE_CACHE" \
 RELEASE_STATE="$RELEASE_STATE" \
 EXISTING_APPSTORE_PROFILE="$EXISTING_APPSTORE_PROFILE" \
+EXISTING_SHARE_APPSTORE_PROFILE="$EXISTING_SHARE_APPSTORE_PROFILE" \
 EXISTING_CERTIFICATE_SHA1="$EXISTING_CERTIFICATE_SHA1" \
 fastlane/release_testflight.sh
 ```
@@ -90,11 +91,15 @@ bundle exec fastlane ios archive prepared:"$RELEASE_DIR/prepared" \
   archive:"$RELEASE_DIR/Journal.xcarchive" cache:"$RELEASE_CACHE"
 bundle exec fastlane ios export prepared:"$RELEASE_DIR/prepared" \
   archive:"$RELEASE_DIR/Journal.xcarchive" output:"$RELEASE_DIR/export" \
-  profile:"$EXISTING_APPSTORE_PROFILE" identity:"$EXISTING_CERTIFICATE_SHA1"
+  profile:"$EXISTING_APPSTORE_PROFILE" share_profile:"$EXISTING_SHARE_APPSTORE_PROFILE" \
+  identity:"$EXISTING_CERTIFICATE_SHA1"
 ```
 
-Signing uses an existing local Apple Distribution identity and Journal App Store
-profile. The Fastlane lanes expect those inputs to be available already.
+Signing uses the same Apple Distribution identity for `com.logseq.journal`
+and `com.logseq.journal.share`. Both App Store profiles must grant
+`group.com.logseq.journal`. For a device build, pass the extension profile with
+`--share-provisioning-profile` and include this App Group in the main app's
+signing entitlements.
 
 ### Signing preparation on a fresh macOS host
 
@@ -102,6 +107,7 @@ For a host with no configured release identity, inject these existing repo-scope
 secrets into the process environment through the approved secret manager:
 
 - `JOURNAL_IOS_APPSTORE_PROFILE_BASE64`
+- `JOURNAL_IOS_SHARE_APPSTORE_PROFILE_BASE64`
 - `JOURNAL_IOS_DISTRIBUTION_P12_BASE64`
 - `JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD`
 
@@ -112,14 +118,14 @@ signing environment:
 bundle exec ruby fastlane/with_testflight_signing.rb -- fastlane/release_testflight.sh
 ```
 
-The wrapper validates the profile's app, team, expiry, and entitlements, then
+The wrapper validates both profiles' bundle identifiers, team, expiry, and entitlements, then
 imports the existing identity into a temporary keychain and signs a local probe
-before starting the command. It supplies `EXISTING_APPSTORE_PROFILE` and
+before starting the command. It supplies `EXISTING_APPSTORE_PROFILE`, `EXISTING_SHARE_APPSTORE_PROFILE`, and
 `EXISTING_CERTIFICATE_SHA1` to the child. For earlier device-receipt preparation,
-run the device build in the same wrapper and pass
-`JOURNAL_IOS_SIGN_ENTITLEMENTS` to the build entry's `--sign-entitlements` option
-along with the provided profile and certificate fingerprint. The child does
-not inherit the three signing secrets.
+run the device build in the same wrapper and pass the two profiles with
+`--provisioning-profile` and `--share-provisioning-profile`. Use the provided
+certificate fingerprint and pass `JOURNAL_IOS_SIGN_ENTITLEMENTS` to
+`--sign-entitlements`. The child does not inherit the four signing secrets.
 
 The wrapper serializes temporary signing setup for the current Mac user.
 If the signing probe cannot build a trust chain with the temporary keychain,

@@ -453,6 +453,7 @@ let test_timeline_has_no_chevron () =
       ~on_status:handler
       ~on_delete:handler
       ~on_copy:handler
+      ~on_copy_reference:handler
       ~children:[ V.text "Body" ]
       ()
     |> V.Body.Private.to_widget
@@ -533,6 +534,7 @@ let timeline_action_view ~enabled received =
     ~on_status:(handler "status")
     ~on_delete:(handler "delete")
     ~on_copy:(handler "copy")
+    ~on_copy_reference:(handler "copy-reference")
     ~children:[ V.text "Action target" ]
     ()
   |> V.Body.Private.to_widget
@@ -580,7 +582,7 @@ let test_timeline_return_targets_presented_first_date () =
         ~state ~day_presentation:(fun _ -> None) ~on_visible_range:handler
         ~on_scroll_completed:handler ~on_retry_day:handler ~on_open_block:handler
         ~delete_enabled:true ~actions_enabled:true ~on_status:handler
-        ~on_delete:handler ~on_copy:handler () |> V.Body.Private.to_widget in
+        ~on_delete:handler ~on_copy:handler ~on_copy_reference:handler () |> V.Body.Private.to_widget in
       with_mounted view (fun _ ops ->
         let node = native_list_node (ops ()) in
         let property name = List.find_map (function
@@ -592,10 +594,12 @@ let test_timeline_return_targets_presented_first_date () =
         let target = property "scroll_request" |> member "target" in
         let expected_day = if today_nonempty then future else today in
         if capture then (
-          let _, expected_day, expected_row = Option.get capture_target in
-          require (member "section" target = `String (string_of_int expected_day)) "Capture date was remapped";
+          let _, expected_capture_day, expected_row, _, expected_animated = Option.get capture_target in
+          require (member "section" target = `String expected_capture_day) "Capture date was remapped";
           require (member "row_path" target = `List [ `String expected_row ])
-            "Capture lost its direct row target")
+            "Capture lost its direct row target";
+          require (property "scroll_request" |> member "animated" = `Bool expected_animated)
+            "Capture lost its explicit animation policy")
         else (
           require (first = `String (string_of_int expected_day)) "future-date fixture did not expose expected first section";
           require (member "section" target = first && member "row_path" target = `List [])
@@ -644,7 +648,7 @@ let test_timeline_native_status_delete_callbacks () =
       |> to_list
       |> List.map (fun action -> action |> member "key" |> to_string)
     in
-    require (keys = [ "status"; "delete"; "copy" ]) "Timeline context menu changed")
+    require (keys = [ "status"; "delete"; "copy"; "copy-reference" ]) "Timeline context menu changed")
 ;;
 
 let test_native_row_actions_ignore_disabled_missing_and_malformed () =
@@ -888,7 +892,7 @@ let test_timeline_options_menu () =
     ~context:Journal_header.Context.journals ~sync_phase:None ~sync_error:None
     ~on_error_info:None ~on_account_action:(Some (fun action -> actions := action :: !actions))
     ~local_deletion_available:true ~filter_control:None ~on_journals:ignored ~on_favorites:ignored
-    ~on_capture:ignored ~capture_enabled:true ~capture_expanded:None
+    ~on_capture:ignored ~scroll_visible:true ~on_scroll_down:None ~capture_enabled:true ~capture_expanded:None
     ~body:(V.Body.static (V.text "content")) in
   with_mounted (V.Body.Private.to_widget view) (fun app ops ->
     let trigger = List.find_map (function
@@ -905,8 +909,8 @@ let test_timeline_options_menu () =
         | _ -> None) (ops ()) |> Option.get in
       ignore (Lui_app.dispatch_event app (Lui_protocol.Press node));
       ignore (Lui_app.flush app))
-      [ "Attachment settings"; "Diagnostics"; "Switch graph"; "Sign out" ];
-    require (List.rev !actions = Journal_header.[Open_asset_settings; Open_diagnostics;
+      [ "Settings"; "Diagnostics"; "Switch graph"; "Sign out" ];
+    require (List.rev !actions = Journal_header.[Open_settings; Open_diagnostics;
       Switch_graph; Sign_out]) "Options lost an existing action")
 ;;
 
@@ -930,23 +934,29 @@ let media_item n file_type presentation size =
   { Journal_media_runtime.token = string_of_int n; asset; file_type; presentation; transfer = None }
 ;;
 
-let seeded_media_store views =
-  let store = Journal_media_view.Store.create () in
+let seed_media_store store views =
   List.iter
     (fun (root, view) -> Journal_media_view.Store.update store ~root (Some view))
-    views;
+    views
+;;
+
+let seeded_media_store views =
+  let store = Journal_media_view.Store.create () in
+  seed_media_store store views;
   store
 ;;
 
-let media_view items =
+let media_view_with_store store items =
+  seed_media_store store [ block_id, { Journal_media_runtime.items; more = false; error = None } ];
   Journal_media_view.view
     ~scope:"fixture"
     ~root:block_id
-    ~store:
-      (seeded_media_store
-         [ block_id, { Journal_media_runtime.items; more = false; error = None } ])
+    ~store
     ~on_event:(fun _ -> ())
     (V.text "Example body")
+;;
+
+let media_view items = media_view_with_store (Journal_media_view.Store.create ()) items
 ;;
 
 let test_detail_media_preserves_rendering_without_asset_actions () =
@@ -987,10 +997,49 @@ let test_detail_media_preserves_rendering_without_asset_actions () =
       "removing media actions lost existing attachment rendering")
 ;;
 
+let deliver_image_dimensions app ops path width height =
+  let reader =
+    List.find_map
+      (function
+        | Lui_protocol.SetExtensionProp (node, "payload", StringValue payload)
+          when (match Yojson.Safe.from_string payload with
+                | `Assoc [ "path", `String value; "checksum", _ ] -> String.equal value path
+                | _ -> false) ->
+          Some node
+        | _ -> None)
+      ops
+    |> Option.get
+  in
+  let values =
+    Lui_protocol.String_map.of_list
+      [ "id", Lui_protocol.IntValue 1
+      ; "payload", StringValue (Printf.sprintf {|{"width":%d,"height":%d}|} width height)
+      ]
+  in
+  ignore
+    (Lui_app.dispatch_event app
+       (Lui_protocol.ExtensionEvent (reader, "journal-image-dimensions", "event", values)));
+  ignore (Lui_app.flush app)
+;;
+
+let current_image_frame ops node =
+  let open Lui_protocol in
+  let property key =
+    List.fold_left
+      (fun value -> function
+         | SetProp (id, p, IntValue extent) when id = node && p = key -> Some extent
+         | RemoveProp (id, p) when id = node && p = key -> None
+         | _ -> value)
+      None
+      ops
+  in
+  property WidthValue, property HeightValue
+;;
+
 let test_single_image_beside_body () =
   with_mounted
     (media_view [ media_item 1 "jpg" (File "/tmp/portrait.jpg") None ])
-    (fun _ ops ->
+    (fun app ops ->
        let operations = ops () in
        let image =
          List.find_map
@@ -1013,7 +1062,7 @@ let test_single_image_beside_body () =
          "single image must be a compact right-hand thumbnail";
        require
          (value Lui_protocol.HeightValue = Some (Lui_protocol.IntValue 102))
-         "single thumbnail must have a square frame";
+         "single thumbnail reserves a square before dimensions arrive";
        let parent =
          List.find_map
            (function
@@ -1040,42 +1089,152 @@ let test_single_image_beside_body () =
          "single image and text must share a horizontal row";
        require
          (value Lui_protocol.ImageFitValue = Some (Lui_protocol.StringValue "fill"))
-         "thumbnail must use proportional crop")
+         "thumbnail must use proportional crop";
+       deliver_image_dimensions app operations "/tmp/portrait.jpg" 900 1600;
+       List.iter
+         (fun node ->
+           require
+             (current_image_frame (ops ()) node = (Some 90, Some 120))
+             "single portrait did not resize the original thumbnail and slot")
+         [ image; parent ])
+;;
+
+let test_image_dimension_cache_survives_remount_and_evicts_oldest () =
+  let image_and_slot operations =
+    let image =
+      List.find_map
+        (function
+          | Lui_protocol.CreateNode (node, FileImage) -> Some node
+          | _ -> None)
+        operations
+      |> Option.get
+    in
+    let slot =
+      List.find_map
+        (function
+          | Lui_protocol.InsertChild (slot, child, _) when child = image -> Some slot
+          | _ -> None)
+        operations
+      |> Option.get
+    in
+    image, slot
+  in
+  let path = "/tmp/cache-portrait.png" in
+  let item = media_item 131 "png" (File path) None in
+  let store = Journal_media_view.Store.create () in
+  with_mounted (media_view_with_store store [ item ]) (fun app ops ->
+    deliver_image_dimensions app (ops ()) path 900 1600;
+    let image, slot = image_and_slot (ops ()) in
+    List.iter
+      (fun node ->
+         require
+           (current_image_frame (ops ()) node = (Some 90, Some 120))
+           "measured portrait did not reach its image slot")
+      [ image; slot ]);
+  with_mounted (media_view_with_store store [ item ]) (fun _ ops ->
+    let operations = ops () in
+    let image, slot = image_and_slot operations in
+    List.iter
+      (fun node ->
+         require
+           (current_image_frame operations node = (Some 90, Some 120))
+           "remount did not reuse the cached portrait dimensions")
+      [ image; slot ];
+    require
+      (not
+         (List.exists
+            (function
+              | Lui_protocol.CreateExtension (_, "journal-image-dimensions", _) -> true
+              | _ -> false)
+            operations))
+      "cached remount still mounted a dimension reader");
+  let eviction_store = Journal_media_view.Store.create () in
+  let entries =
+    List.init 101 (fun index ->
+      let path = Printf.sprintf "/tmp/cache-cap-%d.png" index in
+      path, media_item (300 + index) "png" (File path) None)
+  in
+  with_mounted (media_view_with_store eviction_store (List.map snd entries)) (fun app ops ->
+    List.iter
+      (fun (entry_path, _) -> deliver_image_dimensions app (ops ()) entry_path 900 1600)
+      entries);
+  let _, last = List.nth entries 100 in
+  with_mounted (media_view_with_store eviction_store [ last ]) (fun _ ops ->
+    let operations = ops () in
+    let image, slot = image_and_slot operations in
+    List.iter
+      (fun node ->
+         require
+           (current_image_frame operations node = (Some 90, Some 120))
+           "newest cached dimension was not retained")
+      [ image; slot ]);
+  let first_path, first = List.hd entries in
+  with_mounted (media_view_with_store eviction_store [ first ]) (fun _ ops ->
+    let operations = ops () in
+    let image, slot = image_and_slot operations in
+    List.iter
+      (fun node ->
+         require
+           (current_image_frame operations node = (Some 102, Some 102))
+           "oldest dimension survived past the 100-entry LRU cache")
+      [ image; slot ];
+    require
+      (List.exists
+         (function
+           | Lui_protocol.CreateExtension (_, "journal-image-dimensions", _) -> true
+           | _ -> false)
+         operations)
+      "evicted dimension did not mount a reader for %s" first_path)
 ;;
 
 let test_images_use_lui_gallery_and_preview () =
+  let cases =
+    [ "/tmp/gallery-square.jpg", (115, 100), 90
+    ; "/tmp/gallery-portrait.jpg", (900, 1600), 68
+    ; "/tmp/gallery-landscape.jpg", (116, 100), 120
+    ]
+  in
   let view =
     media_view
-      [ media_item 1 "jpg" (File "/tmp/sample-a.jpg") None
-      ; media_item 2 "jpg" (File "/tmp/sample-b.jpg") None
-      ]
+      (List.mapi (fun index (path, _, _) -> media_item (index + 1) "jpg" (File path) None) cases)
   in
   with_mounted view (fun app ops ->
+    let initial = ops () in
     let images =
       List.filter_map
         (function
           | Lui_protocol.CreateNode (node, FileImage) -> Some node
           | _ -> None)
-        (ops ())
+        initial
     in
     List.iter
-      (fun image ->
+      (fun (path, (width, height), expected_width) ->
+         let image =
+           List.find_map
+             (function
+               | Lui_protocol.SetProp (node, PathValue, StringValue value)
+                 when value = path && List.mem node images -> Some node
+               | _ -> None)
+             initial
+           |> Option.get
+         in
+         let slot =
+           List.find_map
+             (function
+               | Lui_protocol.InsertChild (slot, child, _) when child = image -> Some slot
+               | _ -> None)
+             initial
+           |> Option.get
+         in
+         deliver_image_dimensions app (ops ()) path width height;
          require
-           (List.exists
-              (function
-                | Lui_protocol.SetProp (node, WidthValue, IntValue 190) -> node = image
-                | _ -> false)
-              (ops ()))
-           "gallery tiles must be 190pt wide";
+           (current_image_frame (ops ()) image = (Some expected_width, Some 90))
+           "gallery thumbnail picked the wrong crop for %s" path;
          require
-           (List.exists
-              (function
-                | Lui_protocol.SetProp (node, HeightValue, IntValue 90) -> node = image
-                | _ -> false)
-              (ops ()))
-           "gallery tiles must be compact 90pt high")
-      images;
-    require (List.length images = 2) "real images do not use LUI file_image";
+           (current_image_frame (ops ()) slot = (Some expected_width, Some 90))
+           "gallery slot did not follow the new thumbnail size for %s" path)
+      cases;
+    require (List.length images = 3) "real images do not use LUI file_image";
     require
       (List.exists
          (function
@@ -1149,7 +1308,7 @@ let test_preloaded_timeline_creator_survives_presentation_reset () =
     ~state ~day_presentation:(fun _ -> None) ~on_visible_range:handler
     ~on_scroll_completed:handler ~on_retry_day:handler ~on_open_block:handler
     ~delete_enabled:true ~actions_enabled:true ~on_status:handler
-    ~on_delete:handler ~on_copy:handler () |> V.Body.Private.to_widget
+    ~on_delete:handler ~on_copy:handler ~on_copy_reference:handler () |> V.Body.Private.to_widget
   in
   with_mounted view (fun _ ops ->
     let open Yojson.Basic.Util in
@@ -1348,7 +1507,7 @@ let test_tags_choose_block_presentation () =
       { content = Ready detail; scope = "tagged-block"; enabled = true; copy_enabled = false
       ; copy_feedback = None; import_request = Journal_asset_import.file_request ~id:1
       ; import_completion = None; render_title = Journal_model.Title.render
-      ; status_name = (fun state -> Journal_model.status_name state) }
+      ; status_name = (fun state -> Journal_model.status_name state); platform = "test" }
       ~render_media:(fun ~known_images:_ ~title:_ ~root:_ child -> child)
       ~on_scroll_completed:(Ui.Event.Handler.create ignore) ~on_action:ignore
       |> V.Body.Private.to_widget in
@@ -1361,6 +1520,80 @@ let test_tags_choose_block_presentation () =
     ; [], "```\none\n```", `Null, false
     ; [], "> Markdown quote", `Null, false
     ]
+;;
+
+
+let test_detail_bottom_scroll_state () =
+  let root = block ~child_count:0 () in
+  let detail =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 1L
+         ; projection = { root; children = { blocks = []; continuation = None } }
+         })
+  in
+  let requested = (Journal_detail.Test.step detail Journal_detail.Request_bottom).next in
+  let token, key = Option.get (Journal_detail.bottom_scroll requested) in
+  require
+    (key = "block:" ^ Journal_model.id root)
+    "Detail downward scroll did not target the final outline row";
+  require
+    (not (Journal_detail.at_bottom requested))
+    "Detail initially treated an unobserved viewport as bottom";
+  let observed = (Journal_detail.Test.step requested (Journal_detail.Observe_bottom true)).next in
+  require (Journal_detail.at_bottom observed) "Detail bottom visibility did not update";
+  let completed =
+    Journal_detail.complete_reveal observed ~token ~outcome:Ui.Event.Payload.Succeeded
+  in
+  require
+    (Journal_detail.bottom_scroll completed = None)
+    "Detail bottom scroll completion did not retire its command"
+;;
+
+let test_detail_reveal_token_survives_bottom_scroll () =
+  let root = block ~child_count:0 () in
+  let detail =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 1L
+         ; projection = { root; children = { blocks = []; continuation = None } }
+         })
+  in
+  let bottomed = (Journal_detail.Test.step detail Journal_detail.Request_bottom).next in
+  let bottom_token, _ = Option.get (Journal_detail.bottom_scroll bottomed) in
+  let bottom_completed =
+    Journal_detail.complete_reveal bottomed ~token:bottom_token ~outcome:Ui.Event.Payload.Succeeded
+  in
+  let edited =
+    (Journal_detail.Test.step bottom_completed (Journal_detail.Edit_child_source "Appended")).next
+  in
+  let saving, request =
+    Journal_detail.admit_child
+      edited
+      ~mutation_id:"20000000-0000-4000-9000-000000000002"
+      ~calendar_generation:2L
+      ~block_id:"20000000-0000-4000-a000-000000000002"
+      ~sibling_order:"000000000002"
+      ~creation_time
+  in
+  require (Option.is_some request) "Detail child admission did not emit its create request";
+  let child =
+    block
+      ~id:"20000000-0000-4000-a000-000000000002"
+      ~parent_id:(Journal_model.id root)
+      ~source:"Appended"
+      ~child_count:0
+      ()
+  in
+  let parent = block ~child_count:1 () in
+  let created =
+    (Journal_detail.Test.step saving (Journal_detail.Child_created { child; parent })).next
+  in
+  match Journal_detail.reveal_token created with
+  | Some token when token > bottom_token -> ()
+  | Some token ->
+    fail "append reveal token %Ld did not exceed bottom scroll token %Ld" token bottom_token
+  | None -> fail "append completion did not publish a reveal token"
 ;;
 
 let test_reference_body_and_summary () =
@@ -1692,7 +1925,7 @@ let test_direct_image_children_share_parent_gallery () =
          require
            (List.exists
               (function
-                | Lui_protocol.SetProp (n, WidthValue, IntValue 190) -> n = node
+                | Lui_protocol.SetProp (n, WidthValue, IntValue 90) -> n = node
                 | _ -> false)
               initial)
            "aggregated child did not use gallery tile width";
@@ -1953,7 +2186,7 @@ let test_known_root_slot_survives_availability () =
 
 let test_known_gallery_slots_survive_separate_arrivals () =
   let entry, _, first, second = child_gallery_fixture () in
-  check_stable_image_slots ~entry ~images:[ first; second ] ~width:190 ~height:90
+  check_stable_image_slots ~entry ~images:[ first; second ] ~width:90 ~height:90
 ;;
 
 let test_native_list_payload_binds_nested_contents () =
@@ -3212,7 +3445,8 @@ let test_native_sync_entry_is_bound_and_scoped () =
       ~rows:[] ~scroll_target:None
       ?on_sync:(if enabled then Some (Ui.Event.Handler.create (fun _ -> incr calls)) else None)
       ~on_scroll_completed:no_op ~actions_enabled:true ~on_visible_range:no_op
-      ~on_open:no_op ~on_status:no_op ~on_delete:no_op ~on_copy:no_op ~children:[] ()
+      ~on_open:no_op ~on_status:no_op ~on_delete:no_op ~on_copy:no_op
+      ~on_copy_reference:no_op ~children:[] ()
       |> V.Body.Private.to_widget in
     with_mounted view (fun app ops ->
       let node = native_list_node (ops ()) in
@@ -3237,7 +3471,7 @@ let test_local_error_views_have_no_retry () =
   check "local Detail" (Journal_detail_view.view
     {content=Failed "Synthetic local read failed";scope="synthetic-detail";enabled=true;copy_enabled=false;
      copy_feedback=None;import_request=Journal_asset_import.file_request ~id:1;import_completion=None;
-     render_title=(fun source->Journal_model.Title.render source);status_name=(fun _->"")}
+     render_title=(fun source->Journal_model.Title.render source);status_name=(fun _->"");platform="test"}
     ~render_media:(fun ~known_images:_ ~title:_ ~root:_ body->body)
     ~on_scroll_completed:(Ui.Event.Handler.create ignore) ~on_action:noop |> V.Body.Private.to_widget);
   check "local status catalog" (Journal_status_view.view
@@ -3309,6 +3543,8 @@ let tests =
     , test_reactive_media_subscription_disposal_and_epoch )
   ; ( "detail media without asset actions"
     , test_detail_media_preserves_rendering_without_asset_actions )
+  ; ( "image dimension cache remount and LRU eviction"
+    , test_image_dimension_cache_survives_remount_and_evicts_oldest )
     ; ( "native list nested content bindings"
       , test_native_list_payload_binds_nested_contents )
   ; "known single image stable slot", test_known_single_slot_survives_availability
@@ -3322,6 +3558,8 @@ let tests =
   ; "rich title reference navigation", test_rich_title_reference_navigation
   ; "shared mldoc title runs", test_mldoc_titles_share_runs
   ; "graph tags choose block presentation", test_tags_choose_block_presentation
+  ; "detail bottom scroll state", test_detail_bottom_scroll_state
+  ; "detail reveal token survives bottom scroll", test_detail_reveal_token_survives_bottom_scroll
   ; "UUID reference body and summary", test_reference_body_and_summary
   ; "status and tags mount", test_status_and_tags_mount
   ; "preloaded Timeline creator", test_preloaded_timeline_creator_survives_presentation_reset

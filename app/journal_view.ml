@@ -1621,14 +1621,14 @@ module View = struct
       [@@deriving yojson]
       type props =
         { style : string; sections : section list
-        ; track_visible_range : bool; track_scroll_completion : bool
+        ; track_visible_range : bool; track_scroll_completion : bool; track_bottom : bool
         ; sync_enabled : bool; retention_key : string option [@default None] }
       [@@deriving yojson]
       type row_event = { row : string; key : string } [@@deriving yojson]
       type event =
         { event_type : string [@key "type"]; first : int64 option [@default None]; last : int64 option [@default None]
         ; token : int64 option [@default None]; outcome : string option [@default None]; key : string option [@default None]; expanded : bool option [@default None]
-        ; payload : string option [@default None] }
+        ; at_bottom : bool option [@default None]; payload : string option [@default None] }
       [@@deriving yojson]
     end
 
@@ -1640,7 +1640,7 @@ module View = struct
     ;;
 
     (* Content indexes retain the native child ownership order. *)
-    let build sections ~style ~track_visible ~track_scroll ~sync_enabled ~retention_key =
+    let build sections ~style ~track_visible ~track_scroll ~track_bottom ~sync_enabled ~retention_key =
       let contents = ref Rrbvec.empty in
       let next_content_index = ref 0 in
       let push element =
@@ -1668,7 +1668,8 @@ module View = struct
       in
       let wire : Json.props =
         { style = style_name style; sections = List.map section_wire sections
-        ; track_visible_range = track_visible; track_scroll_completion = track_scroll; sync_enabled; retention_key }
+        ; track_visible_range = track_visible; track_scroll_completion = track_scroll; track_bottom
+        ; sync_enabled; retention_key }
       in
       Json.props_to_yojson wire |> Yojson.Safe.to_string, Rrbvec.to_list !contents
     ;;
@@ -1705,6 +1706,7 @@ module View = struct
           ?scroll_request_signal
           ?on_scroll_completed
           ?on_visible_range
+          ?on_bottom_changed
           ?on_sync
           ?retention_key
           sections
@@ -1715,6 +1717,7 @@ module View = struct
           ~style
           ~track_visible:(Option.is_some on_visible_range)
           ~track_scroll:(Option.is_some on_scroll_completed)
+          ~track_bottom:(Option.is_some on_bottom_changed)
           ~sync_enabled:(Option.is_some on_sync)
           ~retention_key
       in
@@ -1779,6 +1782,11 @@ module View = struct
                    Option.iter (fun handler -> invoke handler (Event.Payload.Bool expanded)) handler)
                  expanded_handlers
              | _ -> ())
+          | "bottom_changed" ->
+            (match wire.at_bottom with
+             | Some value ->
+               Option.iter (fun handler -> invoke handler (Event.Payload.Bool value)) on_bottom_changed
+             | None -> ())
           | "row_event" -> Option.iter dispatch_row wire.payload
           | _ -> ()
       in

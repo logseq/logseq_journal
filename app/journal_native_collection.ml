@@ -41,6 +41,7 @@ let view
       ~on_status
       ~on_delete
       ~on_copy
+      ~on_copy_reference
       ~children
       ()
   =
@@ -96,6 +97,13 @@ let view
                 ~title:"Copy"
                 ~symbol:"doc.on.doc"
                 ~on_press:(action on_copy id)
+                ()
+            ; V.Context_menu.action
+                ~key:(Ui.Key.string "copy-reference")
+                ~enabled:actions_enabled
+                ~title:"Copy reference"
+                ~symbol:"link"
+                ~on_press:(action on_copy_reference id)
                 ()
             ]
           ()
@@ -154,7 +162,7 @@ let view
   in
   let scroll_request target =
     Option.map
-      (fun (token, section, row) ->
+      (fun (token, section, row, anchor, animated) ->
          let date = String.equal row ("day:" ^ section) in
          V.Native_list.scroll_request
            ~token
@@ -162,8 +170,8 @@ let view
              (V.Native_list.target
                 ~section:(Ui.Key.string section)
                 ~row_path:(if date then [] else [ Ui.Key.string row ]))
-           ~anchor:Top
-           ~animated:date
+           ~anchor
+           ~animated:(animated || date)
            ())
       target
   in

@@ -25,7 +25,7 @@ module Store = struct
     ; creator_sources : (string, creator_source) Hashtbl.t
     ; listeners : (string, (int, listener) Hashtbl.t) Hashtbl.t
     ; scroll_listeners : (int, listener) Hashtbl.t
-    ; mutable scroll_target : (int64 * int * string) option
+    ; mutable scroll_target : (int64 * string * string * Journal_view.View.Native_list.anchor * bool) option
     ; observe : string -> unit
     ; mutable last : Timeline.t option
     ; mutable shape : (int * shape list) option
@@ -248,6 +248,7 @@ let view
       ~on_status
       ~on_delete
       ~on_copy
+      ~on_copy_reference
       ()
   =
   let slots = Timeline.fold_slots (fun acc slot -> slot :: acc) [] state |> List.rev in
@@ -370,16 +371,15 @@ let view
   in
   let rows, children = List.split presented in
   let scroll_target target =
-    Option.bind target (fun (token, day, row) ->
-      let section = string_of_int day in
+    Option.bind target (fun (token, section, row, anchor, animated) ->
       if String.equal row ("day:" ^ section) then
         (* Empty Today can be synthesized before future slots. Resolve the
            top intent from the actual presentation, preserving Capture rows. *)
         (match rows with
          | [] -> None
          | (first : Journal_native_collection.row) :: _ ->
-           Some (token, first.section, "day:" ^ first.section))
-      else Some (token, section, row))
+           Some (token, first.section, "day:" ^ first.section, anchor, animated))
+      else Some (token, section, row, anchor, animated))
   in
   let collection ?scroll_target_signal target =
     Journal_native_collection.view
@@ -398,6 +398,7 @@ let view
     ~on_status
     ~on_delete
     ~on_copy
+    ~on_copy_reference
     ~children
     ()
   in

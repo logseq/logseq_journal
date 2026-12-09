@@ -377,7 +377,7 @@ let config_and_disabled () =
       (Refresh { graph_generation = 1; today = 20260301; settings = disabled })
   in
   check
-    (read_count ins = 1 && P.progress s Recent = Complete)
+    (read_count ins = 1 && P.progress s Recent = Disabled)
     "disabled Recent does not read";
   let old = read Favorites ins in
   let s, ins =

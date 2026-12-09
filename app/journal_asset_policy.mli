@@ -136,6 +136,7 @@ end
 
 type progress =
   | Inactive
+  | Disabled
   | Enumerating
   | Paused
   | Complete

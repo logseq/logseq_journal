@@ -15,7 +15,7 @@ type t =
   }
 
 type row =
-  { id : string
+  { upload_id : Uuid.t
   ; title : string
   ; message : string
   ; busy : bool
@@ -72,7 +72,7 @@ let rows t =
   List.map
     (fun e ->
        let message, busy, retry = describe e.status in
-       { id = Uuid.to_string e.operation; title = e.title; message; busy; retry })
+       { upload_id = e.operation; title = e.title; message; busy; retry })
     t.entries
 ;;
 

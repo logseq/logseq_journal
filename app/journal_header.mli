@@ -13,7 +13,7 @@ module Context : sig
 end
 
 type account_action =
-  | Open_asset_settings
+  | Open_settings
   | Open_diagnostics
   | Switch_graph
   | Open_feature_demos
@@ -27,6 +27,7 @@ type presentation =
   ; local_deletion_available : bool
   ; capture_enabled : bool
   ; composer_open : bool
+  ; scroll_visible : bool
   }
 
 (** Set [composer_open] while the inline composer occupies the bottom of the
@@ -45,6 +46,8 @@ val view
   -> on_journals:Journal_view.Event.Handler.t
   -> on_favorites:Journal_view.Event.Handler.t
   -> on_capture:Journal_view.Event.Handler.t
+  -> scroll_visible:bool
+  -> on_scroll_down:Journal_view.Event.Handler.t option
   -> capture_enabled:bool
   -> capture_expanded:Journal_view.View.t option
   -> body:Journal_view.View.Body.t
@@ -64,6 +67,8 @@ val reactive_view
   -> on_journals:Journal_view.Event.Handler.t
   -> on_favorites:Journal_view.Event.Handler.t
   -> on_capture:Journal_view.Event.Handler.t
+  -> scroll_visible:bool
+  -> on_scroll_down:Journal_view.Event.Handler.t option
   -> capture_enabled:bool
   -> capture_expanded:Journal_view.View.t option
   -> body:Journal_view.View.Body.t
@@ -88,7 +93,12 @@ val detail_text
   -> depth:int
   -> string
   -> Journal_view.View.t
-val bounded_text : ?quoted:bool -> child:bool -> Journal_model.Title.t -> Journal_view.View.t
+val bounded_text
+  :  ?quoted:bool
+  -> ?max_lines:int
+  -> child:bool
+  -> Journal_model.Title.t
+  -> Journal_view.View.t
 
 (** Show the original source of a block with the [code] tag in a native code
     card. A [quote] tag also gives the card a quote rail. *)
@@ -97,7 +107,10 @@ val code_block : Journal_model.t -> Journal_view.View.t option
 val detail_row : depth:int -> Journal_view.View.t -> Journal_view.View.t
 
 val detail
-  :  capture_enabled:bool
+  :  ?platform:string
+  -> ?on_scroll_down:Journal_view.Event.Handler.t
+  -> ?scroll_visible:bool
+  -> capture_enabled:bool
   -> on_capture:Journal_view.Event.Handler.t
   -> copy_enabled:bool
   -> on_copy:Journal_view.Event.Handler.t

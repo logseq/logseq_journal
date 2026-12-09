@@ -133,6 +133,7 @@ extension EnvironmentValues {
     var outcome: String? = nil
     var key: String? = nil
     var expanded: Bool? = nil
+    var at_bottom: Bool? = nil
     var payload: String? = nil
   }
 
@@ -141,6 +142,7 @@ extension EnvironmentValues {
     let sections: [SectionModel]
     let track_visible_range: Bool?
     let track_scroll_completion: Bool?
+    let track_bottom: Bool?
     let sync_enabled: Bool?
     let retention_key: String?
   }
@@ -692,6 +694,7 @@ extension EnvironmentValues {
     @StateObject private var prepared: PreparedState
     @State private var scrollProxy: ScrollViewProxy?
     @State private var pendingScroll: (request: ScrollRequest, id: String, anchor: UnitPoint)?
+    @State private var animatedScrollCompletion: (token: Int64, task: Task<Void, Never>)?
     @StateObject private var topScroll = TopScroll()
     @State private var pullEligible = false
     @State private var pullHint = 0
@@ -824,11 +827,25 @@ extension EnvironmentValues {
       emit(Event(type: "scroll_completed", token: token, outcome: outcome))
     }
 
+    private func cancelAnimatedScrollCompletion(report: Bool = true) {
+      guard let completion = animatedScrollCompletion else { return }
+      animatedScrollCompletion = nil
+      completion.task.cancel()
+      if report { completeScroll(completion.token, "cancelled") }
+    }
+
+    private func finishAnimatedScroll(token: Int64) {
+      guard animatedScrollCompletion?.token == token else { return }
+      animatedScrollCompletion = nil
+      completeScroll(token, "succeeded")
+    }
+
     private func observeScrollRequests() {
       prepared.onScrollRequest = { request in
         if let request { applyScrollRequest(request) }
         else {
           if pendingScroll != nil { pendingScroll = nil }
+          cancelAnimatedScrollCompletion()
           topScroll.cancel()
         }
       }
@@ -854,6 +871,7 @@ extension EnvironmentValues {
 
     private func applyScrollRequest(_ request: ScrollRequest) {
       guard let properties, topScroll.accept(request.token) else { return }
+      cancelAnimatedScrollCompletion()
       restorationY = nil
       restoringPosition = false
       if request.target.row_path.isEmpty {
@@ -894,11 +912,27 @@ extension EnvironmentValues {
     private func performPendingScroll() {
       guard topScroll.active, let pending = pendingScroll,
         pending.request.token == topScroll.handledToken, let proxy = scrollProxy else { return }
-      withoutAnimation { proxy.scrollTo(pending.id, anchor: pending.anchor) }
+      let animated = pending.request.animated == true && !reduceMotion
+      if animated {
+        withAnimation(.easeInOut(duration: 0.45)) {
+          proxy.scrollTo(pending.id, anchor: pending.anchor)
+        }
+      } else {
+        withoutAnimation { proxy.scrollTo(pending.id, anchor: pending.anchor) }
+      }
       if !pending.request.target.row_path.isEmpty {
         pendingScroll = nil
         if properties?.track_scroll_completion == true {
-          completeScroll(pending.request.token, "succeeded")
+          if animated {
+            let token = pending.request.token
+            animatedScrollCompletion = (token, Task { @MainActor in
+              try? await Task.sleep(for: .milliseconds(450))
+              guard !Task.isCancelled else { return }
+              finishAnimatedScroll(token: token)
+            })
+          } else {
+            completeScroll(pending.request.token, "succeeded")
+          }
         }
       }
     }
@@ -1051,6 +1085,7 @@ extension EnvironmentValues {
       let wasTracking = previous == .tracking || previous == .interacting
       let tracking = phase == .tracking || phase == .interacting
       if tracking && !wasTracking {
+        cancelAnimatedScrollCompletion()
         restorationY = nil
         restoringPosition = false
         pullEligible = properties?.sync_enabled == true && topScroll.atTop
@@ -1115,6 +1150,15 @@ extension EnvironmentValues {
             let hint = offset <= -72 ? 2 : offset <= -20 ? 1 : 0
             if pullHint != hint { pullHint = hint }
           }
+        }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+          let maximum = max(0, geometry.contentSize.height - geometry.containerSize.height
+            + geometry.contentInsets.top + geometry.contentInsets.bottom)
+          return geometry.contentOffset.y + geometry.contentInsets.top >= maximum - 2
+        } action: { _, atBottom in
+          guard scrollMounted, boundScrollIdentity == scrollIdentity,
+            properties?.track_bottom == true else { return }
+          emit(Event(type: "bottom_changed", at_bottom: atBottom))
         }
         .onScrollPhaseChange { previous, phase in
           scrollPhaseChanged(from: previous, to: phase)

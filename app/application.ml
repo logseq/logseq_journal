@@ -112,7 +112,7 @@ let operation_failure = function
       , message
       , "The block keeps its current status. Open its Status menu to try again." )
   | Some (Copy_failed message) ->
-    Some ("Copy failed", message, "Select Copy to try again.")
+    Some ("Copy failed", message, "Select the same menu action to try again.")
   | Some (Import_failed message) ->
     Some
       ( "Attachment not added"
@@ -215,9 +215,12 @@ type detail_copy_phase =
   | Copied
   | Copy_failed_detail of string
 
+type copy_format = Subtree | Block_reference
+
 type detail_copy_feedback =
   { copy_scope : string
   ; copy_owner : int * int64
+  ; copy_format : copy_format
   ; copy_phase : detail_copy_phase
   }
 
@@ -286,7 +289,7 @@ type state =
   ; capture_bot_menu : capture_bot_menu option
   ; draft_graph : Graph_service.graph_id option
   ; graph_drafts : graph_drafts Graph_drafts.t
-  ; asset_offline : (Journal_asset_policy.offline * Journal_asset_policy.offline) option
+  ; asset_offline : (int * Journal_asset_policy.offline * Journal_asset_policy.offline) option
   ; uploads : Journal_uploads.t
   ; asset_settings_open : bool
   ; task_catalog : Task_catalog.t
@@ -302,6 +305,8 @@ type state =
   ; capture_error : capture_failure option
   ; capture_error_owner : composer_owner option
   ; timeline_notice : timeline_notice option
+  ; pending_shares : int
+  ; share_error : string option
   ; detail_copy_feedback : detail_copy_feedback option
   ; write_enabled : bool
   ; graph_ready : bool
@@ -504,6 +509,8 @@ let root_startup_state =
   ; capture_error = None
   ; capture_error_owner = None
   ; timeline_notice = None
+  ; pending_shares = 0
+  ; share_error = None
   ; detail_copy_feedback = None
   ; write_enabled = false
   ; graph_ready = false
@@ -2768,7 +2775,7 @@ type command =
   | Graph_swipe_prepare
   | Graph_swipe_commit
   | Graph_swipe_cancel
-  | Open_asset_settings
+  | Open_settings
   | Open_feature_demos
   | Close_feature_demos
   | Capture_submit
@@ -2810,13 +2817,17 @@ type command =
   | Detail_retry
   | Detail_retry_child of int64
   | Asset_settings of string
+  | Retry_attachment_upload of int * Logseq_db_types.Graph_types.Uuid.t
   | Import_asset of string
   | Select_graph of string
   | Capture_attach of Journal_asset_import.source
   | Capture_asset of Journal_asset_import.event
   | Timeline_retry of string
+  | Timeline_jump_down
   | Detail_open of string
   | Detail_visible_range of int64 * int64
+  | Detail_bottom_changed of bool
+  | Detail_jump_bottom
   | Detail_more of string
   | Detail_task_intent of string
   | Detail_submit of int64
@@ -2826,8 +2837,8 @@ type command =
   | Status_sheet_select of string
   | Timeline_delete of string
   | Detail_delete of string
-  | Copy_block of string
-  | Favorite_copy of string
+  | Copy_block of copy_format * string
+  | Favorite_copy of copy_format * string
   | Timeline_open_block of string
   | Favorite_open_block of string
   | Media of string * Journal_media_view.event
@@ -3036,6 +3047,7 @@ module Favorites_list = struct
         ~on_visible_range
         ~on_open
         ~on_copy
+        ~on_copy_reference
         ~children
     =
     let block_keys = Keys.of_list block_keys in
@@ -3052,6 +3064,10 @@ module Favorites_list = struct
                [Lui_elements.context_menu_item ~text:"Copy" ~icon:(`app "doc-on-doc")
                   ~disabled:(not actions_enabled)
                   ~on_press:(fun _ -> Ui.Event.Handler.Private.invoke on_copy
+                    (Ui.Event.Payload.Text key)) ()
+               ; Lui_elements.context_menu_item ~text:"Copy reference" ~icon:(`app "link")
+                  ~disabled:(not actions_enabled)
+                  ~on_press:(fun _ -> Ui.Event.Handler.Private.invoke on_copy_reference
                     (Ui.Event.Payload.Text key)) ()]]
              else [] in
            Lui_elements.list_section_item ~key ~separator:`hidden
@@ -3100,6 +3116,7 @@ let favorites_view
       ~on_retry:_
       ~on_open_favorite
       ~on_copy
+      ~on_copy_reference
   =
   let module F = Journal_routes.Favorites in
   (* The native list widget consumes wire lists; paginated business state is Rrbvec. *)
@@ -3131,17 +3148,23 @@ let favorites_view
              (fun value ->
                 let favorite = Journal_graph_projection.favorite value in
                 let key = favorite.membership_id in
-                let title = render_title favorite.title in
-                let icon = match favorite.target with
-                  | Page _ -> V.symbol ~name:"doc.text" ()
+                let text = Journal_model.Title.plain (render_title favorite.title) in
+                let icon, title = match favorite.target with
+                  | Page _ ->
+                    V.symbol ~name:"doc.text" (),
+                    V.of_lui (Lui_elements.text ~grow:1. ~text_alignment:`start
+                      ~style_class:"single-line" ~value:text [])
                   | Block _ ->
-                    V.stack [ Journal_symbols.create ~size:6. Dot ]
-                    |> V.frame ~width:18. ~height:18. in
-                let label = V.label
-                  ~title:(V.of_lui (Lui_elements.text ~grow:1. ~text_alignment:`start
-                    ~style_class:"single-line" ~value:(Journal_model.Title.plain title) []))
-                  ~icon () in
-                key, label)
+                    let icon =
+                      V.stack [ Journal_symbols.create ~size:6. Dot ]
+                      |> V.frame ~width:18. ~height:18.
+                    in
+                    let plain : Journal_model.Title.run =
+                      { text; styles = []; url = None; reference = None }
+                    in
+                    icon, Journal_header.bounded_text ~max_lines:1 ~child:false [ plain ]
+                in
+                key, V.label ~title ~icon ())
              rows)
       in
       let footer =
@@ -3164,6 +3187,7 @@ let favorites_view
                 | Block _ -> Some favorite.membership_id)
              rows)
         ~on_copy
+        ~on_copy_reference
         ~on_open:on_open_favorite
         ~on_visible_range
         ~children:(children @ [ footer ]))
@@ -3382,6 +3406,7 @@ let timeline_page
       ~capture_enabled
       ~on_capture_event
       ~capture_expanded
+      ~on_scroll_down
       ~on_visible_range
       ~on_retry_day
       ~on_open_block
@@ -3392,7 +3417,9 @@ let timeline_page
       ~on_status
       ~on_delete
       ~on_copy
+      ~on_copy_reference
       ~on_copy_favorite
+      ~on_copy_favorite_reference
       ~error_info_available
       ~on_error_info
       ~account_menu_available
@@ -3444,6 +3471,7 @@ let timeline_page
         ~on_status
         ~on_delete
         ~on_copy
+        ~on_copy_reference
         ~on_visible_range
         ~on_retry_day
         ~on_scroll_completed
@@ -3462,7 +3490,8 @@ let timeline_page
         ~on_visible_range:on_favorites_visible_range
         ~on_retry:on_favorites_retry
         ~on_open_favorite
-        ~on_copy:on_copy_favorite)
+        ~on_copy:on_copy_favorite
+        ~on_copy_reference:on_copy_favorite_reference)
     else timeline ()
   in
   let filter_control =
@@ -3514,7 +3543,7 @@ let timeline_page
            (fun (action : Journal_header.account_action) ->
              on_account_action.send
                (match action with
-                | Open_asset_settings -> Open_asset_settings
+                | Open_settings -> Open_settings
                 | Open_diagnostics -> Open_diagnostics
                 | Switch_graph -> Switch_graph
                 | Open_feature_demos -> Open_feature_demos
@@ -3526,6 +3555,8 @@ let timeline_page
     ~on_journals:(destination_action 0L)
     ~on_favorites:(destination_action 1L)
     ~on_capture:(bind_action on_capture_event Open_capture)
+    ~scroll_visible:(Journal_timeline_state.jump_down_available timeline_state)
+    ~on_scroll_down
     ~capture_enabled
     ~capture_expanded
     ~body:content
@@ -3640,11 +3671,15 @@ let error_info_page ~sync_error ~operation_failure occurrences dispatch =
   |> V.Body.with_test_id (Ui.Test_id.string "journal-error-info-page")
 ;;
 
-let diagnostics_page ?(errors = []) ~snapshot ~graph ~admission diagnostics dispatch =
+let diagnostics_page ?(errors = []) ~snapshot ~(graph : Logseq_db_worker.graph_state)
+      ~admission ~offline ~uploads diagnostics dispatch =
   Journal_diagnostics_view.view
     { snapshot; graph; admission; diagnostics
     ; application_errors = application_error_rows errors
+    ; offline; uploads
     }
+    ~on_retry:(fun operation ->
+      bind_action dispatch (Retry_attachment_upload (graph.generation, operation)))
     ~on_close:(bind_action dispatch Close_diagnostics)
 ;;
 
@@ -3723,16 +3758,19 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
     ; copy_enabled = state.graph_ready && Option.is_some detail
     ; copy_feedback = Option.bind state.detail_copy_feedback (fun feedback ->
         if feedback.copy_scope <> scope then None else Some
-          (match feedback.copy_phase with
-           | Copying -> "Copying block and descendants…"
-           | Copied -> "Copied block and descendants"
-           | Copy_failed_detail message -> "Copy failed: " ^ message))
+          (match feedback.copy_format, feedback.copy_phase with
+           | Subtree, Copying -> "Copying block and descendants…"
+           | Subtree, Copied -> "Copied block and descendants"
+           | Block_reference, Copying -> "Copying block reference…"
+           | Block_reference, Copied -> "Copied block reference"
+           | _, Copy_failed_detail message -> "Copy failed: " ^ message))
     ; import_request = Journal_asset_import.file_request ~id:0
     ; import_completion = state.import_completion
     ; render_title = Journal_model.Title.render ~reference_style:Linked
         ~lookup:(fun id -> Reference_sources.find_opt id sources)
     ; status_name = Journal_status_view.status_name
         ~lookup:(fun id -> Reference_sources.find_opt id statuses)
+    ; platform = state.environment.platform
     }
   in
   let local command = dispatch.send (Detail_action (scope, command)) in
@@ -3746,12 +3784,15 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
       | Append -> local Open_append
       | Open_block id -> local (Detail_open id)
       | Delete_block id -> local (Detail_delete id)
-      | Copy_block id -> local (Copy_block id)
+      | Copy_block id -> local (Copy_block (Subtree, id))
+      | Copy_reference id -> local (Copy_block (Block_reference, id))
       | Load_more id -> local (Detail_more id)
       | Retry -> local Detail_retry
       | Visible_range (first, last) ->
         local (Detail_visible_range (first, last));
         dispatch.send (Media_range (media_scope, first, last))
+      | Bottom_changed value -> local (Detail_bottom_changed value)
+      | Jump_bottom -> local Detail_jump_bottom
       | Import_asset payload -> local (Import_asset payload))
 ;;
 
@@ -4141,6 +4182,8 @@ let start
       ~defer_host_apply
       ~calendar_sampler
       ~filter_preferences
+      ~initial_asset_settings
+      ~share_inbox
       ~client
       ~platform_code
       ~host_code
@@ -4613,6 +4656,26 @@ let start
         | Wc.Bootstrap_failed _|Binding_revoked _->Coordination_host.post host Coordination.Retry_bootstrap
         | _->await view)
   in
+  let write_clipboard owner text =
+    if not (copy_current owner)
+    then Effect.ignore
+    else
+      match Journal_platform.copy_text_request ~text with
+      | Error message -> copy_error owner message
+      | Ok request ->
+        platform_request request ~f:(fun result ->
+          if not (copy_current owner)
+          then Effect.ignore
+          else (
+            match Result.bind result Journal_platform.decode_copy_text_response with
+            | Ok () -> set_state (fun state ->
+                match state.detail_copy_feedback with
+                | Some feedback when feedback.copy_owner = owner ->
+                  { state with detail_copy_feedback = Some
+                      { feedback with copy_phase = Copied } }
+                | _ -> state)
+            | Error message -> copy_error owner message))
+  in
   let rec copy_transition owner event =
     if !copy_owner <> Some owner
     then Effect.ignore
@@ -4626,31 +4689,13 @@ let start
       Effect.many (List.map (copy_action owner) effects))
   and copy_action owner = function
     | Copy.Failed message -> copy_error owner message
-    | Copied text ->
-      (match Journal_platform.copy_text_request ~text with
-       | Error message -> copy_error owner message
-       | Ok request ->
-         if not (copy_current owner)
-         then Effect.ignore
-         else
-           platform_request request ~f:(fun result ->
-             if not (copy_current owner)
-             then Effect.ignore
-             else (
-               match Result.bind result Journal_platform.decode_copy_text_response with
-               | Ok () -> set_state (fun state ->
-                   match state.detail_copy_feedback with
-                   | Some feedback when feedback.copy_owner = owner ->
-                     { state with detail_copy_feedback = Some
-                         { feedback with copy_phase = Copied } }
-                   | _ -> state)
-               | Error message -> copy_error owner message)))
+    | Copied text -> write_clipboard owner text
     | Read(ticket,query,outcome)->
       let completed result=if copy_current owner then Effect.run(copy_transition owner
         (match result with Ok result->Copy.Completed(ticket,result)|Error message->Copy.Read_failed(ticket,message))) in
       schedule_copy_read owner query outcome completed
   in
-  let begin_copy block_id =
+  let begin_copy copy_format block_id =
     match Logseq_db_types.Graph_types.Uuid.of_string block_id with
     | Error _ -> Effect.ignore
     | Ok root ->
@@ -4663,9 +4708,11 @@ let start
             { state with detail_copy_feedback =
                 Option.map (fun _ ->
                   { copy_scope = Detail_outline.scope state.routes; copy_owner = owner
-                  ; copy_phase = Copying })
+                  ; copy_format; copy_phase = Copying })
                   (Journal_routes.detail state.routes) })
-        ; copy_transition owner (Start root) ]
+        ; (match copy_format with
+           | Subtree -> copy_transition owner (Start root)
+           | Block_reference -> write_clipboard owner (Journal_model.reference root)) ]
   in
   let media_projection_changes=ref(fun (_:Worker_pure_data.change_window list)->()) in
   let graph_runtime_cell = graph_ref (fun () ->
@@ -4803,7 +4850,7 @@ let start
         asset_changes_cell := None;
         set_state(fun state->match generation with
           | Some generation when state.graph_state.generation=generation ->
-            {state with asset_offline=Some(recent,favorites)}
+            {state with asset_offline=Some(generation,recent,favorites)}
           | None -> {state with asset_offline=None}
           | Some _ -> state)) in
   let media_changes = !media_projection_changes in
@@ -5001,7 +5048,7 @@ let start
                  Journal_media_runtime.forget_request (!media_runtime_cell) request.request_id;owned)));
          true)
     | _->false);
-  let asset_settings = ref None in
+  let asset_settings = ref initial_asset_settings in
   let refresh_assets ~graph_generation calendar =
     Option.iter
       (fun (calendar, settings) ->
@@ -6735,6 +6782,7 @@ let start
   in
   let flush_restart_drafts = ref (fun () -> ()) in
   let calendar_foreground = ref true in
+  let refresh_share_inbox = ref true in
   let sample_calendar () =
     Effect.of_thunk (fun () -> Journal_calendar.Sampler.sample calendar_sampler)
   in
@@ -6749,6 +6797,7 @@ let start
         ~f:(fun () -> send_manager (Graph_service.Set_foreground false))
     | Ok (Foreground_resumed _) ->
       calendar_foreground := true;
+      refresh_share_inbox := true;
       Effect.bind (set_state (fun state -> {state with startup_presentation=
         step_startup_presentation state.startup_presentation (Foreground true)}))
       ~f:(fun () -> Effect.bind (sample_calendar ()) ~f:(function
@@ -7491,7 +7540,11 @@ let start
                  })
              | Ok calendar ->
                Journal_graph_runtime.set_calendar (!graph_runtime_cell) calendar;
-               let creation_time = Journal_time.of_calendar calendar |> Result.get_ok in
+               let creation_time =
+                 match Journal_capture.shared_draft capture with
+                 | Some (_, time) -> time
+                 | None -> Journal_time.of_calendar calendar |> Result.get_ok
+               in
                let number = snapshot.next_local_sequence in
                let admission =
                  with_block_identity
@@ -7538,7 +7591,7 @@ let start
       ignore (step_account_lifecycle Invalidate);
       Effect.bind (update (fun state -> {state with startup_presentation=
         step_startup_presentation state.startup_presentation Retry})) ~f:(fun () -> managed_startup)
-    | Open_asset_settings ->
+    | Open_settings ->
       update (fun state -> { state with asset_settings_open = true })
     | Open_feature_demos ->
       update (fun state ->
@@ -7556,31 +7609,8 @@ let start
        | None -> Effect.ignore
        | Some Dismissed ->
          update (fun state -> { state with asset_settings_open = false })
-       | Some (Retry_upload operation) ->
-           Effect.of_thunk (fun () ->
-             let uploads=Journal_uploads.sync !state_ref.uploads(upload_context !state_ref) in
-             if Journal_uploads.can_retry uploads operation then (
-               let fail message=set_state(fun state->report_ui_error state ~operation:"retryUpload" ~phase:"worker" ~message)() in
-               match coordinated_asset_context() with
-               |None->fail "The upload owner is not ready. Try again after the graph is ready."
-               |Some(owner,host,session)->
-                 let upload=List.find_map(fun notice->match Wc.asset_notice_data notice with
-                   |Graph_service.Upload_status value when Wc.Uuid.equal value.operation operation->Wc.upload_operation notice
-                   |_->None)(Coordination.session_asset_notices(Coordination_host.view host)session) in
-                 match upload with
-                 |None->fail "The current upload status is still loading. Try again after it refreshes."
-                 |Some upload->match Coordination_host.request host session(Wc.Retry_upload upload) with
-                   |Error error->fail(coordinated_error_message error)
-                   |Ok ticket->Coordination_host.watch host ticket ~f:(function
-                     |Wc.Answered(Ok())|Answered(Error Revoked_session)|Interrupted Cancelled|Interrupted Worker_stopped->()
-                     |_->if runtime_owner_is_live !state_ref owner then run_owned(Some owner)(fun()->
-                       set_state(fun state->report_ui_error state ~operation:"retryUpload" ~phase:"worker"
-                         ~message:"The upload retry did not finish. Check its status and retry the same attachment.")))))
        | Some (Days settings) ->
          Effect.bind (Effect.of_thunk (fun () ->
-           (* The extension re-emits its preference on every remount; only a
-              real change may refresh (each refresh republishes the model and
-              would loop under the full-remount view). *)
            if !asset_settings <> Some settings
            then (
              asset_settings := Some settings;
@@ -7590,6 +7620,40 @@ let start
                refresh_assets
                  ~graph_generation:current.graph_state.generation
                  current.calendar))) ~f:(fun()->flush_media set_state))
+    | Retry_attachment_upload (generation, operation) ->
+      Effect.of_thunk (fun () ->
+        let state = !state_ref in
+        let uploads = Journal_uploads.sync state.uploads (upload_context state) in
+        if state.modal = Diagnostics && state.graph_state.generation = generation
+           && Journal_uploads.can_retry uploads operation
+        then (
+          let report state message = report_ui_error state ~operation:"retryUpload" ~phase:"worker" ~message in
+          let fail message = set_state (fun state -> report state message) () in
+          match coordinated_asset_context () with
+          | None -> fail "The upload owner is not ready. Try again after the graph is ready."
+          | Some (owner, host, session) ->
+            let upload =
+              Coordination.session_asset_notices (Coordination_host.view host) session
+              |> List.find_map (fun notice ->
+                match Wc.asset_notice_data notice with
+                | Graph_service.Upload_status value when Wc.Uuid.equal value.operation operation ->
+                  Wc.upload_operation notice
+                | _ -> None)
+            in
+            (match upload with
+             | None -> fail "The current upload status is still loading. Try again after it refreshes."
+             | Some upload ->
+               (match Coordination_host.request host session (Wc.Retry_upload upload) with
+                | Error error -> fail (coordinated_error_message error)
+                | Ok ticket ->
+                  Coordination_host.watch host ticket ~f:(function
+                    | Wc.Answered (Ok ()) | Answered (Error Revoked_session)
+                    | Interrupted Cancelled | Interrupted Worker_stopped -> ()
+                    | _ ->
+                      if runtime_owner_is_live !state_ref owner then
+                        run_owned (Some owner) (fun () ->
+                          set_state (fun state ->
+                            report state "The upload retry did not finish. Check its status and retry the same attachment.")))))))
     | Native_payload (Ui.Event.Payload.Confirmation_response response) ->
       set_state_and_effect (fun state ->
         match state.modal with
@@ -7652,6 +7716,10 @@ let start
        | _ -> Effect.ignore)
     | Select_journals ->
       update (fun state -> step_root state (Select Journal_routes.Journals))
+    | Timeline_jump_down ->
+      update (fun state ->
+        let timeline = advance_timeline state.timeline Request_jump_down in
+        if timeline == state.timeline then state else { state with timeline })
     | Select_favorites ->
       update (fun state -> step_root state (Select Journal_routes.Favorites))
     | Favorites_retry -> update (fun state -> favorites_event state Retry)
@@ -8266,6 +8334,8 @@ let start
     | Detail_open value -> open_block ~cancel_scroll:true value
     | Detail_visible_range (first, last) ->
       detail_event (Observe_visible_range (first, last))
+    | Detail_bottom_changed value -> detail_event (Observe_bottom value)
+    | Detail_jump_bottom -> detail_event Request_bottom
     | Detail_more value -> detail_event (Load_more value)
     | Detail_task_intent value -> update_draft ~toggle:true value
     | Detail_retry ->
@@ -8462,14 +8532,14 @@ let start
                timeline_notice = None }
              (Journal_graph_request.Delete_subtree request))
        | _ -> Effect.ignore)
-    | Copy_block block_id ->
+    | Copy_block (format, block_id) ->
       let exists =
         match Journal_routes.detail snapshot.routes with
         | Some detail -> Option.is_some (Journal_detail.find_block detail ~block_id)
         | None -> Option.is_some (block_in_timeline snapshot.timeline block_id)
       in
-      if exists && snapshot.graph_ready then begin_copy block_id else Effect.ignore
-    | Favorite_copy membership_id ->
+      if exists && snapshot.graph_ready then begin_copy format block_id else Effect.ignore
+    | Favorite_copy (format, membership_id) when snapshot.graph_ready ->
       (match
          Rrbvec.find_opt
            (fun (item : Worker_pure_data.favorite_item) ->
@@ -8479,7 +8549,7 @@ let start
        with
        | Some item ->
          (match (Journal_graph_projection.favorite item).target with
-          | Block id -> begin_copy id
+          | Block id -> begin_copy format id
           | Page _ -> Effect.ignore)
        | None -> Effect.ignore)
     | Timeline_open_block value -> open_block ~cancel_scroll:true value
@@ -8664,6 +8734,11 @@ let start
     Option.iter (fun calendar->Journal_graph_runtime.set_calendar (!graph_runtime_cell) calendar) model.calendar;
     Effect.run eff;
     state_ref:=model;
+    if switched && model.graph_state.phase = Graph_open
+       && Option.is_some !started_graph_generation
+    then (
+      refresh_assets ~graph_generation:model.graph_state.generation model.calendar;
+      Effect.run (flush_media set_state));
     if visible then Option.iter (fun owner ->
       let key=owner_key owner in
       match Hashtbl.find_opt pending_change_notices key with
@@ -8744,6 +8819,7 @@ let start
         items(Journal_routes.recovery_captures draft.append_drafts))saved []
     |> List.filter(fun(draft:Draft_store.draft)->Journal_capture.source draft.capture<>""
       || Option.is_some (Journal_capture.bot_page draft.capture)
+      || Option.is_some (Journal_capture.shared_draft draft.capture)
       || Journal_capture.pending_attachments draft.capture<>[] || Journal_capture.retry_identity_locked draft.capture) in
   let same_draft_state left right =
     left.graph_state.graph_id=right.graph_state.graph_id
@@ -8815,6 +8891,110 @@ let start
     |Some _->match flush_drafts () with
       |Ok()->()
       |Error cause->send_action(Update(fun state->draft_failure state cause,Effect.ignore)));
+  let reconcile_shares =
+    let module Inbox = Journal_platform.Share_inbox in
+    let destination = ref None in
+    let pending = ref [] in
+    let error = ref None in
+    let failed = ref false in
+    let report_error message =
+      error := Some message;
+      failed := true in
+    let capture_available state =
+      state.write_enabled
+      && not state.graph_picker_open
+      && not state.asset_settings_open
+      && not state.capture_picker_armed
+      && (state.modal = No_modal || state.modal = Capture_sheet) in
+    let present_capture state =
+      let state =
+        if Journal_routes.destination state.routes = Journals then state
+        else select_destination state Journals in
+      { state with routes = route_state state.routes Pop_to_root; modal = Capture_sheet } in
+    let ensure_capture_bots state =
+      if Option.is_some state.capture_bot_menu then state
+      else
+        let state, load = load_capture_bots state in
+        Journal_pump.enqueue pump (fun () -> Effect.run load);
+        state in
+    let empty_draft capture =
+      Journal_capture.phase capture = Editing
+      && not (Journal_capture.can_save capture)
+      && Journal_capture.task_state capture = No_status
+      && Option.is_none (Journal_capture.bot_page capture)
+      && not (Journal_capture.retry_identity_locked capture) in
+    fun state ->
+      match share_inbox with
+      | None -> state
+      | Some root ->
+        let scope =
+          match !coordination_account, state.graph_state.graph_id, state.manager with
+          | Some (Some user_id), Some graph, Some manager
+            when manager.selected_graph = Some graph
+              && manager.startup.local_access = Local_available
+              && not (Account_pure_lifecycle.waiting !account_lifecycle) ->
+            let binding : Journal_platform.local_account_binding =
+              { user_id; managed_sync_origin = !managed_sync_origin } in
+            Some (Inbox.destination ~binding ~graph:(Logseq_db_types.Graph_types.Uuid.to_string graph))
+          | _ -> None in
+        if !refresh_share_inbox || !destination <> Some scope then (
+          refresh_share_inbox := false;
+          destination := Some scope;
+          pending := [];
+          error := None;
+          failed := false;
+          (match Inbox.publish root scope with
+           | Ok () -> ()
+           | Error _ -> report_error "Journal couldn’t update the share destination.");
+          match scope with
+          | None -> ()
+          | Some scope ->
+            (match Inbox.pending root with
+             | Error _ -> report_error "Journal couldn’t read pending shares."
+             | Ok (items, invalid) ->
+               pending := List.filter (Inbox.for_destination scope) items;
+               if invalid then error := Some "Journal couldn’t read a shared draft."));
+        let acknowledge item =
+          match Inbox.acknowledge root item with
+          | Ok () -> pending := List.filter (fun next -> Inbox.id next <> Inbox.id item) !pending
+          | Error _ -> report_error "Journal couldn’t clear the prepared share." in
+        let state =
+          match !pending, !draft_writer with
+          | item :: _, Some _ when !calendar_foreground && not !failed && not !draft_storage_blocked ->
+            let resumed = Option.fold ~none:false ~some:(fun capture ->
+              match Journal_capture.shared_draft capture with
+              | Some (id, _) -> id = Inbox.id item
+              | None -> false) state.direct_capture in
+            if resumed then (
+              (* A restart may have happened after the snapshot commit and before acknowledgment. *)
+              (match flush_drafts () with
+               | Ok () -> acknowledge item
+               | Error _ -> report_error "Journal couldn’t recover the prepared share.");
+              if capture_available state then present_capture state |> ensure_capture_bots else state)
+            else if capture_available state && Option.fold ~none:true ~some:empty_draft state.direct_capture then (
+              match Inbox.stage root item ~session_number:state.next_local_sequence with
+              | Error _ ->
+                report_error "Journal couldn’t prepare the shared draft.";
+                state
+              | Ok capture ->
+                let prepared =
+                  { state with direct_capture = Some capture
+                  ; capture_error = None; capture_error_owner = None; capture_bot_menu = None }
+                  |> present_capture |> track_capture_session |> checkpoint_drafts in
+                (match flush_drafts () with
+                 | Ok () ->
+                   acknowledge item;
+                   ensure_capture_bots prepared
+                 | Error _ ->
+                   List.iter Journal_asset_import.discard_staged_file
+                     (Journal_capture.pending_attachments capture);
+                   last_draft_state := None;
+                   report_error "Journal couldn’t save the shared draft locally.";
+                   state))
+            else state
+          | _ -> state in
+        { state with pending_shares = List.length !pending; share_error = !error }
+  in
   before_transition_effect := (fun before next->
     let previous=draft_snapshot before in
     let submitting=List.exists(fun(draft:Draft_store.draft)->
@@ -8836,7 +9016,7 @@ let start
       |Some _->Error "Draft recovery is blocked for this account."));
   let update_without_checkpoint = update in
   let update state action =
-    let next=checkpoint_drafts(update_without_checkpoint state action) in
+    let next=update_without_checkpoint state action |> checkpoint_drafts |> reconcile_shares in
     state_ref:=next;
     (* A stationary native list may have reported its range while offline.
        Keep the bounds, then resolve them against the latest permitted catalog. *)
@@ -8871,6 +9051,8 @@ let start
   in
   let equal_capture_presentation left right =
     left.direct_capture == right.direct_capture
+    && left.pending_shares = right.pending_shares
+    && left.share_error = right.share_error
     && left.capture_bot_menu == right.capture_bot_menu
     && current_composer_owner left = current_composer_owner right
     && (let owner = current_composer_owner left in
@@ -9149,6 +9331,22 @@ let start
       | Capture_sheet when state.environment.platform = "ios" ->
         Option.map
           (fun content ->
+             let extra =
+               match Option.bind state.direct_capture Journal_capture.shared_draft with
+               | None -> []
+               | Some (_, time) ->
+                 let day = Journal_time.local_day time in
+                 [V.feedback_banner ~message:(Printf.sprintf "Journal date: %04d-%02d-%02d"
+                   (day / 10000) (day / 100 mod 100) (day mod 100)) ()] in
+             let share_status =
+               match state.share_error, state.pending_shares with
+               | Some message, _ -> [V.feedback_banner ~kind:`error ~message ()]
+               | None, 0 -> []
+               | None, count -> [V.feedback_banner ~message:(Printf.sprintf
+                   "%d pending %s" count (if count = 1 then "share" else "shares")) ()] in
+             let content = match extra, share_status with
+               | [], [] -> content
+               | _ -> V.column ~spacing:0. (extra @ share_status @ [content]) in
              V.of_lui
                (Journal_lui_native.mount ~key:"journal-capture-presentation"
                   ~payload:{|{"mode":"capture-presentation"}|}
@@ -9235,6 +9433,7 @@ let start
                && not (capture_saving state))
             ~on_capture_event:dispatch
             ~capture_expanded:None
+            ~on_scroll_down:(Some (bind_action dispatch Timeline_jump_down))
             ~on_visible_range:dispatch.native
             ~on_retry_day:(prefix_action dispatch (fun value -> Timeline_retry value))
             ~on_open_block:
@@ -9246,8 +9445,11 @@ let start
             ~interaction_enabled:interactive
             ~on_status:(prefix_action dispatch (fun value -> Timeline_status value))
             ~on_delete:(prefix_action dispatch (fun value -> Timeline_delete value))
-            ~on_copy:(prefix_action dispatch (fun value -> Copy_block value))
-            ~on_copy_favorite:(prefix_action dispatch (fun value -> Favorite_copy value))
+            ~on_copy:(prefix_action dispatch (fun id -> Copy_block (Subtree, id)))
+            ~on_copy_reference:(prefix_action dispatch (fun id -> Copy_block (Block_reference, id)))
+            ~on_copy_favorite:(prefix_action dispatch (fun id -> Favorite_copy (Subtree, id)))
+            ~on_copy_favorite_reference:
+              (prefix_action dispatch (fun id -> Favorite_copy (Block_reference, id)))
             ~error_info_available:
               (error_info_available state)
             ~on_error_info:(bind_action dispatch Open_error_info)
@@ -9301,11 +9503,22 @@ let start
         "feedback"
         ~equal:(fun left right ->
           left.timeline_notice = right.timeline_notice
+          && left.pending_shares = right.pending_shares
+          && left.share_error = right.share_error
           && left.failed_capture_imports == right.failed_capture_imports)
         (fun current ->
            (* Keep the same inset/body owner while its visibility changes.
               Wrapping retained root content lets native safe-area layout
               reserve room for Capture and navigation above the feedback. *)
+           let root =
+             match current.share_error, current.pending_shares with
+             | None, 0 -> root
+             | error, count ->
+               let banner = match error with
+                 | Some message -> V.feedback_banner ~kind:`error ~message ()
+                 | None -> V.feedback_banner ~message:(Printf.sprintf
+                     "%d pending %s" count (if count = 1 then "share" else "shares")) () in
+               V.column ~spacing:0. [banner; root] in
            operation_feedback ~scope:"root" ~state:current dispatch (V.Body.static root))
     in
     let navigator =
@@ -9445,6 +9658,13 @@ let start
           current
       | Cache_reset_confirmation _ -> None
       | Diagnostics ->
+        let offline =
+          match state.asset_offline with
+          | Some (generation, recent, favorites)
+            when state.graph_state.phase = Graph_open && state.graph_state.generation = generation ->
+            Some (recent, favorites)
+          | _ -> None
+        in
         let diagnostics = match state.manager_attention with
           | None -> state.diagnostics
           | Some message ->
@@ -9457,6 +9677,8 @@ let start
              ~snapshot:state.manager
              ~graph:state.graph_state
              ~admission:(Admission_refresh.observation state.admission_refresh)
+             ~offline
+             ~uploads:(Journal_uploads.rows (Journal_uploads.sync state.uploads (upload_context state)))
              diagnostics
              dispatch)
       | Error_info ->
@@ -9522,16 +9744,9 @@ let start
     let settings =
       region
         "settings"
-        ~equal:(fun left right ->
-          left.uploads == right.uploads
-          && left.asset_offline = right.asset_offline
-          && left.asset_settings_open = right.asset_settings_open)
+        ~equal:(fun left right -> left.asset_settings_open = right.asset_settings_open)
         (fun current ->
            Journal_asset_settings.view
-             ~uploads:
-               (Journal_uploads.rows
-                  (Journal_uploads.sync current.uploads (upload_context current)))
-             ~offline:current.asset_offline
              ~presented:current.asset_settings_open
              ~on_event:(fun value -> dispatch.send (Asset_settings value))
              (V.empty ()))
@@ -9594,7 +9809,8 @@ let start
     ; error_available=error_info_available state
     ; local_deletion_available=local_deletion_available state
     ; capture_enabled=state.write_enabled && state.pending_delete=None && state.pending_status=None && not(capture_saving state)
-    ; composer_open=(state.modal = Capture_sheet || state.modal = Append_sheet) }
+    ; composer_open=(state.modal = Capture_sheet || state.modal = Append_sheet)
+    ; scroll_visible=Journal_timeline_state.jump_down_available state.timeline }
   in
   let view context model_signal _send =
     let materialized=ref [] in
@@ -9957,7 +10173,9 @@ let create
   let init platform_code host_code payload =
     latest_patch := "";
     Printexc.record_backtrace true;
+    let initial_asset_settings, payload = Journal_asset_settings.unwrap_startup payload in
     let filter_preferences, payload = Timeline_filter_preferences.unwrap_startup payload in
+    let share_inbox, payload = Journal_platform.Share_inbox.unwrap_startup payload in
     (match decode_config (Bytes.of_string payload) with
      | Error source -> raise (Journal_bridge.initialization_failure Decode_startup source)
      | Ok config ->
@@ -9976,6 +10194,8 @@ let create
                   ~defer_host_apply
                   ~calendar_sampler:(calendar_sampler ())
                   ~filter_preferences
+                  ~initial_asset_settings
+                  ~share_inbox
                   ~client
                   ~platform_code
                   ~host_code);
@@ -10196,6 +10416,7 @@ module For_testing = struct
       ~capture_enabled:false
       ~on_capture_event:(ignore_dispatch handler)
       ~capture_expanded:None
+      ~on_scroll_down:None
       ~on_visible_range:handler
       ~on_retry_day:handler
       ~on_open_block:handler
@@ -10206,7 +10427,9 @@ module For_testing = struct
       ~on_status:handler
       ~on_delete:handler
       ~on_copy:handler
+      ~on_copy_reference:handler
       ~on_copy_favorite:handler
+      ~on_copy_favorite_reference:handler
       ~error_info_available:true
       ~on_error_info:handler
       ~account_menu_available:true

@@ -149,9 +149,8 @@ let empty_authoritative_mixed_batch database =
     "mixed batch failed to apply real operation"
 ;;
 
-let with_empty_authoritative_storage run =
-  let behavior = "empty authoritative durability" in
-  T.with_temp_directory "overlay-empty-authoritative-" (fun support ->
+let with_reopenable_mirror ~behavior run =
+  T.with_temp_directory "overlay-reopen-" (fun support ->
     let path = T.seed_mirror support in
     let dependencies = T.dependencies ~behavior in
     Eio_main.run (fun _ ->
@@ -169,7 +168,7 @@ let with_empty_authoritative_storage run =
               ~sw
               dependencies
               inspection
-              ~graph_name:"empty-authoritative-fixture"
+              ~graph_name:"overlay-reopen-fixture"
             |> T.require_ok ~behavior
           in
           handles := database :: !handles;
@@ -183,6 +182,10 @@ let with_empty_authoritative_storage run =
                  | _ -> ())
               !handles)
           (fun () -> run path open_database (open_database ())))))
+;;
+
+let with_empty_authoritative_storage =
+  with_reopenable_mirror ~behavior:"empty authoritative durability"
 ;;
 
 let empty_authoritative_survives_reopen () =
@@ -1324,14 +1327,22 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up
       match Database.get_outline_blocks snapshot [root_uuid; child_uuid; plain_uuid]
             |> T.require_ok ~behavior with
       | [Present_block {value=root;_}; Present_block {value=child;_}; Present_block {value=plain;_}] ->
+        let collapsed (value : Types.block_record) =
+          match List.find_opt (fun (property : Logseq_db_types.Graph_types.property_summary) ->
+            property.ident = "block/collapsed?") value.block.properties with
+          | Some property -> property.values
+          | None -> []
+        in
         T.require (root.block.title = "[[" ^ Uuid.to_string bot ^ "]] Atomic wire root"
           && root.block.refs = [bot] && root.block.tags = [task]
+          && collapsed root = [Logseq_db_types.Graph_types.Checkbox_value true]
           && child.block.refs = [] && plain.block.refs = []
+          && collapsed child = [] && collapsed plain = []
           && child.block.tags = [task]
           && (if cleared then plain.block.tags = [] && plain.task_status = None
               else plain.block.tags = [task]
                 && plain.task_status = Some (Types.Status_uuid T.builtin_todo_uuid)))
-          "%s: Bot capture must retain its page reference, explicit tasks, and default TODO follow-up" stage
+          "%s: Bot capture must retain its collapsed root, page reference, and task metadata" stage
       | _ -> Alcotest.fail (stage ^ ": capture nodes missing"))
   in
   let check_creators database stage =
@@ -3444,6 +3455,130 @@ let accepted_delete_allows_server_normalized_order database =
     "normalized delete remained in the active outbox"
 ;;
 
+let accepted_default_property_delete_settles_holder_replacement database =
+  let behavior = "accepted default-property delete settles holder replacement" in
+  let mutation_id = T.mutation_uuid 4901 in
+  let mutation = Delete_blocks { mutation_id; root = T.default_value_uuid } in
+  let local =
+    match T.commit_mutation database
+            ~expected:(T.delete_precondition database ~block:T.default_value_uuid ~behavior)
+            mutation ~behavior
+    with
+    | Local_committed commit -> commit
+    | Local_existing _ -> Alcotest.fail "fresh property-value delete already existed"
+  in
+  let submitted = submit_one database local behavior in
+  let cursor = server_cursor 1 in
+  let barrier = { through = cursor; checksum = checksum "2323232323232323" } in
+  let inspect () = Database.inspect_sync database |> T.require_ok ~behavior in
+  let accepted, _ =
+    Database.begin_outbox_transition database ~expected:(sync_view_token (inspect ()))
+      (Accept_group { batch_id = submission_batch_id submitted; barrier })
+    |> T.require_ok ~behavior
+  in
+  Database.apply_outbox_transition database accepted ~encrypted:None
+  |> T.require_ok ~behavior
+  |> ignore;
+  let wire = server_transaction ~mutation_id ~operation:"delete-blocks" submitted in
+  let committed = commit_plain_authoritative database ~cursor wire behavior in
+  (match committed.terminal_receipts with
+   | [ { receipt = Applied_receipt receipt; _ } ]
+     when Graph.Uuid.equal receipt.mutation_id mutation_id -> ()
+   | _ -> Alcotest.fail "holder replacement did not settle the accepted delete");
+  let sync = inspect () in
+  T.require (Server_cursor.equal (sync_view_checkpoint sync) cursor && sync_view_submissions sync = [])
+    "accepted property-value delete did not advance the cursor and clear the outbox"
+;;
+
+let accepted_delete_replays_server_cleanup_after_reopen () =
+  let behavior = "accepted delete replays server cleanup after reopen" in
+  let module Transit = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  with_reopenable_mirror ~behavior (fun _path reopen database ->
+    let source = T.status_lookup T.reference_source_uuid in
+    let target = T.status_lookup T.authoritative_block_uuid in
+    let retained = T.status_lookup T.default_value_uuid in
+    let history_uuid = T.mutation_uuid 4900 in
+    let history = Transit.String "deleted-block-history" in
+    T.apply_test_transaction database ~cursor:1
+      [ T.status_add source "block/refs" retained
+      ; T.status_add source "block/refs" (T.status_lookup T.property_holder_uuid)
+      ; T.status_add history "block/uuid" (Transit.Uuid (Graph.Uuid.to_string history_uuid))
+      ; T.status_add history "block/created-at" (Transit.Int 1_704_067_200_000)
+      ; T.status_add history "logseq.property.history/block" target
+      ; T.status_add history "logseq.property.history/ref-value" retained
+      ];
+    let mutation_id = T.mutation_uuid 334 in
+    let mutation = Delete_blocks { mutation_id; root = T.authoritative_block_uuid } in
+    let local =
+      match T.commit_mutation database
+              ~expected:(T.delete_precondition database ~block:T.authoritative_block_uuid ~behavior)
+              mutation ~behavior with
+      | Local_committed commit -> commit
+      | Local_existing _ -> Alcotest.fail "fresh delete already existed"
+    in
+    let submitted = submit_one database local behavior in
+    let barrier = { through = server_cursor 2; checksum = checksum "2323232323232323" } in
+    let inspect database = Database.inspect_sync database |> T.require_ok ~behavior in
+    let accepted, _ =
+      Database.begin_outbox_transition database ~expected:(sync_view_token (inspect database))
+        (Accept_group { batch_id = submission_batch_id submitted; barrier })
+      |> T.require_ok ~behavior
+    in
+    Database.apply_outbox_transition database accepted ~encrypted:None
+    |> T.require_ok ~behavior
+    |> ignore;
+    Database.close database |> T.require_ok ~behavior;
+    let database = reopen () in
+    let operations =
+      match Codec.of_string (server_transaction ~mutation_id ~operation:"delete-blocks" submitted) with
+      | Transit.Array operations ->
+        List.map
+          (function
+            | Transit.Array [ Keyword "db.fn/retractAttribute"; entity; Keyword "block/refs" ]
+              when entity = source ->
+              Transit.Array [ Keyword "db/retract"; source; Keyword "block/refs"; target; Int 1 ]
+            | operation -> operation)
+          operations
+      | _ -> Alcotest.fail "submitted delete was not a Transit array"
+    in
+    let through = server_cursor 3 in
+    let apply operations =
+      let transaction =
+        Codec.to_string ~mode:Codec.Verbose (Transit.Array operations)
+        |> encoded ~maximum_bytes:4_096
+      in
+      let batch =
+        authoritative_batch ~maximum_count:16 ~maximum_bytes:4_096
+          ~transactions:[ authoritative_transaction ~cursor:barrier.through ~transaction
+                        ; authoritative_transaction ~cursor:through ~transaction:(encoded "[]")
+                        ]
+          ~through ~checksum:(Some barrier.checksum)
+        |> T.require_ok ~behavior
+      in
+      let prepared, crypto =
+        Database.begin_authoritative database ~expected:(sync_view_token (inspect database)) batch
+        |> T.require_ok ~behavior
+      in
+      let decrypted = Option.map (fun request -> decrypt_submitted_request request behavior) crypto in
+      Database.apply_authoritative database prepared ~decrypted
+    in
+    let history_retract =
+      Transit.Array [ Keyword "db/retractEntity"; T.status_lookup history_uuid ]
+    in
+    (match apply (operations @ [ history_retract ]) with
+     | Ok (Authoritative_applied { terminal_receipts = [ { receipt = Applied_receipt receipt; _ } ]; _ })
+       when Graph.Uuid.equal receipt.mutation_id mutation_id -> ()
+     | Error (Authoritative_integrity_failure detail) -> Alcotest.fail detail
+     | _ -> Alcotest.fail "normalized delete did not settle");
+    Database.close database |> T.require_ok ~behavior;
+    let final_sync = inspect (reopen ()) in
+    T.require
+      (Server_cursor.equal (sync_view_checkpoint final_sync) through
+       && sync_view_submissions final_sync = [])
+      "normalized delete did not persist its checkpoint and settled outbox")
+;;
+
 let queued_delete_yields_to_remote_change_before_submission database =
   let behavior = "queued delete yields to remote change before submission" in
   let mutation =
@@ -5079,6 +5214,142 @@ let stale_cases =
     ]
 ;;
 
+(* Server deletion recursively removes every UUID-bearing block/parent
+   descendant, including generated property-value entities outside the ordinary
+   block projection. The accepted echo must therefore match that complete
+   deletion frontier. *)
+let accepted_delete_includes_hidden_property_value_descendant database =
+  let behavior = "accepted delete includes hidden property value descendants" in
+  let module J = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  let child = T.mutation_uuid 350 in
+  let hidden = T.mutation_uuid 351 in
+  let root_ref = T.status_lookup T.authoritative_block_uuid in
+  let page_ref = T.status_lookup T.page_uuid in
+  T.apply_test_transaction
+    database
+    ~cursor:1
+    [ T.status_add
+        (J.String "hidden-child")
+        "block/uuid"
+        (J.Uuid (Graph.Uuid.to_string child))
+    ; T.status_add (J.String "hidden-child") "block/title" (J.String "Visible child")
+    ; T.status_add (J.String "hidden-child") "block/parent" root_ref
+    ; T.status_add (J.String "hidden-child") "block/page" page_ref
+    ; T.status_add (J.String "hidden-child") "block/order" (J.String "a000000011")
+    ; T.status_add (J.String "hidden-child") "block/created-at" (J.Int 1_704_067_200_000)
+    ; T.status_add (J.String "hidden-child") "block/updated-at" (J.Int 1_704_067_200_000)
+    ; T.status_add
+        (J.String "hidden-child")
+        "test.property/default"
+        (J.String "hidden-property-value")
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/uuid"
+        (J.Uuid (Graph.Uuid.to_string hidden))
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/parent"
+        (J.String "hidden-child")
+    ; T.status_add (J.String "hidden-property-value") "block/page" page_ref
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/order"
+        (J.String "a000000012")
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/created-at"
+        (J.Int 1_704_067_200_000)
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "block/updated-at"
+        (J.Int 1_704_067_200_000)
+    ; T.status_add
+        (J.String "hidden-property-value")
+        "logseq.property/created-from-property"
+        (J.Keyword "test.property/default")
+    ; T.status_add (J.String "hidden-property-value") "logseq.property/value" (J.Int 42)
+    ; T.status_add (J.String "hidden-property-value") "block/tx-id" (J.Int 1)
+    ; T.status_add (J.String "hidden-property-value") "logseq.property/created-by-ref" page_ref
+    ];
+  let mutation =
+    Types.Delete_blocks
+      { mutation_id = T.mutation_uuid 352; root = T.authoritative_block_uuid }
+  in
+  let local =
+    match
+      T.commit_mutation
+        database
+        ~expected:(T.delete_precondition database ~block:T.authoritative_block_uuid ~behavior)
+        mutation
+        ~behavior
+    with
+    | Local_committed commit -> commit
+    | Local_existing _ -> Alcotest.fail "fresh hidden-delete fixture already existed"
+  in
+  let submitted = submit_one database local behavior in
+  let server_wire =
+    server_transaction
+      ~mutation_id:local.mutation_id
+      ~operation:"delete-blocks"
+      submitted
+  in
+  (match Codec.of_string server_wire with
+   | J.Array operations ->
+     let hidden_lookup = T.status_lookup hidden in
+     T.require
+       (List.exists
+          (function
+            | J.Array [ J.Keyword "db/retractEntity"; entity ] -> entity = hidden_lookup
+            | _ -> false)
+          operations)
+       "delete wire omitted the hidden property-value descendant"
+   | _ -> Alcotest.fail "hidden-delete submission was not a transaction array");
+  let wire = encoded ~maximum_bytes:16_384 server_wire in
+  let barrier = { through = server_cursor 2; checksum = checksum "2424242424242424" } in
+  let sync = Database.inspect_sync database |> T.require_ok ~behavior in
+  let accepted, _crypto =
+    Database.begin_outbox_transition
+      database
+      ~expected:(sync_view_token sync)
+      (Accept_group { batch_id = submission_batch_id submitted; barrier })
+    |> T.require_ok ~behavior
+  in
+  Database.apply_outbox_transition database accepted ~encrypted:None
+  |> T.require_ok ~behavior
+  |> ignore;
+  let batch =
+    authoritative_batch
+      ~maximum_count:16
+      ~maximum_bytes:16_384
+      ~transactions:[ authoritative_transaction ~cursor:barrier.through ~transaction:wire ]
+      ~through:barrier.through
+      ~checksum:(Some barrier.checksum)
+    |> T.require_ok ~behavior
+  in
+  let sync = Database.inspect_sync database |> T.require_ok ~behavior in
+  let prepared, crypto =
+    Database.begin_authoritative database ~expected:(sync_view_token sync) batch
+    |> T.require_ok ~behavior
+  in
+  let decrypted = Option.map (fun request -> decrypt_submitted_request request behavior) crypto in
+  match Database.apply_authoritative database prepared ~decrypted with
+  | Ok (Authoritative_applied commit) ->
+    T.require
+      (List.exists
+         (fun (terminal : terminal_receipt) ->
+            match terminal.receipt with
+            | Applied_receipt value -> Graph.Uuid.equal value.mutation_id local.mutation_id
+            | _ -> false)
+         commit.terminal_receipts)
+      "hidden descendant delete did not acknowledge its accepted mutation"
+  | Ok (Authoritative_deferred _) ->
+    Alcotest.fail "hidden descendant delete unexpectedly deferred authoritative echo"
+  | Error (Authoritative_integrity_failure detail) ->
+    Alcotest.failf "hidden descendant delete failed integrity validation: %s" detail
+  | Error _ -> Alcotest.fail "hidden descendant delete failed before integrity validation"
+;;
+
 let database_cases =
   stale_cases
   @ [ T.database_case
@@ -5127,6 +5398,9 @@ let database_cases =
     ; T.database_case
         "delete submission freezes complete wire footprint"
         delete_submission_freezes_complete_wire_footprint
+    ; T.database_case
+        "accepted delete includes hidden property value descendants"
+        accepted_delete_includes_hidden_property_value_descendant
     ; T.database_case
         "admission charges plaintext and protected bytes"
         admission_charges_plaintext_and_protected_bytes
@@ -5202,6 +5476,13 @@ let database_cases =
     ; T.database_case
         "accepted delete allows server normalized order"
         accepted_delete_allows_server_normalized_order
+    ; T.database_case
+        "accepted default-property delete settles holder replacement"
+        accepted_default_property_delete_settles_holder_replacement
+    ; Alcotest.test_case
+        "accepted delete replays server cleanup after reopen"
+        `Quick
+        accepted_delete_replays_server_cleanup_after_reopen
     ; T.database_case
         "queued delete yields to remote change before submission"
         queued_delete_yields_to_remote_change_before_submission

@@ -4,9 +4,15 @@ type props =
   ; admission : Journal_admission_refresh.observation
   ; diagnostics : Logseq_db_worker_lui.Logseq_db_worker_lui_service.diagnostics option
   ; application_errors : (string * string) list
+  ; offline : (Journal_asset_policy.offline * Journal_asset_policy.offline) option
+  ; uploads : Journal_uploads.row list
   }
 
-val view : props -> on_close:Journal_view.Event.Handler.t -> Journal_view.View.Body.t
+val view
+  :  props
+  -> on_retry:(Logseq_db_types.Graph_types.Uuid.t -> Journal_view.Event.Handler.t)
+  -> on_close:Journal_view.Event.Handler.t
+  -> Journal_view.View.Body.t
 
 val sync_phase_name
   :  Logseq_db_worker_lui.Logseq_db_worker_lui_service.sync_phase

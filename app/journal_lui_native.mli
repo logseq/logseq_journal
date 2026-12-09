@@ -54,4 +54,8 @@ val image_preview
     (string). The event payload is [play] when its button is pressed. *)
 val video_thumbnail : payload:string -> on_event:(event -> unit) -> Lui_elements.t
 
+(** Read local image metadata. The [path] payload requests oriented [width]
+    and [height] in pixels. Unreadable images do not emit a result. *)
+val image_dimensions : payload:string -> on_event:(event -> unit) -> Lui_elements.t
+
 val transfer_progress : payload:string -> Lui_elements.t

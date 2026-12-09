@@ -3697,12 +3697,23 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                 let inserted=inserted_block ?cache authoritative ~target:uuid ~parent ~page
                   ~orders:(match cache with Some cache->cached_insert_orders cache record|None->assigned_orders record)
                   ~now:record.intent_time_ms leaf |> Option.get in
+                let properties =
+                  if Graph.Uuid.equal parent page && Option.is_some node.bot_page
+                  then
+                    set_property_values
+                      ?cache
+                      authoritative
+                      "block/collapsed?"
+                      [ Datascript.Bool true ]
+                      inserted.block.properties
+                  else inserted.block.properties
+                in
                 let changes_task_tag = record_changes_task_tag ?cache ~submitted:true record in
                 let task_status = append_task_status authoritative changes_task_tag node in
-                let properties=match task_status with None->inserted.block.properties
-                  |Some status->(match status_entity authoritative (Types.Status_uuid status) with None->inserted.block.properties
+                let properties=match task_status with None->properties
+                  |Some status->(match status_entity authoritative (Types.Status_uuid status) with None->properties
                     |Some entity->set_property_values ?cache authoritative "logseq.property/status"
-                      [Datascript.Ref entity] inserted.block.properties) in
+                      [Datascript.Ref entity] properties) in
                 let properties =
                   match record.append_creator with
                   | None -> properties
@@ -6283,7 +6294,7 @@ let rec local_operations
         ~intent_time_ms ~next_tx ~orders ~effect_footprint ~delete_artifacts:None mutation in
       let creation=if append_create then run(Types.Create_journal_page{mutation_id;page;title;journal_day}) else [] in
       let creator_ref = Option.map uuid_lookup append_creator in
-      let rec add_tree parent_ref (node:Types.append_node) =
+      let rec add_tree root_node parent_ref (node:Types.append_node) =
         let node_ref=Datascript.Temp_id (insert_temp_id node.uuid) in
         let fields=Datascript.[
           Add(node_ref,"block/uuid",Uuid(Graph.Uuid.to_string node.uuid));Add(node_ref,"block/title",String (append_block_title node));
@@ -6298,7 +6309,13 @@ let rec local_operations
         in
         let fields = match node.bot_page with
           | None -> fields
-          | Some page -> Datascript.Add (node_ref, "block/refs", Ref_to (uuid_lookup page)) :: fields
+          | Some page ->
+            let fields =
+              if root_node
+              then Datascript.Add (node_ref, "block/collapsed?", Datascript.Bool true) :: fields
+              else fields
+            in
+            Datascript.Add (node_ref, "block/refs", Ref_to (uuid_lookup page)) :: fields
         in
         let fields = match node.task_status with
           | None when bot_follow_up node.uuid ->
@@ -6311,8 +6328,8 @@ let rec local_operations
             Datascript.Add (node_ref, "block/tags", Ref_to (Ident task_class_ident)) :: fields
           | Some _ -> fields
         in
-        Seq.append(List.to_seq fields)(Rrbvec.to_seq node.children |> Seq.flat_map(add_tree node_ref)) in
-      let insertion=add_tree(uuid_lookup page)root |> List.of_seq in
+        Seq.append(List.to_seq fields)(Rrbvec.to_seq node.children |> Seq.flat_map(add_tree false node_ref)) in
+      let insertion=add_tree true (uuid_lookup page)root |> List.of_seq in
       let statuses=Overlay_planner.append_nodes root |> Rrbvec.to_seq
         |> Seq.flat_map(fun(node:Types.append_node)->match node.task_status with
           |None->Seq.empty
@@ -6881,12 +6898,51 @@ let replace_all = Outliner.References.replace_all
 let hard_delete_artifacts database context ~now root =
   let authoritative = authoritative_database database in
   let cache = Lazy.force context.metadata in
-  let rec subtree parent =
-    child_items context parent
-    |> List.concat_map (fun (child : Types.child_member) ->
-      child.block.block.uuid :: subtree child.block.block.uuid)
+  (* db-sync expands deletion over raw block/parent descendants. Some of those
+     descendants, such as generated property values, are not journal blocks. *)
+  let descendants root =
+    let visited = Hashtbl.create 17 in
+    let rec loop pending acc =
+      match pending with
+      | [] -> acc
+      | uuid :: rest ->
+        let key = Graph.Uuid.to_string uuid in
+        if Hashtbl.mem visited key
+        then loop rest acc
+        else (
+          Hashtbl.add visited key ();
+          let pending =
+            child_items context uuid
+            |> List.fold_left
+                 (fun pending (child : Types.child_member) ->
+                   child.block.block.uuid :: pending)
+                 rest
+          in
+          let pending =
+            match cached_entity_of_uuid authoritative cache uuid with
+            | None -> pending
+            | Some entity ->
+              Datascript.datoms
+                authoritative
+                Datascript.Avet
+                ~a:"block/parent"
+                ~v:(Datascript.Ref entity)
+                ()
+              |> Seq.fold_left
+                   (fun pending (datom : Datascript.datom) ->
+                     match cached_uuid_of_entity authoritative cache datom.e with
+                     | Some child -> child :: pending
+                     | None -> pending)
+                   pending
+          in
+          loop pending (uuid :: acc))
+    in
+    loop [ root ] []
+    |> List.filter (fun uuid -> not (Graph.Uuid.equal uuid root))
   in
-  let initial_frontier = root :: subtree root |> List.sort_uniq Graph.Uuid.compare in
+  let initial_frontier =
+    List.sort_uniq Graph.Uuid.compare (root :: descendants root)
+  in
   let frontier_entities =
     List.filter_map
       (fun uuid ->
@@ -6931,7 +6987,7 @@ let hard_delete_artifacts database context ~now root =
     comment_sources
     |> List.filter is_orphaned_comment_area
     |> List.filter_map (cached_uuid_of_entity authoritative cache)
-    |> List.concat_map (fun uuid -> uuid :: subtree uuid)
+    |> List.concat_map (fun uuid -> uuid :: descendants uuid)
   in
   let frontier =
     List.sort_uniq Graph.Uuid.compare (initial_frontier @ comment_frontier)
@@ -8588,6 +8644,22 @@ let promised_follow_up_satisfied database changes_task_tag ~read uuid =
         && promised_task_tag_satisfied database changes_task_tag ~present:true value))
 ;;
 
+let delete_requirement_satisfied database ~root (record : outbox_record) =
+  match record.delete_artifacts with
+  | Some { property_guard = Some guard; property_patches; _ } ->
+    (match entity_of_uuid database guard.replacement_uuid with
+     | None -> false
+     | Some replacement ->
+       List.for_all
+         (fun (patch : delete_property_patch) ->
+            entity_of_uuid database patch.holder_uuid
+            |> option_satisfies (fun holder ->
+              one database holder patch.property_ident = Some (Datascript.Ref replacement)))
+         property_patches)
+  | Some _ -> Option.is_none (entity_of_uuid database root)
+  | None -> false
+;;
+
 let authoritative_satisfies_record database ~status_superseded (record : outbox_record) =
   let changes_task_tag = record_changes_task_tag ~submitted:true record in
   let tag_satisfied = promised_task_tag_satisfied database changes_task_tag in
@@ -8630,7 +8702,7 @@ let authoritative_satisfies_record database ~status_superseded (record : outbox_
   | Insert_blocks { parent; tree; asset; _ } ->
     authoritative_tree_is_present database ~parent tree
     && authoritative_import_matches database ~parent tree asset
-  | Delete_blocks { root; _ } -> Option.is_none (block_of_database database root)
+  | Delete_blocks { root; _ } -> delete_requirement_satisfied database ~root record
   | Create_journal_page { page; title; journal_day; _ } ->
     page_of_database database page
     |> option_satisfies (fun (record : Types.page_record) ->
@@ -9283,16 +9355,14 @@ let expected_record_operations database (record : outbox_record) =
   | _ -> Ok (synchronized_record_operations record)
 ;;
 
-let expected_record_transaction_data database record =
+let expected_record_transaction_report database record =
   try
     Result.map
       (fun operations ->
-         (Datascript.transact
-            ~tx_meta:[ "skip-store?", Datascript.Bool true ]
-            database
-            operations
-          : Datascript.tx_report)
-           .tx_data)
+         Datascript.transact
+           ~tx_meta:[ "skip-store?", Datascript.Bool true ]
+           database
+           operations)
       (expected_record_operations database record)
   with
   | exn -> Error (simulation_failure_context exn)
@@ -9300,16 +9370,55 @@ let expected_record_transaction_data database record =
 
 let equal_transaction_data left right = List.sort compare left = List.sort compare right
 
-let transaction_matches_record_at_cursor record cursor root_before transaction_data =
+let delete_origin_datoms ~root_before ~root_after datoms =
+  (* db-sync can collapse a retract followed by a re-add of a surviving ref. *)
+  let refs = Hashtbl.create 16 in
+  let other_datoms =
+    List.fold_left
+      (fun other (datom : Datascript.datom) ->
+         if datom.a = "block/refs"
+         then (
+           Hashtbl.replace refs (datom.e, datom.v) datom;
+           other)
+         else datom :: other)
+      []
+      datoms
+  in
+  let present root (datom : Datascript.datom) =
+    Option.is_some (Datascript.find_datom root Datascript.Eavt ~e:datom.e ~a:datom.a ~v:datom.v ())
+  in
+  Hashtbl.fold
+    (fun _ datom result ->
+       if present root_before datom = present root_after datom then result else datom :: result)
+    refs
+    other_datoms
+;;
+
+let transaction_matches_record_at_cursor record cursor ~root_before ~root_after transaction_data =
   match expected_origin_cursor record with
   | Error _ -> false
   | Ok expected_cursor ->
     if not (Types.Server_cursor.equal cursor expected_cursor)
     then false
     else (
-      match expected_record_transaction_data root_before record with
-      | Error _ -> false
-      | Ok expected -> equal_transaction_data expected transaction_data)
+      match record.transport_state, record.mutation with
+      | Types.Accepted_pending_authoritative _, Delete_blocks { root; _ } ->
+        (* The ACK identifies this singleton submission. Check that its intended
+           effect landed at the expected cursor, allowing server-side cleanup. *)
+        not (delete_requirement_satisfied root_before ~root record)
+        && delete_requirement_satisfied root_after ~root record
+      | _ ->
+        (match expected_record_transaction_report root_before record with
+         | Error _ -> false
+         | Ok expected ->
+           equal_transaction_data expected.tx_data transaction_data
+           ||
+           (match record.mutation with
+            | Delete_blocks _ ->
+              equal_transaction_data
+                (delete_origin_datoms ~root_before ~root_after:expected.db_after expected.tx_data)
+                (delete_origin_datoms ~root_before ~root_after transaction_data)
+            | _ -> false)))
 ;;
 
 let integrity_record_context (record : outbox_record) =
@@ -9361,11 +9470,11 @@ let integrity_batch_source owner batch source =
   |> Authoritative_diagnostic.encode
 ;;
 
-let validate_active_transaction_origin owner cursor root_before transaction_data =
+let validate_active_transaction_origin owner cursor ~root_before ~root_after transaction_data =
   let matches =
     List.filter
       (fun record ->
-         transaction_matches_record_at_cursor record cursor root_before transaction_data)
+         transaction_matches_record_at_cursor record cursor ~root_before ~root_after transaction_data)
       owner.outbox
   in
   match matches with
@@ -9537,7 +9646,7 @@ let validate_active_transaction_origins owner batch transaction_data roots_after
           cursor_rest
           data_rest
           root_rest
-          ((cursor, data, previous) :: reversed)
+          ((cursor, data, previous, root_after) :: reversed)
       | [], [], [] -> List.rev reversed
       | _ -> invalid_arg "authoritative transaction origin context mismatch"
     in
@@ -9546,7 +9655,7 @@ let validate_active_transaction_origins owner batch transaction_data roots_after
     in
     let validated =
       List.fold_left
-        (fun result (cursor, data, root_before) ->
+        (fun result (cursor, data, root_before, root_after) ->
            Result.bind result (fun reversed ->
              Result.map
                (fun evidence ->
@@ -9554,7 +9663,7 @@ let validate_active_transaction_origins owner batch transaction_data roots_after
                     ~none:reversed
                     ~some:(fun value -> value :: reversed)
                     evidence)
-               (validate_active_transaction_origin owner cursor root_before data)))
+               (validate_active_transaction_origin owner cursor ~root_before ~root_after data)))
         (Ok [])
         contexts
     in
@@ -9600,18 +9709,19 @@ let validate_active_transaction_origins owner batch transaction_data roots_after
                    else (
                      let context =
                        List.find_opt
-                         (fun (cursor, _, _) -> Types.Server_cursor.equal cursor expected)
+                         (fun (cursor, _, _, _) -> Types.Server_cursor.equal cursor expected)
                          contexts
                      in
                      let reason, counts =
                        match context with
                        | None -> "expected-cursor-missing", []
-                       | Some (_, actual, root_before) ->
-                         (match expected_record_transaction_data root_before record with
+                       | Some (_, actual, root_before, _) ->
+                         (match expected_record_transaction_report root_before record with
                           | Error cause ->
                             ( "expected-simulation-failed"
                             , ("actualDatoms", string_of_int (List.length actual)) :: cause )
-                          | Ok expected_data ->
+                          | Ok report ->
+                            let expected_data = report.tx_data in
                             let rec operations_at_cursor cursors transactions =
                               match cursors, transactions with
                               | cursor :: rest, operations :: more ->
@@ -10238,7 +10348,8 @@ let prepare_authoritative_candidate preparation ~decrypted =
                        transaction_matches_record_at_cursor
                          record
                          cursor
-                         root_before
+                         ~root_before
+                         ~root_after
                          transaction_data
                      then Ok (`Deferred batch_id)
                      else (

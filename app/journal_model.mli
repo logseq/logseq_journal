@@ -72,9 +72,24 @@ val tag_titles : t -> string list
 val has_tag : t -> name:string -> bool
 
 val with_tag_titles : t -> tag_titles:string list -> t
+
+(** Format a graph UUID as an inline Logseq reference. *)
+val reference : Logseq_db_types.Graph_types.Uuid.t -> string
+
 val maximum_reference_depth : int
 val reference_ids : string -> string list
 val render_references : lookup:(string -> string option) -> string -> string
+
+(** Visit UUIDs recognized as Markdown references by the copy formatter. *)
+val fold_copy_reference_ids : string -> init:'a -> f:('a -> string -> 'a) -> 'a
+
+(** Preserve literal source formatting. Report expansion exhaustion so the
+    caller can fail the copy without writing partially resolved text. *)
+val render_copy_references
+  :  lookup:(string -> string option)
+  -> maximum_bytes:int
+  -> string
+  -> (string, unit) result
 
 (** Typed graph properties retained by the projection, including hidden ownership metadata. *)
 val properties : t -> Logseq_db_types.Graph_types.property_summary list

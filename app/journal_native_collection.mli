@@ -16,8 +16,8 @@ val view
   :  key:Ui.Key.t
   -> test_id:Ui.Test_id.t
   -> rows:row list
-  -> scroll_target:(int64 * string * string) option
-  -> ?scroll_target_signal:(int64 * string * string) option Signal.signal
+  -> scroll_target:(int64 * string * string * Journal_view.View.Native_list.anchor * bool) option
+  -> ?scroll_target_signal:(int64 * string * string * Journal_view.View.Native_list.anchor * bool) option Signal.signal
   -> ?on_sync:Ui.Event.Handler.t
   -> ?empty_state:Ui.View.t
   -> ?link_rows:bool
@@ -28,6 +28,7 @@ val view
   -> on_status:Ui.Event.Handler.t
   -> on_delete:Ui.Event.Handler.t
   -> on_copy:Ui.Event.Handler.t
+  -> on_copy_reference:Ui.Event.Handler.t
   -> children:Ui.View.t list
   -> unit
   -> Ui.View.Viewport.Vertical.t

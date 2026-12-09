@@ -10,6 +10,8 @@ type props =
   ; admission : Journal_admission_refresh.observation
   ; diagnostics : Graph_service.diagnostics option
   ; application_errors : (string * string) list
+  ; offline : (Journal_asset_policy.offline * Journal_asset_policy.offline) option
+  ; uploads : Journal_uploads.row list
   }
 
 let diagnostic_rows (diagnostics : Graph_service.diagnostics) =
@@ -134,7 +136,70 @@ let diagnostic_groups diagnostics =
       if entries = [] then None else Some (group.title, entries))
 ;;
 
-let view { snapshot; graph; admission; diagnostics; application_errors } ~on_close =
+let download_status (status : Journal_asset_policy.offline) =
+  let files = Printf.sprintf "%d of %d attachments available offline" status.ready status.total in
+  match status.enumeration with
+  | Inactive -> "Waiting for attachment status"
+  | Disabled -> "Automatic downloads are off"
+  | Enumerating -> files ^ ". Scanning attachments."
+  | Paused -> files ^ ". Waiting for capacity."
+  | Failed -> files ^ ". Could not discover all attachments."
+  | Complete when status.total = 0 -> "No managed attachments in this scope"
+  | Complete when status.ready = status.total -> files
+  | Complete when status.failed > 0 -> files ^ ". Some downloads need attention."
+  | Complete -> files ^ ". Downloads pending."
+;;
+
+let labeled_value (label, value) =
+  V.column ~spacing:4. ~alignment:Leading [ V.text label; V.text value ]
+;;
+
+let attachment_transfers ~(graph : Logseq_db_worker.graph_state) ~offline ~uploads ~on_retry =
+  let recent, favorites =
+    match offline with
+    | Some (recent, favorites) -> download_status recent, download_status favorites
+    | None ->
+      let waiting =
+        if graph.phase = Graph_open then "Waiting for attachment status" else "Waiting for a graph"
+      in
+      waiting, waiting
+  in
+  let upload_row (row : Journal_uploads.row) =
+    let id = Logseq_db_types.Graph_types.Uuid.to_string row.upload_id in
+    let status =
+      if row.busy
+      then V.row ~spacing:8. [ V.progress (); V.text row.message ]
+      else V.text row.message
+    in
+    let retry =
+      if row.retry
+      then
+        [ V.button
+            ~on_press:(on_retry row.upload_id)
+            ~child:(V.text "Retry")
+            ()
+          |> V.semantics ~properties:(Ui.Semantics.create ~label:("Retry upload: " ^ row.title) ())
+          |> V.with_test_id (Ui.Test_id.string ("journal-upload-retry:" ^ id))
+        ]
+      else []
+    in
+    V.column ~spacing:4. ~alignment:Leading (V.text row.title :: status :: retry)
+    |> V.with_test_id (Ui.Test_id.string ("journal-upload:" ^ id))
+  in
+  let uploads =
+    match uploads with
+    | [] -> [ V.text "No recent uploads" ]
+    | rows -> List.map upload_row rows
+  in
+  Presentation.section "Attachment transfers"
+    ([ labeled_value ("Recent journals", recent)
+     ; labeled_value ("Favorites", favorites)
+     ; V.text "Uploads"
+     ] @ uploads)
+;;
+
+let view { snapshot; graph; admission; diagnostics; application_errors; offline; uploads }
+      ~on_retry ~on_close =
   let groups =
     [ "Phases", diagnostic_phase_rows ~snapshot ~graph
     ; "Overlay DB", admission_rows admission
@@ -146,14 +211,10 @@ let view { snapshot; graph; admission; diagnostics; application_errors } ~on_clo
         ])
   in
   Presentation.form
-    (List.map
+    (attachment_transfers ~graph ~offline ~uploads ~on_retry
+     :: List.map
        (fun (title, rows) ->
-          Presentation.section
-            title
-            (List.map
-               (fun (label, value) ->
-                  V.column ~spacing:4. ~alignment:Leading [ V.text label; V.text value ])
-               rows))
+          Presentation.section title (List.map labeled_value rows))
        groups)
   |> Presentation.dismiss_toolbar
        ~test_id:"journal-diagnostics-close"

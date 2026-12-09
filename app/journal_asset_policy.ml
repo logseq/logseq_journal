@@ -103,6 +103,7 @@ type 'cursor event =
 
 type progress =
   | Inactive
+  | Disabled
   | Enumerating
   | Paused
   | Complete
@@ -238,6 +239,7 @@ let empty =
 let progress state reason =
   match List.find_opt (fun (scan : 'cursor scan) -> scan.reason = reason) state.scans with
   | None -> Inactive
+  | Some scan when not scan.enabled -> Disabled
   | Some scan ->
     (match scan.phase with
      | Reading _ | Awaiting _ -> Enumerating
