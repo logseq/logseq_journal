@@ -21,6 +21,7 @@ type props =
 type action =
   | Append
   | Open_block of string
+  | Open_code of string
   | Delete_block of string
   | Copy_block of string
   | Copy_reference of string

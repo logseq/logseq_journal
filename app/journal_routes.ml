@@ -41,6 +41,11 @@ type view =
       ; request_generation : int64
       ; draft_owner : string option
       }
+  | Code_detail_view of
+      { block_id : string
+      ; text : string
+      ; language : string option
+      }
 
 type detached =
   { block_id : string
@@ -102,6 +107,7 @@ let view_route = function
   | Detail_view _ -> Detail
   | Missing_detail_view _ -> Missing_detail
   | Failed_detail_view { message; _ } -> Failed_detail message
+  | Code_detail_view _ -> Detail
 ;;
 
 let route t = view_route (current_view t)
@@ -140,7 +146,8 @@ let view_block_id = function
   | Detail_loading_view { block_id; _ }
   | Detail_view { block_id; _ }
   | Failed_detail_view { block_id; _ }
-  | Missing_detail_view { block_id; _ } -> Some block_id
+  | Missing_detail_view { block_id; _ }
+  | Code_detail_view { block_id; _ } -> Some block_id
 ;;
 
 let view_generation = function
@@ -149,6 +156,7 @@ let view_generation = function
   | Detail_view { request_generation; _ }
   | Failed_detail_view { request_generation; _ }
   | Missing_detail_view { request_generation; _ } -> request_generation
+  | Code_detail_view _ -> 0L
 ;;
 
 let detail_block_id t = view_block_id (current_view t)
@@ -415,6 +423,23 @@ let install_open t target ~request_generation =
           })
         t.owners
   }
+;;
+
+let install_code_open t target ~text ~language =
+  let { pushed_path; entry_id; target_block = block_id; _ } = target in
+  { t with
+    path = pushed_path
+  ; focus = None
+  ; next_session = Int64.succ t.next_session
+  ; owners =
+      Owners.add entry_id (Code_detail_view { block_id; text; language }) t.owners
+  }
+;;
+
+let code_detail t =
+  match current_view t with
+  | Code_detail_view { text; language; _ } -> Some (text, language)
+  | _ -> None
 ;;
 
 let favorite_block_id (item : Worker_pure_data.favorite_item) =
@@ -706,7 +731,7 @@ let pop_to_root t = accept_path t (Path.pop_to_root t.path)
 
 let retry_detail_at t ~entry_id ~request_generation =
   match Owners.find_opt entry_id t.owners with
-  | None | Some Timeline_view -> t, None
+  | None | Some Timeline_view | Some (Code_detail_view _) -> t, None
   | Some view ->
     let block_id = Option.get (view_block_id view) in
     let t = retain_owner t entry_id in
@@ -1261,6 +1286,7 @@ let retain_child_chain t ~command chain =
 
 let observation_missing t ~entry_id ~request_generation ~block_id =
   match Owners.find_opt entry_id t.owners with
+  | Some (Code_detail_view _) -> t
   | Some view when view_generation view=request_generation && view_block_id view=Some block_id ->
     let t=retain_owner t entry_id in
     {t with owners=Owners.add entry_id (Missing_detail_view{block_id;request_generation;draft_owner=Some entry_id})t.owners}
@@ -1294,6 +1320,7 @@ let pending_child_submissions t =
 type input_event =
   | Select_destination of destination
   | Open_detail of prepared_open * int64
+  | Open_code_detail of prepared_open * string * string option
   | Native_path_changed of detail_route Path.t
   | Back
   | Pop_to_root
@@ -1363,6 +1390,9 @@ let step t =
       (install_open t target ~request_generation)
       [detail_request ~block_id:target.target_block ~request_generation]
   | Open_detail _ -> keep t
+  | Open_code_detail (target, text, language) when current_open t target ->
+    keep (install_code_open t target ~text ~language)
+  | Open_code_detail _ -> keep t
   | Native_path_changed path -> keep (accept_path t path)
   | Back -> keep (back t)
   | Pop_to_root -> keep (pop_to_root t)
@@ -1416,6 +1446,7 @@ let show_input_event = function
   | Select_destination Journals -> "Select_journals"
   | Select_destination Favorites -> "Select_favorites"
   | Open_detail _ -> "Open_detail"
+  | Open_code_detail _ -> "Open_code_detail"
   | Native_path_changed _ -> "Native_path_changed"
   | Back -> "Back"
   | Pop_to_root -> "Pop_to_root"
@@ -1544,6 +1575,18 @@ module Test = struct
         && Option.bind (live next target.entry_id) view_block_id = Some target.target_block
         && preserves_prefix next before
         && requested effects ~block_id:target.target_block ~request_generation
+    | Open_code_detail (target, text, language) ->
+      if before.path != target.base_path || before.next_session <> target.base_session
+      then unchanged
+      else
+        quiet && Path.pop next.path == before.path
+        && active_entry_id next = Some target.entry_id
+        && (match live next target.entry_id with
+            | Some (Code_detail_view owner) ->
+              owner.block_id = target.target_block && owner.text = text
+              && owner.language = language
+            | _ -> false)
+        && preserves_prefix next before
     | Back -> quiet && next.path == Path.pop before.path && preserves_prefix before next
     | Pop_to_root -> quiet && next.path == Path.empty
     | Native_path_changed proposed ->
@@ -1633,9 +1676,13 @@ module Test = struct
     | Runtime_replaced ->
       quiet && same_stack
       && Owners.for_all
-           (fun id view -> match generation next id with
-             | Some newer -> newer > view_generation view && loading next id newer
-             | None -> false)
+           (fun id view ->
+              match view with
+              | Code_detail_view _ -> same_owner (Some view) (live next id)
+              | _ ->
+                (match generation next id with
+                 | Some newer -> newer > view_generation view && loading next id newer
+                 | None -> false))
            before.owners
     | Commit_delete block_id ->
       same_stack && not (Drafts.exists (fun _ draft -> draft.block_id = block_id) next.drafts)
@@ -1659,6 +1706,9 @@ module Test = struct
       Owners.fold
         (fun entry_id view events ->
            let request_generation = view_generation view in
+           match view with
+           | Code_detail_view _ -> events
+           | _ ->
            match view_block_id view with
            | None -> events
            | Some block_id ->
@@ -1684,7 +1734,7 @@ module Test = struct
                  ]
                | Missing_detail_view _ | Failed_detail_view _ ->
                  [Observed_present { entry_id; request_generation; block_id }]
-               | Timeline_view | Detail_view _ -> []
+               | Timeline_view | Detail_view _ | Code_detail_view _ -> []
              in
              List.rev_append common (List.rev_append contextual events))
         state.owners

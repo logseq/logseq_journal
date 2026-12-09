@@ -2825,6 +2825,7 @@ type command =
   | Timeline_retry of string
   | Timeline_jump_down
   | Detail_open of string
+  | Detail_open_code of string
   | Detail_visible_range of int64 * int64
   | Detail_bottom_changed of bool
   | Detail_jump_bottom
@@ -2840,6 +2841,7 @@ type command =
   | Copy_block of copy_format * string
   | Favorite_copy of copy_format * string
   | Timeline_open_block of string
+  | Timeline_open_code of string
   | Favorite_open_block of string
   | Media of string * Journal_media_view.event
   | Media_range of string * int64 * int64
@@ -3410,6 +3412,7 @@ let timeline_page
       ~on_visible_range
       ~on_retry_day
       ~on_open_block
+      ~on_open_code
       ~on_open_favorite
       ~delete_enabled
       ~actions_enabled
@@ -3476,6 +3479,7 @@ let timeline_page
         ~on_retry_day
         ~on_scroll_completed
         ~on_open_block
+        ~on_open_code
         ()
   in
   let favorites_selected = destination = Journal_routes.Favorites in
@@ -3725,6 +3729,23 @@ module Detail_outline = struct
   ;;
 end
 
+let code_reader_page ~text ~language =
+  let code =
+    `Assoc
+      (("text", `String text)
+       :: (match language with
+           | Some value -> [ "language", `String value ]
+           | None -> []))
+  in
+  let payload =
+    Yojson.Safe.to_string (`Assoc [ "mode", `String "code-reader"; "code", code ])
+  in
+  V.of_lui
+    (Journal_lui_native.mount ~key:"code-reader" ~payload ~children:[]
+       Journal_lui_native.chrome_identifier)
+  |> V.Body.static
+;;
+
 let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_completed dispatch =
   let detail = Journal_routes.detail state.routes in
   let preview_roots =
@@ -3783,6 +3804,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
     ~on_action:(function
       | Append -> local Open_append
       | Open_block id -> local (Detail_open id)
+      | Open_code id -> local (Detail_open_code id)
       | Delete_block id -> local (Detail_delete id)
       | Copy_block id -> local (Copy_block (Subtree, id))
       | Copy_reference id -> local (Copy_block (Block_reference, id))
@@ -7413,6 +7435,24 @@ let start
             }
           , send_route_requests effects ))
     in
+    let open_code_block (block : Journal_model.t) =
+      let block_id = Journal_model.id block in
+      let target = Journal_routes.prepare_open snapshot.routes ~block_id in
+      let text = Journal_model.source block in
+      let language = Journal_header.code_language block in
+      set_state_and_effect (fun state ->
+        let { Journal_routes.next = routes; _ } =
+          Journal_routes.step state.routes (Open_code_detail (target, text, language))
+        in
+        if routes == state.routes
+        then state, Effect.ignore
+        else
+          ( { state with
+              routes
+            ; timeline = advance_timeline state.timeline Cancel_scroll
+            }
+          , Effect.ignore ))
+    in
     let open_favorite membership_id =
       match
         Rrbvec.find_opt
@@ -8332,6 +8372,13 @@ let start
          update (fun state ->
            { state with timeline = advance_timeline state.timeline (Retry_day { day }) }))
     | Detail_open value -> open_block ~cancel_scroll:true value
+    | Detail_open_code value ->
+      (match Journal_routes.detail snapshot.routes with
+       | Some detail ->
+         (match Journal_detail.find_block detail ~block_id:value with
+          | Some block -> open_code_block block
+          | None -> Effect.ignore)
+       | None -> Effect.ignore)
     | Detail_visible_range (first, last) ->
       detail_event (Observe_visible_range (first, last))
     | Detail_bottom_changed value -> detail_event (Observe_bottom value)
@@ -8553,6 +8600,10 @@ let start
           | Page _ -> Effect.ignore)
        | None -> Effect.ignore)
     | Timeline_open_block value -> open_block ~cancel_scroll:true value
+    | Timeline_open_code value ->
+      (match block_in_timeline snapshot.timeline value with
+       | Some block -> open_code_block block
+       | None -> Effect.ignore)
     | Favorite_open_block value -> open_favorite value
     | _ -> Effect.ignore
   in
@@ -9144,6 +9195,7 @@ let start
          Journal_detail.equal_presentation
          (Journal_routes.detail left.routes)
          (Journal_routes.detail right.routes)
+    && Journal_routes.code_detail left.routes = Journal_routes.code_detail right.routes
     && same_actions left right
     && left.reference_sources == right.reference_sources
     && left.task_catalog.definitions == right.task_catalog.definitions
@@ -9438,6 +9490,8 @@ let start
             ~on_retry_day:(prefix_action dispatch (fun value -> Timeline_retry value))
             ~on_open_block:
               (prefix_action dispatch (fun value -> Timeline_open_block value))
+            ~on_open_code:
+              (prefix_action dispatch (fun value -> Timeline_open_code value))
             ~on_open_favorite:
               (prefix_action dispatch (fun value -> Favorite_open_block value))
             ~delete_enabled:state.write_enabled
@@ -9607,17 +9661,26 @@ let start
                                        })
                                   | _ -> current)))
                        in
-                       Journal_view.mount
-                         (detail_page
-                            ~media_store
-                            ~on_region:on_view_region
-                            ~state:focused
-                            ~on_scroll_completed:completion
-                            dispatch
-                          |> operation_feedback
-                               ~scope:("detail:" ^ entry.id)
+                       (match Journal_routes.code_detail focused.routes with
+                        | Some (text, language) ->
+                          Journal_view.mount
+                            (code_reader_page ~text ~language
+                             |> operation_feedback
+                                  ~scope:("detail:" ^ entry.id)
+                                  ~state:focused
+                                  dispatch)
+                        | None ->
+                          Journal_view.mount
+                            (detail_page
+                               ~media_store
+                               ~on_region:on_view_region
                                ~state:focused
-                               dispatch))
+                               ~on_scroll_completed:completion
+                               dispatch
+                             |> operation_feedback
+                                  ~scope:("detail:" ^ entry.id)
+                                  ~state:focused
+                                  dispatch)))
                     projected
                 ])
             in
@@ -10420,6 +10483,7 @@ module For_testing = struct
       ~on_visible_range:handler
       ~on_retry_day:handler
       ~on_open_block:handler
+      ~on_open_code:handler
       ~on_open_favorite:handler
       ~delete_enabled:false
       ~actions_enabled:false

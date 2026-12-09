@@ -144,27 +144,34 @@ let bounded_text ?quoted ?max_lines ~child title =
     ~max_lines:(Option.value max_lines ~default:(if child then 2 else 4)) ?quoted title
 ;;
 
-let code_block block =
+let code_language block =
+  List.find_map
+    (fun (property : Logseq_db_types.Graph_types.property_summary) ->
+      match property.ident, property.values with
+      | "logseq.property.code/lang", [ String_value value ] ->
+        let value = String.trim value in
+        if value = "" then None else Some value
+      | _ -> None)
+    (Journal_model.properties block)
+;;
+
+let code_block ?on_open block =
   if Journal_model.has_tag block ~name:"code" then
-    let language =
-      List.find_map
-        (fun (property : Logseq_db_types.Graph_types.property_summary) ->
-          match property.ident, property.values with
-          | "logseq.property.code/lang", [ String_value value ] ->
-            let value = String.trim value in
-            if value = "" then None else Some ("language", `String value)
-          | _ -> None)
-        (Journal_model.properties block)
-    in
+    let language = Option.map (fun value -> "language", `String value) (code_language block) in
     let code =
       `Assoc (("text", `String (Journal_model.source block)) :: Option.to_list language)
     in
     let payload = Yojson.Safe.to_string (`Assoc
-      [ "mode", `String "code-block"; "code", code
-      ; "quoted", `Bool (Journal_model.has_tag block ~name:"quote") ]) in
+      ([ "mode", `String "code-block"; "code", code
+       ; "quoted", `Bool (Journal_model.has_tag block ~name:"quote") ]
+       @ (match on_open with Some _ -> [ "expandable", `Bool true ] | None -> []))) in
+    let on_event =
+      Option.map (fun open_code (event : Journal_lui_native.event) ->
+        if String.equal event.payload "open" then open_code ()) on_open
+    in
     Some (V.of_lui
       (Journal_lui_native.mount ~key:("code-block:" ^ Journal_model.id block)
-        ~payload ~children:[] Journal_lui_native.chrome_identifier))
+        ~payload ~children:[] ?on_event Journal_lui_native.chrome_identifier))
   else None
 ;;
 

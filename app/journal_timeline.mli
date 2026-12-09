@@ -47,6 +47,7 @@ val view
   -> on_scroll_completed:Ui.Event.Handler.t
   -> on_retry_day:Ui.Event.Handler.t
   -> on_open_block:Ui.Event.Handler.t
+  -> ?on_open_code:Ui.Event.Handler.t
   -> delete_enabled:bool
   -> actions_enabled:bool
   -> on_status:Ui.Event.Handler.t

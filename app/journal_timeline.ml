@@ -243,6 +243,7 @@ let view
       ~on_scroll_completed
       ~on_retry_day:_
       ~on_open_block
+      ?on_open_code
       ~delete_enabled
       ~actions_enabled
       ~on_status
@@ -297,6 +298,7 @@ let view
             ~render_source
             ?render_title
             ~on_open:on_open_block
+            ?on_open_code
             ~actions_enabled
             ~render_media entry
         in

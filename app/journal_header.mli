@@ -102,7 +102,11 @@ val bounded_text
 
 (** Show the original source of a block with the [code] tag in a native code
     card. A [quote] tag also gives the card a quote rail. *)
-val code_block : Journal_model.t -> Journal_view.View.t option
+val code_language : Journal_model.t -> string option
+
+(** [on_open] fires when the reader expand control or expanded preview is
+    activated; its presence marks the card expandable. *)
+val code_block : ?on_open:(unit -> unit) -> Journal_model.t -> Journal_view.View.t option
 
 val detail_row : depth:int -> Journal_view.View.t -> Journal_view.View.t
 
