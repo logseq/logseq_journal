@@ -77,6 +77,7 @@ let view
       ?(render_source = Fun.id)
       ?render_title
       ?on_open
+      ?on_open_code
       ?(actions_enabled = true)
       ~render_media
       (entry : Journal_graph_projection.timeline_entry)
@@ -112,7 +113,16 @@ let view
   let source = Journal_model.source block in
   let thumbnail = is_thumbnail_asset (Journal_model.asset_file_type block) in
   let code =
-    if thumbnail then None else Journal_header.code_block block
+    if thumbnail
+    then None
+    else
+      Journal_header.code_block
+        ?on_open:
+          (match on_open_code with
+           | Some handler when actions_enabled ->
+             Some (fun () -> Ui.Event.Handler.Private.invoke handler (Ui.Event.Payload.Text id))
+           | _ -> None)
+        block
   in
   let label =
     match code with

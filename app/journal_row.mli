@@ -10,6 +10,7 @@ val view
   -> ?render_source:(string -> string)
   -> ?render_title:(string -> Journal_model.Title.t)
   -> ?on_open:Journal_view.Event.Handler.t
+  -> ?on_open_code:Journal_view.Event.Handler.t
   -> ?actions_enabled:bool
   -> render_media:
        (title:string

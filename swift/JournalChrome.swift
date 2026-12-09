@@ -255,6 +255,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     case capturePresentation = "capture-presentation"
     case detailText = "detail-text"
     case codeBlock = "code-block"
+    case codeReader = "code-reader"
     case boundedText = "bounded-text"
     case filterOverlay = "filter-overlay"
     case filterTrigger = "filter-trigger"
@@ -395,6 +396,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let error: String?
     let text: String?
     let code: JournalCodeBlock.Source?
+    let expandable: Bool?
     let creator: TimelineCreator?
     let tags: [String]?
     let reactions: [Reaction]?
@@ -2010,23 +2012,21 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
       case .timelineInteraction:
         if context.childIDs.count == 1 {
-          JournalCodeBlock.Navigation {
-            if let details = timelineDetails {
-              let enabled = context.isUserInteractionEnabled
-              child(0)
-                #if os(iOS)
-                .gesture(TimelineLeftPan(enabled: enabled) { details.wrappedValue.toggle() })
-                #endif
-                .accessibilityActions {
-                  if enabled {
-                    Button(details.wrappedValue ? "Hide block metadata" : "Show block metadata") {
-                      details.wrappedValue.toggle()
-                    }
+          if let details = timelineDetails {
+            let enabled = context.isUserInteractionEnabled
+            child(0)
+              #if os(iOS)
+              .gesture(TimelineLeftPan(enabled: enabled) { details.wrappedValue.toggle() })
+              #endif
+              .accessibilityActions {
+                if enabled {
+                  Button(details.wrappedValue ? "Hide block metadata" : "Show block metadata") {
+                    details.wrappedValue.toggle()
                   }
                 }
-            } else {
-              child(0)
-            }
+              }
+          } else {
+            child(0)
           }
         }
       case .timelineRow:
@@ -2168,10 +2168,8 @@ struct JournalSheetDismissButton: SwiftUI.View {
         }
       case .detail:
         if let title = properties?.title, context.childIDs.count == 2 {
-          JournalCodeBlock.Navigation {
-            GeometryReader { bounds in
-              child(0).frame(width: bounds.size.width, height: bounds.size.height)
-            }
+          GeometryReader { bounds in
+            child(0).frame(width: bounds.size.width, height: bounds.size.height)
           }
           #if os(iOS)
           .toolbar(.visible, for: .navigationBar)
@@ -2225,9 +2223,16 @@ struct JournalSheetDismissButton: SwiftUI.View {
               ? .handled : .discarded
           })
         }
+      case .codeReader:
+        if let code = properties?.code, context.childIDs.isEmpty {
+          JournalCodeBlock.Reader(source: code)
+        }
       case .codeBlock:
         if let code = properties?.code, context.childIDs.isEmpty {
-          let card = JournalCodeBlock.Preview(source: code)
+          let open: (() -> Void)? = properties?.expandable == true
+            ? { _ = JournalExtensions.emit(context: context, payload: Data("open".utf8)) }
+            : nil
+          let card = JournalCodeBlock.Preview(source: code, open: open)
           if properties?.quoted == true {
             QuoteRail(content: card)
           } else {

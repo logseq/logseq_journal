@@ -25,6 +25,7 @@ type props =
 type action =
   | Append
   | Open_block of string
+  | Open_code of string
   | Delete_block of string
   | Copy_block of string
   | Copy_reference of string
@@ -257,7 +258,10 @@ let view
           in
           let text_depth = if property_value then 2 else depth in
           let text =
-            match Journal_header.code_block block with
+            match Journal_header.code_block
+                    ~on_open:(fun () -> on_action (Open_code (Journal_model.id block)))
+                    block
+            with
             | Some card -> card
             | None ->
               Journal_header.detail_text ~title:(render_title source) ~on_reference

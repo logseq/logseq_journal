@@ -1,7 +1,6 @@
 import SwiftUI
 
 extension EnvironmentValues {
-  @Entry fileprivate var openJournalCode: ((JournalCodeBlock.Source) -> Void)? = nil
   @Entry var openJournalCodeBlockDetail: (() -> Void)? = nil
 }
 
@@ -23,22 +22,10 @@ enum JournalCodeBlock {
     }
   }
 
-  /// Owns the native destination outside the outline's virtualized rows.
-  struct Navigation<Content: View>: View {
-    @State private var selected: Source?
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-      content()
-        .environment(\.openJournalCode, { selected = $0 })
-        .navigationDestination(item: $selected) { Reader(source: $0) }
-    }
-  }
-
   struct Preview: View {
     private static let lineLimit = 8
     let source: Source
-    @Environment(\.openJournalCode) private var openCode
+    var open: (() -> Void)? = nil
     @Environment(\.openJournalCodeBlockDetail) private var openBlockDetail
     @State private var copiedAt: ContinuousClock.Instant?
     @State private var copyFailed = false
@@ -63,7 +50,7 @@ enum JournalCodeBlock {
     }
 
     var body: some View {
-      let expandable = source.lines.count > Self.lineLimit && openCode != nil
+      let expandable = source.lines.count > Self.lineLimit && open != nil
       let preview = source.lines.prefix(Self.lineLimit)
       VStack(alignment: .leading, spacing: 0) {
         HStack(spacing: 0) {
@@ -71,7 +58,7 @@ enum JournalCodeBlock {
           Spacer(minLength: 4)
           if expandable {
             Button {
-              openCode?(source)
+              open?()
             } label: {
               Image(systemName: "arrow.up.left.and.arrow.down.right")
                 .frame(width: 44, height: 44)
@@ -107,7 +94,7 @@ enum JournalCodeBlock {
         if !preview.isEmpty {
           let numbered = NumberedLines(lines: preview, language: source.language)
           if expandable {
-            numbered.onTapGesture { openCode?(source) }
+            numbered.onTapGesture { open?() }
           } else {
             numbered
           }
@@ -127,7 +114,7 @@ enum JournalCodeBlock {
     }
   }
 
-  private struct Reader: View {
+  struct Reader: View {
     let source: Source
 
     var body: some View {

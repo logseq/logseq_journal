@@ -2421,6 +2421,39 @@ let test_generated_route_lifecycles () =
   QCheck.Test.check_exn ~rand:(Random.State.make [| 20261129 |]) property
 ;;
 
+let test_code_detail_lifecycle () =
+  let module R = Journal_routes in
+  let root = block () in
+  let initial = Result.get_ok (R.Test.initial ()) in
+  let target = R.prepare_open initial ~block_id:(Journal_model.id root) in
+  let opened =
+    (check_route_step initial (Open_code_detail (target, "let x = 1", Some "clojure"))).next
+  in
+  require (opened != initial) "code open was a no-op";
+  require (R.route opened = Detail) "code detail did not present as a detail route";
+  require (R.code_detail opened = Some ("let x = 1", Some "clojure"))
+    "code detail snapshot missing";
+  require (R.detail opened = None) "code detail invented a block detail";
+  let entry_id = Option.get (R.active_entry_id opened) in
+  let replay = check_route_step opened (Open_code_detail (target, "other", None)) in
+  require (replay.next == opened && replay.effects = []) "stale code open replaced the live entry";
+  let replaced = (check_route_step opened Runtime_replaced).next in
+  require
+    (R.code_detail (Option.get (R.at_entry replaced ~entry_id)) = Some ("let x = 1", Some "clojure"))
+    "runtime replacement rewrote the self-contained code entry";
+  let nested = block ~id:"70000000-0000-4000-a000-0000000000c1" () in
+  let detail_state = open_route replaced nested 700L in
+  require (R.route detail_state = Detail_loading) "detail open above code did not load";
+  require
+    (R.code_detail (Option.get (R.at_entry detail_state ~entry_id)) = Some ("let x = 1", Some "clojure"))
+    "nested detail open discarded the covered code entry";
+  let popped = (check_route_step detail_state Back).next in
+  require (R.route popped = Detail && R.active_entry_id popped = Some entry_id)
+    "back did not uncover the code entry";
+  let timeline = (check_route_step popped Back).next in
+  require (R.route timeline = Timeline) "back beyond the code entry did not reach the timeline"
+;;
+
 let test_typed_path_prefix_and_loading_owners () =
   let module R = Journal_routes in
   let a = block ()
@@ -5539,6 +5572,7 @@ let tests =
     , test_retained_detail_picker_owner_and_terminal_delete )
   ; "typed path prefix and loading owners", test_typed_path_prefix_and_loading_owners
   ; "generated route lifecycles", test_generated_route_lifecycles
+  ; "code detail lifecycle", test_code_detail_lifecycle
   ; "multiselect batch boundary", test_multiselect_batch_boundary
     ; ( "multiselect order duplicates and readd"
       , test_multiselect_order_duplicates_and_readd )

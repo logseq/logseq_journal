@@ -25,6 +25,7 @@ type retained_drafts
 type input_event =
   | Select_destination of destination
   | Open_detail of prepared_open * int64
+  | Open_code_detail of prepared_open * string * string option
   | Native_path_changed of detail_route Lui_navigation.Path.t
   | Back
   | Pop_to_root
@@ -115,6 +116,12 @@ val at_entry : t -> entry_id:string -> t option
     covered completions retain their own route identity. *)
 val initial_load : t -> (Journal_ids.Text_input.session_id * string) option
 val detail : t -> Journal_detail.t option
+
+(** Full-screen code entries are self-contained snapshots pushed through the
+    same typed path. They issue no graph requests, survive runtime replacement
+    unchanged, and read as the [Detail] route so graph switching stays
+    disabled while presented. *)
+val code_detail : t -> (string * string option) option
 val pending_attachments : t -> Journal_asset_import.staged list
 
 (** Picker completion ownership survives navigation; stale generations are ignored. *)
