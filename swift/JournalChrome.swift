@@ -2053,7 +2053,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         HStack(alignment: .top, spacing: 8) {
           if let status = properties?.status {
             Text(verbatim: status)
-              .lineLimit(1)
+              .fixedSize(horizontal: false, vertical: true)
               .padding(.horizontal, 6)
               .padding(.vertical, 2)
               .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
