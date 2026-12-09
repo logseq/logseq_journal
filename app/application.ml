@@ -3741,7 +3741,6 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
   let scope = Detail_outline.scope state.routes in
   let media_scope = media_presentation_scope state ~detail:true in
   let sources = state.reference_sources in
-  let statuses = state.task_catalog.definitions in
   let content : Journal_detail_view.content =
     match detail with
     | Some detail -> Ready detail
@@ -3768,8 +3767,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
     ; import_completion = state.import_completion
     ; render_title = Journal_model.Title.render ~reference_style:Linked
         ~lookup:(fun id -> Reference_sources.find_opt id sources)
-    ; status_name = Journal_status_view.status_name
-        ~lookup:(fun id -> Reference_sources.find_opt id statuses)
+    ; status_name = task_status_name state
     ; platform = state.environment.platform
     }
   in

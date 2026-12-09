@@ -247,6 +247,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     case timelineHost = "timeline-host"
     case timelineInteraction = "timeline-interaction"
     case timelineRow = "timeline-row"
+    case rowMetadata = "row-metadata"
     case reactions
     case graphPicker = "graph-picker"
     case toolbarControl = "toolbar-control"
@@ -397,6 +398,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let code: JournalCodeBlock.Source?
     let creator: TimelineCreator?
     let tags: [String]?
+    let status: String?
     let reactions: [Reaction]?
     let runs: [TitleRun]?
     let quoted: Bool?
@@ -2047,6 +2049,23 @@ struct JournalSheetDismissButton: SwiftUI.View {
         } else {
           timelineRowContent(enabled: properties?.enabled)
         }
+      case .rowMetadata:
+        HStack(alignment: .top, spacing: 8) {
+          if let status = properties?.status {
+            Text(verbatim: status)
+              .lineLimit(1)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+              .layoutPriority(1)
+          }
+          if let tags = properties?.tags, !tags.isEmpty {
+            Text(verbatim: tags.map { "#" + $0 }.joined(separator: "  "))
+          }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
       case .reactions:
         ChipRows(lineSpacing: 3) {
           ForEach(properties?.reactions ?? []) { reaction in

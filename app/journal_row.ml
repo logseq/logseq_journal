@@ -7,31 +7,6 @@ let body ?(child = false) ?quoted title =
   else Journal_header.bounded_text ~child ?quoted title
 ;;
 
-let status_badge ?(status_name = fun status -> Journal_model.status_name status) block =
-  let status = Journal_model.task_state block in
-  if status = No_status
-  then []
-  else
-    [ L.column
-        ~cross:`start
-        ~padding_horizontal:6
-        ~padding_vertical:2
-        ~background:"#839B7F16"
-        ~corner_radius:5
-        [ L.text
-            ~value:(status_name status)
-            ~style_class:"caption"
-            ~foreground:"secondary"
-            []
-        ]
-    ]
-;;
-
-let metadata_row = function
-  | [] -> []
-  | children -> [ V.of_lui (L.row ~gap:8 ~cross:`start children) ]
-;;
-
 let reactions block =
   match Journal_model.reactions block with
   | [] -> []
@@ -55,20 +30,25 @@ let bot_background block body =
   else body
 ;;
 
-let metadata ?status_name block =
-  let tags =
-    match Journal_model.tag_titles block with
-    | [] -> []
-    | titles ->
-      [ L.text
-          ~value:(String.concat "  " (List.map (fun title -> "#" ^ title) titles))
-          ~grow:1.
-          ~style_class:"caption"
-          ~foreground:"secondary"
-          []
-      ]
-  in
-  metadata_row (status_badge ?status_name block @ tags)
+let metadata
+      ?(status_name = fun status -> Journal_model.status_name status)
+      ?(show_tags = true)
+      block
+  =
+  let tags = if show_tags then Journal_model.tag_titles block else [] in
+  let status = Journal_model.task_state block in
+  if status = No_status && tags = []
+  then []
+  else
+    let payload =
+      Yojson.Safe.to_string (`Assoc
+        [ "mode", `String "row-metadata"
+        ; "status", (if status = No_status then `Null else `String (status_name status))
+        ; "tags", `List (List.map (fun tag -> `String tag) tags)
+        ])
+    in
+    [ V.of_lui
+        (Journal_lui_native.mount ~payload ~children:[] Journal_lui_native.chrome_identifier) ]
 ;;
 
 let view
@@ -125,7 +105,7 @@ let view
     V.column
       ~spacing:8.
       ~alignment:Leading
-      (label :: (metadata_row (status_badge ?status_name block) @ reactions block))
+      (label :: (metadata ?status_name ~show_tags:false block @ reactions block))
   in
   let preview_labels =
     [ render_media ~title:source ~root:id ~image_children:thumbnail_children content
