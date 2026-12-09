@@ -248,11 +248,12 @@ let detail
     bottom_controls
       ~key:"journal-detail-bottom-controls"
       ~controls:(V.row ~spacing:16.
-        [ (match copy_feedback with
-           | None -> V.spacer ()
-           | Some message ->
-             V.text message |> V.semantics ~properties:(Ui.Semantics.create ~live_region:true ()) )
-        ; V.spacer (); capture ])
+        ((match copy_feedback with
+          | None -> V.spacer ()
+          | Some message ->
+            V.text message |> V.semantics ~properties:(Ui.Semantics.create ~live_region:true ()) )
+         :: V.spacer ()
+         :: (if capture_enabled then [ capture ] else [])))
       content
 ;;
 
