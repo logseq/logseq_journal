@@ -1269,7 +1269,7 @@ let decrypt_submitted_request request behavior =
   request, plaintexts
 ;;
 
-let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database =
+let atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up ~reopen database =
   let behavior="atomic append submission and authoritative echo" in
   T.seed_task_statuses database;
   let module Uuid = Logseq_db_types.Graph_types.Uuid in
@@ -1318,7 +1318,7 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
     children=Rrbvec.of_list
       [{uuid=child_uuid;title="Atomic wire child";task_status=child_status;bot_page=None;children=Rrbvec.empty};
        {uuid=plain_uuid;title="Plain child";task_status=None;bot_page=None;children=Rrbvec.empty}]} in
-  let check_bot_reference database stage =
+  let check_bot_reference database ~cleared stage =
     let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
     Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
       match Database.get_outline_blocks snapshot [root_uuid; child_uuid; plain_uuid]
@@ -1327,8 +1327,11 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
         T.require (root.block.title = "[[" ^ Uuid.to_string bot ^ "]] Atomic wire root"
           && root.block.refs = [bot] && root.block.tags = [task]
           && child.block.refs = [] && plain.block.refs = []
-          && child.block.tags = [task] && plain.block.tags = [])
-          "%s: the root must start with its Bot page reference and retain its Task tag" stage
+          && child.block.tags = [task]
+          && (if cleared then plain.block.tags = [] && plain.task_status = None
+              else plain.block.tags = [task]
+                && plain.task_status = Some (Types.Status_uuid T.builtin_todo_uuid)))
+          "%s: Bot capture must retain its page reference, explicit tasks, and default TODO follow-up" stage
       | _ -> Alcotest.fail (stage ^ ": capture nodes missing"))
   in
   let check_creators database stage =
@@ -1362,11 +1365,22 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
     ~expected mutation |> T.require_ok ~behavior in
   let proof=Database.commit_local_intent database intent |> T.require_ok ~behavior in
   let local = Database.intent_commit_outcome proof in
-  if not remote_day then check_bot_reference database "local commit";
+  if not remote_day then check_bot_reference database ~cleared:false "local commit";
   check_creators database "local commit";
   let database = reopen database in
-  if not remote_day then check_bot_reference database "reopened queue";
+  if not remote_day then check_bot_reference database ~cleared:false "reopened queue";
   check_creators database "reopened queue";
+  let mutation_ids =
+    if clear_follow_up then (
+      let mutation_id = T.mutation_uuid 7798 in
+      let expected = T.delete_precondition database ~block:plain_uuid ~behavior in
+      (match T.commit_mutation database ~expected ~behavior
+               (Clear_task_status { mutation_id; block = plain_uuid }) with
+       | Local_committed _ -> ()
+       | _ -> Alcotest.fail "clearing the default TODO did not commit");
+      [local.mutation_id; mutation_id])
+    else [local.mutation_id]
+  in
   let earlier_root_uuid = T.mutation_uuid 7797 and tail_root_uuid = T.mutation_uuid 7795 in
   let resolved_page=if not remote_day then page else (
     let module J=Transit_core.Json in
@@ -1398,19 +1412,30 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
       match Database.get_pages snapshot [resolved_page] |> T.require_ok ~behavior with
       |[Present_page{value;_}]->value|_->Alcotest.fail "atomic page disappeared") in
   let before_submit=page_value() in
-  let submitted=submit_one database local behavior in
+  let prepared, request, _ = prepare_submit database mutation_ids behavior in
+  let submission =
+    Database.apply_outbox_transition database prepared ~encrypted:(Some (protect request behavior))
+    |> T.require_ok ~behavior
+  in
+  let submitted = Option.get submission.submission_batch in
   T.require(page_value()=before_submit) "transport submission changed complete append page DTO";
-  T.require(List.length(submission_batch_wires submitted)=1) "append split one atomic action into separate outbox transactions";
-  let wire=server_transaction ~mutation_id:local.mutation_id ~operation:"append-journal" submitted in
-  let barrier={through=server_cursor echo_cursor;checksum=checksum "1111111111111111"} in
+  let wires = submission_batch_wires submitted in
+  T.require(List.length wires = List.length mutation_ids) "append split one atomic action into separate outbox transactions";
+  let transactions = List.mapi (fun offset wire ->
+    let transaction = server_normalized_transaction
+      ~mutation_id:(submission_wire_mutation_id wire) ~operation:""
+      (submission_wire_protected_transaction wire) in
+    authoritative_transaction ~cursor:(server_cursor (echo_cursor + offset))
+      ~transaction:(encoded ~maximum_bytes:65536 transaction)) wires in
+  let through = server_cursor (echo_cursor + List.length wires - 1) in
+  let barrier={through;checksum=checksum "1111111111111111"} in
   let sync=Database.inspect_sync database |> T.require_ok ~behavior in
   let prepared,crypto=Database.begin_outbox_transition database ~expected:(sync_view_token sync)
     (Accept_group{batch_id=submission_batch_id submitted;barrier}) |> T.require_ok ~behavior in
   T.require(crypto=None) "append acceptance requested extra crypto";
   ignore(Database.apply_outbox_transition database prepared ~encrypted:None |> T.require_ok ~behavior);
   let batch=authoritative_batch ~maximum_count:16 ~maximum_bytes:65536
-    ~transactions:[authoritative_transaction ~cursor:(server_cursor echo_cursor) ~transaction:(encoded ~maximum_bytes:65536 wire)]
-    ~through:(server_cursor echo_cursor) ~checksum:(Some barrier.checksum) |> T.require_ok ~behavior in
+    ~transactions ~through ~checksum:(Some barrier.checksum) |> T.require_ok ~behavior in
   let sync=Database.inspect_sync database |> T.require_ok ~behavior in
   let prepared,crypto=Database.begin_authoritative database ~expected:(sync_view_token sync)batch |> T.require_ok ~behavior in
   let decrypted=Option.map(fun request->decrypt_submitted_request request behavior)crypto in
@@ -1448,7 +1473,7 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
         let fresh, next = read after None |> T.require_ok ~behavior in
         T.require (fresh = first && Option.is_some next && read ~limit:2 after next = Ok suffix)
           "fresh authoritative prefix and continuation changed logical results"));
-  if not remote_day then check_bot_reference database "authoritative echo";
+  if not remote_day then check_bot_reference database ~cleared:clear_follow_up "authoritative echo";
   check_creators database "authoritative echo";
   let snapshot=Database.current_snapshot database |> T.require_ok ~behavior in
   Fun.protect ~finally:(fun()->Database.release_snapshot snapshot)(fun()->
@@ -1469,7 +1494,7 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen database
     "authoritative echo replaced original append proof"
 ;;
 
-let atomic_append_with_reopen name ~remote_day =
+let atomic_append_with_reopen ?(clear_follow_up = false) name ~remote_day =
   Alcotest.test_case name `Quick (fun () ->
     T.with_temp_directory "overlay-append-reopen-" (fun support ->
       ignore (T.seed_mirror support);
@@ -1491,7 +1516,7 @@ let atomic_append_with_reopen name ~remote_day =
             !current
           in
           Fun.protect ~finally:(fun () -> ignore (Database.close !current)) (fun () ->
-            atomic_append_submits_and_replays_complete_tree ~remote_day ~reopen !current)))))
+            atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up ~reopen !current)))))
 ;;
 
 let atomic_append_queue_replans_actual_owners database =
@@ -5277,6 +5302,7 @@ let () =
     [ "atomic append",[T.database_case "tail survives later submitted shadow" atomic_append_tail_includes_later_submitted_shadow;
       T.database_case "mixed-day queued prefix uses incremental owners" atomic_append_queue_replans_actual_owners;
       atomic_append_with_reopen "complete protected transaction echoes atomically" ~remote_day:false;
+      atomic_append_with_reopen "accepted Bot capture settles after clearing its default TODO" ~remote_day:false ~clear_follow_up:true;
       atomic_append_with_reopen "queued append adopts remote day and follows its tail" ~remote_day:true;
       T.database_case "journal catalog keeps submitted page shadow" submitted_append_page_shadow_stays_in_journal_index;
       Alcotest.test_case "retired Capture keeps queued content" `Quick retired_capture_keeps_queued_content]

@@ -2492,9 +2492,21 @@ let status_entity database = function
 ;;
 
 let task_class_ident = "logseq.class/Task"
+let todo_status_ident = "logseq.property/status.todo"
 
 let task_class_uuid database =
   Option.bind (entity_of_ident database task_class_ident) (uuid_of_entity database)
+;;
+
+let todo_status_uuid database =
+  Option.bind (entity_of_ident database todo_status_ident) (uuid_of_entity database)
+;;
+
+let append_task_status database changes_task_tag (node : Types.append_node) =
+  match node.task_status with
+  | Some _ as status -> status
+  | None when changes_task_tag node.uuid -> todo_status_uuid database
+  | None -> None
 ;;
 
 let task_status_of_datoms database datoms =
@@ -3255,7 +3267,7 @@ let record_changes_task_tag ?cache ?(submitted = false) (record : outbox_record)
   fun uuid ->
     let target =
       match record.mutation with
-      | Types.Append_journal _ -> insert_temp_id uuid
+      | Types.Append_journal _ | Insert_blocks _ -> insert_temp_id uuid
       | _ -> Graph.Uuid.to_string uuid
     in
     Uuid_map.mem target (Lazy.force targets)
@@ -3685,7 +3697,9 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                 let inserted=inserted_block ?cache authoritative ~target:uuid ~parent ~page
                   ~orders:(match cache with Some cache->cached_insert_orders cache record|None->assigned_orders record)
                   ~now:record.intent_time_ms leaf |> Option.get in
-                let properties=match node.task_status with None->inserted.block.properties
+                let changes_task_tag = record_changes_task_tag ?cache ~submitted:true record in
+                let task_status = append_task_status authoritative changes_task_tag node in
+                let properties=match task_status with None->inserted.block.properties
                   |Some status->(match status_entity authoritative (Types.Status_uuid status) with None->inserted.block.properties
                     |Some entity->set_property_values ?cache authoritative "logseq.property/status"
                       [Datascript.Ref entity] inserted.block.properties) in
@@ -3698,7 +3712,7 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                 let refs = Option.to_list node.bot_page in
                 let tags = inserted.block.tags in
                 let tags =
-                  if not (record_changes_task_tag ?cache ~submitted:true record uuid)
+                  if not (changes_task_tag uuid)
                   then tags
                   else
                     (match task_class_uuid authoritative with
@@ -3706,7 +3720,7 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                      | Some task -> task :: tags)
                   |> List.sort_uniq Graph.Uuid.compare
                 in
-                Some{inserted with block={inserted.block with properties; tags; refs};task_status=Option.map(fun id->Types.Status_uuid id)node.task_status})
+                Some{inserted with block={inserted.block with properties; tags; refs};task_status=Option.map(fun id->Types.Status_uuid id)task_status})
            | Insert_blocks { parent; tree; asset; _ } ->
              let page =
                match record.effect_footprint.page_uuids with
@@ -3726,6 +3740,23 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
               with
               | Some inserted ->
                 (match asset with
+                 | None when record_changes_task_tag ?cache ~submitted:true record uuid ->
+                   (match entity_of_ident authoritative todo_status_ident with
+                   | None -> Some inserted
+                   | Some status ->
+                   let properties =
+                     set_property_values ?cache authoritative "logseq.property/status"
+                       [ Datascript.Ref status ] inserted.block.properties
+                   in
+                   let tags =
+                     Option.to_list (task_class_uuid authoritative) @ inserted.block.tags
+                     |> List.sort_uniq Graph.Uuid.compare
+                   in
+                   Some { inserted with
+                     block = { inserted.block with properties; tags }
+                   ; task_status = Option.map (fun id -> Types.Status_uuid id)
+                         (uuid_of_entity authoritative status)
+                   })
                  | None -> Some inserted
                  | Some asset ->
                    let properties =
@@ -6215,6 +6246,7 @@ let existing_capture_creator database creator =
 
 let rec local_operations
       ?(changes_task_tag = fun _ -> true)
+      ?(bot_follow_up = fun _ -> false)
       ?append_creator
       ~append_create
       ~fingerprint:_
@@ -6269,6 +6301,11 @@ let rec local_operations
           | Some page -> Datascript.Add (node_ref, "block/refs", Ref_to (uuid_lookup page)) :: fields
         in
         let fields = match node.task_status with
+          | None when bot_follow_up node.uuid ->
+            Datascript.
+              (Add (node_ref, "block/tags", Ref_to (Ident task_class_ident))
+               :: Add (node_ref, "logseq.property/status", Ref_to (Ident todo_status_ident))
+               :: fields)
           | None -> fields
           | Some _ when changes_task_tag node.uuid ->
             Datascript.Add (node_ref, "block/tags", Ref_to (Ident task_class_ident)) :: fields
@@ -6320,6 +6357,11 @@ let rec local_operations
       add_tree ~parent_ref:(uuid_lookup parent) tree
       @
         (match asset with
+        | None when bot_follow_up tree.uuid ->
+          let entity = uuid_temp "overlay-insert" tree.uuid in
+          [ Datascript.Add (entity, "block/tags", Ref_to (Ident task_class_ident))
+          ; Datascript.Add (entity, "logseq.property/status", Ref_to (Ident todo_status_ident))
+          ]
         | None -> []
         | Some asset ->
           let entity = uuid_temp "overlay-insert" tree.uuid in
@@ -6411,9 +6453,16 @@ let rec local_operations
   operations
 ;;
 
+let record_bot_follow_up (record : outbox_record) =
+  match record.mutation with
+  | Types.Insert_blocks { asset = None; _ } | Append_journal _ -> record_changes_task_tag record
+  | _ -> fun _ -> false
+;;
+
 let record_operations (record : outbox_record) =
   local_operations
     ~changes_task_tag:(record_changes_task_tag record)
+    ~bot_follow_up:(record_bot_follow_up record)
     ?append_creator:record.append_creator
     ~append_create:record.append_create
     ~fingerprint:record.fingerprint
@@ -6427,6 +6476,7 @@ let record_operations (record : outbox_record) =
 
 let normalized_transaction_in
       ?changes_task_tag
+      ?bot_follow_up
       ?append_creator
       ~append_create
       authoritative_database
@@ -6440,6 +6490,7 @@ let normalized_transaction_in
   =
   local_operations
     ?changes_task_tag
+    ?bot_follow_up
     ?append_creator
     ~append_create
     ~fingerprint
@@ -7253,6 +7304,39 @@ let dependency_shadows_for database (record:outbox_record) =
   dependency_shadows_for_snapshot ?append_page (snapshot_of_database database) record.mutation
 ;;
 
+let bot_follow_ups context mutation =
+  let database = Option.get context.read_snapshot.authoritative_database in
+  let is_bot_root (value : Types.block_record) =
+      let root = value.block in
+      not root.bot_authored
+      && Graph.Uuid.equal root.parent root.page
+      && not (List.exists (fun (property : Graph.property_summary) ->
+        property.ident = "logseq.property.node/display-type" && property.values <> [])
+          root.properties)
+      && List.exists (bot_page_exists database) root.refs
+      && Option.exists (fun (page : Types.page_record) ->
+        match page.page.kind with Graph.Journal_page _ -> not page.page.recycled | _ -> false)
+           (read_page context root.page)
+  in
+  let children =
+    match mutation with
+    | Types.Append_journal { root; _ }
+      when Option.exists (bot_page_exists database) root.bot_page ->
+      Rrbvec.to_seq root.children |> Seq.map (fun (node : Types.append_node) -> node.uuid)
+    | Types.Insert_blocks { parent; asset = None; tree; _ }
+      when Option.exists is_bot_root (read_block context parent) -> Seq.return tree.uuid
+    | _ -> Seq.empty
+  in
+  let children =
+    if Option.is_some (todo_status_uuid database)
+       && Option.is_some (task_class_uuid database)
+    then Seq.fold_left (fun ids uuid -> Uuid_map.add (Graph.Uuid.to_string uuid) () ids)
+           Uuid_map.empty children
+    else Uuid_map.empty
+  in
+  fun uuid -> Uuid_map.mem (Graph.Uuid.to_string uuid) children
+;;
+
 let local_candidate_record
       database
       context
@@ -7282,6 +7366,7 @@ let local_candidate_record
   ; mutation
   ; normalized_transaction =
       normalized_transaction_in
+        ~bot_follow_up:(bot_follow_ups context mutation)
         ?append_creator
         (authoritative_database database)
         ~append_create
@@ -8494,16 +8579,28 @@ let promised_bot_page_satisfied (node : Types.append_node) (value : Types.block_
   Option.for_all (fun page -> List.exists (Graph.Uuid.equal page) value.block.refs) node.bot_page
 ;;
 
-let authoritative_satisfies_record database (record : outbox_record) =
-  let tag_satisfied =
-    promised_task_tag_satisfied database (record_changes_task_tag ~submitted:true record)
-  in
+let promised_follow_up_satisfied database changes_task_tag ~read uuid =
+  not (changes_task_tag uuid)
+  || (read uuid
+      |> option_satisfies (fun (value : Types.block_record) ->
+        value.task_status =
+          Option.map (fun id -> Types.Status_uuid id) (todo_status_uuid database)
+        && promised_task_tag_satisfied database changes_task_tag ~present:true value))
+;;
+
+let authoritative_satisfies_record database ~status_superseded (record : outbox_record) =
+  let changes_task_tag = record_changes_task_tag ~submitted:true record in
+  let tag_satisfied = promised_task_tag_satisfied database changes_task_tag in
   match record.mutation with
   | Types.Append_journal{root;journal_day;_}->
     let rec matches parent (node:Types.append_node)=match block_of_database database node.uuid with
       | Some value->(match parent with None->true|Some parent->value.block.parent=parent)
-        && value.block.title=append_block_title node && value.task_status=Option.map(fun id->Types.Status_uuid id)node.task_status
-        && tag_satisfied ~present:true value
+        && value.block.title=append_block_title node
+        && (status_superseded node.uuid
+            || (value.task_status =
+                Option.map (fun id -> Types.Status_uuid id)
+                  (append_task_status database changes_task_tag node)
+                && tag_satisfied ~present:true value))
         && promised_bot_page_satisfied node value
         && Rrbvec.for_all(matches(Some node.uuid))node.children
       | None->false in
@@ -8584,6 +8681,16 @@ let rec authoritative_tree_satisfies database ~later ~parent (tree : Types.block
 
 let accepted_record_satisfied database records (record : outbox_record) =
   let later = List.filter (fun later -> later.sequence > record.sequence) records in
+  let status_changes = lazy (
+    List.fold_left (fun changes (later : outbox_record) ->
+      match later.mutation with
+      | Set_task_status { block; _ } | Clear_task_status { block; _ } ->
+        Uuid_map.add (Graph.Uuid.to_string block) () changes
+      | _ -> changes) Uuid_map.empty later)
+  in
+  let status_superseded uuid =
+    Uuid_map.mem (Graph.Uuid.to_string uuid) (Lazy.force status_changes)
+  in
   if
     List.exists
       (fun (later : outbox_record) -> mutation_supersedes record.mutation later.mutation)
@@ -8600,6 +8707,10 @@ let accepted_record_satisfied database records (record : outbox_record) =
     match record.mutation with
     | Types.Insert_blocks { parent; tree; asset; _ } ->
       authoritative_tree_satisfies database ~later ~parent tree
+      && (status_superseded tree.uuid
+          || promised_follow_up_satisfied database
+               (record_changes_task_tag ~submitted:true record)
+               ~read:(block_of_database database) tree.uuid)
       && authoritative_import_matches
            database
            ~parent
@@ -8616,7 +8727,7 @@ let accepted_record_satisfied database records (record : outbox_record) =
                      && Option.is_some metadata.replace_reference
                    | _ -> false)
                 later)
-    | _ -> authoritative_satisfies_record database record)
+    | _ -> authoritative_satisfies_record database ~status_superseded record)
 ;;
 
 let outbox_transition_member ~include_dependencies (record : outbox_record) =
@@ -10198,15 +10309,17 @@ let rec logical_tree_is_present snapshot ~parent (tree : Types.block_tree) =
 ;;
 
 let logical_snapshot_satisfies_record snapshot (record : outbox_record) =
-  let tag_satisfied =
-    promised_task_tag_satisfied
-      (Option.get snapshot.authoritative_database) (record_changes_task_tag record)
-  in
+  let database = Option.get snapshot.authoritative_database in
+  let changes_task_tag = record_changes_task_tag record in
+  let tag_satisfied = promised_task_tag_satisfied database changes_task_tag in
   match record.mutation with
   | Types.Append_journal{root;journal_day;_}->
     let rec matches parent (node:Types.append_node)=match logical_block_at snapshot node.uuid with
       | Some value->(match parent with None->true|Some parent->value.block.parent=parent)
-        && value.block.title=append_block_title node && value.task_status=Option.map(fun id->Types.Status_uuid id)node.task_status
+        && value.block.title=append_block_title node
+        && value.task_status =
+           Option.map (fun id -> Types.Status_uuid id)
+             (append_task_status database changes_task_tag node)
         && tag_satisfied ~present:true value
         && promised_bot_page_satisfied node value
         && Rrbvec.for_all(matches(Some node.uuid))node.children
@@ -10229,7 +10342,9 @@ let logical_snapshot_satisfies_record snapshot (record : outbox_record) =
     logical_tree_is_present snapshot ~parent tree
     &&
       (match asset with
-      | None -> true
+      | None ->
+        promised_follow_up_satisfied database changes_task_tag
+          ~read:(logical_block_at snapshot) tree.uuid
       | Some asset ->
         (asset.replace_reference = None
          || logical_block_at snapshot parent
@@ -10585,6 +10700,7 @@ let replan_queued_ordinary database authoritative_database records =
                  normalized_transaction =
                    normalized_transaction_in
                      ~changes_task_tag:(record_changes_task_tag record)
+                     ~bot_follow_up:(record_bot_follow_up record)
                      ?append_creator
                      authoritative_database
                      ~append_create
