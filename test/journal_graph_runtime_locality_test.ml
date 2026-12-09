@@ -6512,6 +6512,13 @@ let test_child_unknown_wire_survives_reset ?(status=false) () =
   let original=if not status then (
     ignore(Runtime.receive_mutation runtime insert W.Outcome_unknown); original)
     else (
+      let command,_=Rrbvec.nth (Production_runtime.retained_child_chains runtime) 0 in
+      let command={command with task_state=No_status;status_confirmation=true;
+        status_intent_revision=Int64.succ command.status_intent_revision} in
+      let insert=Production_runtime.submit runtime (Create_child command)
+        |> fun output->only "retargeted child keeps its insertion" output.Runtime.requests in
+      Runtime.bind_mutation runtime insert ~presentation ~intent:(W.Mutation_intent original)
+      |> Result.get_ok;
       let child=uuid "a1000000-0000-4000-9000-000000000081" in
       let target={record with block={block with uuid=child;title="Stable child";parent=block_uuid};task_status=None} in
       let receipt=(let receipt_request_id=insert in let packet=((Logseq_db_worker_contract.Worker_pure_mutation.For_worker.commit ~mutation_id:(mutation_id) ~status:(Worker_pure_data.V2_applied) ~generation:("generation:v1:1:1") ~before:("projection:v1:0") ~after:("projection:v1:1"))) in
@@ -6588,8 +6595,8 @@ let test_binding_preserves_construction_and_status_errors () =
       (Ok (Read.For_worker.task_status_catalog ~property_uuid:(Some page_uuid)
         ~default_status:None ~items:[] ~next:None))
     | _ -> failwith "Expected task status catalog"))));
-  check_cause "This task status is unavailable. Choose another status before saving."
-    (Runtime.bind_mutation runtime request ~presentation ~intent)
+  Alcotest.(check bool) "catalog refresh preserves the admitted insertion choice" true
+    (Result.is_ok (Runtime.bind_mutation runtime request ~presentation ~intent))
 ;;
 
 let test_child_typed_insert_admission () =
@@ -6599,7 +6606,7 @@ let test_child_typed_insert_admission () =
   let expected=W.mutation_intent Worker_producer.session
     ~mutation_id:(uuid "a1000000-0000-4000-a000-000000000081")
     (W.Insert_blocks{parent=block_uuid;roots=[{uuid=uuid "a1000000-0000-4000-9000-000000000081";title="Stable child";children=[]}];
-      initial_task_status=None;
+      initial_task_status=Some (uuid "00000002-1615-5853-7700-000000000000");
       preconditions={blocks=[block_uuid,"block-detail-1"];pages=[];scopes=[Worker_pure_data.V2_children_scope block_uuid,"scope-children-1"]}}) |> Result.get_ok in
   Alcotest.(check bytes) "child insertion preserves its actual typed durable payload"
     (W.encode_durable_intent(W.Mutation_intent expected))(W.encode_durable_intent actual);

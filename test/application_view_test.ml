@@ -1849,11 +1849,6 @@ let run_favorites_native_visibility
           let rejected code message=Wire.Rejected(Logseq_db_worker.Error.create
             ~code ~message ~details:[] |> Result.get_ok)in
           let commit_status mutation_id block value =
-            if detail_capture=Some "status-rejected" then (
-              Alcotest.(check bool) "status failure belongs to the already inserted child"true
-                (List.exists(fun(_,root)->root.Worker_pure_data.uuid=block)(Atomic.get detail_captures));
-              Atomic.set status_writes(Atomic.get status_writes @ [value]);
-              rejected (Invalid_request) ("Fixture child status rejected"))else (
             Alcotest.(check string) "status mutation keeps target UUID"
               (G.Uuid.to_string (uuid 1)) (G.Uuid.to_string block);
             Atomic.set status_writes (Atomic.get status_writes @ [ value ]);
@@ -1864,7 +1859,7 @@ let run_favorites_native_visibility
             then rejected ((if durable_status=Some `Conflict then Conflict else Invalid_request)) ("Fixture status write failed")
             else (
               Atomic.set status_value value;
-              committed (mutation_id)))
+              committed (mutation_id))
           in
           let mutation_id=Wire.mutation_id source.intent in
           let outcome=match source.intent with
@@ -1911,7 +1906,7 @@ let run_favorites_native_visibility
                 rejected ((if durable_delete=Some `Conflict then Conflict else Invalid_request)) ("Fixture delete failed")
               else committed (mutation_id)
             | Wire.Set_task_status { block; status; _ }
-              when Option.is_some status_scenario || detail_capture=Some "status-rejected" ->
+              when Option.is_some status_scenario ->
               let value =
                 List.find_map
                   (fun (slug, (d : G.task_status_definition)) ->
@@ -1921,11 +1916,14 @@ let run_favorites_native_visibility
               in
               commit_status mutation_id block (Some value)
             | Wire.Clear_task_status { block; _ }
-              when Option.is_some status_scenario || detail_capture=Some "status-rejected" ->
+              when Option.is_some status_scenario ->
               commit_status mutation_id block None
-            | Wire.Insert_blocks { parent; roots = [ root ]; _ }
+            | Wire.Insert_blocks { parent; roots = [ root ]; initial_task_status; _ }
               when Option.is_some detail_capture ->
-
+              if detail_capture = Some "initial-status" then
+                Alcotest.(check (option string)) "selected status is part of the initial write"
+                  (Some (G.Uuid.to_string (status_uuid "todo")))
+                  (Option.map G.Uuid.to_string initial_task_status);
               Atomic.incr child_attempts;
               while not (Atomic.get child_release) do
                 Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
@@ -3086,7 +3084,7 @@ let run_favorites_native_visibility
             if
               List.mem
                 scenario
-                [ "attachments"; "status-rejected"; "attachment-only"; "offscreen-attachments"; "selection-error"; "picker-owner"; "retry-imports"; "attachment-limit"; "interrupted-imports" ]
+                [ "attachments"; "initial-status"; "attachment-only"; "offscreen-attachments"; "selection-error"; "picker-owner"; "retry-imports"; "attachment-limit"; "interrupted-imports" ]
             then (
               dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Files")));
               let adapter, request =
@@ -3214,7 +3212,7 @@ let run_favorites_native_visibility
                 (Atomic.get child_attempts);
               open_capture ();
               edit "New root draft");
-            if scenario="status-rejected"then dispatch(Lui_protocol.Press(Option.get(find "accessibility-label" "Task")));
+            if scenario="initial-status"then dispatch(Lui_protocol.Press(Option.get(find "accessibility-label" "Task")));
             dispatch (Lui_protocol.Press (send ()));
             wait "child command is admitted" (fun () -> Atomic.get child_attempts = 1);
             if scenario = "duplicate"
@@ -3244,10 +3242,6 @@ let run_favorites_native_visibility
               dispatch (Lui_protocol.Press (send ())));
             wait "one committed child is retained" (fun () ->
               List.length (Atomic.get detail_captures) = 1);
-            if scenario="status-rejected"then (
-              wait "known rejected status completes both actual ACKs"(fun()->Atomic.get typed_status_acks=2);
-              wait "applied creation does not remain in Saving"(fun()->Option.is_none(find "text" "Saving…"));
-              Alcotest.(check bool) "status failure adds no user Retry"true(Option.is_none(find "text" "Retry")));
             let parent, child = List.hd (Atomic.get detail_captures) in
             Alcotest.(check string)
               "Send targets current Detail root"
@@ -3388,16 +3382,11 @@ let run_favorites_native_visibility
             then (
               wait "completion closes the entire Detail Composer after durable ACK" (fun () ->
                 Option.is_none (find "accessibility-identifier" "journal-append-composer"));
-              Alcotest.(check int) "child UI consumed each durable outcome" (if scenario="failure" || scenario="status-rejected" then 2 else 1)
+              Alcotest.(check int) "child UI consumed each durable outcome" (if scenario="failure" then 2 else 1)
                 (Atomic.get typed_status_acks);
-              Alcotest.(check int) "child writes use the typed channel" (if scenario="failure" || scenario="status-rejected" then 2 else 1)
+              Alcotest.(check int) "child writes use the typed channel" (if scenario="failure" then 2 else 1)
                 (Atomic.get typed_status_mutations);
               Alcotest.(check bool) "child completion used canonical confirmation" true (Atomic.get typed_status_confirms>=1);
-              if scenario="status-rejected"then (
-                dispatch(Lui_protocol.Press(Option.get(find "text" "Diagnostics")));
-                wait "known failed status remains in existing Diagnostics" (fun () ->
-                  Option.is_some (find "text" "Fixture child status rejected"));
-                dispatch(Lui_protocol.Press(Option.get(find "accessibility-identifier" "journal-diagnostics-close"))));
               if scenario = "selection-error" then (
                 open_capture ();
                 Alcotest.(check bool) "completed Detail retires picker failure" true
@@ -9122,7 +9111,7 @@ let () =
           ; "attachment-limit"
           ; "interrupted-imports"
           ; "legacy-interrupted"
-          ; "status-rejected"
+          ; "initial-status"
           ] )
     ; ( "Capture attachment imports"
       , [ Alcotest.test_case "durable draft lock failure prevents dispatch" `Quick
