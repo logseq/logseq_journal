@@ -1822,8 +1822,12 @@ struct JournalSheetDismissButton: SwiftUI.View {
             .animation(.easeOut(duration: 0.15), value: scrollVisible)
             .padding(.trailing, 20)
           Spacer(minLength: 0)
-          circularButton(systemName: "square.and.pencil", label: "Capture",
-            identifier: "journal-capture-open", enabled: captureEnabled, action: "capture")
+          // Read-only detail pages (code reader) have no capture target; a
+          // permanently disabled capture button would be dead weight there.
+          if !detail || captureEnabled {
+            circularButton(systemName: "square.and.pencil", label: "Capture",
+              identifier: "journal-capture-open", enabled: captureEnabled, action: "capture")
+          }
         } else {
           Spacer(minLength: 0)
         }

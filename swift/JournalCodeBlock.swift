@@ -22,9 +22,8 @@ enum JournalCodeBlock {
     }
   }
 
-  // Shared copy behavior for the preview button and the reader options menu:
-  // clipboard write, transient checkmark feedback, accessibility announcement
-  // and failure alert state.
+  // Shared copy behavior for the preview button: clipboard write, transient
+  // checkmark feedback, accessibility announcement and failure alert state.
   @MainActor @Observable
   final class Copier {
     private(set) var copiedAt: ContinuousClock.Instant?
@@ -130,41 +129,17 @@ enum JournalCodeBlock {
     }
   }
 
+  // Content only: the detail chrome owns the navigation title, options menu
+  // and copy feedback, exactly like every other detail page.
   struct Reader: View {
     let source: Source
-    @State private var copier = Copier()
 
     var body: some View {
       ScrollView {
         NumberedLines(lines: source.lines[...], language: source.language, selectable: true)
       }
       .background(.background)
-      .navigationTitle("Code")
-      #if os(iOS)
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar(.visible, for: .navigationBar)
-      .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-          Menu {
-            Button {
-              copier.copy(source.text)
-            } label: {
-              Label("Copy", systemImage: "doc.on.doc")
-            }
-          } label: {
-            Image(systemName: copier.copiedAt == nil ? "ellipsis" : "checkmark")
-              .frame(width: 44, height: 44)
-              .contentShape(Rectangle())
-          }
-          .accessibilityLabel("Block options")
-          .accessibilityIdentifier("journal-code-reader-options")
-        }
-      }
-      #endif
       .accessibilityIdentifier("journal-code-reader")
-      .alert("Couldn’t copy code", isPresented: $copier.copyFailed) {
-        Button("OK", role: .cancel) { }
-      }
     }
   }
 

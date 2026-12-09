@@ -193,6 +193,7 @@ let detail
       ?(platform = "")
       ?on_scroll_down
       ?(scroll_visible = true)
+      ?(title = "")
       ~capture_enabled
       ~on_capture
       ~copy_enabled
@@ -217,7 +218,7 @@ let detail
     Ui.Native_widget.widget
       chrome
       ~key:(Ui.Key.string "journal-detail-header")
-      ~props:(props ~mode:"detail" ~title:"" ())
+      ~props:(props ~mode:"detail" ~title ())
       ~on_event:(fun _ -> ())
       ~children:[ V.Body.Private.to_widget body; options ]
       ()
