@@ -24,12 +24,12 @@ module Json = struct
     { mode : string; title : string option [@default None]; connecting : bool option [@default None]; controls : bool option [@default None]
     ; text : string option [@default None]; id : string option [@default None]; level : int option [@default None]
     ; canChoose : bool option [@default None]; loading : bool option [@default None]; initial : bool option [@default None]; active : bool option [@default None]; value : float option [@default None]; message : string option [@default None]
-    ; composerOpen : bool option [@default None]; visible : bool option [@default None] }
+    ; composerOpen : bool option [@default None]; visible : bool option [@default None]; captureAvailable : bool option [@default None] }
   [@@deriving yojson]
 end
 
-let props ~mode ?title ?connecting ?controls ?text ?id ?level ?canChoose ?loading ?initial ?active ?value ?message ?composerOpen ?visible () : Json.props =
-  { mode; title; connecting; controls; text; id; level; canChoose; loading; initial; active; value; message; composerOpen; visible }
+let props ~mode ?title ?connecting ?controls ?text ?id ?level ?canChoose ?loading ?initial ?active ?value ?message ?composerOpen ?visible ?captureAvailable () : Json.props =
+  { mode; title; connecting; controls; text; id; level; canChoose; loading; initial; active; value; message; composerOpen; visible; captureAvailable }
 ;;
 
 let chrome =
@@ -193,6 +193,8 @@ let detail
       ?(platform = "")
       ?on_scroll_down
       ?(scroll_visible = true)
+      ?(title = "")
+      ?(capture_available = true)
       ~capture_enabled
       ~on_capture
       ~copy_enabled
@@ -217,7 +219,7 @@ let detail
     Ui.Native_widget.widget
       chrome
       ~key:(Ui.Key.string "journal-detail-header")
-      ~props:(props ~mode:"detail" ~title:"" ())
+      ~props:(props ~mode:"detail" ~title ())
       ~on_event:(fun _ -> ())
       ~children:[ V.Body.Private.to_widget body; options ]
       ()
@@ -233,6 +235,7 @@ let detail
         (props
            ~mode:"detail-bottom-bar"
            ~controls:capture_enabled
+           ~captureAvailable:capture_available
            ~visible:scroll_visible
            ?text:copy_feedback
            ())
@@ -247,11 +250,12 @@ let detail
     bottom_controls
       ~key:"journal-detail-bottom-controls"
       ~controls:(V.row ~spacing:16.
-        [ (match copy_feedback with
-           | None -> V.spacer ()
-           | Some message ->
-             V.text message |> V.semantics ~properties:(Ui.Semantics.create ~live_region:true ()) )
-        ; V.spacer (); capture ])
+        ((match copy_feedback with
+          | None -> V.spacer ()
+          | Some message ->
+            V.text message |> V.semantics ~properties:(Ui.Semantics.create ~live_region:true ()) )
+         :: V.spacer ()
+         :: (if capture_available then [ capture ] else [])))
       content
 ;;
 

@@ -114,6 +114,8 @@ val detail
   :  ?platform:string
   -> ?on_scroll_down:Journal_view.Event.Handler.t
   -> ?scroll_visible:bool
+  -> ?title:string
+  -> ?capture_available:bool
   -> capture_enabled:bool
   -> on_capture:Journal_view.Event.Handler.t
   -> copy_enabled:bool

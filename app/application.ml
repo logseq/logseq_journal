@@ -215,7 +215,7 @@ type detail_copy_phase =
   | Copied
   | Copy_failed_detail of string
 
-type copy_format = Subtree | Block_reference
+type copy_format = Subtree | Block_reference | Code
 
 type detail_copy_feedback =
   { copy_scope : string
@@ -2839,6 +2839,7 @@ type command =
   | Timeline_delete of string
   | Detail_delete of string
   | Copy_block of copy_format * string
+  | Copy_code
   | Favorite_copy of copy_format * string
   | Timeline_open_block of string
   | Timeline_open_code of string
@@ -3729,7 +3730,22 @@ module Detail_outline = struct
   ;;
 end
 
-let code_reader_page ~text ~language =
+let copy_feedback_text scope (feedback : detail_copy_feedback) =
+  if feedback.copy_scope <> scope
+  then None
+  else
+    Some
+      (match feedback.copy_format, feedback.copy_phase with
+       | Subtree, Copying -> "Copying block and descendants…"
+       | Subtree, Copied -> "Copied block and descendants"
+       | Block_reference, Copying -> "Copying block reference…"
+       | Block_reference, Copied -> "Copied block reference"
+       | Code, Copying -> "Copying code…"
+       | Code, Copied -> "Copied code"
+       | _, Copy_failed_detail message -> "Copy failed: " ^ message)
+;;
+
+let code_reader_page ~platform ~copy_enabled ~copy_feedback ~on_copy ~text ~language =
   let code =
     `Assoc
       (("text", `String text)
@@ -3740,10 +3756,24 @@ let code_reader_page ~text ~language =
   let payload =
     Yojson.Safe.to_string (`Assoc [ "mode", `String "code-reader"; "code", code ])
   in
-  V.of_lui
-    (Journal_lui_native.mount ~key:"code-reader" ~payload ~children:[]
-       Journal_lui_native.chrome_identifier)
-  |> V.Body.static
+  let content =
+    V.of_lui
+      (Journal_lui_native.mount ~key:"code-reader" ~payload ~children:[]
+         Journal_lui_native.chrome_identifier)
+    |> V.Body.static
+  in
+  content
+  |> Journal_header.detail
+       ~platform
+       ~title:"Code"
+       ~scroll_visible:false
+       ~capture_available:false
+       ~capture_enabled:false
+       ~on_copy
+       ~copy_enabled
+       ~copy_feedback
+       ~on_capture:(Ui.Event.Handler.create (fun _ -> ()))
+       ~on_scroll_down:(Ui.Event.Handler.create (fun _ -> ()))
 ;;
 
 let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_completed dispatch =
@@ -3776,14 +3806,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
     { content; scope
     ; enabled = state.write_enabled && state.pending_delete = None && state.pending_status = None
     ; copy_enabled = state.graph_ready && Option.is_some detail
-    ; copy_feedback = Option.bind state.detail_copy_feedback (fun feedback ->
-        if feedback.copy_scope <> scope then None else Some
-          (match feedback.copy_format, feedback.copy_phase with
-           | Subtree, Copying -> "Copying block and descendants…"
-           | Subtree, Copied -> "Copied block and descendants"
-           | Block_reference, Copying -> "Copying block reference…"
-           | Block_reference, Copied -> "Copied block reference"
-           | _, Copy_failed_detail message -> "Copy failed: " ^ message))
+    ; copy_feedback = Option.bind state.detail_copy_feedback (copy_feedback_text scope)
     ; import_request = Journal_asset_import.file_request ~id:0
     ; import_completion = state.import_completion
     ; render_title = Journal_model.Title.render ~reference_style:Linked
@@ -4715,24 +4738,45 @@ let start
         (match result with Ok result->Copy.Completed(ticket,result)|Error message->Copy.Read_failed(ticket,message))) in
       schedule_copy_read owner query outcome completed
   in
+  let copy_feedback_active state =
+    Option.is_some (Journal_routes.detail state.routes)
+    || Option.is_some (Journal_routes.code_detail state.routes)
+  in
+  (* Owner allocation is synchronous: the copy pipeline callbacks match on
+     copy_owner, and the effect list elements evaluate in unspecified order. *)
+  let prepare_copy_owner () =
+    cancel_copy ();
+    copy_sequence := Int64.succ !copy_sequence;
+    let owner = !state_ref.graph_state.generation, !copy_sequence in
+    copy_owner := Some owner;
+    owner
+  in
+  let begin_copy_feedback copy_format owner =
+    set_state (fun state ->
+      { state with detail_copy_feedback =
+          if copy_feedback_active state
+          then Some
+            { copy_scope = Detail_outline.scope state.routes; copy_owner = owner
+            ; copy_format; copy_phase = Copying }
+          else None })
+  in
   let begin_copy copy_format block_id =
     match Logseq_db_types.Graph_types.Uuid.of_string block_id with
     | Error _ -> Effect.ignore
     | Ok root ->
-      cancel_copy ();
-      copy_sequence := Int64.succ !copy_sequence;
-      let owner = !state_ref.graph_state.generation, !copy_sequence in
-      copy_owner := Some owner;
+      let owner = prepare_copy_owner () in
       Effect.many
-        [ set_state (fun state ->
-            { state with detail_copy_feedback =
-                Option.map (fun _ ->
-                  { copy_scope = Detail_outline.scope state.routes; copy_owner = owner
-                  ; copy_format; copy_phase = Copying })
-                  (Journal_routes.detail state.routes) })
+        [ begin_copy_feedback copy_format owner
         ; (match copy_format with
            | Subtree -> copy_transition owner (Start root)
-           | Block_reference -> write_clipboard owner (Journal_model.reference root)) ]
+           | Block_reference -> write_clipboard owner (Journal_model.reference root)
+           | Code -> Effect.ignore) ]
+  in
+  let begin_copy_code text =
+    let owner = prepare_copy_owner () in
+    Effect.many
+      [ begin_copy_feedback Code owner
+      ; write_clipboard owner text ]
   in
   let media_projection_changes=ref(fun (_:Worker_pure_data.change_window list)->()) in
   let graph_runtime_cell = graph_ref (fun () ->
@@ -8584,6 +8628,10 @@ let start
         | None -> Option.is_some (block_in_timeline snapshot.timeline block_id)
       in
       if exists && snapshot.graph_ready then begin_copy format block_id else Effect.ignore
+    | Copy_code ->
+      (match Journal_routes.code_detail snapshot.routes with
+       | Some (text, _) when snapshot.graph_ready -> begin_copy_code text
+       | _ -> Effect.ignore)
     | Favorite_copy (format, membership_id) when snapshot.graph_ready ->
       (match
          Rrbvec.find_opt
@@ -9661,8 +9709,15 @@ let start
                        in
                        (match Journal_routes.code_detail focused.routes with
                         | Some (text, language) ->
+                          let scope = Detail_outline.scope focused.routes in
                           Journal_view.mount
-                            (code_reader_page ~text ~language
+                            (code_reader_page
+                               ~platform:focused.environment.platform
+                               ~copy_enabled:focused.graph_ready
+                               ~copy_feedback:
+                                 (Option.bind focused.detail_copy_feedback (copy_feedback_text scope))
+                               ~on_copy:(Ui.Event.Handler.create (fun _ -> dispatch.send Copy_code))
+                               ~text ~language
                              |> operation_feedback
                                   ~scope:("detail:" ^ entry.id)
                                   ~state:focused

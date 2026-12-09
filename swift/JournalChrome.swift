@@ -424,6 +424,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let loadingPageIDs: [String]?
     let ownerID: String?
     let visible: Bool?
+    let captureAvailable: Bool?
     let sheetEpoch: Int?
     let filterOwner: Int?
     let filterNames: [String]?
@@ -1701,6 +1702,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
     let content: AnyView
     let favorites: Bool
     let captureEnabled: Bool
+    let captureAvailable: Bool
     let composerOpen: Bool
     let detail: Bool
     let scrollVisible: Bool
@@ -1822,8 +1824,12 @@ struct JournalSheetDismissButton: SwiftUI.View {
             .animation(.easeOut(duration: 0.15), value: scrollVisible)
             .padding(.trailing, 20)
           Spacer(minLength: 0)
-          circularButton(systemName: "square.and.pencil", label: "Capture",
-            identifier: "journal-capture-open", enabled: captureEnabled, action: "capture")
+          // Read-only detail pages (code reader) have no capture target; a
+          // permanently disabled capture button would be dead weight there.
+          if captureAvailable {
+            circularButton(systemName: "square.and.pencil", label: "Capture",
+              identifier: "journal-capture-open", enabled: captureEnabled, action: "capture")
+          }
         } else {
           Spacer(minLength: 0)
         }
@@ -2263,6 +2269,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         if let favorites = properties?.active, let captureEnabled = properties?.controls,
           context.childIDs.count == 1 {
           BottomBar(content: child(0), favorites: favorites, captureEnabled: captureEnabled,
+                    captureAvailable: true,
                     composerOpen: properties?.composerOpen == true, detail: false,
                     scrollVisible: properties?.visible != false,
                     feedback: nil) { action in
@@ -2274,6 +2281,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
         #if os(iOS)
         if let captureEnabled = properties?.controls, context.childIDs.count == 1 {
           BottomBar(content: child(0), favorites: false, captureEnabled: captureEnabled,
+                    captureAvailable: properties?.captureAvailable ?? true,
                     composerOpen: false, detail: true,
                     scrollVisible: properties?.visible != false,
                     feedback: properties?.text) { action in
