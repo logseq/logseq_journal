@@ -2395,7 +2395,7 @@ let test_host_durable_recovery_confirmation_ack () =
          ~local_minute_of_day:0 |> Result.get_ok} in
     let insert=W.Insert_blocks{parent=Test_support.authoritative_block_uuid;
       roots=[{uuid=child;title=command.source;children=[]}];
-      initial_task_status=None;
+      initial_task_status=Some status;
       preconditions={blocks=[Test_support.authoritative_block_uuid,parent_revision];pages=[];
         scopes=[Worker_pure_data.V2_children_scope Test_support.authoritative_block_uuid,parent_summary.scope_revision]}} in
     let initial=Child.initial (Create_child {command;page;resolved_status=Some status;insert}) |> Result.get_ok in
@@ -2447,7 +2447,7 @@ let test_host_durable_recovery_confirmation_ack () =
       | [action] -> drive (fuel-1) next action
       | _ -> failwith "actual Child returned unexpected instructions" in
     ignore(drive 24 initial (Child.Write (0,1L)));
-    require(!writes=2 && !acks=2) "real Child bypassed Insert/Status or per-stage ACK";
+    require(!writes=1 && !acks=1) "real Child must commit and acknowledge its initial status in one write";
     let final=value(call(W.Query(budget,W.Outline_block{uuid=child;revision=None}))) in
     require(match final with Worker_pure_data.V2_present_block{value;_}->value.block.title=command.source && value.task_status=Some status|_->false)
       "real Child chain did not preserve source/status";
