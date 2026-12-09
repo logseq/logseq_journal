@@ -24,6 +24,9 @@ import SwiftUI
     Demo(id: "timeline-filters", title: "Timeline filters",
          summary: "Save filters and switch between them from Timeline.",
          symbol: "line.3.horizontal.decrease", tint: .teal),
+    Demo(id: "use-bots", title: "Use bots",
+         summary: "Choose a bot in Capture; run the listener and sync from the CLI.",
+         symbol: "desktopcomputer", tint: .green),
   ]
 
   struct Presenter: View {
