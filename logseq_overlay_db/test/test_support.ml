@@ -576,7 +576,7 @@ let save_block ?(ordinal = 1) ?(title = "Edited") () =
 let insert_blocks ?(ordinal = 2) ?(uuid = block_uuid) () =
   Types.Insert_blocks
     { mutation_id = mutation_uuid ordinal
-    ; asset = None
+    ; initial_task_status = None ; asset = None
     ; parent = page_uuid
     ; tree = { uuid; title = "Inserted"; children = [] }
     }

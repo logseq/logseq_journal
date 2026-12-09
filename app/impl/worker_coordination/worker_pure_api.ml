@@ -36,6 +36,7 @@ type mutation_command = Mutation.mutation_command =
   | Insert_blocks of
       { parent : Uuid.t
       ; roots : Worker_pure_data.block_tree list
+      ; initial_task_status : Uuid.t option
       ; preconditions : Worker_pure_data.preconditions
       }
   | Delete_blocks of

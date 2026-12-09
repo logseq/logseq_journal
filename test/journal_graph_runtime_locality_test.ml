@@ -5849,6 +5849,7 @@ let test_page_detail_root_and_append () =
     let request=Runtime.submit runtime (Create_child command) |> fun out->only "page append" out.requests in
     let expected=W.mutation_intent Worker_producer.session ~mutation_id:unrelated_uuid
       (W.Insert_blocks{parent=page_uuid;roots=[{uuid=unrelated_uuid;title=command.source;children=[]}];
+        initial_task_status=None;
         preconditions={blocks=[];pages=[page_uuid,"page-1"];scopes=[Worker_pure_data.V2_children_scope page_uuid,"children-1"]}}) |> Result.get_ok in
     Alcotest.(check bytes) "page revision, never outline revision"
       (W.encode_durable_intent(W.Mutation_intent expected))
@@ -6598,6 +6599,7 @@ let test_child_typed_insert_admission () =
   let expected=W.mutation_intent Worker_producer.session
     ~mutation_id:(uuid "a1000000-0000-4000-a000-000000000081")
     (W.Insert_blocks{parent=block_uuid;roots=[{uuid=uuid "a1000000-0000-4000-9000-000000000081";title="Stable child";children=[]}];
+      initial_task_status=None;
       preconditions={blocks=[block_uuid,"block-detail-1"];pages=[];scopes=[Worker_pure_data.V2_children_scope block_uuid,"scope-children-1"]}}) |> Result.get_ok in
   Alcotest.(check bytes) "child insertion preserves its actual typed durable payload"
     (W.encode_durable_intent(W.Mutation_intent expected))(W.encode_durable_intent actual);

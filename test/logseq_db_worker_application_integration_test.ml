@@ -438,7 +438,7 @@ let test_create_child_uses_caller_observed_parent_revision () =
   let original=only "typed mutation" output.requests in
   let actual=Runtime.worker_intent runtime original Read_fixture.session |> Result.get_ok in
   let expected=W.mutation_intent Read_fixture.session ~mutation_id:(uuid "a2000000-0000-4000-a000-000000000005")
-    (W.Insert_blocks{parent=block_uuid;roots=[{uuid=uuid "a2000000-0000-4000-9000-000000000005";title="Child";children=[]}];preconditions={blocks=[block_uuid,"block-detail-1"];pages=[];scopes=[Worker_pure_data.V2_children_scope block_uuid,"children-scope-1"]}}) |> Result.get_ok in
+    (W.Insert_blocks{parent=block_uuid;roots=[{uuid=uuid "a2000000-0000-4000-9000-000000000005";title="Child";children=[]}];initial_task_status=None;preconditions={blocks=[block_uuid,"block-detail-1"];pages=[];scopes=[Worker_pure_data.V2_children_scope block_uuid,"children-scope-1"]}}) |> Result.get_ok in
   Alcotest.(check bytes) "caller-observed parent and children scope"
     (W.encode_durable_intent(W.Mutation_intent expected)) (W.encode_durable_intent actual)
 ;;

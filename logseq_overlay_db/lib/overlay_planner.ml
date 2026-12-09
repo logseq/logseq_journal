@@ -71,8 +71,11 @@ let identity_with_page_component ~page_component = function
       version.file_type
   | Types.Save_block { mutation_id; block; title } ->
     Outliner.Save_block.identity ~mutation_id ~block ~title
-  | Insert_blocks { mutation_id; tree; parent; asset } ->
+  | Insert_blocks { mutation_id; tree; parent; asset; initial_task_status } ->
     let base = Outliner.Insert_blocks.identity ~mutation_id ~parent ~tree in
+    let base = match initial_task_status with
+      | None -> base
+      | Some id -> base ^ ":initial-task-status:" ^ Graph.Uuid.to_string id in
     (match asset with
      | None -> base
      | Some asset ->
@@ -153,9 +156,10 @@ let validate = function
   | Types.Append_journal {root;page;journal_day;_} ->
     if not(valid_day journal_day) then Error "Append requires a valid Gregorian journal day"
     else validate_append_tree ~page root
-  | Types.Insert_blocks { tree; asset; _ } ->
+  | Types.Insert_blocks { tree; asset; initial_task_status; _ } ->
     (match asset with
      | Some asset when tree.children <> [] || asset.size < 0L || asset.size > 209715200L
+                       || Option.is_some initial_task_status
        -> Error "Asset insertion requires one block and a bounded size"
      | None | Some _ -> Outliner.Validation.validate_tree tree)
   | Set_asset_reference _

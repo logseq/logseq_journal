@@ -310,7 +310,6 @@ module Insertion_machine = struct
     { revision : int64
     ; task_state : Journal_model.task_state
     ; resolved : Graph.Uuid.t option
-    ; required : bool
     }
   type plan =
     | Mutation of {mutation_id:Graph.Uuid.t;command:Worker.mutation_command}
@@ -321,7 +320,7 @@ module Insertion_machine = struct
   type stage =
     { payload : payload
     ; creation : bool
-    ; choice : choice option
+    ; choice : choice
     ; outcome : Worker.mutation_progress option
     ; acknowledged : bool
     ; submission_recovered : bool
@@ -447,18 +446,19 @@ module Insertion_machine = struct
   let fresh ~creation plan choice = {payload=Unbound plan;creation;choice;outcome=None;acknowledged=false;submission_recovered=false;acknowledgement_recovered=false}
   let start_value ~(command:Journal_graph_projection.create_child) ~page ~resolved_status ~append_day plan =
     let desired={revision=command.status_intent_revision;task_state=command.task_state;
-      resolved=resolved_status;required=command.status_confirmation} in
-    let value=fresh ~creation:true plan (Option.map(fun _->desired)append_day) in
+      resolved=resolved_status} in
+    let value=fresh ~creation:true plan desired in
     if command.status_intent_revision<0L || not(choice_matches command.task_state resolved_status)
     then Error "The initial child payload does not match its admitted business command."
     else Ok({command;page;append_day;capture=None;desired;stages=Rrbvec.singleton value;phase=Writing 0;round=1L;
       canonical=None;failure=None;current=None;applied=None;origin=None;read_recovered=false;recovery=None;backoff=0})
   let start ~(command:Journal_graph_projection.create_child) ~page ~resolved_status ~(insert:Worker.mutation_command) =
     let valid=match insert with
-      |Worker.Insert_blocks{parent;roots=[root];_}->
+      |Worker.Insert_blocks{parent;roots=[root];initial_task_status;_}->
         Graph.Uuid.to_string parent=String.lowercase_ascii command.parent_block_id
         && Graph.Uuid.to_string root.uuid=String.lowercase_ascii command.block_id
         && root.title=command.source && root.children=[]
+        && initial_task_status=resolved_status
       |_->false in
     if not valid then Error "The initial child payload does not match its admitted business command."
     else Result.bind(Graph.Uuid.of_string command.mutation_id)(fun mutation_id->
@@ -509,7 +509,7 @@ module Insertion_machine = struct
       else Ok t
     else if not(choice_matches command.task_state resolved_status) then Error "The child status choice is invalid."
     else Ok {t with command;desired={revision=command.status_intent_revision;
-      task_state=command.task_state;resolved=resolved_status;required=true};applied=None}
+      task_state=command.task_state;resolved=resolved_status};applied=None}
   let matches_child t (command:Journal_graph_projection.create_child) =
     let original=t.command in
     t.capture=None && t.append_day=None &&
@@ -578,7 +578,7 @@ module Insertion_machine = struct
     if not(exact_child t summary) then t,Wait "The saved child is no longer available in its parent."
     else
       let previous=stage t (Rrbvec.length t.stages-1) in
-      let next=fresh ~creation:false (status_plan t summary)(Some t.desired) in
+      let next=fresh ~creation:false (status_plan t summary) t.desired in
       (* Only acknowledged history may be compacted. Rounds reject callbacks
          from earlier indices, while each wire retains its original intent. *)
       writing {(canonical_state t summary) with stages=Rrbvec.of_list [previous;next];
@@ -670,10 +670,8 @@ module Insertion_machine = struct
   let rec settle_from t presentation index =
     if index=Rrbvec.length t.stages then
       let latest=stage t (index-1) in
-      let matches=match latest.choice with
-        | Some choice->choice.revision=t.desired.revision
-        | None->not t.desired.required && t.desired.resolved=None in
-      if matches || insert_rejected t then {t with phase=Finished},Complete
+      if latest.choice.revision=t.desired.revision || insert_rejected t
+      then {t with phase=Finished},Complete
       else if t.round=Int64.max_int then t,Wait "Child attempt counter exhausted."
       else let round=Int64.succ t.round in
         {t with phase=Canonical(index-1,true);round;applied=None},Read_child round
@@ -848,9 +846,7 @@ module Pure_insertion = struct
 
     let settlement_is_authorized state =
       let latest=stage state (Rrbvec.length state.stages-1) in
-      let choice_settled=match latest.choice with
-        | Some choice -> choice.revision=state.desired.revision
-        | None -> not state.desired.required && state.desired.resolved=None in
+      let choice_settled=latest.choice.revision=state.desired.revision in
       state.phase=Finished && Option.is_some state.applied
       && (choice_settled || insert_rejected state)
       && Rrbvec.for_all (fun stage ->

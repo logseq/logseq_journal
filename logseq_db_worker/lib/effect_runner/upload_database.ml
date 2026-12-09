@@ -56,6 +56,7 @@ let local (i : I.t) =
     { mutation_id = i.local_mutation
     ; parent = i.target
     ; tree = { uuid = i.asset; title = i.title; children = [] }
+    ; initial_task_status = None
     ; asset =
         Some
           { replace_reference = i.replace_reference; version = i.version; size = i.size }

@@ -784,7 +784,7 @@ let local_submission_uses_server_compatible_fractional_indices database =
         database
         ~expected:(T.insert_precondition database ~parent:T.page_uuid ~behavior)
         (Insert_blocks
-           { mutation_id = T.mutation_uuid 509; parent = T.page_uuid; tree; asset = None })
+           { mutation_id = T.mutation_uuid 509; parent = T.page_uuid; tree; initial_task_status = None ; asset = None })
         ~behavior
     with
     | Local_committed commit -> commit
@@ -1505,7 +1505,7 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up
     "authoritative echo replaced original append proof"
 ;;
 
-let atomic_append_with_reopen ?(clear_follow_up = false) name ~remote_day =
+let with_reopened_overlay name run =
   Alcotest.test_case name `Quick (fun () ->
     T.with_temp_directory "overlay-append-reopen-" (fun support ->
       ignore (T.seed_mirror support);
@@ -1527,7 +1527,69 @@ let atomic_append_with_reopen ?(clear_follow_up = false) name ~remote_day =
             !current
           in
           Fun.protect ~finally:(fun () -> ignore (Database.close !current)) (fun () ->
-            atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up ~reopen !current)))))
+            run ~reopen !current)))))
+;;
+
+let atomic_append_with_reopen ?(clear_follow_up = false) name ~remote_day =
+  with_reopened_overlay name
+    (atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up)
+;;
+
+let insert_bot_follow_up_with_status ~reopen database =
+  let behavior = "Bot follow-up inserts with its initial status" in
+  let module J = Transit_core.Json in
+  let bot = T.mutation_uuid 7800 and bot_tag = T.mutation_uuid 7801 in
+  let page = T.mutation_uuid 7802 and root = T.mutation_uuid 7803 in
+  T.seed_task_statuses database;
+  let page_fields entity uuid name =
+    let add = T.status_add (J.String entity) in
+    [ add "block/uuid" (J.Uuid (Graph.Uuid.to_string uuid))
+    ; add "block/title" (J.String name)
+    ; add "block/name" (J.String (String.lowercase_ascii name))
+    ] in
+  T.apply_test_transaction database ~cursor:2
+    (page_fields "bot-tag" bot_tag "Bot" @ page_fields "bot" bot "Review"
+     @ [ T.status_add (J.String "bot-tag") "block/tags" (J.Keyword "logseq.class/Tag")
+       ; T.status_add (J.String "bot") "block/tags" (J.String "bot-tag") ]);
+  ignore (T.commit_mutation database ~expected:(T.empty_precondition ~behavior) ~behavior
+    (Append_journal {mutation_id=T.mutation_uuid 7804;page;title="2026-11-02";journal_day=20261102;
+      root={uuid=root;title="Review request";task_status=None;bot_page=Some bot;children=Rrbvec.empty}}));
+  let cases =
+    [ T.mutation_uuid 7805, None, T.builtin_todo_uuid
+    ; T.mutation_uuid 7806, Some T.builtin_todo_uuid, T.builtin_todo_uuid
+    ; T.mutation_uuid 7807, Some (T.status_uuid 3), T.status_uuid 3
+    ] in
+  List.iter (fun (child, initial_task_status, _) ->
+    let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+    let expected =
+      Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
+        match Database.get_outline_blocks snapshot [root] |> T.require_ok ~behavior,
+              Database.get_structure snapshot (Children {parent=root;limit=10;cursor=None})
+              |> T.require_ok ~behavior with
+        | [Present_block {revision;_}], Children_result {revision_scope;scope_revision;_} ->
+          Database.write_precondition ~blocks:[root,revision] ~pages:[]
+            ~scopes:[revision_scope,scope_revision] |> T.require_ok ~behavior
+        | _ -> Alcotest.fail "Bot parent is missing") in
+    ignore (T.commit_mutation database ~expected ~behavior
+      (Insert_blocks {mutation_id=child;tree={uuid=child;title="Follow-up";children=[]};
+        parent=root;asset=None;initial_task_status})))
+    cases;
+  let check database =
+    let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+    Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
+      let ids = List.map (fun (child, _, _) -> child) cases in
+      let blocks = Database.get_outline_blocks snapshot ids |> T.require_ok ~behavior in
+      List.iter2 (fun (child, _, status) -> function
+        | Present_block { value; _ } ->
+          T.require
+            (Graph.Uuid.equal child value.block.uuid
+             && value.task_status = Some (Status_uuid status)
+             && List.mem (T.uuid "00000002-1282-1814-5700-000000000000") value.block.tags)
+            "Bot follow-up has the wrong initial Task metadata"
+        | Missing_block _ -> Alcotest.fail "Bot follow-up is missing")
+        cases blocks) in
+  check database;
+  check (reopen database)
 ;;
 
 let atomic_append_queue_replans_actual_owners database =
@@ -2131,7 +2193,7 @@ let authoritative_rebase_blocks_transitive_queued_dependency database =
   let inserted = T.missing_block_uuid in
   let insert =
     Types.Insert_blocks
-      { asset = None
+      { initial_task_status = None; asset = None
       ; mutation_id = inserted_id
       ; parent = T.page_uuid
       ; tree = { uuid = inserted; title = "Pending parent child"; children = [] }
@@ -5584,6 +5646,7 @@ let () =
       T.database_case "mixed-day queued prefix uses incremental owners" atomic_append_queue_replans_actual_owners;
       atomic_append_with_reopen "complete protected transaction echoes atomically" ~remote_day:false;
       atomic_append_with_reopen "accepted Bot capture settles after clearing its default TODO" ~remote_day:false ~clear_follow_up:true;
+      with_reopened_overlay "inserted Bot follow-ups preserve initial task status" insert_bot_follow_up_with_status;
       atomic_append_with_reopen "queued append adopts remote day and follows its tail" ~remote_day:true;
       T.database_case "journal catalog keeps submitted page shadow" submitted_append_page_shadow_stays_in_journal_index;
       Alcotest.test_case "retired Capture keeps queued content" `Quick retired_capture_keeps_queued_content]

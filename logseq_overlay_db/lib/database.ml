@@ -2502,11 +2502,15 @@ let todo_status_uuid database =
   Option.bind (entity_of_ident database todo_status_ident) (uuid_of_entity database)
 ;;
 
-let append_task_status database changes_task_tag (node : Types.append_node) =
-  match node.task_status with
+let initial_task_status database ~task_tag status =
+  match status with
   | Some _ as status -> status
-  | None when changes_task_tag node.uuid -> todo_status_uuid database
+  | None when task_tag -> todo_status_uuid database
   | None -> None
+;;
+
+let append_task_status database changes_task_tag (node : Types.append_node) =
+  initial_task_status database ~task_tag:(changes_task_tag node.uuid) node.task_status
 ;;
 
 let task_status_of_datoms database datoms =
@@ -3732,7 +3736,7 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                   |> List.sort_uniq Graph.Uuid.compare
                 in
                 Some{inserted with block={inserted.block with properties; tags; refs};task_status=Option.map(fun id->Types.Status_uuid id)task_status})
-           | Insert_blocks { parent; tree; asset; _ } ->
+           | Insert_blocks { parent; tree; asset; initial_task_status = selected_status; _ } ->
              let page =
                match record.effect_footprint.page_uuids with
                | page :: _ -> page
@@ -3751,8 +3755,10 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
               with
               | Some inserted ->
                 (match asset with
-                 | None when record_changes_task_tag ?cache ~submitted:true record uuid ->
-                   (match entity_of_ident authoritative todo_status_ident with
+                 | None when Graph.Uuid.equal tree.uuid uuid ->
+                   let task_tag = record_changes_task_tag ?cache ~submitted:true record uuid in
+                   let status = initial_task_status authoritative ~task_tag selected_status in
+                   (match Option.bind status (entity_of_uuid authoritative) with
                    | None -> Some inserted
                    | Some status ->
                    let properties =
@@ -3760,7 +3766,8 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                        [ Datascript.Ref status ] inserted.block.properties
                    in
                    let tags =
-                     Option.to_list (task_class_uuid authoritative) @ inserted.block.tags
+                     (if task_tag then Option.to_list (task_class_uuid authoritative) else [])
+                     @ inserted.block.tags
                      |> List.sort_uniq Graph.Uuid.compare
                    in
                    Some { inserted with
@@ -6348,7 +6355,7 @@ let rec local_operations
       ; Add (entity, "block/updated-at", Int64 (Int64.of_int now))
       ; Add (entity, "block/tx-id", Int64 (Int64.of_int next_tx))
       ]
-    | Insert_blocks { tree; parent; asset; _ } ->
+    | Insert_blocks { tree; parent; asset; initial_task_status; _ } ->
       let page =
         match effect_footprint.page_uuids with
         | page :: _ -> page
@@ -6374,12 +6381,21 @@ let rec local_operations
       add_tree ~parent_ref:(uuid_lookup parent) tree
       @
         (match asset with
-        | None when bot_follow_up tree.uuid ->
+        | None ->
           let entity = uuid_temp "overlay-insert" tree.uuid in
-          [ Datascript.Add (entity, "block/tags", Ref_to (Ident task_class_ident))
-          ; Datascript.Add (entity, "logseq.property/status", Ref_to (Ident todo_status_ident))
-          ]
-        | None -> []
+          let task_tag = bot_follow_up tree.uuid in
+          let status_ref =
+            match initial_task_status with
+            | Some status -> Some (uuid_lookup status)
+            | None when task_tag -> Some (Datascript.Ident todo_status_ident)
+            | None -> None
+          in
+          (if task_tag then
+             [ Datascript.Add (entity, "block/tags", Ref_to (Ident task_class_ident)) ]
+           else [])
+          @ Option.to_list (Option.map
+            (fun status -> Datascript.Add (entity, "logseq.property/status", Ref_to status))
+            status_ref)
         | Some asset ->
           let entity = uuid_temp "overlay-insert" tree.uuid in
           [ Datascript.Add (entity, "block/tags", Ref_to (Ident "logseq.class/Asset"))
@@ -7209,8 +7225,15 @@ let planned_effect database context ~now = function
     Error (Types.Invalid_local_mutation "Built-in Task class is missing or has no UUID.")
   | Types.Save_block { block; _ } | Clear_task_status { block; _ } ->
     Ok ({ block_uuids = [ block ]; page_uuids = []; structure_interests = [] }, None)
-  | Insert_blocks { tree; parent; asset; _ } ->
+  | Insert_blocks { tree; parent; asset; initial_task_status; _ } ->
     let ( let* ) = Result.bind in
+    let* () =
+      match initial_task_status with
+      | None -> Ok ()
+      | Some uuid when Option.is_none (task_status_at context.read_snapshot uuid) ->
+        Error (Types.Invalid_local_mutation "Status is missing, recycled or belongs to another property")
+      | Some _ -> Ok ()
+    in
     let* () =
       if replacement_reference_matches (read_block context parent) asset
       then Ok ()
@@ -7374,18 +7397,20 @@ let bot_follow_ups context mutation =
         match page.page.kind with Graph.Journal_page _ -> not page.page.recycled | _ -> false)
            (read_page context root.page)
   in
+  let has_todo = Option.is_some (todo_status_uuid database) in
   let children =
     match mutation with
     | Types.Append_journal { root; _ }
-      when Option.exists (bot_page_exists database) root.bot_page ->
+      when has_todo && Option.exists (bot_page_exists database) root.bot_page ->
       Rrbvec.to_seq root.children |> Seq.map (fun (node : Types.append_node) -> node.uuid)
-    | Types.Insert_blocks { parent; asset = None; tree; _ }
-      when Option.exists is_bot_root (read_block context parent) -> Seq.return tree.uuid
+    | Types.Insert_blocks { parent; asset = None; tree; initial_task_status; _ }
+      when (has_todo || Option.is_some initial_task_status)
+           && Option.exists is_bot_root (read_block context parent) ->
+      Seq.return tree.uuid
     | _ -> Seq.empty
   in
   let children =
-    if Option.is_some (todo_status_uuid database)
-       && Option.is_some (task_class_uuid database)
+    if Option.is_some (task_class_uuid database)
     then Seq.fold_left (fun ids uuid -> Uuid_map.add (Graph.Uuid.to_string uuid) () ids)
            Uuid_map.empty children
     else Uuid_map.empty
@@ -8635,12 +8660,14 @@ let promised_bot_page_satisfied (node : Types.append_node) (value : Types.block_
   Option.for_all (fun page -> List.exists (Graph.Uuid.equal page) value.block.refs) node.bot_page
 ;;
 
-let promised_follow_up_satisfied database changes_task_tag ~read uuid =
-  not (changes_task_tag uuid)
+let promised_insert_status_satisfied database changes_task_tag ~read ~selected_status uuid =
+  let task_tag = changes_task_tag uuid in
+  (not task_tag && Option.is_none selected_status)
   || (read uuid
       |> option_satisfies (fun (value : Types.block_record) ->
         value.task_status =
-          Option.map (fun id -> Types.Status_uuid id) (todo_status_uuid database)
+          Option.map (fun id -> Types.Status_uuid id)
+            (initial_task_status database ~task_tag selected_status)
         && promised_task_tag_satisfied database changes_task_tag ~present:true value))
 ;;
 
@@ -8699,8 +8726,11 @@ let authoritative_satisfies_record database ~status_superseded (record : outbox_
     block_of_database database block
     |> option_satisfies (fun (record : Types.block_record) ->
       String.equal record.block.title title)
-  | Insert_blocks { parent; tree; asset; _ } ->
+  | Insert_blocks { parent; tree; asset; initial_task_status; _ } ->
     authoritative_tree_is_present database ~parent tree
+    && (status_superseded tree.uuid
+        || promised_insert_status_satisfied database changes_task_tag
+             ~read:(block_of_database database) ~selected_status:initial_task_status tree.uuid)
     && authoritative_import_matches database ~parent tree asset
   | Delete_blocks { root; _ } -> delete_requirement_satisfied database ~root record
   | Create_journal_page { page; title; journal_day; _ } ->
@@ -8777,12 +8807,12 @@ let accepted_record_satisfied database records (record : outbox_record) =
     | _ -> true)
   else (
     match record.mutation with
-    | Types.Insert_blocks { parent; tree; asset; _ } ->
+    | Types.Insert_blocks { parent; tree; asset; initial_task_status; _ } ->
       authoritative_tree_satisfies database ~later ~parent tree
       && (status_superseded tree.uuid
-          || promised_follow_up_satisfied database
+          || promised_insert_status_satisfied database
                (record_changes_task_tag ~submitted:true record)
-               ~read:(block_of_database database) tree.uuid)
+               ~read:(block_of_database database) ~selected_status:initial_task_status tree.uuid)
       && authoritative_import_matches
            database
            ~parent
@@ -10449,13 +10479,13 @@ let logical_snapshot_satisfies_record snapshot (record : outbox_record) =
     logical_block_at snapshot block
     |> option_satisfies (fun (record : Types.block_record) ->
       String.equal record.block.title title)
-  | Insert_blocks { parent; tree; asset; _ } ->
+  | Insert_blocks { parent; tree; asset; initial_task_status; _ } ->
     logical_tree_is_present snapshot ~parent tree
     &&
       (match asset with
       | None ->
-        promised_follow_up_satisfied database changes_task_tag
-          ~read:(logical_block_at snapshot) tree.uuid
+        promised_insert_status_satisfied database changes_task_tag
+          ~read:(logical_block_at snapshot) ~selected_status:initial_task_status tree.uuid
       | Some asset ->
         (asset.replace_reference = None
          || logical_block_at snapshot parent
@@ -10573,6 +10603,8 @@ let invalid_replan_dependency ?append_owner snapshot mutation =
      | Some _ -> missing block (Option.is_some (logical_block_at snapshot block)))
   | Types.Save_block { block; _ } | Clear_task_status { block; _ } ->
     missing block (Option.is_some (logical_block_at snapshot block))
+  | Insert_blocks { initial_task_status = Some uuid; _ }
+    when Option.is_none (task_status_at snapshot uuid) -> Some uuid
   | Insert_blocks { parent; tree; asset; _ } ->
     let block_exists = Option.is_some (logical_block_at snapshot parent) in
     let page_exists =

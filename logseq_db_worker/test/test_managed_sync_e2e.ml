@@ -496,6 +496,7 @@ let insert_preconditions context parent =
 let insert_block context ~block_uuid ~parent_uuid ~title ~after_server_t ~on_applied =
   run_mutation ~on_applied context ~after_server_t "insert-block" ~mutation_id:(fresh_uuid())
     (W.Insert_blocks{parent=parent_uuid;roots=[{uuid=block_uuid;title;children=[]}];
+      initial_task_status=None;
       preconditions=insert_preconditions context parent_uuid})
 ;;
 let delete_block context ~block_uuid ~after_server_t =

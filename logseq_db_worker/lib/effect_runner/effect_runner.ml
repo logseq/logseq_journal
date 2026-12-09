@@ -1426,9 +1426,10 @@ let local_mutation ?append_title intent =
       {mutation_id;page=value.page;journal_day;title;root=append_node value.root}
   |Mutation.Mutation_intent mutation->match Mutation.mutation_command mutation with
     |Mutation.Save_block{block;title;preconditions}->preconditions,Overlay.Save_block{mutation_id;block;title}
-    |Insert_blocks{parent;roots;preconditions}->
+    |Insert_blocks{parent;roots;initial_task_status;preconditions}->
       (* The sealed intent admits exactly one bounded root. *)
-      preconditions,Overlay.Insert_blocks{mutation_id;parent;tree=block_tree(List.hd roots);asset=None}
+      preconditions,Overlay.Insert_blocks
+        {mutation_id;parent;tree=block_tree(List.hd roots);asset=None;initial_task_status}
     |Delete_blocks{root;preconditions}->preconditions,Overlay.Delete_blocks{mutation_id;root}
     |Create_journal{page;day;title;preconditions}->preconditions,Overlay.Create_journal_page
       {mutation_id;page;journal_day=Logseq_db_worker_contract.Worker_pure_day.value day;title}

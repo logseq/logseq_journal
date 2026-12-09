@@ -287,6 +287,8 @@ type local_mutation =
       ; tree : block_tree
       ; parent : Graph.Uuid.t
       ; asset : asset_metadata option
+      ; initial_task_status : Graph.Uuid.t option
+        (** Applies to the inserted tree root. Asset insertions require [None]. *)
       }
   | Append_journal of
       { mutation_id : Graph.Uuid.t

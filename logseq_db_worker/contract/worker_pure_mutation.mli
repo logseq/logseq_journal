@@ -14,6 +14,7 @@ type mutation_command =
   | Insert_blocks of
       { parent : Uuid.t
       ; roots : Data.block_tree list
+      ; initial_task_status : Uuid.t option
       ; preconditions : Data.preconditions
       }
   | Delete_blocks of

@@ -324,6 +324,7 @@ type mutation_command = Logseq_db_worker_contract.Worker_pure_mutation.mutation_
   | Insert_blocks of
       { parent : Uuid.t
       ; roots : Worker_pure_data.block_tree list
+      ; initial_task_status : Uuid.t option
       ; preconditions : Worker_pure_data.preconditions
       }
   | Delete_blocks of

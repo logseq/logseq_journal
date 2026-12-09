@@ -355,7 +355,7 @@ let audit_local support graph_id =
          ~expected
          (T.Insert_blocks
             { mutation_id = Fixture_generator.mutation_uuid 9901
-            ; asset = None
+            ; initial_task_status = None ; asset = None
             ; parent = local_page
             ; tree =
                 { uuid = root
