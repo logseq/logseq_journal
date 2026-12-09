@@ -194,6 +194,7 @@ let detail
       ?on_scroll_down
       ?(scroll_visible = true)
       ?(title = "")
+      ?(capture_available = true)
       ~capture_enabled
       ~on_capture
       ~copy_enabled
@@ -253,7 +254,7 @@ let detail
           | Some message ->
             V.text message |> V.semantics ~properties:(Ui.Semantics.create ~live_region:true ()) )
          :: V.spacer ()
-         :: (if capture_enabled then [ capture ] else [])))
+         :: (if capture_available then [ capture ] else [])))
       content
 ;;
 

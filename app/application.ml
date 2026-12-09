@@ -3767,6 +3767,7 @@ let code_reader_page ~platform ~copy_enabled ~copy_feedback ~on_copy ~text ~lang
        ~platform
        ~title:"Code"
        ~scroll_visible:false
+       ~capture_available:false
        ~capture_enabled:false
        ~on_copy
        ~copy_enabled
