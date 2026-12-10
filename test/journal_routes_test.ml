@@ -3067,6 +3067,118 @@ let test_projected_unknown_children_are_read_once () =
     "confirmed leaves retained a spurious Load more"
 ;;
 
+let test_detail_bot_replies_collapse_to_roots_and_expand () =
+  let module D = Detail_machine in
+  let bot value =
+    Journal_model.with_reactions_and_author value ~reactions:[] ~bot_authored:true
+  in
+  let root = block ~child_count:2 () in
+  let root_id = Journal_model.id root in
+  let first =
+    bot
+      (block
+         ~id:(generated_block_id 1421)
+         ~parent_id:(Some root_id)
+         ~child_count:1
+         ~order:"a"
+         ())
+  in
+  let second =
+    bot
+      (block
+         ~id:(generated_block_id 1422)
+         ~parent_id:(Some root_id)
+         ~child_count:1
+         ~order:"b"
+         ())
+  in
+  let first_child =
+    bot
+      (block
+         ~id:(generated_block_id 1423)
+         ~parent_id:(Some (Journal_model.id first))
+         ~child_count:0
+         ~order:"a"
+         ())
+  in
+  let owner =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 150L
+         ; projection =
+             { root; children = { blocks = [ first; second ]; continuation = None } }
+         })
+    |> observe_outline
+  in
+  let block_ids owner =
+    List.filter_map
+      (function
+        | D.Block { block; _ } -> Some (Journal_model.id block)
+        | D.More _ -> None)
+      (D.rows owner)
+  in
+  let bot_state owner id =
+    List.find_map
+      (function
+        | D.Block { block; bot_reply; _ } when Journal_model.id block = id -> bot_reply
+        | _ -> None)
+      (D.rows owner)
+  in
+  let first_id = Journal_model.id first in
+  let second_id = Journal_model.id second in
+  require
+    (block_ids owner = [ root_id; first_id; second_id ])
+    "bot replies must start as top-level rows";
+  require
+    (bot_state owner first_id = Some { expanded = false })
+    "non-final bot reply must default to collapsed";
+  require
+    (bot_state owner second_id = Some { expanded = true })
+    "final bot reply must default to expanded";
+  let owner, _ = D.step owner (Toggle_bot_reply second_id) in
+  require
+    (bot_state owner second_id = Some { expanded = false })
+    "final bot reply must collapse";
+  require
+    (not
+       (List.exists
+          (function
+            | D.More { parent_id; _ } -> parent_id = second_id
+            | _ -> false)
+          (D.rows owner)))
+    "collapsed final bot reply retained its child loading row";
+  let owner, _ = D.step owner (Toggle_bot_reply first_id) in
+  require
+    (bot_state owner first_id = Some { expanded = true })
+    "collapsed bot reply must expand";
+  let owner, requests = D.step owner (Load_more first_id) in
+  let generation =
+    match requests with
+    | [ Journal_graph_request.Load_detail { request_generation; _ } ] -> request_generation
+    | _ -> fail "expanded bot reply did not admit its child read"
+  in
+  let owner, _ =
+    D.step
+      owner
+      (Loaded
+         ( generation
+         , { root = first
+           ; children = { blocks = [ first_child ]; continuation = None }
+           } ))
+  in
+  require
+    (block_ids owner = [ root_id; first_id; Journal_model.id first_child; second_id ])
+    "expanded bot reply must show all loaded descendants";
+  let owner, _ = D.step owner (Toggle_bot_reply first_id) in
+  require
+    (block_ids owner = [ root_id; first_id; second_id ])
+    "collapsed bot reply must retain only its top-level block";
+  let owner, _ = D.step owner (Toggle_bot_reply first_id) in
+  require
+    (block_ids owner = [ root_id; first_id; Journal_model.id first_child; second_id ])
+    "re-expanded bot reply must restore its loaded descendants"
+;;
+
 let test_detail_default_outline_depth_and_cycle_boundaries () =
   let module D = Detail_machine in
   let id n = generated_block_id (1300 + n) in
@@ -5574,6 +5686,8 @@ let tests =
   @ [ "PR63 public review regressions", test_followup_review_regressions ]
   @ [ ( "projected unknown children are read once"
       , test_projected_unknown_children_are_read_once )
+    ; ( "Detail bot replies collapse to roots and expand"
+      , test_detail_bot_replies_collapse_to_roots_and_expand )
     ; ( "Detail default ten levels and cycle boundaries"
       , test_detail_default_outline_depth_and_cycle_boundaries )
     ; ( "Detail serialized reads and retry feedback"

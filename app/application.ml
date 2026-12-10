@@ -2830,6 +2830,7 @@ type command =
   | Detail_bottom_changed of bool
   | Detail_jump_bottom
   | Detail_more of string
+  | Detail_toggle_bot_reply of string
   | Detail_task_intent of string
   | Detail_submit of int64
   | Timeline_status of string
@@ -3830,6 +3831,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
       | Copy_block id -> local (Copy_block (Subtree, id))
       | Copy_reference id -> local (Copy_block (Block_reference, id))
       | Load_more id -> local (Detail_more id)
+      | Toggle_bot_reply id -> local (Detail_toggle_bot_reply id)
       | Retry -> local Detail_retry
       | Visible_range (first, last) ->
         local (Detail_visible_range (first, last));
@@ -8426,6 +8428,7 @@ let start
     | Detail_bottom_changed value -> detail_event (Observe_bottom value)
     | Detail_jump_bottom -> detail_event Request_bottom
     | Detail_more value -> detail_event (Load_more value)
+    | Detail_toggle_bot_reply value -> detail_event (Toggle_bot_reply value)
     | Detail_task_intent value -> update_draft ~toggle:true value
     | Detail_retry ->
       set_state_and_effect (fun state ->

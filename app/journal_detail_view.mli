@@ -26,6 +26,7 @@ type action =
   | Copy_block of string
   | Copy_reference of string
   | Load_more of string
+  | Toggle_bot_reply of string
   | Retry
   | Visible_range of int64 * int64
   | Bottom_changed of bool

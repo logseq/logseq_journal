@@ -30,6 +30,7 @@ type action =
   | Copy_block of string
   | Copy_reference of string
   | Load_more of string
+  | Toggle_bot_reply of string
   | Retry
   | Visible_range of int64 * int64
   | Bottom_changed of bool
@@ -200,7 +201,7 @@ let view
                @ if enabled
                  then []
                  else [ V.text "Waiting for another branch to finish" ])
-        | Block { block; depth; _ } ->
+        | Block { block; depth; bot_reply; _ } ->
           let source = Journal_model.source block in
           let id = "detail-block:" ^ Journal_model.id block in
           let module Graph = Logseq_db_types.Graph_types in
@@ -278,9 +279,37 @@ let view
                    ~id:key ~depth:2 value))
               named_sources
           in
-          V.column ~spacing:8. ~alignment:Leading
-            ((text :: Journal_row.metadata ~status_name:status_name block)
-             @ fields @ Journal_row.reactions block)
+          let content =
+            V.column ~spacing:8. ~alignment:Leading
+              ((text :: Journal_row.metadata ~status_name:status_name block)
+               @ fields @ Journal_row.reactions block)
+          in
+          let content =
+            match bot_reply with
+            | None -> content
+            | Some { expanded } ->
+              let block_id = Journal_model.id block in
+              let action = if expanded then "Collapse" else "Expand" in
+              let icon = if expanded then `chevron_down else `chevron_left in
+              let toggle =
+                V.of_lui
+                  (Lui_elements.icon_button
+                     ~key:("bot-reply-toggle:" ^ block_id)
+                     ~accessibility_identifier:("bot-reply-toggle:" ^ block_id)
+                     ~label:(action ^ " bot reply")
+                     ~icon
+                     ~size:`icon
+                     ~variant:`ghost
+                     ~foreground:"secondary"
+                     ~on_press:(fun () -> on_action (Toggle_bot_reply block_id))
+                     [])
+              in
+              V.row ~spacing:8. ~alignment:Center
+                [ content |> V.frame ~max_width:Fill
+                ; toggle
+                ]
+          in
+          content
           |> V.with_test_id (Ui.Test_id.string id)
           |> render_media
                ~known_images:(Option.fold ~none:[]
