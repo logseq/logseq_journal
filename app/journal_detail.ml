@@ -407,8 +407,26 @@ let bot_reply_default_expanded ~final id =
   final.final_root_id = Some id || List.mem id final.ancestors
 ;;
 
-let bot_reply_control ~final (t : t) block =
-  if not (bot_reply_root t block)
+let path_to (t : t) target =
+  let rec visit ancestors depth id =
+    if depth > maximum_depth || List.mem id ancestors
+    then None
+    else if id = target
+    then Some (List.rev (id :: ancestors))
+    else
+      List.fold_left
+        (fun found child ->
+           match found with
+           | Some _ -> found
+           | None -> visit (id :: ancestors) (depth + 1) child)
+        None
+        (branch t id).children
+  in
+  visit [] 0 t.root_id
+;;
+
+let bot_reply_control ~final ~depth (t : t) block =
+  if depth >= maximum_depth || not (bot_reply_root t block)
   then None
   else (
     let id = Journal_model.id block in
@@ -438,53 +456,43 @@ let toggle_bot_reply (t : t) id =
   match Blocks.find_opt id t.blocks with
   | None -> t
   | Some block ->
-    let final = final_bot_reply_context t in
-    (match bot_reply_control ~final t block with
+    (match path_to t id with
      | None -> t
-     | Some { expanded } ->
-       let next_expanded = not expanded in
-       let default_expanded = bot_reply_default_expanded ~final id in
-       let bot_reply_expansions =
-         bot_reply_override t.bot_reply_expansions id next_expanded default_expanded
-       in
-       invalidate_rows { t with bot_reply_expansions })
-;;
-
-let path_to (t : t) target =
-  let rec visit ancestors depth id =
-    if depth > maximum_depth || List.mem id ancestors
-    then None
-    else if id = target
-    then Some (List.rev (id :: ancestors))
-    else
-      List.fold_left
-        (fun found child ->
-           match found with
-           | Some _ -> found
-           | None -> visit (id :: ancestors) (depth + 1) child)
-        None
-        (branch t id).children
-  in
-  visit [] 0 t.root_id
+     | Some path ->
+       let depth = List.length path - 1 in
+       let final = final_bot_reply_context t in
+       (match bot_reply_control ~final ~depth t block with
+        | None -> t
+        | Some { expanded } ->
+          let next_expanded = not expanded in
+          let default_expanded = bot_reply_default_expanded ~final id in
+          let bot_reply_expansions =
+            bot_reply_override t.bot_reply_expansions id next_expanded default_expanded
+          in
+          invalidate_rows { t with bot_reply_expansions }))
 ;;
 
 let expand_collapsed_bot_replies_on_path (t : t) path =
   let final = final_bot_reply_context t in
-  List.fold_left
-    (fun expansions id ->
-       match Blocks.find_opt id t.blocks with
-       | None -> expansions
-       | Some block ->
-         (match bot_reply_control ~final t block with
-          | Some { expanded = false } ->
-            bot_reply_override
-              expansions
-              id
-              true
-              (bot_reply_default_expanded ~final id)
-          | Some { expanded = true } | None -> expansions))
-    t.bot_reply_expansions
-    path
+  fst
+    (List.fold_left
+       (fun (expansions, depth) id ->
+          let expansions =
+            match Blocks.find_opt id t.blocks with
+            | None -> expansions
+            | Some block ->
+              (match bot_reply_control ~final ~depth t block with
+               | Some { expanded = false } ->
+                 bot_reply_override
+                   expansions
+                   id
+                   true
+                   (bot_reply_default_expanded ~final id)
+               | Some { expanded = true } | None -> expansions)
+          in
+          expansions, depth + 1)
+       (t.bot_reply_expansions, 0)
+       path)
 ;;
 
 let build_snapshot (t : t) =
@@ -501,7 +509,7 @@ let build_snapshot (t : t) =
       | Some block ->
         let current = branch t id in
         let bot_reply =
-          match bot_reply_control ~final:final_bot_reply t block with
+          match bot_reply_control ~final:final_bot_reply ~depth t block with
           | Some state -> Some state
           | None -> None
         in

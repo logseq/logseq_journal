@@ -3331,8 +3331,13 @@ let test_detail_default_outline_depth_and_cycle_boundaries () =
   let module D = Detail_machine in
   let id n = generated_block_id (1300 + n) in
   let chain = List.init 12 (fun n ->
-    block ~id:(id n) ~parent_id:(if n = 0 then None else Some (id (n - 1)))
-      ~child_count:(if n = 11 then 0 else 1) ()) in
+    let value =
+      block ~id:(id n) ~parent_id:(if n = 0 then None else Some (id (n - 1)))
+        ~child_count:(if n = 11 then 0 else 1) ()
+    in
+    if n = 9
+    then Journal_model.with_reactions_and_author value ~reactions:[] ~bot_authored:true
+    else value) in
   let projection n : Journal_graph_projection.detail =
     { root = List.nth chain n; children =
         { blocks = [ List.nth chain (n + 1) ]; continuation = None } } in
@@ -3371,6 +3376,13 @@ let test_detail_default_outline_depth_and_cycle_boundaries () =
             | D.More { parent_id; _ } -> parent_id = id 9
       | _ -> false) (D.rows owner)))
     "depth ten must not expose a read for depth eleven";
+  require
+    (List.exists
+       (function
+         | D.Block { block; depth = 9; bot_reply = None; _ } -> Journal_model.id block = id 9
+         | _ -> false)
+       (D.rows owner))
+    "depth ten bot reply must not offer an unusable toggle";
   require (D.next_automatic_load owner = None) "automatic traversal crossed the depth limit";
   let _, requests = D.step owner (Load_more (id 9)) in
   require (requests = []) "depth limit admitted a hidden subtree read";
