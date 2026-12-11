@@ -52,6 +52,16 @@ module Detail_list = struct
     | More _ -> false
   ;;
 
+  let row_depth = function
+    | Journal_detail.Block { depth; _ } | More { depth; _ } -> depth
+  ;;
+
+  let rec pop_owner depth owner_stack =
+    match owner_stack with
+    | (owner_depth, _) :: rest when owner_depth >= depth -> pop_owner depth rest
+    | _ -> owner_stack
+  ;;
+
   let view
         ~key
         ~detail
@@ -62,12 +72,12 @@ module Detail_list = struct
         ~on_bottom_changed
         ~children
     =
-    let row_item ?leading_rule row label =
+    let row_item ?leading_rule ?expansion_owner row label =
       let row_key = Ui.Key.string (Journal_detail.row_key row) in
       match row with
-      | Journal_detail.More _ ->
-        V.Native_list.row ~key:row_key ~separator:Hidden label
-      | Block { block; _ } ->
+      | Journal_detail.More { hidden; _ } ->
+        V.Native_list.row ~key:row_key ~separator:Hidden ?expansion_owner ~hidden label
+      | Block { block; bot_reply; hidden; _ } ->
         let id = Journal_model.id block in
         let delete = handler on_action (Delete_block id) in
         let open_block = handler on_action (Open_block id) in
@@ -105,13 +115,31 @@ module Detail_list = struct
               ])
             ()
         in
-        V.Native_list.row ~key:row_key ~separator:Hidden ~context_menu ?leading_rule label
+        (match bot_reply with
+         | Some { expanded } ->
+           let action = if expanded then "Collapse" else "Expand" in
+           V.Native_list.expansion_row
+             ~key:row_key
+             ~separator:Hidden
+             ~context_menu
+             ?leading_rule
+             ~expanded
+             ~expansion_test_id:(Ui.Test_id.string ("bot-reply-toggle:" ^ id))
+             ~expansion_label:(action ^ " bot reply")
+             ?expansion_owner
+             ~hidden
+             ~on_expanded_changed:(handler on_action (Toggle_bot_reply id))
+             label
+         | None -> V.Native_list.row ~key:row_key ~separator:Hidden ~context_menu ?leading_rule ?expansion_owner ~hidden label)
     in
-    let[@tail_mod_cons] rec make_rows previous_bot rows labels =
+    let[@tail_mod_cons] rec make_rows previous_bot owner_stack rows labels =
       match rows, labels with
       | [], [] -> []
       | row :: rest, label :: remaining_labels ->
         let is_bot = bot_row row in
+        let depth = row_depth row in
+        let owner_stack = pop_owner depth owner_stack in
+        let expansion_owner = match owner_stack with (_, owner) :: _ -> Some owner | [] -> None in
         let leading_rule =
           if not is_bot then None
           else
@@ -122,10 +150,17 @@ module Detail_list = struct
               | true, true -> Middle
               | true, false -> End)
         in
-        row_item ?leading_rule row label :: make_rows is_bot rest remaining_labels
+        let next_owner_stack =
+          match row with
+          | Journal_detail.Block { bot_reply = Some _; _ } ->
+            (depth, Journal_detail.row_key row) :: owner_stack
+          | _ -> owner_stack
+        in
+        row_item ?leading_rule ?expansion_owner row label
+        :: make_rows is_bot next_owner_stack rest remaining_labels
       | _ -> invalid_arg "Detail_list.view: rows and labels must match"
     in
-    let rows = make_rows false (Journal_detail.rows detail) children in
+    let rows = make_rows false [] (Journal_detail.rows detail) children in
     let scroll_request =
       match Journal_detail.bottom_scroll detail with
       | Some (token, key) ->
@@ -201,7 +236,7 @@ let view
                @ if enabled
                  then []
                  else [ V.text "Waiting for another branch to finish" ])
-        | Block { block; depth; bot_reply; _ } ->
+        | Block { block; depth; _ } ->
           let source = Journal_model.source block in
           let id = "detail-block:" ^ Journal_model.id block in
           let module Graph = Logseq_db_types.Graph_types in
@@ -283,31 +318,6 @@ let view
             V.column ~spacing:8. ~alignment:Leading
               ((text :: Journal_row.metadata ~status_name:status_name block)
                @ fields @ Journal_row.reactions block)
-          in
-          let content =
-            match bot_reply with
-            | None -> content
-            | Some { expanded } ->
-              let block_id = Journal_model.id block in
-              let action = if expanded then "Collapse" else "Expand" in
-              let icon = if expanded then `chevron_down else `chevron_left in
-              let toggle =
-                V.of_lui
-                  (Lui_elements.icon_button
-                     ~key:("bot-reply-toggle:" ^ block_id)
-                     ~accessibility_identifier:("bot-reply-toggle:" ^ block_id)
-                     ~label:(action ^ " bot reply")
-                     ~icon
-                     ~size:`icon
-                     ~variant:`ghost
-                     ~foreground:"secondary"
-                     ~on_press:(fun () -> on_action (Toggle_bot_reply block_id))
-                     [])
-              in
-              V.row ~spacing:8. ~alignment:Center
-                [ content |> V.frame ~max_width:Fill
-                ; toggle
-                ]
           in
           content
           |> V.with_test_id (Ui.Test_id.string id)

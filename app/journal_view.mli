@@ -672,6 +672,23 @@ module View : sig
       -> ?separator:separator
       -> ?context_menu:Context_menu.t
       -> ?leading_rule:leading_rule
+      -> ?expansion_owner:string
+      -> ?hidden:bool
+      -> t
+      -> row
+
+    val expansion_row
+      :  key:Key.t
+      -> ?test_id:Test_id.t
+      -> ?separator:separator
+      -> ?context_menu:Context_menu.t
+      -> ?leading_rule:leading_rule
+      -> expanded:bool
+      -> ?expansion_test_id:Test_id.t
+      -> ?expansion_label:string
+      -> ?expansion_owner:string
+      -> ?hidden:bool
+      -> on_expanded_changed:Event.handler
       -> t
       -> row
 

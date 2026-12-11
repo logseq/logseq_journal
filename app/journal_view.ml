@@ -1554,6 +1554,11 @@ module View = struct
       ; context_menu : Context_menu.t option
       ; leading_rule : leading_rule option
       ; kind : row_kind
+      ; flat_expanded : bool option
+      ; expansion_test_id : string option
+      ; expansion_label : string option
+      ; expansion_owner : string option
+      ; hidden : bool
       ; content : t
       ; on_expanded_changed : Event.handler option
       }
@@ -1566,15 +1571,50 @@ module View = struct
       ; rows : row list
       }
 
-    let row ~key ?test_id ?(separator = Automatic) ?context_menu ?leading_rule content =
+    let row ~key ?test_id ?(separator = Automatic) ?context_menu ?leading_rule ?expansion_owner ?(hidden = false) content =
       { key
       ; test_id
       ; separator
       ; context_menu
       ; leading_rule
       ; kind = Row
+      ; flat_expanded = None
+      ; expansion_test_id = None
+      ; expansion_label = None
+      ; expansion_owner
+      ; hidden
       ; content
       ; on_expanded_changed = None
+      }
+    ;;
+
+    let expansion_row
+          ~key
+          ?test_id
+          ?(separator = Automatic)
+          ?context_menu
+          ?leading_rule
+          ~expanded
+          ?expansion_test_id
+          ?expansion_label
+          ?expansion_owner
+          ?(hidden = false)
+          ~on_expanded_changed
+          content
+      =
+      { key
+      ; test_id
+      ; separator
+      ; context_menu
+      ; leading_rule
+      ; kind = Row
+      ; flat_expanded = Some expanded
+      ; expansion_test_id
+      ; expansion_label
+      ; expansion_owner
+      ; hidden
+      ; content
+      ; on_expanded_changed = Some on_expanded_changed
       }
     ;;
 
@@ -1594,6 +1634,11 @@ module View = struct
       ; context_menu
       ; leading_rule = None
       ; kind = Disclosure { expanded; children }
+      ; flat_expanded = None
+      ; expansion_test_id = None
+      ; expansion_label = None
+      ; expansion_owner = None
+      ; hidden = false
       ; content = label
       ; on_expanded_changed = Some on_expanded_changed
       }
@@ -1611,7 +1656,9 @@ module View = struct
         { row_type : string [@key "type"]; key : string; content_index : int; separator : string
         ; test_id : string option [@default None]; context_menu : menu option [@default None]
         ; leading_rule : string option [@default None]
-        ; expanded : bool option [@default None]; children : row list option [@default None] }
+        ; expanded : bool option [@default None]; children : row list option [@default None]
+        ; expansion_test_id : string option [@default None]; expansion_label : string option [@default None]
+        ; expansion_owner : string option [@default None]; hidden : bool option [@default None] }
       [@@deriving yojson]
       type section =
         { key : string; separator : string; header_index : int option [@default None]; footer_index : int option [@default None]; rows : row list }
@@ -1652,13 +1699,15 @@ module View = struct
       let rec row_wire (row : row) : Json.row =
         let content_index = push row.content in
         let row_type, expanded, children = match row.kind with
-          | Row -> "row", None, None
+          | Row -> "row", row.flat_expanded, None
           | Disclosure { expanded; children } -> "disclosure", Some expanded, Some (List.map row_wire children)
         in
         { row_type; key = row.key; content_index; separator = separator_name row.separator
         ; test_id = row.test_id; context_menu = Option.map context_menu_wire row.context_menu
         ; leading_rule = Option.map leading_rule_name row.leading_rule
-        ; expanded; children }
+        ; expanded; children
+        ; expansion_test_id = row.expansion_test_id; expansion_label = row.expansion_label
+        ; expansion_owner = row.expansion_owner; hidden = if row.hidden then Some true else None }
       in
       let section_wire (section : section) : Json.section =
         let header_index = Option.map push section.header in
@@ -1725,10 +1774,14 @@ module View = struct
        the owning row's handler receives Bool like the old disclosure callback. *)
       let expanded_handlers =
         let rec collect acc (row : row) =
+          let acc =
+            match row.on_expanded_changed with
+            | Some _ -> (row.key, row.on_expanded_changed) :: acc
+            | None -> acc
+          in
           match row.kind with
           | Row -> acc
-          | Disclosure { children; _ } ->
-            List.fold_left collect ((row.key, row.on_expanded_changed) :: acc) children
+          | Disclosure { children; _ } -> List.fold_left collect acc children
         in
         List.fold_left
           (fun acc section -> List.fold_left collect acc section.rows)

@@ -3113,8 +3113,8 @@ let test_detail_bot_replies_collapse_to_roots_and_expand () =
   let block_ids owner =
     List.filter_map
       (function
-        | D.Block { block; _ } -> Some (Journal_model.id block)
-        | D.More _ -> None)
+        | D.Block { block; hidden = false; _ } -> Some (Journal_model.id block)
+        | D.Block { hidden = true; _ } | D.More _ -> None)
       (D.rows owner)
   in
   let bot_state owner id =
@@ -3136,13 +3136,31 @@ let test_detail_bot_replies_collapse_to_roots_and_expand () =
     (not
        (List.exists
           (function
-            | D.More { parent_id; _ } -> parent_id = first_id
+            | D.More { parent_id; hidden = false; _ } -> parent_id = first_id
             | _ -> false)
           (D.rows owner)))
     "collapsed bot reply with unknown children exposed a loading row";
   require
     (bot_state owner second_id = Some { expanded = true })
     "final bot reply must default to expanded";
+  let priority_owner, priority_requests = D.step owner (Load_more first_id) in
+  let priority_generation =
+    match priority_requests with
+    | [ Journal_graph_request.Load_detail { request_generation; _ } ] -> request_generation
+    | _ -> fail "collapsed bot reply did not admit its child read"
+  in
+  let priority_owner, _ =
+    D.step
+      priority_owner
+      (Loaded
+         ( priority_generation
+         , { root = first
+           ; children = { blocks = [ first_child ]; continuation = None }
+           } ))
+  in
+  require
+    (D.initial_staging priority_owner = `Load second_id)
+    "initial discovery prioritized a collapsed descendant over a visible reply";
   let owner, _ = D.step owner (Toggle_bot_reply second_id) in
   require
     (bot_state owner second_id = Some { expanded = false })
@@ -3151,7 +3169,7 @@ let test_detail_bot_replies_collapse_to_roots_and_expand () =
     (not
        (List.exists
           (function
-            | D.More { parent_id; _ } -> parent_id = second_id
+            | D.More { parent_id; hidden = false; _ } -> parent_id = second_id
             | _ -> false)
           (D.rows owner)))
     "collapsed final bot reply retained its child loading row";
@@ -3195,8 +3213,8 @@ let test_detail_bot_reply_visibility_edges () =
   let block_ids owner =
     List.filter_map
       (function
-        | D.Block { block; _ } -> Some (Journal_model.id block)
-        | D.More _ -> None)
+        | D.Block { block; hidden = false; _ } -> Some (Journal_model.id block)
+        | D.Block { hidden = true; _ } | D.More _ -> None)
       (D.rows owner)
   in
   let bot_state owner id =
