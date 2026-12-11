@@ -96,8 +96,10 @@ val advance : t -> phase -> (t, string) result
 
 (** Restore the phase and revision on a [Prepared] checkpoint at revision zero.
     The persisted revision must be at least the number of steps to the phase
-    along the normal upload path, or at least one for [Cancelled]. The maximum
-    persisted revision accepted by recovery is six. *)
+    along the normal upload path, or at least one for [Cancelled]. Recovery
+    accepts revisions through six plus the maximum number of advances from
+    [Prepared] to the restored phase. This allows older checkpoints to finish
+    uploading while preserving their revision sequence. *)
 val restore : t -> phase:phase -> revision:int -> (t, string) result
 
 (** Canonical durable checkpoint bytes. Encoding omits runtime generations.

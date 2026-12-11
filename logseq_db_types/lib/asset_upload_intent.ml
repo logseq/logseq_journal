@@ -28,6 +28,8 @@ type t =
 
 type rejection = Invalid_phase_transition | Invalid_checkpoint
 
+let legacy_max_revision = 6
+
 module Config = struct
   type t =
     { operation_id : Graph_types.Uuid.t
@@ -130,16 +132,23 @@ module Machine = struct
          when t.revision < max_int -> accept phase (t.revision + 1)
        | _ -> reject Invalid_phase_transition)
     | Restore { phase; revision } ->
-      let minimum =
+      (* Every phase previously accepted revisions through six. Leave room for each
+         advance from those checkpoints, including cancellation after Metadata_pending. *)
+      let minimum, max_steps =
         match phase with
-        | Prepared -> 0
-        | Local_committed | Cancelled -> 1
-        | Uploading -> 2
-        | Remote_stored -> 3
-        | Metadata_pending -> 4
-        | Complete -> 5
+        | Prepared -> 0, 0
+        | Local_committed -> 1, 1
+        | Uploading -> 2, 2
+        | Remote_stored -> 3, 3
+        | Metadata_pending -> 4, 4
+        | Complete -> 5, 5
+        | Cancelled -> 1, 5
       in
-      if t.phase = Prepared && t.revision = 0 && revision >= minimum && revision <= 6
+      if
+        t.phase = Prepared
+        && t.revision = 0
+        && revision >= minimum
+        && revision <= legacy_max_revision + max_steps
       then accept phase revision
       else reject Invalid_checkpoint
   ;;
@@ -218,6 +227,9 @@ module Test = struct
   let stages = [ Prepared; Local_committed; Uploading; Remote_stored; Metadata_pending; Complete ]
   let stage phase = List.find_index (fun candidate -> candidate = phase) stages
   let first_revision phase = Option.value (stage phase) ~default:1
+  let last_revision phase =
+    legacy_max_revision + Option.value (stage phase) ~default:(List.length stages - 1)
+  ;;
 
   let postcond (state : t) event { next; effects } =
     let accept phase revision = next = { state with phase; revision } && effects = [] in
@@ -234,8 +246,11 @@ module Test = struct
       then accept phase (state.revision + 1)
       else reject Invalid_phase_transition
     | Restore { phase; revision } ->
-      if state.phase = Prepared && state.revision = 0
-         && revision >= first_revision phase && revision <= 6
+      if
+        state.phase = Prepared
+        && state.revision = 0
+        && revision >= first_revision phase
+        && revision <= last_revision phase
       then accept phase revision
       else reject Invalid_checkpoint
   ;;
@@ -254,7 +269,7 @@ module Test = struct
       let minimum = first_revision phase in
       let revision =
         if state.phase = Prepared && state.revision = 0
-        then int_range (minimum - 1) 7
+        then int_range (minimum - 1) (last_revision phase + 1)
         else oneof_list [ minimum; state.revision ]
       in
       map (fun revision -> Restore { phase; revision }) revision
