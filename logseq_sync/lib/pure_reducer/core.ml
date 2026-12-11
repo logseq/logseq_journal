@@ -1393,7 +1393,8 @@ let begin_e2ee_key_access core scope =
 ;;
 
 let start_websocket core graph =
-  if (not (network_allowed core)) || Option.is_none core.public_state.snapshot.applied_server_t
+  if (not core.foreground) || (not (network_allowed core))
+     || Option.is_none core.public_state.snapshot.applied_server_t
   then unchanged core else
   let core =
     { core with
@@ -1520,11 +1521,14 @@ let authenticate_new_account core user_id =
     }
   in
   let snapshot =
-    { core.public_state.snapshot with
-      local_deletion = None
+    { local_deletion = None
+    ; sync_phase = Offline
     ; catalog = []
     ; selected_graph = None
+    ; resident_graphs = []
     ; applied_server_t = None
+    ; timeline_presentation_pending = false
+    ; unlock = Unlock_inactive
     ; startup
     ; last_error = None
     ; last_error_attention = None
@@ -1539,6 +1543,7 @@ let authenticate_new_account core user_id =
       ; deferred_catalog_reconciliation = false
       ; deletion_scope = None
       ; cached_selected_graph = None
+      ; selected_graph_value = None
       ; current_graph_scope = None
       ; pending_selected_download = None
       ; pending_mirror_inspection = None
@@ -1826,7 +1831,7 @@ let graph_attached core (attachment : graph_attachment) =
     in
     let snapshot =
       { core.public_state.snapshot with
-        sync_phase = (if network_allowed core then Current else Offline)
+        sync_phase = Offline
       ; applied_server_t = Some (Overlay.sync_view_checkpoint attachment.sync)
       ; timeline_presentation_pending = true
       ; unlock = (match core.public_state.snapshot.unlock with
@@ -1891,7 +1896,9 @@ let pull_in_progress core =
 ;;
 
 let settled_sync_phase ?(baseline = false) core =
-  if pull_in_progress core || (baseline && core.websocket_live) then Pulling else Current
+  if not core.foreground then Offline
+  else if pull_in_progress core || (baseline && core.websocket_live) then Pulling
+  else Current
 ;;
 
 let phase_transition core sync_phase =
@@ -3484,28 +3491,34 @@ let step_graph core event =
        | None, _ -> unchanged core)
     | Local_cache_deletion_requested graph_id -> begin_local_deletion core graph_id
     | Foreground_changed { foreground = false; lifecycle_generation } ->
-      let core =
-        { core with
-          lifecycle_generation
-        ; websocket_live = false
-        ; pull_owner = None
-        ; submission_owner = None
-        ; pull_retry_delay = 1.
-        ; active_authoritative_batch = None
-        ; queued_authoritative_batch = None
-        ; deferred_authoritative_owner = None
-        }
+      let snapshot = core.public_state.snapshot in
+      let next_snapshot =
+        match snapshot.sync_phase with
+        | Connecting | Pulling | Submitting | Current -> { snapshot with sync_phase = Offline }
+        | Offline | Paused | Failed -> snapshot
       in
-      (match core.current_graph_scope with
-       | None -> unchanged core
-       | Some graph ->
-         { next = core
-         ; effects =
-             [ Run
-                 (Close_websocket
-                    { graph; connection_generation = core.connection_generation })
-             ]
-         })
+      let core =
+        set_snapshot
+          { core with
+            lifecycle_generation
+          ; websocket_live = false
+          ; pull_owner = None
+          ; submission_owner = None
+          ; pull_retry_delay = 1.
+          ; active_authoritative_batch = None
+          ; queued_authoritative_batch = None
+          ; deferred_authoritative_owner = None
+          }
+          next_snapshot
+      in
+      let updates = if next_snapshot = snapshot then [] else [ publish core ] in
+      let close =
+        match core.current_graph_scope with
+        | None -> []
+        | Some graph ->
+          [ Run (Close_websocket { graph; connection_generation = core.connection_generation }) ]
+      in
+      { next = core; effects = updates @ close }
     | Foreground_changed { foreground = true; lifecycle_generation } ->
       let core = { core with lifecycle_generation } in
       (match core.current_graph_scope with

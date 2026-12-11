@@ -5114,6 +5114,55 @@ let reconnect_fixture () =
   fixture.connection, current.next
 ;;
 
+let account_replacement_clears_sync_phase () =
+  let fixture = Pure_reducer_bad_case_support.connected_fixture () in
+  List.iter
+    (fun core ->
+       let replaced = Core.step core (Core.Account_authenticated { user_id = Some "other-account" }) in
+       let idle (snapshot : Core.snapshot) =
+         snapshot.sync_phase = Core.Offline
+         && snapshot.selected_graph = None
+         && snapshot.applied_server_t = None
+         && not snapshot.timeline_presentation_pending
+       in
+       Alcotest.(check bool) "replacement state has no graph activity" true
+         (idle (Core.state replaced.next).snapshot);
+       Alcotest.(check bool) "replacement publishes the idle snapshot" true
+         (List.exists (function
+            | Core.Publish (Core.State_changed state) -> idle state.snapshot
+            | _ -> false) replaced.effects))
+    [ fixture.attached.next; fixture.opened.next ]
+;;
+
+let background_clears_sync_phase () =
+  let fixture = Pure_reducer_bad_case_support.connected_fixture () in
+  List.iter
+    (fun core ->
+       let suspended = Core.step core
+           (Core.Foreground_changed { foreground = false; lifecycle_generation = 1L }) in
+       websocket_retirement_required fixture.connection suspended.effects;
+       Alcotest.(check bool) "suspension publishes Offline" true
+         (List.exists (function
+            | Core.Publish (Core.State_changed state) -> state.snapshot.sync_phase = Core.Offline
+            | _ -> false) suspended.effects);
+       let retired = Core.step suspended.next (Core.Websocket_retired fixture.connection) in
+       Alcotest.(check bool) "retired owner leaves the graph Offline" true
+         ((Core.state retired.next).snapshot.sync_phase = Core.Offline);
+       let resumed = Core.step retired.next
+           (Core.Foreground_changed { foreground = true; lifecycle_generation = 2L }) in
+       let connection = match websocket_starts resumed.effects with
+         | [ request ] -> request.scope
+         | _ -> Alcotest.fail "expected a fresh owner on resume"
+       in
+       let opened = Core.step resumed.next (Core.Websocket_opened connection) in
+       Alcotest.(check bool) "fresh owner pulls from the same checkpoint" true
+         (List.exists (function
+            | Core.Run (Core.Send_websocket { scope; message = Protocol.Client.Pull { since } }) ->
+              scope = connection && since = Some (server_cursor_of_int 0)
+            | _ -> false) opened.effects))
+    [ fixture.attached.next; fixture.opened.next ]
+;;
+
 let reconnect_waits_for_retirement_and_consumes_retry () =
   let scope, core = reconnect_fixture () in
   let closed =
@@ -5342,7 +5391,9 @@ let reconnect_scope_switch_waits_for_old_opening_owner () =
 
 let scenarios =
   scenarios
-  @ [ Alcotest.test_case
+  @ [ Alcotest.test_case "account replacement clears sync phase" `Quick account_replacement_clears_sync_phase
+    ; Alcotest.test_case "background clears sync phase" `Quick background_clears_sync_phase
+    ; Alcotest.test_case
         "reconnect waits for retirement and consumes retry"
         `Quick
         reconnect_waits_for_retirement_and_consumes_retry
