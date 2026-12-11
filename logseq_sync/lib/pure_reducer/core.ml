@@ -1393,7 +1393,8 @@ let begin_e2ee_key_access core scope =
 ;;
 
 let start_websocket core graph =
-  if not (network_allowed core) then unchanged core else
+  if (not (network_allowed core)) || Option.is_none core.public_state.snapshot.applied_server_t
+  then unchanged core else
   let core =
     { core with
       connection_generation = core.connection_generation + 1
@@ -2296,14 +2297,7 @@ let outbox_transition_applied core (result : outbox_transition_result) =
 let websocket_opened core connection =
   if (not (connection_is_current core connection)) || core.websocket_live
   then unchanged core
-  else (
-    let next =
-      set_snapshot
-        { core with websocket_live = true }
-        { core.public_state.snapshot with sync_phase = Pulling }
-    in
-    let pulled = request_pull ~force:true next in
-    { pulled with effects = publish next :: pulled.effects })
+  else request_pull ~force:true { core with websocket_live = true }
 ;;
 
 let authoritative_input core t checksum_value txs =

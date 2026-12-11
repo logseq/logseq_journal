@@ -1176,7 +1176,7 @@ let snapshot_activation_fixture () =
 let fixture_snapshot_activation = lazy (snapshot_activation_request (snapshot_activation_fixture ()).effects)
 ;;
 
-let snapshot_catchup_fixture () =
+let snapshot_catchup_fixture ?(resume_before_attachment = false) () =
   let requested, _scope = begin_snapshot_bootstrap () in
   Alcotest.(check bool)
     "bootstrap starts with exactly one metadata request and no preliminary pull"
@@ -1184,13 +1184,32 @@ let snapshot_catchup_fixture () =
     (match List.filter (function Core.Publish _ -> false | _ -> true) requested.effects with
      | [ Core.Run (Core.Request (_, Core.Fetch_snapshot_metadata _)) ] -> true
      | _ -> false);
+  let awaiting_metadata =
+    if not resume_before_attachment then requested.next
+    else (
+      let background =
+        Core.step requested.next
+          (Core.Foreground_changed { foreground = false; lifecycle_generation = 1L })
+      in
+      let resumed =
+        Core.step background.next
+          (Core.Foreground_changed { foreground = true; lifecycle_generation = 2L })
+      in
+      Alcotest.(check bool) "resume preserves bootstrapping without starting sync" true
+        (let snapshot = (Core.state resumed.next).snapshot in
+         snapshot.startup.bootstrapping && snapshot.sync_phase = Core.Offline);
+      Alcotest.(check bool) "no WebSocket before the checkpoint is attached" false
+        (List.exists (function Core.Run (Core.Start_websocket _) -> true | _ -> false)
+           resumed.effects);
+      resumed.next)
+  in
   let download =
     List.find_map
       (function
         | Core.Run (Core.Request (ticket, Core.Fetch_snapshot_metadata _)) ->
           Some
             (Core.step
-               requested.next
+               awaiting_metadata
                (Core.Runner_completed
                   (Core.Completion
                      ( ticket
@@ -1280,6 +1299,8 @@ let snapshot_catchup_fixture () =
     |> Option.get
   in
   let pulling = Core.step attached.next (Core.Websocket_opened connection) in
+  Alcotest.(check bool) "sync is Pulling when the first pull is issued" true
+    ((Core.state pulling.next).snapshot.sync_phase = Core.Pulling);
   Alcotest.(check bool)
     "cold start opens a pull without another lifecycle event"
     true
@@ -1296,6 +1317,10 @@ let snapshot_catchup_fixture () =
 
 let cold_start_absent_mirror_reaches_pull_after_snapshot_activation () =
   ignore (snapshot_catchup_fixture ())
+;;
+
+let resume_during_snapshot_bootstrap_waits_for_attachment () =
+  ignore (snapshot_catchup_fixture ~resume_before_attachment:true ())
 ;;
 
 let snapshot_baseline_decoder_retains_http_budget () =
@@ -4437,6 +4462,10 @@ let scenarios =
       "cold start absent mirror reaches pull after snapshot activation"
       `Quick
       cold_start_absent_mirror_reaches_pull_after_snapshot_activation
+  ; Alcotest.test_case
+      "resume during snapshot bootstrap waits for attachment"
+      `Quick
+      resume_during_snapshot_bootstrap_waits_for_attachment
   ; Alcotest.test_case
       "invalid snapshot metadata fails bootstrap"
       `Quick
