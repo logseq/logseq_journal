@@ -41,6 +41,7 @@ type input_event =
   | Set_child_task of Journal_model.task_state
   | Toggle_child_task of Journal_model.task_state
   (** The payload selects the task state used when the current choice is empty. *)
+  | Toggle_bot_reply of string
   | Child_created of { child : Journal_model.t; parent : Journal_model.t }
   (** A matching completion retires the pending insertion and preserves newer text. *)
 
@@ -63,10 +64,15 @@ include Stm_spec.S
 (** Install [next] before sending graph requests. Queue completions for later
     serialized turns. *)
 
+type bot_reply_state =
+  { expanded : bool
+  }
+
 type row =
   | Block of
       { block : Journal_model.t
       ; depth : int
+      ; bot_reply : bot_reply_state option
       }
   | More of
       { parent_id : string

@@ -17,10 +17,15 @@ type branch =
   ; error : string option
   }
 
+type bot_reply_state =
+  { expanded : bool
+  }
+
 type row =
   | Block of
       { block : Journal_model.t
       ; depth : int
+      ; bot_reply : bot_reply_state option
       }
   | More of
       { parent_id : string
@@ -34,6 +39,7 @@ type row_snapshot =
   { snapshot_blocks : Journal_model.t Blocks.t
   ; snapshot_branches : branch Blocks.t
   ; snapshot_session : int64
+  ; snapshot_bot_reply_expansions : bool Blocks.t
   ; values : row list
   ; indexed : row array
   ; reading : bool
@@ -60,6 +66,7 @@ type t =
   ; scroll_revision : int64
   ; at_bottom : bool
   ; bottom_scroll : (int64 * string) option
+  ; bot_reply_expansions : bool Blocks.t
   }
 
 type child_admission =
@@ -86,6 +93,7 @@ type input_event =
   | Edit_child of Ui.Event.Payload.text_edit
   | Set_child_task of Journal_model.task_state
   | Toggle_child_task of Journal_model.task_state
+  | Toggle_bot_reply of string
   | Child_created of { child : Journal_model.t; parent : Journal_model.t }
 
 type output_instruction = Journal_graph_request.t
@@ -129,7 +137,8 @@ let equal_presentation (left : t) (right : t) =
       && left.reveal_id = right.reveal_id
       && left.reveal_token = right.reveal_token
       && left.at_bottom = right.at_bottom
-      && left.bottom_scroll = right.bottom_scroll)
+      && left.bottom_scroll = right.bottom_scroll
+      && left.bot_reply_expansions == right.bot_reply_expansions)
 ;;
 
 let pending_child pending block_id =
@@ -246,6 +255,7 @@ let initial { session_number; projection = detail } : (t, init_error) result =
   ; scroll_revision = Int64.add (Int64.mul session_number 1_000_000L) 500_000L
   ; at_bottom = false
   ; bottom_scroll = None
+  ; bot_reply_expansions = Blocks.empty
   }
 ;;
 
@@ -356,7 +366,137 @@ let maximum_materialized_blocks = 384
 (* Zero descendant count is unknown until a branch returns its own page. *)
 let needs_children current = not current.loaded
 
+let bot_reply_root (t : t) block =
+  Journal_model.bot_authored block
+  &&
+  match Journal_model.parent_id block with
+  | None -> true
+  | Some parent_id ->
+    (match Blocks.find_opt parent_id t.blocks with
+     | Some parent -> not (Journal_model.bot_authored parent)
+     | None -> true)
+;;
+
+type final_bot_reply =
+  { final_root_id : string option
+  ; ancestors : string list
+  }
+
+let empty_final_bot_reply = { final_root_id = None; ancestors = [] }
+
+let final_bot_reply_context (t : t) =
+  let rec visit ancestors depth id latest =
+    if depth > maximum_depth || List.mem id ancestors
+    then latest
+    else (
+      match Blocks.find_opt id t.blocks with
+      | None -> latest
+      | Some block ->
+        let latest =
+          if bot_reply_root t block then { final_root_id = Some id; ancestors } else latest
+        in
+        List.fold_left
+          (fun latest child -> visit (id :: ancestors) (depth + 1) child latest)
+          latest
+          (branch t id).children)
+  in
+  visit [] 0 t.root_id empty_final_bot_reply
+;;
+
+let bot_reply_default_expanded ~final id =
+  final.final_root_id = Some id || List.mem id final.ancestors
+;;
+
+let path_to (t : t) target =
+  let rec visit ancestors depth id =
+    if depth > maximum_depth || List.mem id ancestors
+    then None
+    else if id = target
+    then Some (List.rev (id :: ancestors))
+    else
+      List.fold_left
+        (fun found child ->
+           match found with
+           | Some _ -> found
+           | None -> visit (id :: ancestors) (depth + 1) child)
+        None
+        (branch t id).children
+  in
+  visit [] 0 t.root_id
+;;
+
+let bot_reply_control ~final ~depth (t : t) block =
+  if depth >= maximum_depth || not (bot_reply_root t block)
+  then None
+  else (
+    let id = Journal_model.id block in
+    let current = branch t id in
+    let confirmed_empty =
+      current.loaded && current.children = [] && current.continuation = None
+    in
+    if confirmed_empty
+    then None
+    else
+      let default_expanded = bot_reply_default_expanded ~final id in
+      let expanded =
+        Option.value
+          (Blocks.find_opt id t.bot_reply_expansions)
+          ~default:default_expanded
+      in
+      Some { expanded })
+;;
+
+let bot_reply_override expansions id expanded default_expanded =
+  if expanded = default_expanded
+  then Blocks.remove id expansions
+  else Blocks.add id expanded expansions
+;;
+
+let toggle_bot_reply (t : t) id =
+  match Blocks.find_opt id t.blocks with
+  | None -> t
+  | Some block ->
+    (match path_to t id with
+     | None -> t
+     | Some path ->
+       let depth = List.length path - 1 in
+       let final = final_bot_reply_context t in
+       (match bot_reply_control ~final ~depth t block with
+        | None -> t
+        | Some { expanded } ->
+          let next_expanded = not expanded in
+          let default_expanded = bot_reply_default_expanded ~final id in
+          let bot_reply_expansions =
+            bot_reply_override t.bot_reply_expansions id next_expanded default_expanded
+          in
+          invalidate_rows { t with bot_reply_expansions }))
+;;
+
+let expand_collapsed_bot_replies_on_path (t : t) path =
+  let final = final_bot_reply_context t in
+  fst
+    (List.fold_left
+       (fun (expansions, depth) id ->
+          let expansions =
+            match Blocks.find_opt id t.blocks with
+            | None -> expansions
+            | Some block ->
+              (match bot_reply_control ~final ~depth t block with
+               | Some { expanded = false } ->
+                 bot_reply_override
+                   expansions
+                   id
+                   true
+                   (bot_reply_default_expanded ~final id)
+               | Some { expanded = true } | None -> expansions)
+          in
+          expansions, depth + 1)
+       (t.bot_reply_expansions, 0)
+       path)
+;;
+
 let build_snapshot (t : t) =
+  let final_bot_reply = final_bot_reply_context t in
   let reading =
     Blocks.exists (fun _ (branch : branch) -> branch.pending <> None) t.branches
   in
@@ -368,8 +508,18 @@ let build_snapshot (t : t) =
       | None -> rows
       | Some block ->
         let current = branch t id in
-        let rows = Block { block; depth } :: rows in
-        if depth = maximum_depth
+        let bot_reply =
+          match bot_reply_control ~final:final_bot_reply ~depth t block with
+          | Some state -> Some state
+          | None -> None
+        in
+        let rows = Block { block; depth; bot_reply } :: rows in
+        let collapsed =
+          match bot_reply with
+          | Some { expanded = false } -> true
+          | Some { expanded = true } | None -> false
+        in
+        if depth = maximum_depth || collapsed
         then rows
         else (
           let rows =
@@ -394,6 +544,7 @@ let build_snapshot (t : t) =
   { snapshot_blocks = t.blocks
   ; snapshot_branches = t.branches
   ; snapshot_session = t.session_number
+  ; snapshot_bot_reply_expansions = t.bot_reply_expansions
   ; values
   ; indexed = Array.of_list values
   ; reading
@@ -405,7 +556,8 @@ let cached_snapshot (t : t) =
   | Some cached
     when cached.snapshot_blocks == t.blocks
          && cached.snapshot_branches == t.branches
-         && cached.snapshot_session = t.session_number -> Some cached
+         && cached.snapshot_session = t.session_number
+         && cached.snapshot_bot_reply_expansions == t.bot_reply_expansions -> Some cached
   | _ -> None
 ;;
 
@@ -438,7 +590,7 @@ let next_unloaded_in t current_rows first last =
     else (
       let id, depth =
         match current_rows.indexed.(index) with
-        | Block { block; depth } -> Journal_model.id block, depth
+        | Block { block; depth; _ } -> Journal_model.id block, depth
         | More { parent_id; depth; _ } -> parent_id, depth - 1
       in
       let current = branch t id in
@@ -631,7 +783,7 @@ let complete_child (t : t) ~child ~parent =
   then (
     let current = branch t t.root_id in
     let id = Journal_model.id child in
-    invalidate_rows
+    let next =
       { t with
         blocks = add_blocks t.blocks [ child; parent ]
       ; branches =
@@ -665,7 +817,14 @@ let complete_child (t : t) ~child ~parent =
       ; reveal_token = Some (Int64.succ t.scroll_revision)
       ; reveal_outcome = None
       ; scroll_revision = Int64.succ t.scroll_revision
-      })
+      }
+    in
+    let bot_reply_expansions =
+      match path_to next id with
+      | None -> next.bot_reply_expansions
+      | Some path -> expand_collapsed_bot_replies_on_path next path
+    in
+    invalidate_rows { next with bot_reply_expansions })
   else t
 ;;
 
@@ -698,6 +857,7 @@ let step (t : t) = function
   | Edit_child edit -> no_effect (accept_child_edit t edit)
   | Set_child_task task_state -> no_effect (choose_child_task t task_state)
   | Toggle_child_task selected -> no_effect (toggle_task t selected)
+  | Toggle_bot_reply id -> no_effect (toggle_bot_reply t id)
   | Child_created { child; parent } -> no_effect (complete_child t ~child ~parent)
   | Admit_child admission -> start_child t admission
   | Retry_child ->
@@ -1088,6 +1248,7 @@ let show_input_event = function
   | Edit_child _ -> "Edit_child"
   | Set_child_task _ -> "Set_child_task"
   | Toggle_child_task _ -> "Toggle_child_task"
+  | Toggle_bot_reply _ -> "Toggle_bot_reply"
   | Child_created _ -> "Child_created"
 ;;
 
@@ -1135,7 +1296,7 @@ struct
     | Observe_visible_range _ | Observe_bottom _ | Request_bottom
     | Load_failed _ | Append_failed _
     | Edit_child_source _ | Edit_child _ | Set_child_task _ | Toggle_child_task _
-    | Child_created _ -> true
+    | Toggle_bot_reply _ | Child_created _ -> true
 
   let pending_page t =
     Blocks.fold
@@ -1375,6 +1536,9 @@ struct
     && (match event with Request_bottom | Child_created _ -> true | _ -> t.scroll_revision = next.scroll_revision)
     && (match event with Child_created _ -> true | _ -> t.reveal_token = next.reveal_token)
     && (match event with
+        | Toggle_bot_reply _ | Child_created _ -> true
+        | _ -> t.bot_reply_expansions == next.bot_reply_expansions)
+    && (match event with
         | Observe_visible_range (first, last) ->
           let first = max 0L first in
           effects = []
@@ -1468,6 +1632,12 @@ struct
         | Toggle_child_task selected ->
           let desired = if draft_task t = No_status then selected else No_status in
           effects = [] && check_task t next desired
+        | Toggle_bot_reply id ->
+          let expected = toggle_bot_reply t id in
+          effects = []
+          && next.bot_reply_expansions = expected.bot_reply_expansions
+          && same_outline t next
+          && same_composer t next
         | Child_created { child; parent } -> effects = [] && check_completion t next ~child ~parent)
 
   let generated_id serial = Printf.sprintf "65e15000-0000-4000-a000-%012d" serial
@@ -1582,6 +1752,13 @@ struct
            (int_bound 999_999)]
       | _ -> []
     in
+    let bot_toggles =
+      List.filter_map
+        (function
+          | Block { block; bot_reply = Some _; _ } -> Some (Toggle_bot_reply (Journal_model.id block))
+          | Block { bot_reply = None; _ } | More _ -> None)
+        current_rows.values
+    in
     let inputs =
       [ window
       ; map (generated_edit t) (int_bound 999_999)
@@ -1590,7 +1767,7 @@ struct
       ; return (Toggle_child_task Default_status)
       ]
     in
-    QCheck.make ~print:show_input_event (oneof (inputs @ fixed reads @ completions @ composer))
+    QCheck.make ~print:show_input_event (oneof (inputs @ fixed bot_toggles @ fixed reads @ completions @ composer))
 end
 
 module Pure_observation_machine = struct

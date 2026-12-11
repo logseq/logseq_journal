@@ -3067,12 +3067,277 @@ let test_projected_unknown_children_are_read_once () =
     "confirmed leaves retained a spurious Load more"
 ;;
 
+let test_detail_bot_replies_collapse_to_roots_and_expand () =
+  let module D = Detail_machine in
+  let bot value =
+    Journal_model.with_reactions_and_author value ~reactions:[] ~bot_authored:true
+  in
+  let root = block ~child_count:2 () in
+  let root_id = Journal_model.id root in
+  let first =
+    bot
+      (block
+         ~id:(generated_block_id 1421)
+         ~parent_id:(Some root_id)
+         ~child_count:0
+         ~order:"a"
+         ())
+  in
+  let second =
+    bot
+      (block
+         ~id:(generated_block_id 1422)
+         ~parent_id:(Some root_id)
+         ~child_count:1
+         ~order:"b"
+         ())
+  in
+  let first_child =
+    bot
+      (block
+         ~id:(generated_block_id 1423)
+         ~parent_id:(Some (Journal_model.id first))
+         ~child_count:0
+         ~order:"a"
+         ())
+  in
+  let owner =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 150L
+         ; projection =
+             { root; children = { blocks = [ first; second ]; continuation = None } }
+         })
+    |> observe_outline
+  in
+  let block_ids owner =
+    List.filter_map
+      (function
+        | D.Block { block; _ } -> Some (Journal_model.id block)
+        | D.More _ -> None)
+      (D.rows owner)
+  in
+  let bot_state owner id =
+    List.find_map
+      (function
+        | D.Block { block; bot_reply; _ } when Journal_model.id block = id -> bot_reply
+        | _ -> None)
+      (D.rows owner)
+  in
+  let first_id = Journal_model.id first in
+  let second_id = Journal_model.id second in
+  require
+    (block_ids owner = [ root_id; first_id; second_id ])
+    "bot replies must start as top-level rows";
+  require
+    (bot_state owner first_id = Some { expanded = false })
+    "non-final bot reply must default to collapsed";
+  require
+    (not
+       (List.exists
+          (function
+            | D.More { parent_id; _ } -> parent_id = first_id
+            | _ -> false)
+          (D.rows owner)))
+    "collapsed bot reply with unknown children exposed a loading row";
+  require
+    (bot_state owner second_id = Some { expanded = true })
+    "final bot reply must default to expanded";
+  let owner, _ = D.step owner (Toggle_bot_reply second_id) in
+  require
+    (bot_state owner second_id = Some { expanded = false })
+    "final bot reply must collapse";
+  require
+    (not
+       (List.exists
+          (function
+            | D.More { parent_id; _ } -> parent_id = second_id
+            | _ -> false)
+          (D.rows owner)))
+    "collapsed final bot reply retained its child loading row";
+  let owner, _ = D.step owner (Toggle_bot_reply first_id) in
+  require
+    (bot_state owner first_id = Some { expanded = true })
+    "collapsed bot reply must expand";
+  let owner, requests = D.step owner (Load_more first_id) in
+  let generation =
+    match requests with
+    | [ Journal_graph_request.Load_detail { request_generation; _ } ] -> request_generation
+    | _ -> fail "expanded bot reply did not admit its child read"
+  in
+  let owner, _ =
+    D.step
+      owner
+      (Loaded
+         ( generation
+         , { root = first
+           ; children = { blocks = [ first_child ]; continuation = None }
+           } ))
+  in
+  require
+    (block_ids owner = [ root_id; first_id; Journal_model.id first_child; second_id ])
+    "expanded bot reply must show all loaded descendants";
+  let owner, _ = D.step owner (Toggle_bot_reply first_id) in
+  require
+    (block_ids owner = [ root_id; first_id; second_id ])
+    "collapsed bot reply must retain only its top-level block";
+  let owner, _ = D.step owner (Toggle_bot_reply first_id) in
+  require
+    (block_ids owner = [ root_id; first_id; Journal_model.id first_child; second_id ])
+    "re-expanded bot reply must restore its loaded descendants"
+;;
+
+let test_detail_bot_reply_visibility_edges () =
+  let module D = Detail_machine in
+  let bot value =
+    Journal_model.with_reactions_and_author value ~reactions:[] ~bot_authored:true
+  in
+  let block_ids owner =
+    List.filter_map
+      (function
+        | D.Block { block; _ } -> Some (Journal_model.id block)
+        | D.More _ -> None)
+      (D.rows owner)
+  in
+  let bot_state owner id =
+    List.find_map
+      (function
+        | D.Block { block; bot_reply; _ } when Journal_model.id block = id -> bot_reply
+        | _ -> None)
+      (D.rows owner)
+  in
+  let load owner branch_block children =
+    let branch_id = Journal_model.id branch_block in
+    let owner, requests = D.step owner (Load_more branch_id) in
+    let generation =
+      match requests with
+      | [ Journal_graph_request.Load_detail { request_generation; _ } ] -> request_generation
+      | _ -> fail "visible branch did not admit its child read"
+    in
+    fst
+      (D.step
+         owner
+         (Loaded
+            ( generation
+            , { root = branch_block
+              ; children = { blocks = children; continuation = None }
+              } )))
+  in
+  let root = block ~child_count:1 () in
+  let root_id = Journal_model.id root in
+  let outer =
+    bot
+      (block
+         ~id:(generated_block_id 1424)
+         ~parent_id:(Some root_id)
+         ~child_count:1
+         ~order:"a"
+         ())
+  in
+  let followup =
+    block
+      ~id:(generated_block_id 1425)
+      ~parent_id:(Some (Journal_model.id outer))
+      ~child_count:1
+      ~order:"a"
+      ()
+  in
+  let nested =
+    bot
+      (block
+         ~id:(generated_block_id 1426)
+         ~parent_id:(Some (Journal_model.id followup))
+         ~child_count:1
+         ~order:"a"
+         ())
+  in
+  let owner =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 151L
+         ; projection = { root; children = { blocks = [ outer ]; continuation = None } }
+         })
+    |> observe_outline
+  in
+  let owner = load owner outer [ followup ] in
+  let owner = load owner followup [ nested ] in
+  let outer_id = Journal_model.id outer in
+  let nested_id = Journal_model.id nested in
+  require
+    (block_ids owner = [ root_id; outer_id; Journal_model.id followup; nested_id ])
+    "collapsed outer bot reply hid the nested final bot reply";
+  require
+    (bot_state owner outer_id = Some { expanded = true })
+    "bot reply containing the final reply must default to expanded";
+  require
+    (bot_state owner nested_id = Some { expanded = true })
+    "nested final bot reply must default to expanded";
+  let bot_root_id = generated_block_id 1430 in
+  let bot_root = bot (block ~id:bot_root_id ~child_count:1 ()) in
+  let existing =
+    bot
+      (block
+         ~id:(generated_block_id 1431)
+         ~parent_id:(Some bot_root_id)
+         ~child_count:0
+         ~order:"a"
+         ())
+  in
+  let owner =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 152L
+         ; projection =
+             { root = bot_root
+             ; children = { blocks = [ existing ]; continuation = None }
+             }
+         })
+    |> observe_outline
+  in
+  let owner, _ = D.step owner (Toggle_bot_reply bot_root_id) in
+  require
+    (block_ids owner = [ bot_root_id ])
+    "collapsed bot detail root did not reduce to its top-level block";
+  let editing = (Journal_detail.Test.step owner (Edit_child_source "Follow up")).next in
+  let appended_id = generated_block_id 1433 in
+  let saving, _ =
+    D.admit_child
+      editing
+      ~mutation_id:(generated_block_id 1432)
+      ~calendar_generation:7L
+      ~block_id:appended_id
+      ~sibling_order:"z"
+      ~creation_time:(creation_time 550)
+  in
+  let appended =
+    block
+      ~id:appended_id
+      ~parent_id:(Some bot_root_id)
+      ~source:"Follow up"
+      ~order:"z"
+      ()
+  in
+  let parent = bot (block ~id:bot_root_id ~revision:"after-append" ~child_count:2 ()) in
+  let owner, _ = D.step saving (Child_created { child = appended; parent }) in
+  require
+    (block_ids owner = [ bot_root_id; Journal_model.id existing; appended_id ])
+    "saved child stayed hidden inside the collapsed bot detail root";
+  require
+    (bot_state owner bot_root_id = Some { expanded = true })
+    "saving a child must reveal it by expanding the collapsed bot detail root"
+;;
+
 let test_detail_default_outline_depth_and_cycle_boundaries () =
   let module D = Detail_machine in
   let id n = generated_block_id (1300 + n) in
   let chain = List.init 12 (fun n ->
-    block ~id:(id n) ~parent_id:(if n = 0 then None else Some (id (n - 1)))
-      ~child_count:(if n = 11 then 0 else 1) ()) in
+    let value =
+      block ~id:(id n) ~parent_id:(if n = 0 then None else Some (id (n - 1)))
+        ~child_count:(if n = 11 then 0 else 1) ()
+    in
+    if n = 9
+    then Journal_model.with_reactions_and_author value ~reactions:[] ~bot_authored:true
+    else value) in
   let projection n : Journal_graph_projection.detail =
     { root = List.nth chain n; children =
         { blocks = [ List.nth chain (n + 1) ]; continuation = None } } in
@@ -3111,6 +3376,13 @@ let test_detail_default_outline_depth_and_cycle_boundaries () =
             | D.More { parent_id; _ } -> parent_id = id 9
       | _ -> false) (D.rows owner)))
     "depth ten must not expose a read for depth eleven";
+  require
+    (List.exists
+       (function
+         | D.Block { block; depth = 9; bot_reply = None; _ } -> Journal_model.id block = id 9
+         | _ -> false)
+       (D.rows owner))
+    "depth ten bot reply must not offer an unusable toggle";
   require (D.next_automatic_load owner = None) "automatic traversal crossed the depth limit";
   let _, requests = D.step owner (Load_more (id 9)) in
   require (requests = []) "depth limit admitted a hidden subtree read";
@@ -5574,6 +5846,10 @@ let tests =
   @ [ "PR63 public review regressions", test_followup_review_regressions ]
   @ [ ( "projected unknown children are read once"
       , test_projected_unknown_children_are_read_once )
+    ; ( "Detail bot replies collapse to roots and expand"
+      , test_detail_bot_replies_collapse_to_roots_and_expand )
+    ; ( "Detail bot reply visibility edges"
+      , test_detail_bot_reply_visibility_edges )
     ; ( "Detail default ten levels and cycle boundaries"
       , test_detail_default_outline_depth_and_cycle_boundaries )
     ; ( "Detail serialized reads and retry feedback"
