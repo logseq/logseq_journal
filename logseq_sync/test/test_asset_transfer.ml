@@ -194,6 +194,32 @@ let backpressure () =
   check "accepted after capacity available" 1 (T.pending_count t)
 ;;
 
+let descriptor_change_at_capacity () =
+  let t = get (Contract.initial
+      { active = 1; foreground_reserved = 0; pending = 1; retries = 1
+      ; scope; online = true; unlocked = true }) in
+  let t, effects = replace t "first" Foreground [ asset 2 ] in
+  let t, _ = step t (Cache_checked (only (checks effects), Ok (Some "cached"))) in
+  let t, effects = replace t "second" Foreground [ asset 3 ] in
+  let second = only (checks effects) in
+  let updated = asset ~checksum:(String.make 64 'b') 2 in
+  let t, effects = step t (Descriptor_changed updated) in
+  check "descriptor invalidation respects the pending limit" 1 (T.pending_count t);
+  Alcotest.(check bool) "waiting consumer receives backpressure" true
+    (List.mem (T.Backpressure "first") effects);
+  Alcotest.(check bool) "the old cache handle is released" true
+    (List.mem (T.Release_handle "cached") effects);
+  Alcotest.(check bool) "the old version is no longer ready" false (ready t "first");
+  let checksum = String.make 64 'c' in
+  let latest = asset ~checksum 2 in
+  let t, _ = step t (Descriptor_changed latest) in
+  let t, effects = step t (Cache_checked (second, Ok (Some "second-cached"))) in
+  check "replacement is admitted when capacity frees" 1 (T.pending_count t);
+  let lookup = only (checks effects) in
+  Alcotest.(check bool) "admitted lookup uses the latest version" true
+    (lookup.asset = uuid 2 && lookup.source = T.Remote_version (get (A.version ~checksum ~file_type:"png")))
+;;
+
 let offline () =
   let t, e = replace (initial ~online:false ()) "visible" Foreground [ asset 2 ] in
   let t, e = step t (Cache_checked (only (checks e), Ok (Some "cached"))) in
@@ -462,6 +488,7 @@ let () =
           ; "version and scope fence", stale
           ; "foreground reserve", foreground
           ; "backpressure", backpressure
+          ; "descriptor change at capacity", descriptor_change_at_capacity
           ; "offline cache", offline
           ; "local before upload offline", local_before_remote
           ; "local miss waits for publication", local_miss_waits_for_publication

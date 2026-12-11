@@ -116,6 +116,7 @@ type config =
 type init_error = string
 
 type phase =
+  | Awaiting_capacity
   | Pending
   | Checking of lookup_ticket
   | Fetching of fetch_ticket
@@ -187,7 +188,7 @@ let status t entry =
   match entry.phase with
   | Cached handle -> Ready handle
   | Fetching _ -> Downloading
-  | Checking _ -> Queued
+  | Awaiting_capacity | Checking _ -> Queued
   | Rejected (Locked, _) -> Waiting_unlock
   | Rejected (failure, retry) ->
     Failed { failure; attempts = entry.attempts; retry_scheduled = Option.is_some retry }
@@ -219,12 +220,14 @@ let availability t ~consumer =
   |> List.rev
 ;;
 
+let pending = function
+  | Cached _ | Awaiting_capacity -> false
+  | Pending | Checking _ | Fetching _ | Rejected _ -> true
+;;
+
 let pending_count t =
   Assets.fold
-    (fun _ entry n ->
-       match entry.phase with
-       | Cached _ -> n
-       | _ -> n + 1)
+    (fun _ entry n -> if pending entry.phase then n + 1 else n)
     t.entries
     0
 ;;
@@ -234,7 +237,7 @@ let cleanup entry =
   | Checking ticket -> [ Cancel (Lookup ticket) ]
   | Fetching ticket -> [ Cancel (Download ticket) ]
   | Cached handle -> [ Release_handle handle ]
-  | Pending | Rejected _ -> []
+  | Awaiting_capacity | Pending | Rejected _ -> []
 ;;
 
 let foreground entry =
@@ -244,12 +247,44 @@ let foreground entry =
 let background_pending t =
   Assets.fold
     (fun _ entry n ->
-       match entry.phase with
-       | Cached _ -> n
-       | Pending | Checking _ | Fetching _ | Rejected _ ->
-         n + if foreground entry then 0 else 1)
+       if pending entry.phase && not (foreground entry) then n + 1 else n)
     t.entries
     0
+;;
+
+let pending_slot (limits : limits) count background ~foreground =
+  count < limits.pending
+  && (foreground || background < limits.pending - limits.foreground_reserved)
+;;
+
+let foreground_first (_, a) (_, b) = Bool.compare (foreground b) (foreground a)
+
+let admit_waiting t =
+  let waiting =
+    Assets.fold
+      (fun uuid entry waiting ->
+         match entry.phase with
+         | Awaiting_capacity -> (uuid, entry) :: waiting
+         | _ -> waiting)
+      t.entries
+      []
+  in
+  match waiting with
+  | [] -> t
+  | _ ->
+    let entries, _, _ =
+      List.fold_left
+        (fun (entries, count, background) (uuid, entry) ->
+           let fg = foreground entry in
+           if pending_slot t.limits count background ~foreground:fg then
+             ( Assets.add uuid { entry with phase = Pending } entries
+             , count + 1
+             , (background + if fg then 0 else 1) )
+           else entries, count, background)
+        (t.entries, pending_count t, background_pending t)
+        (List.stable_sort foreground_first (List.rev waiting))
+    in
+    { t with entries }
 ;;
 
 let active entry =
@@ -284,7 +319,7 @@ let pump t =
       if e.checked
       then Option.is_some (remote_version e.descriptor) && t.online && t.unlocked
       else Option.is_some (lookup_source e.descriptor))
-    |> List.stable_sort (fun (_, a) (_, b) -> Bool.compare (foreground b) (foreground a))
+    |> List.stable_sort foreground_first
   in
   let t, _, _, effects =
     List.fold_left
@@ -332,7 +367,7 @@ let same_version a b =
   | _ -> false
 ;;
 
-let update_descriptor t descriptor =
+let update_descriptor ?(respect_capacity = false) t descriptor =
   match Assets.find_opt descriptor.Asset.uuid t.entries with
   | None -> t, []
   | Some entry when same_version entry.descriptor descriptor ->
@@ -340,16 +375,31 @@ let update_descriptor t descriptor =
     , [] )
   | Some entry ->
     let effects = cleanup entry in
-    let entries =
-      match descriptor.source with
-      | External _ -> Assets.remove descriptor.uuid t.entries
-      | Managed _ ->
-        Assets.add
-          descriptor.uuid
-          { entry with descriptor; phase = Pending; checked = false; attempts = 0 }
-          t.entries
-    in
-    { t with entries }, effects
+    (match descriptor.source with
+     | External _ -> { t with entries = Assets.remove descriptor.uuid t.entries }, effects
+     | Managed _ ->
+       (* A cached entry has no pending slot. Keep its existing demand and the
+          latest descriptor while waiting to admit work for the new version. *)
+       let phase =
+         if
+           respect_capacity && not (pending entry.phase)
+           && not
+                (pending_slot
+                   t.limits (pending_count t) (background_pending t)
+                   ~foreground:(foreground entry))
+         then Awaiting_capacity
+         else Pending
+       in
+       let pressure =
+         if phase = Awaiting_capacity && entry.phase <> Awaiting_capacity then
+           Consumers.fold (fun consumer _ notices -> Backpressure consumer :: notices)
+             entry.consumers []
+         else []
+       in
+       let entry = { entry with descriptor; phase; checked = false; attempts = 0 } in
+       ( { t with entries = Assets.add descriptor.uuid entry t.entries
+                  ; pressured = t.pressured || pressure <> [] }
+       , effects @ pressure ))
 ;;
 
 let release t consumer =
@@ -479,14 +529,14 @@ let completed t ticket result =
 let resume_entry entry =
   match entry.phase with
   | Rejected _ -> { entry with phase = Pending }
-  | Pending | Checking _ | Fetching _ | Cached _ -> entry
+  | Awaiting_capacity | Pending | Checking _ | Fetching _ | Cached _ -> entry
 ;;
 
 let raw_step t = function
   | Replace { consumer; priority; assets } ->
     if t.stopped then t, [] else replace t consumer priority assets
   | Release consumer -> release t consumer
-  | Descriptor_changed descriptor -> update_descriptor t descriptor
+  | Descriptor_changed descriptor -> update_descriptor ~respect_capacity:true t descriptor
   | Cache_checked (ticket, result) -> completed t (Lookup ticket) result
   | Downloaded (ticket, result) ->
     completed t (Download ticket) (Result.map Option.some result)
@@ -574,7 +624,7 @@ let notifications before after =
 
 let step t event =
   let next, effects = raw_step t event in
-  let next, scheduled = if next.stopped then next, [] else pump next in
+  let next, scheduled = if next.stopped then next, [] else pump (admit_waiting next) in
   let next, capacity =
     if
       t.pressured
@@ -655,7 +705,7 @@ module Test :
   let work = function
     | Checking ticket -> Some (Lookup ticket, Check_cache ticket)
     | Fetching ticket -> Some (Download ticket, Fetch ticket)
-    | Pending | Cached _ | Rejected _ -> None
+    | Awaiting_capacity | Pending | Cached _ | Rejected _ -> None
   ;;
 
   let completed_ticket = function
@@ -753,6 +803,7 @@ module Test :
     && (not before.stopped || next.stopped)
     && (not next.stopped || Assets.is_empty next.entries)
     && Assets.cardinal (Assets.filter (fun _ -> active) next.entries) <= next.limits.active
+    && pending_count next <= next.limits.pending
     && Assets.for_all
          (fun _ entry ->
             match entry.phase with
@@ -832,7 +883,7 @@ module Test :
            | Rejected (_, Some id) ->
              return (Retry_elapsed id) :: return (Retry uuid) :: choices
            | Rejected (_, None) -> return (Retry uuid) :: choices
-           | Pending | Cached _ -> choices)
+           | Awaiting_capacity | Pending | Cached _ -> choices)
         state.entries
         []
     in
