@@ -740,8 +740,8 @@ extension EnvironmentValues {
       return true
     }
 
-    func updateMeasuredHeight(_ height: CGFloat, expanded: Bool) {
-      if height > 0, measuredHeight == nil || expanded, measuredHeight != height {
+    func updateMeasuredHeight(_ height: CGFloat) {
+      if height > 0, measuredHeight != height {
         measuredHeight = height
       }
     }
@@ -784,9 +784,9 @@ extension EnvironmentValues {
         .background(
           GeometryReader { proxy in
             Color.clear
-              .onAppear { animationState.updateMeasuredHeight(proxy.size.height, expanded: expanded) }
+              .onAppear { animationState.updateMeasuredHeight(proxy.size.height) }
               .onChange(of: proxy.size.height) { _, height in
-                animationState.updateMeasuredHeight(height, expanded: expanded)
+                animationState.updateMeasuredHeight(height)
               }
           }
         )
