@@ -103,6 +103,10 @@ extension EnvironmentValues {
     let leading_rule: LeadingRule?
     let expanded: Bool?
     let children: [Row]?
+    let expansion_test_id: String?
+    let expansion_label: String?
+    let expansion_owner: String?
+    let hidden: Bool?
     var id: String { key }
     var isDisclosure: Bool { type == "disclosure" }
   }
@@ -211,6 +215,7 @@ extension EnvironmentValues {
     private var dirty = false
     private var active = false
     private var queued: [(RowLease, Bool)] = []
+    private var collapseStates: [String: CollapseAnimationState] = [:]
 
     func representsCurrentPayload(_ current:LUIAppleExtensionViewContext)->Bool {
       guard active,!dirty,snapshot != nil,context?.nodeID==current.nodeID,
@@ -276,6 +281,7 @@ extension EnvironmentValues {
       payload = nil
       scrollRequest = nil
       rowIncarnations.removeAll()
+      collapseStates.removeAll()
       visible.removeAll()
       queued.removeAll()
       delivered = nil
@@ -370,6 +376,13 @@ extension EnvironmentValues {
     func lease(for key: String) -> RowLease? {
       guard let incarnation = rowIncarnations[key] else { return nil }
       return RowLease(instance: instance, key: key, incarnation: incarnation)
+    }
+
+    func collapseState(for key: String, expanded: Bool) -> CollapseAnimationState {
+      if let state = collapseStates[key] { return state }
+      let state = CollapseAnimationState(expanded: expanded)
+      collapseStates[key] = state
+      return state
     }
 
     @discardableResult func receive(_ lease: RowLease, appeared: Bool) -> Bool {
@@ -689,6 +702,157 @@ extension EnvironmentValues {
   }
   #endif
 
+  private struct HeightClip: ViewModifier {
+    let fraction: CGFloat
+    let measuredHeight: CGFloat?
+
+    private var visibleHeight: CGFloat? {
+      guard let measuredHeight else { return fraction > 0 ? nil : 0 }
+      return measuredHeight * fraction
+    }
+
+    func body(content: Content) -> some SwiftUI.View {
+      content
+        .frame(height: measuredHeight, alignment: .top)
+        .frame(height: visibleHeight, alignment: .top)
+        .clipped()
+    }
+  }
+
+  @MainActor final class CollapseAnimationState: ObservableObject {
+    @Published var fraction: CGFloat
+    @Published var measuredHeight: CGFloat?
+    @Published private(set) var interactionLocked = false
+    private var unlockTask: Task<Void, Never>?
+
+    init(expanded: Bool) {
+      fraction = expanded ? 1 : 0
+    }
+
+    func beginInteraction() -> Bool {
+      guard !interactionLocked else { return false }
+      interactionLocked = true
+      unlockTask?.cancel()
+      unlockTask = Task { @MainActor in
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        if !Task.isCancelled { interactionLocked = false }
+      }
+      return true
+    }
+
+    func updateMeasuredHeight(_ height: CGFloat, expanded: Bool) {
+      if height > 0, measuredHeight == nil || expanded, measuredHeight != height {
+        measuredHeight = height
+      }
+    }
+
+    func animateFraction(to targetValue: CGFloat, reduceMotion: Bool) {
+      if reduceMotion {
+        fraction = targetValue
+      } else {
+        withAnimation(.easeInOut(duration: 0.22)) {
+          fraction = targetValue
+        }
+      }
+    }
+  }
+
+  private struct CollapsibleRow<Content: SwiftUI.View>: SwiftUI.View {
+    let expanded: Bool
+    let content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var animationState: CollapseAnimationState
+
+    init(expanded: Bool, animationState: CollapseAnimationState, @ViewBuilder content: () -> Content) {
+      self.expanded = expanded
+      self.content = content()
+      _animationState = ObservedObject(wrappedValue: animationState)
+    }
+
+    private var surface: Color {
+      #if os(iOS)
+      Color(uiColor: .systemBackground)
+      #else
+      Color(nsColor: .windowBackgroundColor)
+      #endif
+    }
+
+    var body: some SwiftUI.View {
+      content
+        .background(surface)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+          GeometryReader { proxy in
+            Color.clear
+              .onAppear { animationState.updateMeasuredHeight(proxy.size.height, expanded: expanded) }
+              .onChange(of: proxy.size.height) { _, height in
+                animationState.updateMeasuredHeight(height, expanded: expanded)
+              }
+          }
+        )
+        .modifier(HeightClip(
+          fraction: animationState.fraction,
+          measuredHeight: animationState.measuredHeight
+        ))
+        .allowsHitTesting(expanded)
+        .accessibilityHidden(!expanded)
+        .onChange(of: expanded) { _, target in
+          animationState.animateFraction(to: target ? 1 : 0, reduceMotion: reduceMotion)
+        }
+    }
+  }
+
+  private struct ExpansionButton: SwiftUI.View {
+    let row: Row
+    let expanded: Bool
+    let interactionEnabled: Bool
+    let onToggle: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var animationState: CollapseAnimationState
+
+    init(
+      row: Row,
+      expanded: Bool,
+      interactionEnabled: Bool,
+      animationState: CollapseAnimationState,
+      onToggle: @escaping () -> Void
+    ) {
+      self.row = row
+      self.expanded = expanded
+      self.interactionEnabled = interactionEnabled
+      self.onToggle = onToggle
+      _animationState = ObservedObject(wrappedValue: animationState)
+    }
+
+    private var expansionAnimation: Animation? {
+      reduceMotion ? nil : .easeInOut(duration: 0.22)
+    }
+
+    var body: some SwiftUI.View {
+      Button {
+        if animationState.beginInteraction() { onToggle() }
+      } label: {
+        Image(systemName: "chevron.left")
+          .font(.body.weight(.semibold))
+          .rotationEffect(.degrees(expanded ? -90 : 0))
+          .frame(width: 32, height: 32)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .foregroundStyle(.secondary)
+      .disabled(!interactionEnabled || animationState.interactionLocked)
+      .accessibilityLabel(row.expansion_label ?? (expanded ? "Collapse" : "Expand"))
+      .accessibilityIdentifier(row.expansion_test_id ?? "expansion-toggle:\(row.key)")
+      .animation(expansionAnimation, value: expanded)
+    }
+  }
+
+  private struct RowGroup: Identifiable {
+    let row: Row
+    let children: [RowGroup]
+    var id: String { row.key }
+  }
+
   struct View: SwiftUI.View {
     let context: LUIAppleExtensionViewContext
     @StateObject private var prepared: PreparedState
@@ -718,6 +882,14 @@ extension EnvironmentValues {
 
     private var properties: Properties? {
       prepared.snapshot?.properties
+    }
+
+    private var rowSurface: Color {
+      #if os(iOS)
+      Color(uiColor: .systemBackground)
+      #else
+      Color(nsColor: .windowBackgroundColor)
+      #endif
     }
 
     private var scrollIdentity: String? {
@@ -959,11 +1131,26 @@ extension EnvironmentValues {
       }
     }
 
+    private func toggleExpansion(_ row: Row, expanded: Bool) {
+      emit(Event(type: "expanded", key: row.key, expanded: !expanded))
+    }
+
+    private func expansionButton(_ row: Row, expanded: Bool) -> ExpansionButton {
+      ExpansionButton(
+        row: row,
+        expanded: expanded,
+        interactionEnabled: context.isUserInteractionEnabled,
+        animationState: prepared.collapseState(for: row.key, expanded: expanded)
+      ) {
+        toggleExpansion(row, expanded: expanded)
+      }
+    }
+
     @ViewBuilder private func rowActions(_ row: Row) -> some SwiftUI.View {
       let branchAction = properties?.style == "detail"
         ? row.context_menu?.actions.first(where: { $0.key == "expand" || $0.key == "collapse" })
         : nil
-      Group {
+      let content = Group {
         if let branchAction {
           childContent(row.content_index)
             .contentShape(Rectangle())
@@ -978,12 +1165,25 @@ extension EnvironmentValues {
           childContent(row.content_index)
         }
       }
+      Group {
+        if let expanded = row.expanded, !row.isDisclosure {
+          HStack(alignment: .center, spacing: 8) {
+            content.frame(maxWidth: .infinity, alignment: .leading)
+            expansionButton(row, expanded: expanded)
+          }
+        } else {
+          content
+        }
+      }
         .padding(.vertical, row.leading_rule == nil ? 0 : 6)
+        .padding(.horizontal, properties?.style == "detail" ? 20 : 0)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .id(row.key)
         .listRowInsets(properties?.style == "detail"
           ? EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20) : nil)
         .listRowSeparator(separatorVisibility(row.separator))
         .accessibilityIdentifier(row.test_id ?? row.key)
+        .allowsHitTesting(row.hidden != true)
         .modifier(RowContextMenuModifier(actions: row.context_menu?.actions ?? []) { action in
           Button(role: action.role == "destructive" ? .destructive : nil) {
             rowEvent(action: action.key, row: row.key)
@@ -996,11 +1196,12 @@ extension EnvironmentValues {
 
     private struct LeadingRuleBackground: SwiftUI.View {
       let rule: LeadingRule
+      let surface: Color
 
       var body: some SwiftUI.View {
         let topRadius: CGFloat = rule.startsGroup ? 1 : 0
         let bottomRadius: CGFloat = rule.endsGroup ? 1 : 0
-        Color.clear.overlay(alignment: .leading) {
+        surface.overlay(alignment: .leading) {
           UnevenRoundedRectangle(
             topLeadingRadius: topRadius, bottomLeadingRadius: bottomRadius,
             bottomTrailingRadius: bottomRadius, topTrailingRadius: topRadius
@@ -1045,6 +1246,7 @@ extension EnvironmentValues {
             DispatchQueue.main.async { prepared.receive(lease, appeared: false) }
           }
         }
+      let bodyContent = AnyView(content)
       if row.isDisclosure {
         AnyView(DisclosureGroup(
           isExpanded: Binding(
@@ -1060,9 +1262,15 @@ extension EnvironmentValues {
           content
         }.listRowSeparator(separatorVisibility(row.separator)))
       } else if let rule = row.leading_rule {
-        content.listRowBackground(LeadingRuleBackground(rule: rule))
+        if style == .detail {
+          bodyContent.background(LeadingRuleBackground(rule: rule, surface: rowSurface))
+        } else {
+          bodyContent.listRowBackground(LeadingRuleBackground(rule: rule, surface: .clear))
+        }
+      } else if style == .detail {
+        bodyContent.background(rowSurface)
       } else {
-        content
+        bodyContent
       }
     }
 
@@ -1107,27 +1315,81 @@ extension EnvironmentValues {
       topScroll.interactionChanged(tracking)
     }
 
-    var body: some SwiftUI.View {
-      ScrollViewReader { proxy in
-        List {
-          ForEach(properties?.sections ?? []) { section in
-            Section {
-              ForEach(section.rows) { row in
-                rowBody(row)
+    private func rowGroups(for rows: [Row]) -> [RowGroup] {
+      let rootKey = "\u{0}root"
+      let keys = Set(rows.map(\.key))
+      let grouped = Dictionary(grouping: rows) { row in
+        if let owner = row.expansion_owner, keys.contains(owner) { owner } else { rootKey }
+      }
+      func build(owner: String) -> [RowGroup] {
+        (grouped[owner] ?? []).map { row in
+          RowGroup(row: row, children: build(owner: row.key))
+        }
+      }
+      return build(owner: rootKey)
+    }
+
+    private func rowGroupBody(_ group: RowGroup) -> AnyView {
+      AnyView(VStack(alignment: .leading, spacing: 0) {
+        rowBody(group.row)
+        if !group.children.isEmpty {
+          CollapsibleRow(
+            expanded: group.row.expanded == true,
+            animationState: prepared.collapseState(for: group.row.key, expanded: group.row.expanded == true)
+          ) {
+            VStack(alignment: .leading, spacing: 0) {
+              ForEach(group.children) { child in
+                rowGroupBody(child)
               }
-            } header: {
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+          }
+        }
+      })
+    }
+
+    private func scrollContainer() -> AnyView {
+      if style == .detail {
+        return AnyView(ScrollView {
+          LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(properties?.sections ?? []) { section in
               if let header = section.header_index {
                 childContent(header)
               }
-            } footer: {
+              ForEach(rowGroups(for: section.rows)) { group in
+                rowGroupBody(group)
+              }
               if let footer = section.footer_index {
                 childContent(footer)
               }
             }
-            .id(section.key)
-            .listSectionSeparator(separatorVisibility(section.separator))
           }
+        })
+      }
+      return AnyView(List {
+        ForEach(properties?.sections ?? []) { section in
+          Section {
+            ForEach(section.rows) { row in
+              rowBody(row)
+            }
+          } header: {
+            if let header = section.header_index {
+              childContent(header)
+            }
+          } footer: {
+            if let footer = section.footer_index {
+              childContent(footer)
+            }
+          }
+          .id(section.key)
+          .listSectionSeparator(separatorVisibility(section.separator))
         }
+      })
+    }
+
+    var body: some SwiftUI.View {
+      ScrollViewReader { proxy in
+        scrollContainer()
         .modifier(ListStyleModifier(style: style))
         .scrollPosition($retainedPosition)
         #if os(iOS)

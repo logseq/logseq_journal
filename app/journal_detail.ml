@@ -25,11 +25,13 @@ type row =
   | Block of
       { block : Journal_model.t
       ; depth : int
+      ; hidden : bool
       ; bot_reply : bot_reply_state option
       }
   | More of
       { parent_id : string
       ; depth : int
+      ; hidden : bool
       ; loading : bool
       ; enabled : bool
       ; error : string option
@@ -500,7 +502,7 @@ let build_snapshot (t : t) =
   let reading =
     Blocks.exists (fun _ (branch : branch) -> branch.pending <> None) t.branches
   in
-  let rec visit ancestors depth id rows =
+  let rec visit ancestors depth hidden id rows =
     if depth > maximum_depth || List.mem id ancestors
     then rows
     else (
@@ -513,18 +515,19 @@ let build_snapshot (t : t) =
           | Some state -> Some state
           | None -> None
         in
-        let rows = Block { block; depth; bot_reply } :: rows in
+        let rows = Block { block; depth; hidden; bot_reply } :: rows in
         let collapsed =
           match bot_reply with
           | Some { expanded = false } -> true
           | Some { expanded = true } | None -> false
         in
-        if depth = maximum_depth || collapsed
+        if depth = maximum_depth
         then rows
         else (
+          let descendant_hidden = hidden || collapsed in
           let rows =
             List.fold_left
-              (fun rows child -> visit (id :: ancestors) (depth + 1) child rows)
+              (fun rows child -> visit (id :: ancestors) (depth + 1) descendant_hidden child rows)
               rows
               current.children
           in
@@ -533,6 +536,7 @@ let build_snapshot (t : t) =
             More
               { parent_id = id
               ; depth = depth + 1
+              ; hidden = descendant_hidden
               ; loading = current.pending <> None
               ; enabled = not reading
               ; error = current.error
@@ -540,7 +544,7 @@ let build_snapshot (t : t) =
               :: rows
           else rows))
   in
-  let values = List.rev (visit [] 0 t.root_id []) in
+  let values = List.rev (visit [] 0 false t.root_id []) in
   { snapshot_blocks = t.blocks
   ; snapshot_branches = t.branches
   ; snapshot_session = t.session_number
@@ -841,7 +845,12 @@ let step (t : t) = function
   | Observe_bottom value ->
     no_effect (if value = t.at_bottom then t else { t with at_bottom = value })
   | Request_bottom ->
-    let last_key = List.fold_left (fun _ row -> Some (row_key row)) None (rows t) in
+    let visible = function
+      | Block { hidden; _ } | More { hidden; _ } -> not hidden
+    in
+    let last_key =
+      List.fold_left (fun acc row -> if visible row then Some (row_key row) else acc) None (rows t)
+    in
     (match last_key with
      | None -> no_effect t
      | Some key ->

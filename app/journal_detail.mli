@@ -68,15 +68,20 @@ type bot_reply_state =
   { expanded : bool
   }
 
+(** Rows retain loaded bot-reply descendants while they are collapsed so native
+    row membership remains stable; [hidden] marks rows invisible under a
+    collapsed bot-reply ancestor. *)
 type row =
   | Block of
       { block : Journal_model.t
       ; depth : int
+      ; hidden : bool
       ; bot_reply : bot_reply_state option
       }
   | More of
       { parent_id : string
       ; depth : int
+      ; hidden : bool
       ; loading : bool
       ; enabled : bool
       ; error : string option

@@ -3113,8 +3113,8 @@ let test_detail_bot_replies_collapse_to_roots_and_expand () =
   let block_ids owner =
     List.filter_map
       (function
-        | D.Block { block; _ } -> Some (Journal_model.id block)
-        | D.More _ -> None)
+        | D.Block { block; hidden = false; _ } -> Some (Journal_model.id block)
+        | D.Block { hidden = true; _ } | D.More _ -> None)
       (D.rows owner)
   in
   let bot_state owner id =
@@ -3136,7 +3136,7 @@ let test_detail_bot_replies_collapse_to_roots_and_expand () =
     (not
        (List.exists
           (function
-            | D.More { parent_id; _ } -> parent_id = first_id
+            | D.More { parent_id; hidden = false; _ } -> parent_id = first_id
             | _ -> false)
           (D.rows owner)))
     "collapsed bot reply with unknown children exposed a loading row";
@@ -3151,7 +3151,7 @@ let test_detail_bot_replies_collapse_to_roots_and_expand () =
     (not
        (List.exists
           (function
-            | D.More { parent_id; _ } -> parent_id = second_id
+            | D.More { parent_id; hidden = false; _ } -> parent_id = second_id
             | _ -> false)
           (D.rows owner)))
     "collapsed final bot reply retained its child loading row";
@@ -3195,8 +3195,8 @@ let test_detail_bot_reply_visibility_edges () =
   let block_ids owner =
     List.filter_map
       (function
-        | D.Block { block; _ } -> Some (Journal_model.id block)
-        | D.More _ -> None)
+        | D.Block { block; hidden = false; _ } -> Some (Journal_model.id block)
+        | D.Block { hidden = true; _ } | D.More _ -> None)
       (D.rows owner)
   in
   let bot_state owner id =

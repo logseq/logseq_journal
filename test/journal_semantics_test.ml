@@ -722,8 +722,18 @@ let test_native_nested_row_actions_bind_current_owner () =
       ~label:(V.text "Closed")
       [ row "hidden-child" "hidden-delete" ]
   in
+  let flat =
+    N.expansion_row
+      ~key:(Ui.Key.string "flat")
+      ~expanded:false
+      ~on_expanded_changed:
+        (Ui.Event.Handler.create (function
+           | Ui.Event.Payload.Bool true -> received := "flat-expand" :: !received
+           | _ -> fail "flat expansion payload lost Bool true"))
+      (V.text "Flat")
+  in
   let view =
-    N.vertical ~style:Plain [ N.section ~key:(Ui.Key.string "nested") [ parent; closed ] ]
+    N.vertical ~style:Plain [ N.section ~key:(Ui.Key.string "nested") [ parent; closed; flat ] ]
   in
   with_mounted view (fun app ops ->
     let node = native_list_node (ops ()) in
@@ -731,9 +741,10 @@ let test_native_nested_row_actions_bind_current_owner () =
     dispatch_row_action app node "child" "delete";
     dispatch_row_action app node "parent" "delete";
     dispatch_list_payload app node {|{"type":"expanded","key":"parent","expanded":false}|};
+    dispatch_list_payload app node {|{"type":"expanded","key":"flat","expanded":true}|};
     require
-      (List.rev !received = [ "child-delete"; "parent-delete"; "collapse" ])
-      "nested row action executed another owner or lost disclosure behavior")
+      (List.rev !received = [ "child-delete"; "parent-delete"; "collapse"; "flat-expand" ])
+      "nested row action executed another owner or lost expansion behavior")
 ;;
 
 let test_native_retired_row_actions_do_not_execute () =
@@ -2213,6 +2224,17 @@ let test_native_list_payload_binds_nested_contents () =
       ~label:(V.text "parent")
       [ row "child-a"; row "child-b" ]
   in
+  let flat =
+    N.expansion_row
+      ~key:(Ui.Key.string "flat")
+      ~expanded:false
+      ~expansion_test_id:(Ui.Test_id.string "flat-toggle")
+      ~expansion_label:"Toggle flat"
+      ~expansion_owner:"parent"
+      ~hidden:true
+      ~on_expanded_changed:(Ui.Event.Handler.create (fun _ -> ()))
+      (V.text "flat")
+  in
   let view =
     N.vertical
       ~style:Plain
@@ -2220,7 +2242,7 @@ let test_native_list_payload_binds_nested_contents () =
           ~key:(Ui.Key.string "first")
           ~header:(V.text "first-header")
           ~footer:(V.text "first-footer")
-          [ row "first-row"; nested ]
+          [ row "first-row"; nested; flat ]
       ; N.section
           ~key:(Ui.Key.string "second")
           ~header:(V.text "second-header")
@@ -2280,6 +2302,20 @@ let test_native_list_payload_binds_nested_contents () =
       require
         (key = `String (text_at (member "content_index" row)))
         "row index bound another row's content";
+      (match key with
+       | `String "flat" ->
+         require (member "expanded" row = `Bool false) "flat expansion state missing";
+         require
+           (optional_member "expansion_test_id" row = Some (`String "flat-toggle"))
+           "flat expansion accessibility identifier missing";
+         require
+           (optional_member "expansion_label" row = Some (`String "Toggle flat"))
+           "flat expansion accessibility label missing";
+         require
+           (optional_member "expansion_owner" row = Some (`String "parent"))
+           "flat expansion owner missing";
+         require (optional_member "hidden" row = Some (`Bool true)) "flat hidden state missing"
+       | _ -> ());
       match member "type" row with
       | `String "disclosure" ->
         (match member "children" row with
