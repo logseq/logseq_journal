@@ -3143,6 +3143,24 @@ let test_detail_bot_replies_collapse_to_roots_and_expand () =
   require
     (bot_state owner second_id = Some { expanded = true })
     "final bot reply must default to expanded";
+  let priority_owner, priority_requests = D.step owner (Load_more first_id) in
+  let priority_generation =
+    match priority_requests with
+    | [ Journal_graph_request.Load_detail { request_generation; _ } ] -> request_generation
+    | _ -> fail "collapsed bot reply did not admit its child read"
+  in
+  let priority_owner, _ =
+    D.step
+      priority_owner
+      (Loaded
+         ( priority_generation
+         , { root = first
+           ; children = { blocks = [ first_child ]; continuation = None }
+           } ))
+  in
+  require
+    (D.initial_staging priority_owner = `Load second_id)
+    "initial discovery prioritized a collapsed descendant over a visible reply";
   let owner, _ = D.step owner (Toggle_bot_reply second_id) in
   require
     (bot_state owner second_id = Some { expanded = false })

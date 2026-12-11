@@ -588,21 +588,26 @@ let automatic_budget_available (t : t) =
 ;;
 
 let next_unloaded_in t current_rows first last =
-  let rec find index =
+  let rec find index hidden_pass =
     if index >= last
     then None
     else (
-      let id, depth =
+      let id, depth, hidden =
         match current_rows.indexed.(index) with
-        | Block { block; depth; _ } -> Journal_model.id block, depth
-        | More { parent_id; depth; _ } -> parent_id, depth - 1
+        | Block { block; depth; hidden; _ } -> Journal_model.id block, depth, hidden
+        | More { parent_id; depth; hidden; _ } -> parent_id, depth - 1, hidden
       in
       let current = branch t id in
-      if depth < maximum_depth && needs_children current && current.error = None
+      if hidden = hidden_pass
+         && depth < maximum_depth
+         && needs_children current
+         && current.error = None
       then Some id
-      else find (index + 1))
+      else find (index + 1) hidden_pass)
   in
-  find first
+  match find first false with
+  | Some id -> Some id
+  | None -> find first true
 ;;
 
 let initial_staging (t : t) =
