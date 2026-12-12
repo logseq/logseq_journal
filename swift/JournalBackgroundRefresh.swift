@@ -59,7 +59,7 @@ final class JournalBackgroundRefreshRun: Sendable {
 
   enum Outcome: Sendable {
     case success(nextEarliestBeginDate: Date? = nil)
-    case failure
+    case failure(nextEarliestBeginDate: Date? = nil)
   }
 
   /// The headless owner checks persisted eligibility, observes Swift task cancellation
@@ -87,7 +87,7 @@ final class JournalBackgroundRefreshRun: Sendable {
   }
 
   private func reconcile(
-    earliestBeginDate: Date, completing run: JournalBackgroundRefreshRun? = nil
+    earliestBeginDate: Date, completing completion: (run: JournalBackgroundRefreshRun, success: Bool)? = nil
   ) async throws {
     try Task.checkCancellation()
     let latest = UUID()
@@ -100,9 +100,9 @@ final class JournalBackgroundRefreshRun: Sendable {
         try scheduler.submit(earliestBeginDate: earliestBeginDate)
       }
     }
-    if let run {
+    if let (run, success) = completion {
       // Win the completion race before submitting, then submit before iOS can suspend us.
-      run.complete(success: true) {
+      run.complete(success: success) {
         do { try submitIfNeeded() }
         catch { Self.logger.error("Could not submit the next background refresh: \(error.localizedDescription)") }
       }
@@ -135,13 +135,14 @@ final class JournalBackgroundRefreshRun: Sendable {
     let job = Task { [weak self] in
       defer { self?.activeRun = nil }
       guard !Task.isCancelled else { return }
-      switch await execute(context) {
-      case .success(let nextDate):
-        if let nextDate { try? await self?.reconcile(earliestBeginDate: nextDate, completing: run) }
-        run.complete(success: true)
-      case .failure:
-        run.complete(success: false)
+      let (success, nextDate) = switch await execute(context) {
+      case .success(let date): (true, date)
+      case .failure(let date): (false, date)
       }
+      if let nextDate {
+        try? await self?.reconcile(earliestBeginDate: nextDate, completing: (run, success))
+      }
+      run.complete(success: success)
     }
     run.attach(job)
   }

@@ -2,8 +2,9 @@ import Foundation
 import Synchronization
 
 @MainActor private final class Scheduler: JournalBackgroundRefreshScheduling {
+  private nonisolated let submitted = Mutex<[Date]>([])
   var pending: Date?
-  var submissions: [Date] = []
+  nonisolated var submissions: [Date] { submitted.withLock { $0 } }
   var lookup: (() -> Void)?
 
   func pendingEarliestBeginDate() async -> Date? {
@@ -14,7 +15,7 @@ import Synchronization
 
   func submit(earliestBeginDate: Date) throws {
     pending = earliestBeginDate
-    submissions.append(earliestBeginDate)
+    submitted.withLock { $0.append(earliestBeginDate) }
   }
 
   func cancel() { pending = nil }
@@ -26,12 +27,13 @@ import Synchronization
     acknowledgesFirstTerminalSignal()
     await forwardsExpirationBeforeWorkRetires()
     await identifiesDeliveriesAndReconcilesTheirNextWake()
+    await reconcilesFailedDeliveries()
     print("Journal background refresh scheduling and delivery checks passed")
   }
 
   @MainActor static func reconcilesPendingRequest() async throws {
     let scheduler = Scheduler()
-    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in .failure })
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in .failure() })
     let earliest = Date(timeIntervalSince1970: 2_000_000_000)
     try await refresh.request(earliestBeginDate: earliest)
     try await refresh.request(earliestBeginDate: earliest)
@@ -122,5 +124,49 @@ import Synchronization
     let identities = taskIDs.withLock { $0 }
     precondition(identities.count == 3 && identities[0] < identities[1] && identities[1] < identities[2],
       "Each delivered task needs an increasing identity")
+  }
+
+  @MainActor static func reconcilesFailedDeliveries() async {
+    let scheduler = Scheduler()
+    let retry = Date(timeIntervalSince1970: 2_000_000_000)
+    let later = retry.addingTimeInterval(60)
+    let nextDate = Mutex<Date?>(nil)
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
+      .failure(nextEarliestBeginDate: nextDate.withLock { $0 })
+    })
+    let results = AsyncStream<(success: Bool, submissions: [Date])>.makeStream()
+    var completions = results.stream.makeAsyncIterator()
+    var expire: (@Sendable () -> Void)?
+    func deliver(retryAt date: Date?) async -> (success: Bool, submissions: [Date]) {
+      nextDate.withLock { $0 = date }
+      refresh.receive(installExpirationHandler: { expire = $0 },
+        acknowledge: { results.continuation.yield(($0, scheduler.submissions)) })
+      return await completions.next(isolation: #isolation)!
+    }
+
+    let first = await deliver(retryAt: retry)
+    precondition(!first.success && first.submissions == [retry], "Retry must submit before acknowledging failure")
+
+    let repeated = await deliver(retryAt: retry)
+    precondition(!repeated.success && repeated.submissions == [retry], "An unchanged retry date must coalesce")
+
+    scheduler.lookup = { preconditionFailure("A failure without a retry date should skip scheduling") }
+    let noRetry = await deliver(retryAt: nil)
+    precondition(!noRetry.success && scheduler.pending == retry, "A failure without a retry must simply acknowledge")
+
+    var expiredDuringLookup = false
+    scheduler.lookup = {
+      expiredDuringLookup = true
+      expire?()
+    }
+    let expired = await deliver(retryAt: later)
+    precondition(expiredDuringLookup && !expired.success && scheduler.submissions == [retry],
+      "Expiration during lookup must prevent retry")
+
+    scheduler.lookup = { refresh.revoke() }
+    let revoked = await deliver(retryAt: later)
+    scheduler.lookup = nil
+    precondition(!revoked.success && scheduler.submissions == [retry] && scheduler.pending == nil,
+      "Revocation during lookup must cancel the pending wake and prevent retry")
   }
 }
