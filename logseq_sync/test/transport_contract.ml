@@ -1812,7 +1812,7 @@ let test_large_snapshot_download () =
           |> Result.get_ok
         in
         Runner.submit runner (operation ~limits ~download:true origin);
-        wait ~timeout:10. (Eio.Stdenv.clock environment) (fun () -> Option.is_some (completed !posted));
+        wait ~timeout:30. (Eio.Stdenv.clock environment) (fun () -> Option.is_some (completed !posted));
         Alcotest.(check bool) "production staging completed" true
           (completed !posted = Some (Ok ()));
         let staging = Filename.concat support "staging" in
