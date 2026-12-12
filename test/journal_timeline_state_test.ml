@@ -1642,6 +1642,40 @@ let test_jump_down_loads_incomplete_day_before_scrolling () =
     "completed jump pagination did not center the loaded last block with animation"
 ;;
 
+let test_initial_feed_resumes_waiting_jump () =
+  let day = 20260809 in
+  let first = block ~order:"a" 613 in
+  let last = block ~order:"z" 614 in
+  let waiting =
+    Timeline.empty ~today:day
+    |> fun state ->
+    Timeline.begin_request state ~generation:1L (Feed { cursor = None })
+    |> fun state ->
+    Timeline.replace_timeline_entry_page
+      state
+      ~page:(page day "Today")
+      (timeline_page ~continuation:(continuation_of_entries ~more:true [ entry first ]) [ first ])
+    |> Timeline.request_jump_down
+  in
+  require
+    (Timeline.pending_request waiting = Some (1L, Timeline.Feed { cursor = None })
+     && Timeline.scroll_target waiting = None)
+    "downward jump must wait behind the initial feed";
+  let event =
+    Timeline.Apply_feed { generation = 1L; feed = feed [ day_feed day "Today" [ first; last ] ] }
+  in
+  let transition = Timeline.Test.step waiting event in
+  let token = Int64.succ (Timeline.scroll_generation waiting) in
+  require
+    (Timeline.scroll_generation transition.next = token
+     && Timeline.scroll_target transition.next
+        = Some (token, string_of_int day, "block:" ^ Journal_model.id last, Ui.View.Native_list.Center, true))
+    "initial feed completion did not center the waiting jump on the last block";
+  require
+    (Timeline.Test.postcond waiting event transition)
+    "Apply_feed postcondition rejected the native scroll for a waiting downward jump"
+;;
+
 let test_jump_down_after_first_capture_loads_absent_day () =
   let state =
     Timeline.empty ~today:20260809
@@ -3151,6 +3185,7 @@ let () =
   test_capture_converges_with_later_pagination ();
   test_jump_down_targets_last_block_then_previous_day ();
   test_jump_down_loads_incomplete_day_before_scrolling ();
+  test_initial_feed_resumes_waiting_jump ();
   test_jump_down_after_first_capture_loads_absent_day ();
   test_jump_down_availability_reflects_empty_timeline ();
   test_capture_scroll_commands_are_explicit ();
