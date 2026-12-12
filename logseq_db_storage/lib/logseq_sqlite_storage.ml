@@ -149,7 +149,7 @@ let map_error_source f = function
 ;;
 
 let rollback_preserving callbacks error =
-  try callbacks.rollback (); Error error with
+  try callbacks.rollback (); error, true with
   | exn ->
     let module D = Logseq_db_types.Failure_diagnostic in
     let primary = D.of_source ~operation:"workerOperation" ~reason:"persistenceFailed"
@@ -157,14 +157,22 @@ let rollback_preserving callbacks error =
     let secondary = D.of_source ~operation:"workerOperation" ~reason:"storageRollbackFailed"
         (exception_source exn) in
     let source = D.with_related primary secondary |> D.encode in
-    Error (map_error_source (fun _ -> source) error)
+    map_error_source (fun _ -> source) error, false
 ;;
 
-let commit_batch ?outbox_delta callbacks batch =
-  match callbacks.begin_immediate () with
-  | Error message -> Error (Begin_failed message)
+type commit_failure = Before_commit_rolled_back | No_rollback_proof
+
+let commit_batch_with_outcome ?outbox_delta callbacks batch =
+  let execute action =
+    try action () with exn -> Error (exception_source exn)
+  in
+  match execute callbacks.begin_immediate with
+  | Error message -> Error (Begin_failed message, No_rollback_proof)
   | Ok () ->
-    let rollback = rollback_preserving callbacks in
+    let rollback error =
+      let error, confirmed = rollback_preserving callbacks error in
+      Error (error, if confirmed then Before_commit_rolled_back else No_rollback_proof)
+    in
     let rec write_all = function
       | [] -> Ok ()
       | write :: rest ->
@@ -208,9 +216,15 @@ let commit_batch ?outbox_delta callbacks batch =
                 (match terminal_receipts with
                  | Error message -> rollback (commit_stage_error "storageTerminalReceiptFailed" message)
                  | Ok () ->
-                   (match callbacks.commit () with
+                   (match execute callbacks.commit with
                     | Ok () -> Ok ()
-                    | Error message -> rollback (Commit_failed message)))))))
+                    | Error message ->
+                      let error, _ = rollback_preserving callbacks (Commit_failed message) in
+                      Error (error, No_rollback_proof)))))))
+;;
+
+let commit_batch ?outbox_delta callbacks batch =
+  commit_batch_with_outcome ?outbox_delta callbacks batch |> Result.map_error fst
 ;;
 
 let commit_sync_metadata callbacks metadata =
@@ -283,7 +297,7 @@ let collect_garbage (callbacks : callbacks) =
       match callbacks.begin_immediate () with
       | Error message -> Error (Begin_failed message)
       | Ok () ->
-        let rollback = rollback_preserving callbacks in
+        let rollback error = Error (fst (rollback_preserving callbacks error)) in
         (match
            try
              callbacks.storage.storage_delete unreachable;
@@ -337,9 +351,8 @@ let addresses_json = function
     Sqlite3.Data.TEXT (Yojson.Safe.to_string (storage_addresses_to_yojson values))
 ;;
 
-let open_database path =
+let prepare_connection sqlite ~on_prepare =
   try
-    let sqlite = Sqlite3.db_open ~mode:`NO_CREATE path in
     Sqlite3.busy_timeout sqlite 5_000;
     let exec sql () = rc_result sqlite (Sqlite3.exec sqlite sql) in
     Sqlite3.Rc.check (Sqlite3.exec sqlite "PRAGMA journal_mode=WAL");
@@ -347,7 +360,6 @@ let open_database path =
     Sqlite3.Rc.check (Sqlite3.exec sqlite "PRAGMA locking_mode=NORMAL");
     (match verify_writable_pragmas sqlite with
      | Error error ->
-       (if not (Sqlite3.db_close sqlite) then Printf.eprintf "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n%!" );
        raise
          (Failure
             (match error with
@@ -367,9 +379,7 @@ let open_database path =
       ]
     in
     if normalized_columns <> expected
-    then (
-      (if not (Sqlite3.db_close sqlite) then Printf.eprintf "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n%!" );
-      Error (Pragma_mismatch "unexpected kvs table contract"))
+    then Error (Pragma_mismatch "unexpected kvs table contract")
     else (
       let invalid_address = ref None in
       Sqlite3.Rc.check
@@ -379,7 +389,6 @@ let open_database path =
            ~cb:(fun row _ -> invalid_address := row.(0)));
       match !invalid_address with
       | Some address ->
-        (if not (Sqlite3.db_close sqlite) then Printf.eprintf "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n%!" );
         Error (Pragma_mismatch ("invalid kvs integer address: " ^ address))
       | None ->
         let capture : (string, Datascript.storage_payload) Hashtbl.t option ref =
@@ -388,6 +397,7 @@ let open_database path =
         let restore_statement =
           Sqlite3.prepare sqlite "SELECT content, addresses FROM kvs WHERE addr = ?"
         in
+        on_prepare restore_statement;
         let active_restore_cache : (string, Datascript.storage_payload) Hashtbl.t option ref =
           ref None
         in
@@ -660,6 +670,22 @@ let open_database path =
   | exn -> Error (Begin_failed (exception_source exn))
 ;;
 
+let open_database path =
+  try
+    let sqlite = Sqlite3.db_open ~mode:`NO_CREATE path in
+    let restore_statement = ref None in
+    match prepare_connection sqlite ~on_prepare:(fun statement ->
+      restore_statement := Some statement) with
+    | Ok _ as opened -> opened
+    | Error _ as error ->
+      Option.iter (fun statement -> ignore (Sqlite3.finalize statement)) !restore_statement;
+      if not (Sqlite3.db_close sqlite)
+      then Printf.eprintf "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n%!";
+      error
+  with
+  | exn -> Error (Begin_failed (exception_source exn))
+;;
+
 let datascript_storage connection = connection.storage
 let connection_callbacks connection = connection.callbacks
 let verify_connection_pragmas connection = verify_writable_pragmas connection.sqlite
@@ -691,6 +717,25 @@ let startup_metadata connection =
 ;;
 
 let sync_metadata connection = Sync_checkpoint_store.read_database connection.sqlite
+
+let read_sync_state connection =
+  try
+    let db = connection.sqlite in
+    let exec command = rc_result db (Sqlite3.exec db command) in
+    let ( let* ) = Result.bind in
+    let* () = exec "BEGIN" in
+    let finished = ref false in
+    Fun.protect
+      ~finally:(fun () -> if not !finished then ignore (exec "ROLLBACK"))
+      (fun () ->
+        let* checkpoint = sync_metadata connection in
+        let* revision = Sync_outbox_store.read_revision db in
+        let* records = Sync_outbox_store.read_database db in
+        let* () = exec "COMMIT" in
+        finished := true;
+        Ok (checkpoint, revision, records))
+  with exn -> Error (exception_source exn)
+;;
 
 let initialize_sync_outbox connection =
   Sync_outbox_store.initialize_database connection.sqlite
