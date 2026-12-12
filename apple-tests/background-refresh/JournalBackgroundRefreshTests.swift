@@ -25,12 +25,13 @@ import Synchronization
     try await reconcilesPendingRequest()
     acknowledgesFirstTerminalSignal()
     await forwardsExpirationBeforeWorkRetires()
+    await identifiesDeliveriesAndReconcilesTheirNextWake()
     print("Journal background refresh scheduling and delivery checks passed")
   }
 
   @MainActor static func reconcilesPendingRequest() async throws {
     let scheduler = Scheduler()
-    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { false })
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in .failure })
     let earliest = Date(timeIntervalSince1970: 2_000_000_000)
     try await refresh.request(earliestBeginDate: earliest)
     try await refresh.request(earliestBeginDate: earliest)
@@ -63,10 +64,10 @@ import Synchronization
 
   @MainActor static func forwardsExpirationBeforeWorkRetires() async {
     let scheduler = Scheduler()
-    let started = AsyncStream<CheckedContinuation<Bool, Never>>.makeStream()
+    let started = AsyncStream<CheckedContinuation<JournalBackgroundRefresh.Outcome, Never>>.makeStream()
     let cancelled = Mutex(false)
     let results = Mutex<[Bool]>([])
-    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: {
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
       await withTaskCancellationHandler {
         await withCheckedContinuation { continuation in
           started.continuation.yield(continuation)
@@ -84,6 +85,42 @@ import Synchronization
     expire?()
     precondition(cancelled.withLock { $0 }, "Expiration must synchronously signal cancellation")
     precondition(results.withLock { $0 } == [false], "The system cannot wait for the owner to retire")
-    finish.resume(returning: true)
+    finish.resume(returning: .success(nextEarliestBeginDate: Date()))
+  }
+
+  @MainActor static func identifiesDeliveriesAndReconcilesTheirNextWake() async {
+    let scheduler = Scheduler()
+    let taskIDs = Mutex<[UInt64]>([])
+    let earliest = Date(timeIntervalSince1970: 2_000_000_000)
+    let nextDate = Mutex(earliest)
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { context in
+      taskIDs.withLock { $0.append(context.taskID) }
+      return .success(nextEarliestBeginDate: nextDate.withLock { $0 })
+    })
+    let results = AsyncStream<Bool>.makeStream()
+    var completions = results.stream.makeAsyncIterator()
+    var expire: (@Sendable () -> Void)?
+    func deliver() {
+      refresh.receive(installExpirationHandler: { expire = $0 },
+        acknowledge: { results.continuation.yield($0) })
+    }
+
+    deliver()
+    let first = await completions.next()
+    precondition(first == true && scheduler.submissions == [earliest], "Success must schedule the returned lower bound")
+
+    deliver()
+    let second = await completions.next()
+    precondition(second == true && scheduler.submissions == [earliest], "An unchanged next wake must coalesce")
+
+    nextDate.withLock { $0 = earliest.addingTimeInterval(60) }
+    scheduler.lookup = { expire?() }
+    deliver()
+    let third = await completions.next()
+    scheduler.lookup = nil
+    precondition(third == false && scheduler.submissions == [earliest], "Expiration during lookup must prevent rearming")
+    let identities = taskIDs.withLock { $0 }
+    precondition(identities.count == 3 && identities[0] < identities[1] && identities[1] < identities[2],
+      "Each delivered task needs an increasing identity")
   }
 }

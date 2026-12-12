@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import Synchronization
 
 @MainActor protocol JournalBackgroundRefreshScheduling {
@@ -29,8 +30,10 @@ final class JournalBackgroundRefreshRun: Sendable {
     if !attached { job.cancel() }
   }
 
-  func complete(success: Bool) {
-    takePending()?.acknowledge(success)
+  func complete(success: Bool, beforeAcknowledging: () -> Void = {}) {
+    guard let state = takePending() else { return }
+    beforeAcknowledging()
+    state.acknowledge(success)
   }
 
   func expire() {
@@ -49,15 +52,26 @@ final class JournalBackgroundRefreshRun: Sendable {
 }
 
 @MainActor final class JournalBackgroundRefresh {
+  struct TaskContext: Sendable {
+    /// This delivery's identity within the current app process.
+    let taskID: UInt64
+  }
+
+  enum Outcome: Sendable {
+    case success(nextEarliestBeginDate: Date? = nil)
+    case failure
+  }
+
   /// The headless owner checks persisted eligibility, observes Swift task cancellation
   /// and returns once its work has retired. Cancellation handlers must return promptly.
-  /// The owner requests the next wake while eligible.
-  typealias Execute = @Sendable () async -> Bool
+  typealias Execute = @Sendable (TaskContext) async -> Outcome
 
+  private static let logger = Logger(subsystem: "com.logseq.journal", category: "background-refresh")
   private let scheduler: any JournalBackgroundRefreshScheduling
   private let execute: Execute?
   private var demand = UUID()
   private var revoked = false
+  private var lastTaskID: UInt64 = 0
   private var activeRun: JournalBackgroundRefreshRun?
 
   init(scheduler: any JournalBackgroundRefreshScheduling, execute: Execute? = nil) {
@@ -69,16 +83,33 @@ final class JournalBackgroundRefreshRun: Sendable {
   /// sets the earliest eligible start, while iOS decides when to deliver the wake.
   func request(earliestBeginDate: Date) async throws {
     guard execute != nil else { return }
+    try await reconcile(earliestBeginDate: earliestBeginDate)
+  }
+
+  private func reconcile(
+    earliestBeginDate: Date, completing run: JournalBackgroundRefreshRun? = nil
+  ) async throws {
     try Task.checkCancellation()
     let latest = UUID()
     demand = latest
     let pendingDate = await scheduler.pendingEarliestBeginDate()
     try Task.checkCancellation()
     guard demand == latest else { return }
-    if pendingDate != earliestBeginDate {
-      try scheduler.submit(earliestBeginDate: earliestBeginDate)
+    func submitIfNeeded() throws {
+      if pendingDate != earliestBeginDate {
+        try scheduler.submit(earliestBeginDate: earliestBeginDate)
+      }
     }
-    revoked = false
+    if let run {
+      // Win the completion race before submitting, then submit before iOS can suspend us.
+      run.complete(success: true) {
+        do { try submitIfNeeded() }
+        catch { Self.logger.error("Could not submit the next background refresh: \(error.localizedDescription)") }
+      }
+    } else {
+      try submitIfNeeded()
+      revoked = false
+    }
   }
 
   func revoke() {
@@ -92,6 +123,8 @@ final class JournalBackgroundRefreshRun: Sendable {
     installExpirationHandler: (@escaping @Sendable () -> Void) -> Void,
     acknowledge: @escaping @Sendable (Bool) -> Void
   ) {
+    lastTaskID += 1
+    let context = TaskContext(taskID: lastTaskID)
     let run = JournalBackgroundRefreshRun(acknowledge: acknowledge)
     installExpirationHandler { run.expire() }
     guard !revoked, let execute, activeRun == nil else {
@@ -100,8 +133,15 @@ final class JournalBackgroundRefreshRun: Sendable {
     }
     activeRun = run
     let job = Task { [weak self] in
-      if !Task.isCancelled { run.complete(success: await execute()) }
-      self?.activeRun = nil
+      defer { self?.activeRun = nil }
+      guard !Task.isCancelled else { return }
+      switch await execute(context) {
+      case .success(let nextDate):
+        if let nextDate { try? await self?.reconcile(earliestBeginDate: nextDate, completing: run) }
+        run.complete(success: true)
+      case .failure:
+        run.complete(success: false)
+      }
     }
     run.attach(job)
   }
@@ -109,7 +149,6 @@ final class JournalBackgroundRefreshRun: Sendable {
 
 #if os(iOS)
 import BackgroundTasks
-import OSLog
 import UIKit
 
 private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefreshScheduling {
