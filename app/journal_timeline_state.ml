@@ -2217,6 +2217,30 @@ module Test = struct
       state
   ;;
 
+  let valid_jump_target state day section key anchor =
+    let last, continuation = scan_day state day in
+    day_error state ~day = None
+    && continuation = None
+    && Option.fold ~none:true ~some:(fun knowledge -> knowledge.complete) (Days.find_opt day state.days)
+    && match last with
+       | Some (index, last_key)
+         when index < state.visible_first || index >= state.visible_last_exclusive ->
+         anchor = Journal_view.View.Native_list.Center
+         && section = string_of_int day && key = last_key
+       | _ ->
+         let first_older =
+           Rrbvec.find_map
+             (fun slot ->
+                match slot with
+                | Top_level entry when Journal_model.journal_day entry.block < day ->
+                  Some (string_of_int (Journal_model.journal_day entry.block), slot_key slot)
+                | Feed_continuation _ -> Some ("older-days", slot_key slot)
+                | _ -> None)
+             state.slots
+         in
+         anchor = Journal_view.View.Native_list.Top && first_older = Some (section, key)
+  ;;
+
   let postcond state event { next; effects } =
     let pending = pending_request state in
     let idle = pending_request next = None in
@@ -2227,11 +2251,12 @@ module Test = struct
       | Apply_feed _ | Apply_timeline_entry_page _ ->
         same_scroll state next
         || (match state.jump_day, scroll_target state, scroll_target next with
-            | Some _, None, Some (token, _, _, (Center | Top), true) ->
+            | Some day, None, Some (token, section, key, anchor, true) ->
               next.jump_day = None
               && token = Int64.succ (scroll_generation state)
               && scroll_generation next = token
               && scroll_outcome next = None
+              && valid_jump_target next day section key anchor
             | _ -> false)
       | _ -> same_scroll state next
     in

@@ -1690,7 +1690,30 @@ let test_initial_feed_resumes_waiting_jump () =
     "initial feed completion did not center the waiting jump on the last block";
   require
     (Timeline.Test.postcond waiting event transition)
-    "Apply_feed postcondition rejected the native scroll for a waiting downward jump"
+    "Apply_feed postcondition rejected the native scroll for a waiting downward jump";
+  let wrong_target =
+    Timeline.replace_timeline_entry_page
+      transition.next
+      ~page:(page day "Today")
+      (timeline_page [ first; last; block ~order:"zz" 615 ])
+  in
+  require
+    (not (Timeline.Test.postcond waiting event { transition with next = wrong_target }))
+    "Apply_feed postcondition accepted centering the penultimate block";
+  let visible = Timeline.observe_visible_range waiting ~first_index:0 ~last_exclusive:1 in
+  let older = block ~day:20260808 616 in
+  let event =
+    Timeline.Apply_feed
+      { generation = 1L
+      ; feed = feed [ day_feed day "Today" [ first ]; day_feed 20260808 "Older" [ older ] ]
+      }
+  in
+  let transition = Timeline.Test.step visible event in
+  require
+    (Timeline.scroll_target transition.next
+     = Some (token, "20260808", "block:" ^ Journal_model.id older, Ui.View.Native_list.Top, true)
+     && Timeline.Test.postcond visible event transition)
+    "a waiting jump with the last block visible should advance to the first older block"
 ;;
 
 let test_jump_down_after_first_capture_loads_absent_day () =
