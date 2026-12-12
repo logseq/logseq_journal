@@ -11,6 +11,7 @@ module JournalRelease
   class Failure < StandardError; end
   BUNDLE = 'com.logseq.journal'.freeze
   SHARE_BUNDLE = "#{BUNDLE}.share".freeze
+  BACKGROUND_REFRESH_IDENTIFIER = "#{BUNDLE}.background-refresh".freeze
   SHARE_GROUP = 'group.com.logseq.journal'.freeze
   TEAM = 'K378MFWK59'.freeze
   APP_ID = '6824952205'.freeze
@@ -45,6 +46,11 @@ module JournalRelease
       'CFBundleVersion'=>build, 'UIDeviceFamily'=>[1], 'ITSAppUsesNonExemptEncryption'=>false,
       'DTPlatformName'=>'iphoneos'}
     expected.each { |key,value| raise Failure, "Unexpected #{key}" unless info[key] == value }
+    required_entries = {'BGTaskSchedulerPermittedIdentifiers'=>BACKGROUND_REFRESH_IDENTIFIER, 'UIBackgroundModes'=>'fetch'}
+    required_entries.each do |key, value|
+      entries = info[key]
+      raise Failure, "Missing #{value} in #{key}" unless entries.is_a?(Array) && entries.include?(value)
+    end
     raise Failure, 'Source revision differs from the expected release' unless source_sha.to_s.match?(/\A[0-9a-f]{40}\z/) && info['JournalSourceRevision']==source_sha
     raise Failure, 'Experimental host-restamp requires explicit opt-in; no verified cross-release route exists here' unless experimental && info['JournalBuildMode']=='experimental-host-restamp' && info['JournalCrossABIValidated']==false
     true
