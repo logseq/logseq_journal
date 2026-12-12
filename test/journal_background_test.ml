@@ -1,0 +1,177 @@
+open Logseq_db_worker_lui
+module Background = Journal_background
+module Session = Journal_worker_session
+module Service = Session.Service
+module Worker = Journal_worker
+module Cognito = Journal_cognito_session
+
+let check label = Alcotest.(check bool) label true
+
+let await pump label ready =
+  let deadline = Unix.gettimeofday () +. 5. in
+  let rec loop () =
+    pump ();
+    if not (ready ()) then (
+      if Unix.gettimeofday () >= deadline then Alcotest.fail label;
+      Unix.sleepf 0.001;
+      loop ())
+  in
+  loop ()
+;;
+
+let config origin =
+  Logseq_db_worker.Config.create
+    ~application_support_directory:"/tmp/journal-background-test"
+    ~target:(Managed_sync { base_url = origin })
+    ~compatibility_profile:Logseq_65_33_or_newer
+    ~response_budget_bytes:262_144 ~default_page_size:25
+  |> Result.get_ok
+;;
+
+let test_headless_and_ui () =
+  let origin = "https://example.invalid" in
+  let config = config origin in
+  let entered_binding = Atomic.make false in
+  let hold_binding = Atomic.make false in
+  let suspended = Atomic.make false in
+  let restored = Atomic.make 0 in
+  let timeline = Atomic.make false in
+  let shutdown = Atomic.make false in
+  let fixture =
+    Worker.Service.create ~push_topic_count:9 ~concurrency:Serial
+      ~init:(fun _ _ -> Ok ())
+      ~handle:(fun _ () request ->
+        (match request with
+         | Service.Client_command (Set_foreground false) -> Atomic.set suspended true
+         | Client_command (Restore_local_account _) -> Atomic.incr restored
+         | Client_command (Acknowledge_timeline_presented _) -> Atomic.set timeline true
+         | _ -> ());
+        Ok Service.Client_command_completed)
+      ~shutdown:(fun () -> Atomic.set shutdown true) ()
+  in
+  let owner =
+    let unsupported = Error (Cognito.Failure `Null) in
+    Cognito.create ~now:Unix.gettimeofday
+      { configuration = (fun () -> Ok { issuer = origin; client_id = "fixture"; redirect_uri = "app:test" })
+      ; load = (fun () -> Ok (Some {|{"idToken":"id","accessToken":"access","refreshToken":"refresh","userID":"fixture","issuer":"https://example.invalid","clientID":"fixture","expiresAt":4000000000}|}))
+      ; save = (fun _ -> unsupported); clear = (fun () -> Ok ())
+      ; retire_legacy = (fun () -> Ok ()); changed = ignore
+      ; request = (fun _ _ -> unsupported)
+      ; verify_rs256 = (fun ~modulus:_ ~exponent:_ ~message:_ ~signature:_ -> unsupported)
+      }
+  in
+  let headless_wakeups = Atomic.make 0 in
+  let clock = Atomic.make 100. in
+  let start () =
+    Background.start ~monotonic_now:(fun () -> Atomic.get clock)
+      ~service:fixture ~config ~cognito:owner
+      ~load_binding:(fun () ->
+        Atomic.set entered_binding true;
+        while Atomic.get hold_binding do Thread.delay 0.001 done;
+        Ok (Some ("fixture", origin)))
+      ~wakeup:(fun () -> Atomic.incr headless_wakeups) ()
+    |> Result.get_ok
+  in
+  let client = ref None in
+  let roots = ref 0 in
+  let platform_timeline = ref false in
+  let hooks = Application.For_testing.app_with_service fixture
+      ~on_client:(fun value -> client := Some value)
+      ~on_platform_request:(fun request ->
+        if Bytes.length request >= 8 && Bytes.get_uint16_le request 6 = 22 then platform_timeline := true)
+      ~on_view_region:(fun _ -> incr roots) in
+  let background = start () in
+  let session = Background.session background in
+  let pump () = Background.pump background in
+  let deliver task_id = Background.deliver background ~task_id in
+  let outcome id reason =
+    let received = ref None in
+    await pump "task outcome" (fun () ->
+      received := Background.take_outcome background;
+      Option.is_some !received);
+    match !received with
+    | Some outcome -> check "matching task and reason" (outcome.task_id = id && outcome.reason = reason)
+    | None -> assert false
+  in
+  Fun.protect
+    ~finally:(fun () ->
+      Atomic.set hold_binding false;
+      ignore (hooks.dispose () : string);
+      Background.stop background;
+      Journal_worker_runtime.For_testing.final_shutdown ())
+    (fun () ->
+      await pump "cold worker suspends" (fun () -> Atomic.get suspended);
+      check "no UI root before foreground init" (!roots = 0 && hooks.pump () = "");
+      check "cold worker did not admit Timeline" (not (Atomic.get timeline));
+      Atomic.set hold_binding true;
+      check "accept task while headless" (deliver 1L);
+      await pump "begin binding verification" (fun () -> Atomic.get entered_binding);
+      Background.expire background ~task_id:1L;
+      outcome 1L System_expired;
+      Background.expire background ~task_id:1L;
+      check "reject duplicate task" (not (deliver 1L));
+      check "no duplicate outcome" (Background.take_outcome background = None);
+      Atomic.set hold_binding false;
+      check "accept restore" (deliver 2L);
+      await pump "account restore reached worker" (fun () -> Atomic.get restored = 1);
+      let payload = Journal_startup.encode config |> Result.get_ok |> Bytes.to_string in
+      check "no mount or Timeline admission during restore"
+        (!roots = 0 && hooks.pump () = "" && not !platform_timeline && not (Atomic.get timeline));
+      check "foreground mount patch" (hooks.init 2 2 payload <> "");
+      check "foreground reused the headless worker"
+        (Option.exists ((==) (Session.client session)) !client);
+      outcome 2L Foreground_active;
+      let incompatible = { config with target = Managed_sync { base_url = "https://other.invalid" } } in
+      check "worker rejects different startup config"
+        (Session.acquire Headless fixture incompatible = Error "worker.session.incompatibleConfiguration");
+      let headless_events = ref [] in
+      let foreground_events = ref [] in
+      let foreground_wakeups = Atomic.make 0 in
+      let unsubscribe_headless = Session.subscribe session ~wakeup:ignore
+          (fun event -> headless_events := event :: !headless_events) in
+      let unsubscribe_foreground = Session.subscribe session
+          ~wakeup:(fun () -> Atomic.incr foreground_wakeups)
+          (fun event -> foreground_events := event :: !foreground_events) in
+      let request () =
+        match Session.send session (Service.Client_command (Set_foreground (Session.foreground session))) with
+        | Accepted id -> id
+        | _ -> Alcotest.fail "worker refused test request"
+      in
+      let contains id = List.exists (function
+        | Worker.Response { request_id; _ } -> id = request_id
+        | _ -> false) in
+      let before_headless = Atomic.get headless_wakeups in
+      let before_foreground = Atomic.get foreground_wakeups in
+      let first = request () in
+      await (fun () -> ignore (hooks.pump () : string)) "both owners observe one response"
+        (fun () -> contains first !headless_events && contains first !foreground_events
+                   && Atomic.get headless_wakeups > before_headless
+                   && Atomic.get foreground_wakeups > before_foreground);
+      unsubscribe_foreground ();
+      ignore (hooks.dispose () : string);
+      let second = request () in
+      await pump "headless worker still processes output" (fun () -> contains second !headless_events);
+      check "disposed owner no longer consumes events"
+        (not (contains second !foreground_events) && hooks.pump () = "" && not (Atomic.get shutdown));
+      unsubscribe_headless ();
+      Atomic.set hold_binding true;
+      Atomic.set entered_binding false;
+      check "accept task before sign-out" (deliver 3L);
+      await pump "verification in flight" (fun () -> Atomic.get entered_binding);
+      ignore (Cognito.sign_out owner |> Result.get_ok : unit);
+      outcome 3L Revoked;
+      check "accept task with a soft deadline" (deliver 4L);
+      Atomic.set clock 200.;
+      outcome 4L Deadline_elapsed;
+      Atomic.set hold_binding false;
+      ignore (hooks.init 2 2 payload : string);
+      Background.stop background;
+      let attached = start () in
+      Fun.protect ~finally:(fun () -> Background.stop attached) (fun () ->
+        check "headless reused a foreground-owned worker"
+          (Session.client (Background.session attached) == Session.client session)))
+;;
+
+let () = Alcotest.run "Journal background" [
+  "shared runtime", [Alcotest.test_case "headless tasks and foreground ownership" `Quick test_headless_and_ui]
+]

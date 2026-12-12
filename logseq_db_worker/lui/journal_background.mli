@@ -1,0 +1,47 @@
+(** Headless application controller. All operations except [wakeup] run on
+    the same serialized host thread as foreground application calls. *)
+type reason =
+  | Completed
+  | Foreground_active
+  | Authentication_required
+  | Unlock_required
+  | Storage_unavailable
+  | Local_restore_failed
+  | Ineligible
+  | System_expired
+  | Deadline_elapsed
+  | Revoked
+  | Busy
+  | Worker_unavailable
+
+type next_wake = No_wake | After_seconds of int
+type outcome = { task_id : int64; reason : reason; success : bool; next_wake : next_wake }
+type t
+
+(** [monotonic_now] defaults to the process monotonic clock. A supplied clock
+    returns seconds and may be sampled from the deadline thread. *)
+val start
+  :  ?monotonic_now:(unit -> float)
+  -> service:
+       ( Logseq_db_worker.Config.t
+       , Journal_worker_session.Service.request
+       , Journal_worker_session.Service.response
+       , Journal_worker_session.Service.push ) Journal_worker.Service.t
+  -> config:Logseq_db_worker.Config.t
+  -> cognito:Journal_cognito_session.t
+  -> load_binding:(unit -> ((string * string) option, Journal_cognito_session.error) result)
+  -> wakeup:(unit -> unit)
+  -> unit
+  -> (t, string) result
+
+val session : t -> Journal_worker_session.t
+
+(** IDs are positive and strictly increasing per controller. A duplicate or
+    stale delivery returns false and never produces another outcome. The
+    controller derives the soft deadline from the clock and its run budget.
+    The caller schedules a pump on every wakeup, including while UI is absent. *)
+val deliver : t -> task_id:int64 -> bool
+val expire : t -> task_id:int64 -> unit
+val pump : t -> unit
+val take_outcome : t -> outcome option
+val stop : t -> unit

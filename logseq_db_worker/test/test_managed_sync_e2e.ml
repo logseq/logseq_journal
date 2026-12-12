@@ -8,6 +8,8 @@ let advance_server_cursor cursor count =
 ;;
 
 module Service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
+module Background = Logseq_db_worker_lui.Journal_background
+module Session = Logseq_db_worker_lui.Journal_worker_session
 module Cognito = Logseq_db_worker_lui.Journal_cognito_session
 module Core = Service
 module Worker = Logseq_db_worker_lui.Journal_worker
@@ -175,6 +177,7 @@ type client_context =
   ; credentials : Support.credentials
   ; restoring : bool
   ; credential_loads : int Atomic.t
+  ; drain_events : unit -> Session.event list
   ; mutable selected_graph : Core.graph option
   ; mutable password_submitted : bool
   ; mutable recovery_started : bool
@@ -366,8 +369,7 @@ let handle_event context = function
 ;;
 
 let drain context =
-  Worker.For_testing.drain_events context.client ~max_events:256
-  |> List.filter_map (handle_event context)
+  context.drain_events () |> List.filter_map (handle_event context)
 ;;
 
 let timeout_at seconds = Unix.gettimeofday () +. seconds
@@ -1037,23 +1039,11 @@ let restored_owner (cognito : Support.cognito_session) credential_loads =
     }
 ;;
 
-let with_client ?(service = Service.service_with_cognito) ?(base_url = base_url) ?(restoring = false)
-    ~label ~support ~credentials ~cognito f =
-  let credential_loads = Atomic.make 0 in
-  let service = service (restored_owner cognito credential_loads) in
-  let client =
-    match
-      Worker_runtime.start ~runtime_epoch:(next_epoch ()) service (config ~base_url support)
-    with
-    | Ok client ->
-      runtime_started := true;
-      client
-    | Error _ -> fail "client=%s phase=start reason=failed" label
-  in
+let client_context ~label ~base_url ~credentials ~(cognito : Support.cognito_session)
+    ~restoring ~credential_loads ~drain_events client =
   let issuer=Worker_effect_authority.issuer ~managed_origin:base_url ~user_id:cognito.Support.user_id
     ~runtime_epoch:(Worker.runtime_epoch client) ~worker_generation:(Worker.worker_generation client)|>Result.get_ok in
-  let context =
-    { label
+  { label
     ; client
     ; issuer
     ; projection=None
@@ -1061,6 +1051,7 @@ let with_client ?(service = Service.service_with_cognito) ?(base_url = base_url)
     ; credentials
     ; restoring
     ; credential_loads
+    ; drain_events
     ; selected_graph = None
     ; password_submitted = false
     ; recovery_started = false
@@ -1073,7 +1064,22 @@ let with_client ?(service = Service.service_with_cognito) ?(base_url = base_url)
     ; state_history = []
     ; graph_scope = None
     ; background_finishes = []
-    }
+  }
+;;
+
+let with_client ?(service = Service.service_with_cognito) ?(base_url = base_url) ?(restoring = false)
+    ~label ~support ~credentials ~cognito f =
+  let credential_loads = Atomic.make 0 in
+  let service = service (restored_owner cognito credential_loads) in
+  let client =
+    match Worker_runtime.start ~runtime_epoch:(next_epoch ()) service (config ~base_url support) with
+    | Ok client ->
+      runtime_started := true;
+      client
+    | Error _ -> fail "client=%s phase=start reason=failed" label
+  in
+  let context = client_context ~label ~base_url ~credentials ~cognito ~restoring ~credential_loads
+    ~drain_events:(fun () -> Worker.For_testing.drain_events client ~max_events:256) client
   in
   Fun.protect
     ~finally:(fun () ->
@@ -1351,6 +1357,33 @@ let await_restored context =
     | _ -> None)
 ;;
 
+let with_background ~service ~base_url ~credentials ~cognito ~support f =
+  let label = "headless-background" in
+  let credential_loads = Atomic.make 0 in
+  let owner = restored_owner cognito credential_loads in
+  let service = service owner in
+  let controller =
+    match Background.start ~service ~config:(config ~base_url support) ~cognito:owner
+        ~load_binding:(fun () -> Ok (Some (cognito.Support.user_id, base_url))) ~wakeup:ignore () with
+    | Ok controller -> runtime_started := true; controller
+    | Error _ -> fail "headless worker startup failed"
+  in
+  let session = Background.session controller in
+  let events = Queue.create () in
+  let unsubscribe = Session.subscribe session ~wakeup:ignore (fun event -> Queue.add event events) in
+  let drain_events () =
+    Background.pump controller;
+    let result = List.of_seq (Queue.to_seq events) in
+    Queue.clear events;
+    result
+  in
+  let context = client_context ~label ~base_url ~credentials ~cognito ~restoring:true ~credential_loads
+    ~drain_events (Session.client session) in
+  Fun.protect
+    ~finally:(fun () -> unsubscribe (); Background.stop controller; await_runtime_idle label)
+    (fun () -> f controller context)
+;;
+
 let run_background base_url =
   let service = local_service base_url in
   let credentials, cognito = authenticate () in
@@ -1369,6 +1402,7 @@ let run_background base_url =
         let cursor, graph = await_open client in
         cursor, graph, journal_parent client)
     in
+    if not graph.encrypted then fail "headless fixture graph must use end-to-end encryption";
     let graph_id = graph.graph_id in
     with_graph ~restoring:true ~label:"save-offline-edit" ~support (fun client ->
       ignore (await_restored client : Sync.graph_scope);
@@ -1384,38 +1418,31 @@ let run_background base_url =
           insert_block client ~block_uuid:remote_block ~parent_uuid ~title:remote_title
             ~after_server_t:cursor ~on_applied:(fun () -> ())))
     in
-    with_graph ~restoring:true ~label:"headless-background" ~support (fun client ->
-      let graph = await_restored client in
+    with_background ~service ~base_url ~credentials ~cognito ~support (fun controller client ->
+      let task_id = 1L in
+      if not (Background.deliver controller ~task_id)
+      then fail "headless task was not accepted";
+      let outcome = await_worker client "background-finished" (fun () ->
+        Background.take_outcome controller) in
+      (match outcome, client.background_finishes with
+       | { task_id = id; reason = Completed; success = true; next_wake = After_seconds _ },
+         [task, Sync.Completed] when id = task_id && task.task_id = task_id
+                                    && task.lifecycle_generation = 1L -> ()
+       | _ -> fail_worker client "background-finished" "unexpected-task-or-result");
+      (match client.last_state with
+       | Some { snapshot = { timeline_presentation_pending = true
+                           ; startup = { network_phase = Local_only; _ }; _ }; _ } -> ()
+       | _ -> fail_worker client "background-finished" "unexpected-timeline-admission");
+      Background.expire controller ~task_id;
+      if Background.deliver controller ~task_id
+      then fail "completed task was accepted twice";
       ignore (require_block client ~block_uuid:local_block ~parent_uuid ~title:local_title);
-      if Atomic.get client.credential_loads <> 0
-      then fail_worker client "headless-background" "credentials-read-before-background-grant";
-      if Result.is_ok (read_block client remote_block)
-      then fail_worker client "headless-background" "remote-edit-present-before-grant";
-      (* This client sent exactly one lifecycle command, before restoring the graph. *)
-      let stale : Sync.background_task = { task_id = 1L; graph; lifecycle_generation = 1L } in
-      let task = { stale with task_id = 2L } in
-      let post command =
-        let id = send client (Service.Client_command command) in
-        ignore (await_response client ~phase:"background-command" id : Service.response)
-      in
-      let grant task =
-        let now = Int64.to_float (Mtime_clock.elapsed_ns ()) *. 1e-9 in
-        post (Background_granted { task; now; soft_deadline = now +. 30. })
-      in
-      post (Reconcile_authenticated_user { user_id = Some cognito.user_id });
-      post (Background_expired stale);
-      grant stale;
-      grant task;
-      await_worker client "background-finished" (fun () ->
-        match client.background_finishes with
-        | [] -> None
-        | [finished, Sync.Completed] when finished = task -> Some ()
-        | _ -> fail_worker client "background-finished" "unexpected-task-or-result");
       ignore (require_block client ~block_uuid:remote_block ~parent_uuid ~title:remote_title);
       if Atomic.get client.credential_loads <> 1
       then fail_worker client "authentication" "expected-one-credential-restore";
-      if client.background_finishes <> [task, Sync.Completed]
-      then fail_worker client "background-finished" "duplicate-completion");
+      if Background.take_outcome controller <> None
+      then fail_worker client "background-finished" "duplicate-completion";
+      report_phase "headless-background-token-request-count-0");
     let synced = durable_facts support graph_id in
     require_durable_advance synced remote_cursor "headless-background";
     with_temp_directory "journal-e2e-background-observer-" (fun peer ->

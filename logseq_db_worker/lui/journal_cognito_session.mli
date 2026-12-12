@@ -33,6 +33,16 @@ type t
 val create : now:(unit -> float) -> backend -> t
 val current_user : t -> (string option, error) result
 
+(** Fences a background verification on sign-out or credential replacement.
+    There is one headless subscriber. Its wakeup must only schedule its pump
+    and must not call back into the credential owner. *)
+val authority_generation : t -> int64
+val set_authority_wakeup : t -> (unit -> unit) -> unit
+
+(** Read the existing native local account binding without invoking UI or
+    accepting an uncommitted account proposal. Returns user and sync origin. *)
+val load_background_binding : unit -> ((string * string) option, error) result
+
 (** A worker can only acquire credentials belonging to its reconciled account.
     The browser adapter passes [None] to use the currently installed account. *)
 val id_token : t -> user_id:string option -> (string, error) result

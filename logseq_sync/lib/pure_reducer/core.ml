@@ -4841,7 +4841,7 @@ let step_resident_policy core event =
     List.filter_map (fun graph_id -> scope_for_graph core ~graph_id) (resident_graphs core)
   in
   let effects =
-    if next.resident_enabled && scopes core <> scopes next
+    if scopes core <> scopes next
     then effects @ [ Publish (Resident_scopes_changed (scopes next)) ]
     else effects
   in
