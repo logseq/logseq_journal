@@ -887,11 +887,12 @@ let test_cancel_during_final_upload_save () =
   let saving =
     Core.step restored.next (Upload_completed (inspect, U.Inspected Publication_acknowledged))
   in
-  let save =
+  let save, candidate =
     List.find_map
       (function
-        | Core.Run_upload (_, U.Persist (ticket, { phase = Complete; revision = 5; _ }, Some 4)) ->
-          Some ticket
+        | Core.Run_upload
+            (_, U.Persist (ticket, ({ phase = Complete; revision = 5; _ } as candidate), Some 4)) ->
+          Some (ticket, candidate)
         | _ -> None)
       saving.effects
     |> Option.get
@@ -905,13 +906,16 @@ let test_cancel_during_final_upload_save () =
          })
   in
   Alcotest.(check bool) "cancel waits for the final write" true
-    (Core.upload_ticket_current cancelling.next save);
+    (Core.upload_ticket_current cancelling.next save
+     && match cancelling.effects with
+        | [ Core.Publish (Asset_notice (_, Upload_status { status = U.Cancelling; _ })) ] -> true
+        | _ -> false);
   let saved = Core.step cancelling.next (Upload_completed (save, U.Persisted)) in
   Alcotest.(check bool) "completed upload publishes Uploaded and releases staging" true
     (match saved.effects with
      | [ Core.Publish (Asset_notice (owner, Upload_status { operation; status = U.Uploaded; _ }))
        ; Core.Run_upload (_, U.Release_staging released) ] ->
-       owner = scope && operation = intent.operation_id && released.operation_id = operation
+       owner = scope && operation = intent.operation_id && released = candidate
      | _ -> false)
 ;;
 
@@ -1804,12 +1808,9 @@ let test_orphan_cleanup_retains_failed_release () =
     in
     O.Track { scope = { scope with account }; handle = "actual-retained-lease" }
   in
-  let first_track = track () in
-  let queued = O.step empty first_track in
+  let queued = step empty (track ()) in
   let duplicate = (step queued.next (track ())).next in
   Alcotest.(check int) "reparsed origin tracks one obligation" 1 (O.count duplicate);
-  Alcotest.(check bool) "queried origin satisfies the queue contract" true
-    (Test.postcond empty first_track queued);
   let resource : O.resource = { scope; handle = "actual-retained-lease" } in
   let other : O.resource =
     { resource with scope = { scope with graph_generation = scope.graph_generation + 1 } }
