@@ -169,6 +169,10 @@ final class JournalBackgroundRefreshRun: Sendable {
     }
   }
 
+  private func release(_ run: JournalBackgroundRefreshRun) {
+    if activeRun === run { activeRun = nil }
+  }
+
   func revoke() {
     revoked = true
     cancelPendingDemand()
@@ -189,7 +193,7 @@ final class JournalBackgroundRefreshRun: Sendable {
     }
     activeRun = run
     let job = Task { [weak self] in
-      defer { self?.activeRun = nil }
+      defer { self?.release(run) }
       guard !Task.isCancelled else { return }
       let (success, nextWake) = switch await execute(context) {
       case .success(let wake): (true, wake)
@@ -207,7 +211,11 @@ final class JournalBackgroundRefreshRun: Sendable {
     }
     run.attach(job)
     let expire: @MainActor @Sendable () -> Void = { [weak self] in
-      run.cancel(.systemExpiration) { self?.applySystemExpiration(context) }
+      run.cancel(.systemExpiration) {
+        self?.applySystemExpiration(context)
+        // iOS can resume us with the retry before the old executor retires.
+        self?.release(run)
+      }
     }
     installExpirationHandler {
       if Thread.isMainThread {
