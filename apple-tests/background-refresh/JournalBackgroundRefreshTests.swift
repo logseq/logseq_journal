@@ -31,6 +31,7 @@ import Synchronization
     await identifiesDeliveriesAndReconcilesTheirNextWake()
     await reconcilesFailedDeliveries()
     try await cancelsPendingDemandBeforeCompletion()
+    try await expirationFencesPendingLookup()
     print("Journal background refresh scheduling and delivery checks passed")
   }
 
@@ -236,5 +237,40 @@ import Synchronization
       precondition(scheduler.pending == nil && scheduler.submissions == [earliest],
         "A lookup already in flight must not rearm cancelled demand")
     }
+  }
+
+  @MainActor static func expirationFencesPendingLookup() async throws {
+    let scheduler = Scheduler()
+    let retry = Date(timeIntervalSince1970: 2_000_000_000)
+    let worker = AsyncStream<Void>.makeStream()
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
+      var iterator = worker.stream.makeAsyncIterator()
+      _ = await iterator.next()
+      return .failure(nextWake: .cancel)
+    }, onSystemExpiration: { context in
+      precondition(context.cancellationReason == .systemExpiration)
+      return .at(retry)
+    })
+
+    let lookupStarted = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+    scheduler.lookup = {
+      await withCheckedContinuation { lookupStarted.continuation.yield($0) }
+    }
+    let inFlight = Task { try await refresh.request(earliestBeginDate: retry.addingTimeInterval(60)) }
+    var lookups = lookupStarted.stream.makeAsyncIterator()
+    let finishLookup = await lookups.next()!
+
+    let results = AsyncStream<(Bool, Date?)>.makeStream()
+    var completions = results.stream.makeAsyncIterator()
+    var expire: (@Sendable () -> Void)?
+    refresh.receive(installExpirationHandler: { expire = $0 }, acknowledge: {
+      results.continuation.yield(($0, scheduler.pending))
+    })
+    expire?()
+    let completion = await completions.next()!
+    precondition(!completion.0 && completion.1 == retry, "Schedule the expiration retry before acknowledging")
+    finishLookup.resume()
+    try await inFlight.value
+    precondition(scheduler.submissions == [retry], "A stale lookup cannot override the expiration retry")
   }
 }
