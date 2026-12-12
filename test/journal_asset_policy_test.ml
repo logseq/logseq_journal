@@ -587,6 +587,21 @@ let index_restart_releases_staged_demand () =
     "index restart must release the abandoned demand before the new read, once"
 ;;
 
+let partial_restart_releases_staged_demand () =
+  let s, committed = completed_favorites () in
+  let roots = [ uuid 1 ] in
+  let s, ins = P.step s (Roots_changed roots) in
+  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 3 ], None)) in
+  let staged, _ = demand ins in
+  let s, _ = P.step s Dependencies_unavailable in
+  let s, restart = P.step s (Roots_changed roots) in
+  let _, shutdown = P.step s Shutdown in
+  check
+    (restart = [ P.Release staged; P.Read (read Favorites restart) ]
+     && shutdown = [ P.Release committed ])
+    "partial restart must release only the abandoned demand before rereading the batch"
+;;
+
 let repeated_root_batch_preserves_staged_demand () =
   let s, ins = refresh P.empty in
   let roots = [ uuid 1 ] in
@@ -1625,6 +1640,7 @@ let () =
     ; "immutable related batch", related_roots
     ; "immutable unchanged index", same_index_roots
     ; "index restart releases staged demand", index_restart_releases_staged_demand
+    ; "partial restart releases staged demand", partial_restart_releases_staged_demand
     ; "repeated root batch preserves staged demand", repeated_root_batch_preserves_staged_demand
     ; "calendar", interval
     ; "paginated replacement", pages

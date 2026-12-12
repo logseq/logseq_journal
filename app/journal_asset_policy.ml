@@ -393,14 +393,17 @@ let scope_releases state =
        state.visible)
 ;;
 
+let discard_staged scan =
+  ( { scan with staged = Names.empty; staged_batches = Batches.empty }
+  , releases scan.staged )
+;;
+
 let restart state scan =
-  let cleanup = releases scan.staged in
+  let scan, cleanup = discard_staged scan in
   let scan =
     { scan with
       dirty = false
     ; root_next = None
-    ; staged = Names.empty
-    ; staged_batches = Batches.empty
     ; replacing =
         Batches.fold (fun key _ keys -> Names.add key keys) scan.batches Names.empty
     ; mode = Full
@@ -433,20 +436,21 @@ let partial state scan roots =
         selected
         Rrbvec.empty
     in
+    let scan, cleanup = discard_staged scan in
     let scan =
       { scan with
-        staged = Names.empty
-      ; staged_batches = Batches.empty
-      ; replacing
+        replacing
       ; mode = Partial (queries, 0)
       ; changed_roots = Uuids.empty
       ; root_next = None
       }
     in
-    continue_roots state scan)
+    let state, instructions = continue_roots state scan in
+    state, cleanup @ instructions)
 ;;
 
 let index state scan =
+  let scan, cleanup = discard_staged scan in
   let state, instructions =
     issue
       state
@@ -454,13 +458,11 @@ let index state scan =
         mode = Index Uuids.empty
       ; root_next = None
       ; index_dirty = false
-      ; staged = Names.empty
-      ; staged_batches = Batches.empty
       ; replacing = Names.empty
       }
       scan.root_query
   in
-  state, releases scan.staged @ instructions
+  state, cleanup @ instructions
 ;;
 
 let finish_or_changes state scan =
