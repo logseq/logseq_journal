@@ -99,6 +99,36 @@ let durable_transition_contract () =
   done
 ;;
 
+let recovered_checkpoint_round_trip () =
+  let round_trip checkpoint =
+    match I.Pure_codec.decode (I.Pure_codec.encode checkpoint) with
+    | Ok restored when restored = checkpoint -> ()
+    | Ok _ -> Alcotest.failf "checkpoint changed on recovery: %s" (I.show checkpoint)
+    | Error message -> Alcotest.failf "%s: %s" (I.show checkpoint) message
+  in
+  let advance state phase =
+    let next = get (I.advance state phase) in
+    round_trip next;
+    next
+  in
+  let check_path phase remaining =
+    let recovered = get (I.restore intent ~phase ~revision:6) in
+    round_trip recovered;
+    List.fold_left
+      (fun state next ->
+         let advanced = advance state next in
+         ignore (advance state Cancelled);
+         advanced)
+      recovered
+      remaining
+    |> ignore
+  in
+  check_path Uploading [ Remote_stored; Metadata_pending; Complete ];
+  check_path
+    Prepared
+    [ Local_committed; Uploading; Remote_stored; Metadata_pending; Complete ]
+;;
+
 let one = function
   | [ x ] -> x
   | _ -> Alcotest.fail "expected exactly one owned instruction"
@@ -431,6 +461,7 @@ let () =
     [ ( "durable intent"
       , [ Alcotest.test_case "200 MiB checkpoint boundary" `Quick durable_size_boundary
         ; Alcotest.test_case "checkpoint transition contract" `Quick durable_transition_contract
+        ; Alcotest.test_case "recovered checkpoint round trip" `Quick recovered_checkpoint_round_trip
         ] )
     ; ( "public worker reducer"
       , List.map
