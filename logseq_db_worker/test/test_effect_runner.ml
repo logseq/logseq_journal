@@ -3718,6 +3718,325 @@ let test_durable_commit_during_protection ?(resident=false) mode () =
         require((Core.view !state).graph.phase=Core.Graph_open) "concurrent durable commit preserves attached graph"))))
 ;;
 
+(* The peer below models the conditional write and tx log at the socket
+   boundary. The Worker interprets every storage instruction against SQLite. *)
+let test_background_interruption interruption () =
+  let module Protocol = Logseq_sync_pure_reducer.Sync_protocol in
+  let module Mutation = Logseq_db_worker_contract.Worker_pure_mutation in
+  let module Storage = Logseq_db_storage.Logseq_sqlite_storage in
+  let module Checkpoint = Logseq_db_storage.Sync_checkpoint_store in
+  let module Outbox = Logseq_db_storage.Sync_outbox_store in
+  let module Uuid = Logseq_db_types.Graph_types.Uuid in
+  let module Cursor = Logseq_db_types.Server_cursor in
+  let check label condition = Alcotest.(check bool) label true condition in
+  let zero = Cursor.of_int64 0L |> Result.get_ok in
+  let one = Cursor.of_int64 1L |> Result.get_ok in
+  let checksum = Some "0000000000000000" in
+  T.with_managed (fun fixture ->
+    let graph_id = Test_support.graph_uuid in
+    let path = Test_support.seed_mirror ~graph_id fixture.config.application_support_directory in
+    Test_support.mark_snapshot_e2ee path;
+    let sqlite f =
+      let db = Sqlite3.db_open ~mode:`NO_CREATE path in
+      Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db : bool)) (fun () -> f db)
+    in
+    let sql command = sqlite (fun db -> Sqlite3.Rc.check (Sqlite3.exec db command)) in
+    if interruption = `Commit_failure then
+      sql "CREATE TABLE fixture_fail_checkpoint (enabled INTEGER); \
+           CREATE TRIGGER fail_background_checkpoint BEFORE UPDATE ON sync_meta \
+           WHEN EXISTS (SELECT 1 FROM fixture_fail_checkpoint) \
+           BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END";
+    let durable () = sqlite (fun db ->
+      (Checkpoint.read_database db |> expect_ok).applied_server_t,
+      Outbox.read_database db |> expect_ok)
+    in
+    let block_id = Test_support.mutation_uuid 29901 in
+    let title = "Background interruption fixture" in
+    let authoritative_titles () =
+      let db = Storage.open_database path |> Result.get_ok in
+      Fun.protect ~finally:(fun () -> Storage.close (Storage.connection_callbacks db) |> Result.get_ok)
+        (fun () ->
+           let db = Storage.restore_database db |> Result.get_ok in
+           Datascript.datoms db Avet ~a:"block/title" ~v:(Datascript.String title) ()
+           |> Seq.map (fun (datom : Datascript.datom) -> datom.e)
+           |> Seq.map (fun e ->
+             Datascript.datoms db Eavt ~e ~a:"block/uuid" () |> List.of_seq
+             |> List.map (fun (datom : Datascript.datom) -> datom.v))
+           |> List.of_seq)
+    in
+    let mutation_id = Test_support.mutation_uuid 29902 in
+    let graph : Sync.graph =
+      { graph_id; name = "Interrupted sync"; encrypted = true
+      ; schema = { major = 65; minor = 33; exact = true }
+      }
+    in
+    Eio_main.run (fun env -> Eio.Switch.run (fun sw ->
+      let limits = Sync.limits ~maximum_response_bytes:16_384 ~maximum_artifact_bytes:1024
+          ~submission_batch_size:1 |> Result.get_ok in
+      let sync_config = Sync.config ~managed_sync_origin:(Uri.of_string "https://api.logseq.io")
+          ~limits |> Result.get_ok in
+      let state = ref (Core.initial (Core.config ~worker:fixture.config ~sync:sync_config)
+                       |> Result.get_ok) in
+      let events = Queue.create () and starts = Queue.create () and messages = Queue.create () in
+      let held = Queue.create () and finishes = ref [] and applied = ref 0 in
+      let hold_submit = ref false and hold_failure = ref false in
+      let plaintexts = Hashtbl.create 4 in
+      let encrypt plaintext =
+        (* Encode a three-byte fixture token whose Base64 is four identical
+           digits, so the peer can echo the production Transit envelope. *)
+        let index = Hashtbl.length plaintexts in
+        let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" in
+        Hashtbl.add plaintexts ("~b" ^ String.make 4 digits.[index]) plaintext;
+        let ciphertext = String.init 3 (function
+          | 0 -> Char.chr ((index lsl 2) lor (index lsr 4))
+          | 1 -> Char.chr (((index land 15) lsl 4) lor (index lsr 2))
+          | _ -> Char.chr (((index land 3) lsl 6) lor index)) in
+        String.make 12 'i', ciphertext
+      in
+      let enqueue event = Queue.add event events in
+      let receive event = enqueue (Core.Sync_event event) in
+      let post event =
+        match event with
+        | Core.Runner_completed (Core.Sync_worker_effect_completed
+            (_, Ok { event = Some (Sync.Outbox_transition_applied { commit; _ }); _ }))
+          when !hold_submit && Option.is_some commit.submission_batch -> Queue.add event held
+        | Core.Runner_completed (Core.Sync_worker_effect_completed (_, Error error)) ->
+          let trace = Logseq_db_worker_contract.Error.trace error in
+          if !hold_failure && trace.origin.code = Some "authoritativeCommitPersistenceFailed"
+          then Queue.add event held
+          else Alcotest.failf "unexpected sync effect failure: %s"
+            (Logseq_db_worker_contract.Error.message error)
+        | Core.Runner_completed (Core.Sync_worker_effect_completed
+            (_, Ok { event = Some (Sync.Authoritative_batch_applied _); _ })) ->
+          incr applied;
+          enqueue event
+        | _ -> enqueue event
+      in
+      let sync_runner =
+        Runner.sync_runner ~retire_account:(fun ~account:_ -> Ok ()) ~shutdown:(fun () -> ())
+          ~submit:(function
+            | Sync.Request (ticket, Sync.Fetch_catalog _) ->
+              receive (Sync.Runner_completed (Sync.Completion (ticket, Ok [ graph ])))
+            | Sync.Request (ticket, Sync.Save_catalog _) ->
+              receive (Sync.Runner_completed (Sync.Completion (ticket, Ok ())))
+            | Sync.Request (ticket, Sync.Load_and_unlock_graph_key scope) ->
+              let key = Sync.graph_key_handle ~id:"fixture-key" ~scope in
+              receive (Sync.Runner_completed (Sync.Completion (ticket, Ok key)))
+            | Sync.Protected_io (ticket, request) ->
+              let result =
+                match request.protected_action with
+                | Sync.Encrypt_values (_, values) ->
+                  Sync.Encrypted_values (List.map encrypt values)
+                | Sync.Decrypt_value (_, envelope) ->
+                  (match Yojson.Safe.from_string envelope with
+                   | `List [ `String "~baWlpaWlpaWlpaWlp"; `String ciphertext ] ->
+                     (match Yojson.Safe.from_string (Hashtbl.find plaintexts ciphertext) with
+                      | `String plaintext | `List [ `String "~#'"; `String plaintext ] ->
+                        Sync.Decrypted_value plaintext
+                      | _ -> Alcotest.fail "fixture plaintext is not a string")
+                   | _ -> Alcotest.fail "invalid fixture envelope")
+              in
+              receive (Sync.Runner_completed (Sync.Protected_completion (ticket, Ok result)))
+            | Sync.Start_websocket request -> Queue.add request.scope starts
+            | Sync.Close_websocket scope -> receive (Sync.Websocket_retired scope)
+            | Sync.Send_websocket { scope; message = (Protocol.Client.Pull _ | Tx_batch _) as message } ->
+              Queue.add (scope, message) messages
+            | _ -> ())
+          ()
+      in
+      let running = ref 0 in
+      let fork ~sw task =
+        incr running;
+        Eio.Fiber.fork ~sw (fun () -> Fun.protect ~finally:(fun () -> decr running) task)
+      in
+      let dependencies =
+        Runner.dependencies ~config:fixture.config ~overlay:fixture.overlay ~sync_runner
+          ~runtime:(Runner.runtime ~fork ~sleep:(fun _ -> ())
+                    |> Result.get_ok)
+          ~publish:(function
+            | Core.Sync_output (Sync.Background_finished (task, outcome)) ->
+              finishes := (task, outcome) :: !finishes
+            | _ -> ())
+        |> Result.get_ok
+      in
+      let runner =
+        Runner.create ~sw dependencies ~post ~recovery_current:(fun _ -> false)
+          ~upload_current:(fun _ -> false) ~asset_current:(fun _ -> false)
+        |> Result.get_ok
+      in
+      let drain () =
+        Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 3. (fun () ->
+          while !running > 0 || not (Queue.is_empty events) do
+            match Queue.take_opt events with
+            | None -> Eio.Fiber.yield ()
+            | Some event ->
+              let transition = Core.step !state event in
+              state := transition.next;
+              List.iter (Runner.submit runner) transition.effects
+          done)
+      in
+      let drive event = enqueue event; drain () in
+      let sync event = drive (Core.Sync_event event) in
+      let from_peer connection message = sync (Sync.Websocket_message (connection, message)) in
+      let take queue label =
+        match Queue.take_opt queue with Some value -> value | None -> Alcotest.fail label
+      in
+      let open_connection () =
+        let scope = take starts "expected WebSocket start" in
+        sync (Sync.Websocket_opened scope);
+        scope
+      in
+      let expect_pull connection =
+        check "connection pulls from the persisted cursor"
+          (take messages "expected pull" = (connection, Protocol.Client.Pull { since = Some zero }))
+      in
+      let submission connection =
+        match take messages "expected submission" with
+        | scope, (Protocol.Client.Tx_batch
+            { t_before; client_revision = Some batch; txs = [ wire ] } as message) ->
+          check "submission retains original cursor, identity and socket"
+            (scope = connection && t_before = zero && wire.tx_id = Some mutation_id);
+          message, batch, wire
+        | _ -> Alcotest.fail "expected one conditional transaction"
+      in
+      let log = ref [] in
+      let accept (wire : Protocol.Client.transaction) =
+        check "the peer has no prior acceptance" (!log = []);
+        (* A pull carries normalized datoms with a transaction slot. The wire
+           uses overlay tempids for new pages and blocks. *)
+        let normalize_id = function
+          | `String id when String.starts_with ~prefix:"overlay-insert:" id
+                          || String.starts_with ~prefix:"overlay-page:" id ->
+            `String (String.sub id (String.index id ':' + 1) (String.length id - String.index id ':' - 1))
+          | value -> value
+        in
+        let normalize = function
+          | `List [ operation; entity; (`String attr as attribute); value ] ->
+            let value = if attr = "~:block/page" || attr = "~:block/parent" then normalize_id value else value in
+            `List [ operation; normalize_id entity; attribute; value; `Int 1 ]
+          | operation -> operation
+        in
+        let tx =
+          match Yojson.Safe.from_string wire.tx with
+          | `List operations -> Yojson.Safe.to_string (`List (List.map normalize operations))
+          | _ -> Alcotest.fail "expected submitted Transit datoms"
+        in
+        log := [ Protocol.Server.{ t = one; tx; outliner_op = wire.outliner_op } ]
+      in
+      let pull_response connection =
+        let t = if !log = [] then zero else one in
+        from_peer connection (Protocol.Server.Pull_ok { t; checksum; txs = !log })
+      in
+      let ack connection = from_peer connection (Protocol.Server.Tx_batch_ok { t = one; checksum }) in
+      Fun.protect ~finally:(fun () -> Runner.shutdown runner) (fun () ->
+        sync (Sync.Sign_in_requested { account_generation = 0; presentation_generation = 0 });
+        sync (Sync.Account_authenticated { user_id = Some "fixture-user" });
+        drive (Core.Set_foreground false);
+        sync (Sync.Graph_selected graph_id);
+        let scope =
+          match (Core.coordination_state !state).residents with
+          | [ scope, { phase = Core.Graph_open; _ } ] -> scope
+          | _ -> Alcotest.fail "expected one attached mirror"
+        in
+        let intent =
+          Mutation.create_append ~origin:scope.account.managed_sync_origin ~user:scope.account.user_id ~graph:graph_id
+            ~mutation_id ~page:(Test_support.mutation_uuid 29903)
+            ~day:(Logseq_db_worker_contract.Worker_pure_day.create 20261107 |> Result.get_ok)
+            ~root:{ block_id; title; task_status = None; bot_page = None; children = Rrbvec.empty }
+          |> Result.get_ok |> fun value -> Mutation.Append_intent value
+        in
+        let proof =
+          match Runner.durable_mutation runner ~scope ~intent ~current:(fun () -> true) with
+          | Mutation.Committed proof -> proof
+          | _ -> Alcotest.fail "offline edit did not commit"
+        in
+        drain ();
+        let verify_edit () =
+          let page = Runner.recover_mutations runner ~scope ~after:None ~maximum_items:8
+              ~maximum_bytes:Mutation.maximum_recovery_bytes ~current:(fun () -> true) |> expect_ok in
+          check "original saved intent and proof survive"
+            (match Rrbvec.to_list page.items with
+             | [ { intent = saved; outcome = Mutation.Committed actual } ] ->
+               Mutation.encode saved = Mutation.encode intent && actual = proof
+             | _ -> false)
+        in
+        let verify_pending () =
+          let cursor, outbox = durable () in
+          check "cursor still precedes the authoritative write" (cursor = zero);
+          check "edit remains in the durable outbox" (List.length outbox = 1);
+          check "authoritative storage has no partially applied edit" (authoritative_titles () = []);
+          verify_edit ();
+          outbox
+        in
+        let queued = verify_pending () in
+        let task : Sync.background_task = { task_id = 1L; graph = scope; lifecycle_generation = 1L } in
+        hold_submit := interruption = `Before_send;
+        sync (Sync.Background_granted { task; now = 0.; soft_deadline = 8. });
+        let background = open_connection () in
+        expect_pull background;
+        pull_response background;
+        let original =
+          match interruption with
+          | `Before_send ->
+            check "submission persisted before send" (verify_pending () <> queued);
+            check "nothing reached the peer" (Queue.is_empty messages);
+            None
+          | `Ack_lost | `Commit_failure ->
+            let message, batch, wire = submission background in
+            accept wire;
+            ignore (verify_pending () : string list);
+            if interruption = `Commit_failure then (
+              ack background;
+              expect_pull background;
+              let before = verify_pending () in
+              sql "INSERT INTO fixture_fail_checkpoint VALUES (1)";
+              hold_failure := true;
+              pull_response background;
+              check "failed SQLite commit preserves the exact outbox" (verify_pending () = before);
+              sql "DELETE FROM fixture_fail_checkpoint");
+            Some (message, batch)
+        in
+        sync (Sync.Background_expired task);
+        if interruption <> `Ack_lost then
+          drive (take held "expected persisted submit result or SQLite commit failure");
+        hold_submit := false;
+        hold_failure := false;
+        check "expired socket sends no more work" (Queue.is_empty messages);
+        check "expired task has one outcome" (!finishes = [ task, Sync.System_expired ]);
+        ignore (verify_pending () : string list);
+        drive (Core.Set_foreground true);
+        let foreground = open_connection () in
+        check "foreground opened a new connection" (background <> foreground);
+        expect_pull foreground;
+        pull_response foreground;
+        (match interruption, original with
+          | `Before_send, None ->
+            let _, _, wire = submission foreground in
+            ignore (verify_pending () : string list);
+            accept wire;
+            ack foreground;
+            expect_pull foreground;
+            pull_response foreground
+          | `Ack_lost, Some (original_message, _) ->
+            let retry, _, _ = submission foreground in
+            check "uncertain retry retains the complete frozen batch" (retry = original_message);
+            (* The peer already advanced to one. The retry at zero only
+               receives Stale, leaving its authoritative log unchanged. *)
+            from_peer foreground (Protocol.Server.Tx_reject
+              { reason = Stale; t = Some one; checksum = None; success_tx_ids = []
+              ; failed_tx_id = None; missing_block_uuids = []; error_detail = None; data = None })
+          | `Commit_failure, Some _ -> ()
+          | _ -> assert false);
+        check "no additional submissions or pulls" (Queue.is_empty messages);
+        check "one authoritative commit and one peer transaction" (!applied = 1 && List.length !log = 1);
+        check "committed cursor and outbox agree" (durable () = (one, []));
+        check "one authoritative copy of the saved edit"
+          (authoritative_titles () = [ [ Datascript.Uuid (Uuid.to_string block_id) ] ]);
+        verify_edit ();
+        check "foreground recovery does not complete the expired task again"
+          (!finishes = [ task, Sync.System_expired ])))))
+;;
+
 let () =
   Alcotest.run
     "logseq db worker effect runner"
@@ -3727,6 +4046,11 @@ let () =
         Alcotest.test_case "genuine crypto failure is not retried" `Quick (test_durable_commit_during_protection `Crypto_error);
         Alcotest.test_case "malformed crypto result is not retried" `Quick (test_durable_commit_during_protection `Malformed);
         Alcotest.test_case "hidden resident protection race" `Quick (test_durable_commit_during_protection ~resident:true `Crypto)])
+    ; ( "background interruption",
+        [ Alcotest.test_case "before send" `Quick (test_background_interruption `Before_send)
+        ; Alcotest.test_case "server accepted before local ACK" `Quick (test_background_interruption `Ack_lost)
+        ; Alcotest.test_case "local commit failure and rollback" `Quick (test_background_interruption `Commit_failure)
+        ] )
     ; ( "durable sync notification", [
         Alcotest.test_case "single graph commit and replay" `Quick (test_durable_commit_notifies_own_graph ~resident:false);
         Alcotest.test_case "hidden resident commit and replay" `Quick (test_durable_commit_notifies_own_graph ~resident:true) ])
