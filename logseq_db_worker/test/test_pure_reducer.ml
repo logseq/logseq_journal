@@ -868,6 +868,53 @@ let recovery_intent (scope : Sync.graph_scope) n =
   |> Result.get_ok
 ;;
 
+let test_cancel_during_final_upload_save () =
+  let module U = Logseq_db_worker_pure_reducer.Asset_upload in
+  let opened, scope = worker_open_graph_transition () in
+  let recovery = Option.get (recovery_instruction opened) in
+  let intent =
+    Logseq_db_types.Asset_upload_intent.restore
+      (recovery_intent scope 1) ~phase:Metadata_pending ~revision:4
+    |> Result.get_ok
+  in
+  let restored = Core.step opened.next (Uploads_loaded (recovery, Ok [ intent ])) in
+  let inspect =
+    List.find_map
+      (function Core.Run_upload (_, U.Inspect (ticket, _)) -> Some ticket | _ -> None)
+      restored.effects
+    |> Option.get
+  in
+  let saving =
+    Core.step restored.next (Upload_completed (inspect, U.Inspected Publication_acknowledged))
+  in
+  let save =
+    List.find_map
+      (function
+        | Core.Run_upload (_, U.Persist (ticket, { phase = Complete; revision = 5; _ }, Some 4)) ->
+          Some ticket
+        | _ -> None)
+      saving.effects
+    |> Option.get
+  in
+  let cancelling =
+    Core.step saving.next
+      (Upload_requested
+         { graph_generation = scope.graph_generation
+         ; operation = intent.operation_id
+         ; event = U.Cancel
+         })
+  in
+  Alcotest.(check bool) "cancel waits for the final write" true
+    (Core.upload_ticket_current cancelling.next save);
+  let saved = Core.step cancelling.next (Upload_completed (save, U.Persisted)) in
+  Alcotest.(check bool) "completed upload publishes Uploaded and releases staging" true
+    (match saved.effects with
+     | [ Core.Publish (Asset_notice (owner, Upload_status { operation; status = U.Uploaded; _ }))
+       ; Core.Run_upload (_, U.Release_staging released) ] ->
+       owner = scope && operation = intent.operation_id && released.operation_id = operation
+     | _ -> false)
+;;
+
 let test_upload_recovery_backpressure () =
   let opened, scope = worker_open_graph_transition () in
   let first = Option.get (recovery_instruction opened) in
@@ -1751,6 +1798,18 @@ let test_orphan_cleanup_retains_failed_release () =
     (step state (Release_completed (work.resource, work.attempt, result))).next
   in
   let _, scope = worker_open_graph () in
+  let track () =
+    let account =
+      { scope.account with managed_sync_origin = Uri.of_string "https://example.test?q=a" }
+    in
+    O.Track { scope = { scope with account }; handle = "actual-retained-lease" }
+  in
+  let first_track = track () in
+  let queued = O.step empty first_track in
+  let duplicate = (step queued.next (track ())).next in
+  Alcotest.(check int) "reparsed origin tracks one obligation" 1 (O.count duplicate);
+  Alcotest.(check bool) "queried origin satisfies the queue contract" true
+    (Test.postcond empty first_track queued);
   let resource : O.resource = { scope; handle = "actual-retained-lease" } in
   let other : O.resource =
     { resource with scope = { scope with graph_generation = scope.graph_generation + 1 } }
@@ -2222,6 +2281,13 @@ let test_host_handoff_single_use_and_reopen () =
   Alcotest.(check bool) "old completion cannot request another fence release" true
     ((step retry_ready (H.Action_completed receipt)).effects=[]);
   let reopened={facts with scopes=Rrbvec.singleton{scope with graph_generation=scope.graph_generation+1}} in
+  let successor={next_request with expected=reopened.scopes;captured=reopened.scopes} in
+  let event=H.Prepare_requested(reopened,successor) in
+  let replacement=step ready event in
+  Alcotest.(check bool) "a reopened graph can replace a settled safe round" true
+    (match replacement.effects with [H.Admission(H.Start _)]->true |_->false);
+  Alcotest.(check bool) "same-turn invalidation satisfies the handoff contract" true
+    (H.Test.postcond ready event replacement);
   let invalid=observe ready reopened in
   let closed_again=observe invalid {facts with scopes=Rrbvec.empty} in
   Alcotest.(check bool) "reopen then close cannot revive safe receipt" true(Result.is_error(snd(consume closed_again facts receipt)));
@@ -2444,6 +2510,7 @@ let () =
             test_upload_recovery_invalid_page
         ; Alcotest.test_case "upload recovery failure" `Quick test_upload_recovery_failure
         ; Alcotest.test_case "durable upload session" `Quick test_upload_session
+        ; Alcotest.test_case "cancel during final upload save" `Quick test_cancel_during_final_upload_save
         ; Alcotest.test_case
             "asset execution completion delivery"
             `Quick
