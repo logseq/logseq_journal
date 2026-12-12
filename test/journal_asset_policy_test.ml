@@ -574,6 +574,34 @@ let same_index_roots () =
   check (ins = []) "unchanged index roots must not repeat recursive attachment reads"
 ;;
 
+let index_restart_releases_staged_demand () =
+  let s, ins = refresh P.empty in
+  let s, ins = P.step s (Roots_loaded (read Favorites ins, [ uuid 1 ], None)) in
+  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 2 ], None)) in
+  let consumer, _ = demand ins in
+  let s, _ = P.step s Dependencies_unavailable in
+  let s, restart = P.step s (Index_changed Favorites) in
+  let _, shutdown = P.step s Shutdown in
+  check
+    (restart = [ P.Release consumer; P.Read (read Favorites restart) ] && shutdown = [])
+    "index restart must release the abandoned demand before the new read, once"
+;;
+
+let repeated_root_batch_preserves_staged_demand () =
+  let s, ins = refresh P.empty in
+  let roots = [ uuid 1 ] in
+  let s, ins = P.step s (Roots_loaded (read Favorites ins, roots, Some cursor)) in
+  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 2 ], None)) in
+  let consumer, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted consumer) in
+  let s, ins = P.step s (Roots_loaded (read Favorites ins, roots, None)) in
+  let s, _ = P.step s (Assets_loaded (read Favorites ins, [], None)) in
+  let _, shutdown = P.step s Shutdown in
+  check
+    (shutdown = [ P.Release consumer ])
+    "shutdown must release the demand from the first occurrence of the root batch"
+;;
+
 let shared_ready_uuid () =
   let s, consumer = completed_favorites () in
   let s, _ =
@@ -1596,6 +1624,8 @@ let () =
     ; "immutable unrelated 55", unrelated_roots
     ; "immutable related batch", related_roots
     ; "immutable unchanged index", same_index_roots
+    ; "index restart releases staged demand", index_restart_releases_staged_demand
+    ; "repeated root batch preserves staged demand", repeated_root_batch_preserves_staged_demand
     ; "calendar", interval
     ; "paginated replacement", pages
     ; "fencing", fencing
