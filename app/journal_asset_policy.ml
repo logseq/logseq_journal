@@ -393,14 +393,17 @@ let scope_releases state =
        state.visible)
 ;;
 
+let discard_staged scan =
+  ( { scan with staged = Names.empty; staged_batches = Batches.empty }
+  , releases scan.staged )
+;;
+
 let restart state scan =
-  let cleanup = releases scan.staged in
+  let scan, cleanup = discard_staged scan in
   let scan =
     { scan with
       dirty = false
     ; root_next = None
-    ; staged = Names.empty
-    ; staged_batches = Batches.empty
     ; replacing =
         Batches.fold (fun key _ keys -> Names.add key keys) scan.batches Names.empty
     ; mode = Full
@@ -433,31 +436,33 @@ let partial state scan roots =
         selected
         Rrbvec.empty
     in
+    let scan, cleanup = discard_staged scan in
     let scan =
       { scan with
-        staged = Names.empty
-      ; staged_batches = Batches.empty
-      ; replacing
+        replacing
       ; mode = Partial (queries, 0)
       ; changed_roots = Uuids.empty
       ; root_next = None
       }
     in
-    continue_roots state scan)
+    let state, instructions = continue_roots state scan in
+    state, cleanup @ instructions)
 ;;
 
 let index state scan =
-  issue
-    state
-    { scan with
-      mode = Index Uuids.empty
-    ; root_next = None
-    ; index_dirty = false
-    ; staged = Names.empty
-    ; staged_batches = Batches.empty
-    ; replacing = Names.empty
-    }
-    scan.root_query
+  let scan, cleanup = discard_staged scan in
+  let state, instructions =
+    issue
+      state
+      { scan with
+        mode = Index Uuids.empty
+      ; root_next = None
+      ; index_dirty = false
+      ; replacing = Names.empty
+      }
+      scan.root_query
+  in
+  state, cleanup @ instructions
 ;;
 
 let finish_or_changes state scan =
@@ -699,16 +704,8 @@ let step_policy state = function
               if roots = []
               then continue_scan_roots state scan
               else (
-                let key = batch_key roots in
                 let scan =
-                  { scan with
-                    staged_batches =
-                      Batches.add
-                        key
-                        { roots; consumers = Names.empty }
-                        scan.staged_batches
-                  ; known_roots = Uuids.union scan.known_roots (root_set roots)
-                  }
+                  { scan with known_roots = Uuids.union scan.known_roots (root_set roots) }
                 in
                 issue state scan (Assets { roots; cursor = None })))))
   | Assets_loaded (ticket, assets, next_cursor) ->

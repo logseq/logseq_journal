@@ -7690,7 +7690,7 @@ let test_account_pure_lifecycle_properties () =
     (QCheck.Test.make ~count:100 ~name:"account revocation and retirement" arbitrary run)
 ;;
 
-let test_graph_picker_controls scenario () =
+let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
   let restored_catalog = scenario = `Restored_catalog_refresh in
   let lose_host_reply=List.mem scenario [`Sign_out_unknown;`Terminate_unknown] in
   let scenario=match scenario with `Sign_out_unknown->`Sign_out|`Terminate_unknown->`Terminate|other->other in
@@ -7767,7 +7767,7 @@ let test_graph_picker_controls scenario () =
         Some(W.Latest{topic=0;key=Option.value user_id ~default:"<none>";invalidates=None})|_->None)
       ~handle_control:(fun () _->())
       ~concurrency:(if scenario = `Close || scenario = `Late_presence || scenario = `Late_graph_cancel
-                    || automatic_auth || held_close then Concurrent { max_in_flight = 2 } else Serial)
+                    || automatic_auth || held_close || hold_graph_refresh then Concurrent { max_in_flight = 2 } else Serial)
       ~init:(fun context _ ->
         W.Session_context.emit context ~topic:Service.manager_topic (Service.Client_state_changed manager);
         Ok ())
@@ -7906,6 +7906,13 @@ let test_graph_picker_controls scenario () =
         | Service.Delete_local_copy request ->
           Atomic.incr legacy_deletions;
           Ok(Service.Local_copy_deleted(request,delete_copy request))
+        | Service.Get_graph_state_at scope when hold_graph_refresh && scope.graph_id = first ->
+          Atomic.set graph_read_worker (Some (W.Request_context.request_id context));
+          Atomic.set graph_read_started true;
+          Fun.protect Eio.Fiber.await_cancel ~finally:(fun () ->
+            Atomic.set graph_read_cancelling true;
+            Eio.Cancel.protect (fun () ->
+              while not (Atomic.get release_graph_terminal) do Eio.Fiber.yield () done))
         | Service.Get_graph_state_at scope when retry_close ->
           Ok(Service.Graph_state{generation=scope.graph_generation;graph_id=Some scope.graph_id;phase=Graph_open;error=None})
         | Service.Get_graph_state | Get_graph_state_at _ ->
@@ -8417,7 +8424,14 @@ let test_graph_picker_controls scenario () =
            Root_navigation's public pure event/state surface. Drive its actual
            mounted command with the real manager fallback-selection shape. *)
         let removed=if scenario=`Remove_current then first else second in
+        if hold_graph_refresh then
+          wait "graph refresh in flight before close" (fun () -> Atomic.get graph_read_started);
         press(node("graph-resident-remove:" ^ Logseq_db_types.Graph_types.Uuid.to_string removed));
+        if hold_graph_refresh then (
+          wait "close cancels the graph refresh" (fun () -> Atomic.get graph_read_cancelling);
+          Alcotest.(check int) "close waits for the refresh terminal" 0 (Atomic.get host_prepared);
+          Atomic.set release_graph_terminal true;
+          wait "cancelled refresh delivered" (fun () -> !graph_read_cancellations = 1));
         wait "resident removal consumes typed permission" (fun()->Atomic.get host_applied=1);
         Alcotest.(check int) "one actual prepare envelope" 1 (Atomic.get host_prepared);
         Alcotest.(check bool) "other residents stay admitted" true
@@ -8955,6 +8969,8 @@ let () =
         Alcotest.test_case "reopen during close retains one original click" `Quick (test_graph_picker_controls `Remove_reopen);
         Alcotest.test_case "resident removal uses one-use host permission" `Quick (test_graph_picker_controls `Remove);
         Alcotest.test_case "current resident removal preserves base navigation" `Quick (test_graph_picker_controls `Remove_current);
+        Alcotest.test_case "last cancelled graph refresh unblocks current resident removal" `Quick
+          (test_graph_picker_controls ~hold_graph_refresh:true `Remove_current);
         Alcotest.test_case "resident picker keeps native patch references alive" `Quick (test_graph_picker_controls `Current);
         Alcotest.test_case "close retains current session" `Quick (test_graph_picker_controls `Close);
         Alcotest.test_case "focus graph-state refresh survives full Worker lane" `Quick (test_graph_picker_controls `Reordered_full);
