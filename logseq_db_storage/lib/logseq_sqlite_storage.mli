@@ -68,6 +68,12 @@ val datascript_storage : connection -> Datascript.storage
 val connection_callbacks : connection -> callbacks
 val startup_metadata : connection -> (startup_metadata, error) result
 val sync_metadata : connection -> (Sync_checkpoint.t, string) result
+
+(** Read the complete checkpoint, ledger revision and ordered outbox encodings
+    in one SQLite snapshot. A missing revision denotes a legacy ledger. *)
+val read_sync_state
+  : connection -> (Sync_checkpoint.t * int option * string list, string) result
+
 val initialize_sync_outbox : connection -> (unit, string) result
 val sync_outbox : connection -> (string list, string) result
 val verify_connection_pragmas : connection -> (unit, error) result
@@ -79,6 +85,16 @@ val commit_batch
   -> callbacks
   -> batch
   -> (unit, error) result
+
+type commit_failure = Before_commit_rolled_back | No_rollback_proof
+
+(** Recovery proof is issued only if a transaction failed before COMMIT was
+    attempted and its explicit ROLLBACK succeeded. *)
+val commit_batch_with_outcome
+  :  ?outbox_delta:Sync_outbox_store.delta
+  -> callbacks
+  -> batch
+  -> (unit, error * commit_failure) result
 val commit_sync_metadata : callbacks -> Sync_checkpoint.t -> (unit, error) result
 val garbage_stats : callbacks -> (garbage_stats, error) result
 val collect_garbage : callbacks -> (unit, error) result
