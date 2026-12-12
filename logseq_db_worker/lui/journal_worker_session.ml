@@ -36,6 +36,7 @@ type t =
 let current = ref None
 let next_epoch = ref 0L
 let client t = t.client
+let has_headless_owner t = t.headless
 let foreground t = t.foreground
 let lifecycle_generation t = t.lifecycle_generation
 let restoring_headless_account t user =

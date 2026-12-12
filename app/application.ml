@@ -4126,6 +4126,7 @@ type app_context =
   ; fail_platform : int -> string -> (int64 * int64) option -> unit
   ; running : bool ref
   ; unsubscribe_worker : unit -> unit
+  ; retire_coordination : unit -> unit
   ; release_staging : unit -> unit
   }
 
@@ -4139,11 +4140,12 @@ let report_cleanup_warning message =
 let dispose_context context =
   context.running := false;
   current_app := None;
-  context.unsubscribe_worker ();
   let warning operation error =
     let module D=Logseq_db_types.Failure_diagnostic in
     let detail=D.of_source ~operation:"closeDatabase" ~reason:"cleanupFailed" (Printexc.to_string error) in
     report_cleanup_warning ("journal: operation=" ^ operation ^ " " ^ D.message detail ^ "\n") in
+  (try context.retire_coordination () with error -> warning "retireCoordination" error);
+  context.unsubscribe_worker ();
   (try context.release_staging () with error -> warning "releaseDraftStaging" error);
   (try ignore (Lui_app.dispose context.app) with error -> warning "disposeApplication" error);
   Worker_session.release context.session Foreground_ui
@@ -4526,7 +4528,7 @@ let start
          let previous_notice_view=ref None in
          match Coordination_host.create ~client
            ~client_id:(Wc.Uuid.of_string id |> Result.get_ok) ~managed_origin:origin ~user_id:user
-           ~enqueue:(Journal_pump.enqueue pump)
+           ~enqueue:(Journal_pump.enqueue_coordination pump)
            ~changed:(fun view->
              let notices=Coordination.changefeed_updates ~previous:!previous_notice_view view in
              let assets=Coordination.asset_updates ~previous:!previous_notice_view view in
@@ -4553,6 +4555,30 @@ let start
     Rrbvec.iter deliver !retired_coordination_hosts;
     prune_retired_coordination_hosts();
     !consumed
+  in
+  let retire_coordination () =
+    Journal_pump.retire_application pump;
+    if Worker_session.has_headless_owner session then (
+      let hosts = all_coordination_hosts () in
+      Rrbvec.iter Coordination_host.detach_ui hosts;
+      shutdown_coordination ();
+      (* Apply shutdown before abandoning the UI event subscription. A full
+         mailbox retries on a later response via the retirement subscription. *)
+      Journal_pump.drain pump;
+      let unfinished = Rrbvec.filter (fun host ->
+        Coordination.shutdown_state (Coordination_host.view host) <> Coordination.Stopped) in
+      let remaining = ref (unfinished hosts) in
+      if not (Rrbvec.is_empty !remaining) then (
+        let unsubscribe = ref ignore in
+        unsubscribe := Worker_session.subscribe session ~wakeup:ignore (function
+          | Worker.Response _ as event ->
+            Rrbvec.iter (fun host ->
+              ignore (Coordination_host.on_event host event)) !remaining;
+            Journal_pump.drain pump;
+            remaining := unfinished !remaining;
+            if Rrbvec.is_empty !remaining then !unsubscribe ()
+          | Worker.Terminal _ -> !unsubscribe ()
+          | Worker.Push _ -> ())))
   in
   let report_worker_refusal (request : Graph_service.request) (refused : Worker.send_result) =
     (* Full keeps the staged latest-authentication control intent. *)
@@ -10137,7 +10163,6 @@ let start
   prev_startup_loading_key := startup_loading_key initial_state;
   Option.iter arm_startup_loading_timer !prev_startup_loading_key;
   let release_staging () =
-    shutdown_coordination ();
     incr draft_epoch;
     Option.iter(fun writer->
       match Draft_store.Writer.close writer with
@@ -10189,9 +10214,11 @@ let start
             |_->notice in
           Hashtbl.replace pending_change_notices key (notice,deliver))));
   let post_worker_event event =
-    if !running then Journal_pump.enqueue pump (fun () ->
+    if !running then Journal_pump.enqueue_coordination pump (fun () ->
+      (* Already delivered responses still belong to coordination retirement
+         after disposal. Only the live UI may apply their presentation effects. *)
+      let coordination_consumed = route_coordination_event event in
       if !running then (
-      let coordination_consumed=route_coordination_event event in
       (match (if coordination_consumed then Journal_worker_admission.Unowned_response
         else Journal_worker_admission.receive worker_admission event) with
       | Dropped_envelope -> ()
@@ -10255,7 +10282,7 @@ let start
   in
   let context =
     { app; pump; session; send_action; apply_platform; fail_platform; running
-    ; release_staging; unsubscribe_worker }
+    ; release_staging; retire_coordination; unsubscribe_worker }
   in
   current_app := Some context;
   ignore

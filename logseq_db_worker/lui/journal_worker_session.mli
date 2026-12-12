@@ -16,6 +16,7 @@ val acquire
 
 val release : t -> owner -> unit
 val client : t -> client
+val has_headless_owner : t -> bool
 val send : t -> Service.request -> Journal_worker.send_result
 val foreground : t -> bool
 val lifecycle_generation : t -> int64

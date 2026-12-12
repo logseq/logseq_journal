@@ -14,6 +14,14 @@ val create : unit -> t
     (if any) so the host can schedule a pump on the app thread. *)
 val enqueue : t -> (unit -> unit) -> unit
 
+(** Coordination work shares FIFO order with Application work while mounted.
+    Its caller must detach UI callbacks before draining after retirement. *)
+val enqueue_coordination : t -> (unit -> unit) -> unit
+
+(** Discard queued Application work and refuse future Application enqueues.
+    The shared worker pump can still drain coordination retirement. *)
+val retire_application : t -> unit
+
 (** Register the callback invoked (on the producing thread) whenever the
     queue transitions to non-empty. The native bridge sets this to the C
     wakeup trampoline that schedules [journal_ocaml_pump] on the UI thread. *)
