@@ -242,11 +242,10 @@ import Synchronization
   @MainActor static func expirationFencesPendingLookup() async throws {
     let scheduler = Scheduler()
     let retry = Date(timeIntervalSince1970: 2_000_000_000)
-    let worker = AsyncStream<Void>.makeStream()
+    typealias Outcome = JournalBackgroundRefresh.Outcome
+    let worker = AsyncStream<CheckedContinuation<Outcome, Never>>.makeStream()
     let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
-      var iterator = worker.stream.makeAsyncIterator()
-      _ = await iterator.next()
-      return .failure(nextWake: .cancel)
+      await withCheckedContinuation { worker.continuation.yield($0) }
     }, onSystemExpiration: { context in
       precondition(context.cancellationReason == .systemExpiration)
       return .at(retry)
@@ -263,14 +262,27 @@ import Synchronization
     let results = AsyncStream<(Bool, Date?)>.makeStream()
     var completions = results.stream.makeAsyncIterator()
     var expire: (@Sendable () -> Void)?
-    refresh.receive(installExpirationHandler: { expire = $0 }, acknowledge: {
-      results.continuation.yield(($0, scheduler.pending))
-    })
+    func receive() {
+      refresh.receive(installExpirationHandler: { expire = $0 }, acknowledge: {
+        results.continuation.yield(($0, scheduler.pending))
+      })
+    }
+    receive()
+    var deliveries = worker.stream.makeAsyncIterator()
+    let finishExpired = await deliveries.next()!
     expire?()
     let completion = await completions.next()!
     precondition(!completion.0 && completion.1 == retry, "Schedule the expiration retry before acknowledging")
     finishLookup.resume()
     try await inFlight.value
     precondition(scheduler.submissions == [retry], "A stale lookup cannot override the expiration retry")
+
+    scheduler.lookup = nil
+    receive()
+    let finishRetry = await deliveries.next()!
+    finishExpired.resume(returning: .failure(nextWake: .cancel))
+    finishRetry.resume(returning: .success(nextWake: .at(retry)))
+    let retried = await completions.next()!
+    precondition(retried.0 && retried.1 == retry, "A retry can run before the expired executor retires")
   }
 }
