@@ -1,19 +1,36 @@
+type work = Application | Coordination
+
 type t =
   { mutex : Mutex.t
-  ; mutable queue : (unit -> unit) list
+  ; mutable queue : (work * (unit -> unit)) list
   ; mutable wakeup : (unit -> unit) option
+  ; mutable retired : bool
   }
 
-let create () = { mutex = Mutex.create (); queue = []; wakeup = None }
+let create () = { mutex = Mutex.create (); queue = []; wakeup = None; retired = false }
 
-let enqueue t thunk =
+let enqueue_work work t thunk =
   Mutex.lock t.mutex;
-  t.queue <- thunk :: t.queue;
-  let wakeup = t.wakeup in
+  let wakeup =
+    if t.retired && work = Application then None else (
+      t.queue <- (work, thunk) :: t.queue;
+      t.wakeup)
+  in
   Mutex.unlock t.mutex;
   match wakeup with
   | Some wake -> wake ()
   | None -> ()
+;;
+
+let enqueue = enqueue_work Application
+let enqueue_coordination = enqueue_work Coordination
+
+let retire_application t =
+  Mutex.lock t.mutex;
+  t.retired <- true;
+  t.wakeup <- None;
+  t.queue <- List.filter (fun (work, _) -> work = Coordination) t.queue;
+  Mutex.unlock t.mutex
 ;;
 
 let set_wakeup t wakeup =
@@ -32,7 +49,7 @@ let drain t =
     | queue ->
       t.queue <- [];
       Mutex.unlock t.mutex;
-      List.iter (fun thunk -> thunk ()) (List.rev queue);
+      List.iter (fun (_, thunk) -> thunk ()) (List.rev queue);
       loop ()
   in
   loop ()

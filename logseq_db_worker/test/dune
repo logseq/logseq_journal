@@ -40,6 +40,11 @@
   logseq_db_worker.typed_data))
 
 (test
+ (name test_cognito_session)
+ (modules test_cognito_session)
+ (libraries alcotest base64 logseq_db_worker.lui threads yojson))
+
+(test
  (name test_lui_service)
  (modules test_lui_service)
  (libraries logseq_db_worker.identity
@@ -129,9 +134,14 @@
   logseq_db_worker
   logseq_db_worker.lui
   logseq_sync.pure_reducer
+  logseq_sync.effect_runner
+  logseq_db_worker_test_support
   managed_sync_e2e_support
   mirage-crypto-rng
   mirage-crypto-rng.unix
+  mtime.clock.os
+  ptime.clock.os
+  rrbvec
   sqlite3
   tls-eio
   uri
@@ -140,6 +150,8 @@
   melange-transit-core
   melange-transit-native
   tls
+  x509
+  yojson
   logseq_db_worker.typed_data))
 
 (rule

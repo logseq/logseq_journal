@@ -803,7 +803,26 @@ type worker_effect =
   | Apply_outbox_transition of outbox_transition_request
   | Apply_authoritative_batch of authoritative_batch
 
+type background_task =
+  { task_id : int64
+  ; graph : graph_scope
+  ; lifecycle_generation : lifecycle_generation
+  }
+
+type background_grant =
+  { task : background_task
+  ; now : float
+  ; soft_deadline : float
+  }
+
+type background_result =
+  | Completed
+  | System_expired
+  | Soft_deadline_elapsed
+  | Revoked
+
 type output =
+  | Background_finished of background_task * background_result
   | Asset_finished of asset_output
   | Protected_finished of protected_output
   | State_changed of state
@@ -895,6 +914,8 @@ type event =
       { foreground : bool
       ; lifecycle_generation : lifecycle_generation
       }
+  | Background_granted of background_grant
+  | Background_expired of background_task
   | Graph_detached of graph_scope * (unit, string) result
   | Mirror_deleted of mirror_deletion * (unit, string) result
   | Mirror_inspected of mirror_inspection
@@ -1005,8 +1026,6 @@ type graph_session =
   ; saved_queued_authoritative_batch : authoritative_batch option
   ; saved_deferred_authoritative_owner : Overlay.submission_batch_id option
   ; saved_websocket_live : bool
-  ; saved_foreground : bool
-  ; saved_foreground_generation : lifecycle_generation option
   ; saved_websocket_owner : websocket_owner option
   ; saved_wanted_websocket : websocket_request option
   ; saved_reconnect_timer : (timer_id * connection_scope) option
@@ -1014,6 +1033,14 @@ type graph_session =
   ; saved_reconnect_delay : float
   ; saved_closed : bool
   }
+
+type lease =
+  { task : background_task
+  ; deadline_timer : timer_id
+  (* A reconnect must settle its own opening pull. *)
+  ; caught_up_on : connection_scope option
+  }
+type execution = Foreground | Suspended | Background of lease
 
 type t =
   { host_fence : host_fence option
@@ -1061,8 +1088,9 @@ type t =
   ; queued_authoritative_batch : authoritative_batch option
   ; deferred_authoritative_owner : Overlay.submission_batch_id option
   ; websocket_live : bool
-  ; foreground : bool
-  ; foreground_generation : lifecycle_generation option
+  ; execution : execution
+  ; execution_generation : lifecycle_generation option
+  ; last_background_task : int64 option
   ; websocket_owner : websocket_owner option
   ; wanted_websocket : websocket_request option
   ; reconnect_timer : (timer_id * connection_scope) option
@@ -1149,8 +1177,9 @@ let initialize config =
     ; queued_authoritative_batch = None
     ; deferred_authoritative_owner = None
     ; websocket_live = false
-    ; foreground = true
-    ; foreground_generation = None
+    ; execution = Foreground
+    ; execution_generation = None
+    ; last_background_task = None
     ; websocket_owner = None
     ; wanted_websocket = None
     ; reconnect_timer = None
@@ -1213,6 +1242,26 @@ let set_snapshot core (snapshot : snapshot) =
 let network_allowed core =
   let f=core.public_state.snapshot.startup in
   f.network_phase <> Local_only && f.authenticated
+;;
+
+let background_target_current core (task : background_task) =
+  let snapshot = core.public_state.snapshot in
+  core.execution_generation = Some task.lifecycle_generation
+  && core.current_graph_scope = Some task.graph
+  && snapshot.selected_graph = Some task.graph.graph_id
+  && snapshot.startup.account_generation = task.graph.account.account_generation
+  && core.user_id = Some task.graph.account.user_id
+  && snapshot.startup.local_access = Local_available
+  && Option.is_some snapshot.applied_server_t
+  && Option.is_some core.sync_view
+  && not core.closed
+;;
+
+let websocket_allowed core =
+  match core.execution with
+  | Foreground -> network_allowed core && not core.closed
+  | Suspended -> false
+  | Background lease -> background_target_current core lease.task
 ;;
 let startup_scope_is_current core (scope : startup_scope) =
   let f=core.public_state.snapshot.startup in
@@ -1392,9 +1441,17 @@ let begin_e2ee_key_access core scope =
   { next; effects = [ Run request ] }
 ;;
 
+let admitted_authoritative_write core =
+  if Option.is_none core.deferred_authoritative_owner
+  then core.active_authoritative_batch
+  else None
+;;
+
 let start_websocket core graph =
-  if (not core.foreground) || (not (network_allowed core))
+  if not (websocket_allowed core)
      || Option.is_none core.public_state.snapshot.applied_server_t
+     || Option.exists (fun (request : websocket_request) -> request.scope.graph = graph)
+          core.wanted_websocket
   then unchanged core else
   let core =
     { core with
@@ -1407,7 +1464,7 @@ let start_websocket core graph =
          | Some (scope, _) as wanted when scope = graph -> wanted
          | _ -> None)
     ; pull_retry_delay = 1.
-    ; active_authoritative_batch = None
+    ; active_authoritative_batch = admitted_authoritative_write core
     ; queued_authoritative_batch = None
     ; deferred_authoritative_owner = None
     }
@@ -1896,7 +1953,8 @@ let pull_in_progress core =
 ;;
 
 let settled_sync_phase ?(baseline = false) core =
-  if not core.foreground then Offline
+  if core.execution = Suspended then Offline
+  else if Option.is_some core.wanted_websocket then Connecting
   else if pull_in_progress core || (baseline && core.websocket_live) then Pulling
   else Current
 ;;
@@ -1914,6 +1972,10 @@ let has_blocked_submissions sync =
   List.exists
     (fun (item : Overlay.submission_descriptor) -> item.state = Overlay.Blocked)
     (Overlay.sync_view_submissions sync)
+;;
+
+let queued_submission_eligible (item : Overlay.submission_descriptor) =
+  item.state = Overlay.Queued && item.dependency_eligible
 ;;
 
 let blocked_changes_message =
@@ -1957,7 +2019,7 @@ let pending_authoritative_matches core (request : authoritative_batch) =
 ;;
 
 let plan_submission core =
-  if not (network_allowed core) then unchanged core else
+  if not (websocket_allowed core) then unchanged core else
   match core.sync_view, core.current_graph_scope, core.websocket_live with
   | Some sync, Some scope, true ->
     let descriptors = Overlay.sync_view_submissions sync in
@@ -2030,8 +2092,7 @@ let plan_submission core =
            in
            let ids =
              descriptors
-             |> List.filter (fun (item : Overlay.submission_descriptor) ->
-               item.state = Overlay.Queued && item.dependency_eligible)
+             |> List.filter queued_submission_eligible
              |> take core.config.limits.submission_batch_size []
            in
            if ids = []
@@ -2090,7 +2151,7 @@ let note_pull_target core graph through =
    are policy facts: the runner never waits or retries a pull on its own. *)
 let request_pull ?through ?(force = false) core =
   match core.current_graph_scope, core.public_state.snapshot.applied_server_t with
-  | Some graph, Some cursor when core.websocket_live ->
+  | Some graph, Some cursor when core.websocket_live && websocket_allowed core ->
     let core = note_pull_target core graph through in
     let occupied =
       Option.fold
@@ -2143,10 +2204,20 @@ let request_pull ?through ?(force = false) core =
   | _ -> unchanged core
 ;;
 
+let record_background_catch_up core connection cursor =
+  match core.execution, core.pull_owner with
+  | Background lease, Some owner
+    when owner.pull_connection = connection
+         && not (pull_target_pending core connection.graph cursor) ->
+    { core with execution = Background { lease with caught_up_on = Some connection } }
+  | _ -> core
+;;
+
 let pull_no_progress core (connection : connection_scope) =
   let cursor =
     Option.value core.public_state.snapshot.applied_server_t ~default:Server_cursor.zero
   in
+  let core = record_background_catch_up core connection cursor in
   let core = { core with pull_owner = None } in
   if not (pull_target_pending core connection.graph cursor)
   then unchanged { core with pull_retry_delay = 1. }
@@ -2251,7 +2322,12 @@ let outbox_transition_applied core (result : outbox_transition_result) =
       }
     | _ ->
       let next =
-        set_snapshot core { core.public_state.snapshot with sync_phase = Current }
+        let sync_phase =
+          if core.execution = Suspended then Offline
+          else if Option.is_some core.wanted_websocket then Connecting
+          else Current
+        in
+        set_snapshot core { core.public_state.snapshot with sync_phase }
       in
       if resume_effects <> []
       then (
@@ -2615,6 +2691,7 @@ let authoritative_applied core (result : authoritative_commit_result) =
       | None -> None
     in
     let queued = core.queued_authoritative_batch in
+    let core = record_background_catch_up core result.request.scope applied_server_t in
     let core =
       set_snapshot
         { core with
@@ -2658,6 +2735,8 @@ let authoritative_deferred core (result : authoritative_deferred_result) =
   if
     not (pending_authoritative_matches core result.request)
   then unchanged core
+  else if core.execution = Suspended || Option.is_some core.wanted_websocket
+  then unchanged { core with active_authoritative_batch = None }
   else (
     let (Overlay.Await_submission_outcome batch_id) = result.defer in
     match core.submission_owner with
@@ -3143,7 +3222,7 @@ let websocket_closed core connection termination =
         ; pull_owner = None
         ; submission_owner = None
         ; pull_retry_delay = 1.
-        ; active_authoritative_batch = None
+        ; active_authoritative_batch = admitted_authoritative_write core
         ; queued_authoritative_batch = None
         ; deferred_authoritative_owner = None
         }
@@ -3390,11 +3469,11 @@ let step_graph core event =
         | _ -> unchanged next in
       {next=resumed.next;effects=authenticated.effects @ resumed.effects}
     | Account_authenticated { user_id = None } -> sign_out core
-    | Local_outbox_changed when not (network_allowed core) -> unchanged core
     | Local_outbox_changed ->
       (match core.current_graph_scope with
-       | Some scope -> inspect_sync core scope
-       | None -> unchanged core)
+       | Some scope when Option.is_some core.sync_view || network_allowed core ->
+         inspect_sync core scope
+       | Some _ | None -> unchanged core)
     | Runner_completed completion -> consume_completion core completion
     | Graph_selected graph_id -> select_graph core graph_id
     | Graph_detached (scope, result) -> graph_detached core scope result
@@ -3505,7 +3584,7 @@ let step_graph core event =
           ; pull_owner = None
           ; submission_owner = None
           ; pull_retry_delay = 1.
-          ; active_authoritative_batch = None
+          ; active_authoritative_batch = admitted_authoritative_write core
           ; queued_authoritative_batch = None
           ; deferred_authoritative_owner = None
           }
@@ -3524,6 +3603,7 @@ let step_graph core event =
       (match core.current_graph_scope with
        | None -> unchanged core
        | Some graph -> start_websocket core graph)
+    | Background_granted _ | Background_expired _ -> unchanged core
     | Timeline_presented scope ->
       if not (timeline_scope_is_current core scope)
         || core.public_state.snapshot.startup.local_access<>Local_available
@@ -4102,7 +4182,7 @@ let enforce_websocket_owner before (transition : transition) =
   in
   let target_changed = before.current_graph_scope <> next.current_graph_scope in
   let next, cancelled =
-    if target_changed || (not next.foreground) || next.closed || not (network_allowed next)
+    if target_changed || not (websocket_allowed next)
     then cancel_reconnect next
     else next, []
   in
@@ -4117,9 +4197,7 @@ let enforce_websocket_owner before (transition : transition) =
   let wanted =
     match wanted with
     | Some request
-      when next.foreground
-           && network_allowed next
-           && (not next.closed)
+      when websocket_allowed next
            && next.current_graph_scope = Some request.scope.graph -> wanted
     | Some _ | None -> None
   in
@@ -4143,9 +4221,7 @@ let enforce_websocket_owner before (transition : transition) =
     ; reconnect_pending =
         next.reconnect_pending
         && (not target_changed)
-        && next.foreground
-        && network_allowed next
-        && not next.closed
+        && websocket_allowed next
     }
   in
   match next.websocket_owner with
@@ -4161,9 +4237,7 @@ let enforce_websocket_owner before (transition : transition) =
       && (close_requested
           || replace
           || target_changed
-          || (not next.foreground)
-          || next.closed
-          || not (network_allowed next))
+          || not (websocket_allowed next))
     then
       { next = { next with websocket_owner = Some { owner with phase = Retiring } }
       ; effects = cancelled @ effects @ [ Run (Close_websocket owner.physical_scope) ]
@@ -4171,7 +4245,9 @@ let enforce_websocket_owner before (transition : transition) =
     else { next; effects = cancelled @ effects }
   | None ->
     (match wanted with
-     | Some request ->
+     | Some request
+       when Option.is_none next.pending_outbox_transition
+            && Option.is_none next.active_authoritative_batch ->
        { next =
            { next with
              websocket_owner = Some { physical_scope = request.scope; phase = Opening }
@@ -4179,7 +4255,7 @@ let enforce_websocket_owner before (transition : transition) =
            }
        ; effects = cancelled @ effects @ [ Run (Start_websocket request) ]
        }
-     | None -> { next; effects = cancelled @ effects })
+     | Some _ | None -> { next; effects = cancelled @ effects })
 ;;
 
 let websocket_retired core scope =
@@ -4189,8 +4265,7 @@ let websocket_retired core scope =
     let cancelled = Run (Cancel_effects (effect_scope_of_connection scope)) in
     if
       next.reconnect_pending
-      && next.foreground
-      && (not next.closed)
+      && websocket_allowed next
       && next.current_graph_scope = Some scope.graph
       && next.wanted_websocket = None
     then (
@@ -4241,7 +4316,7 @@ let step_websocket core event =
          { transition.next with
            connection_generation = core.connection_generation + 1
          ; reconnect_pending =
-             retry && core.foreground && core.current_graph_scope = Some scope.graph
+             retry && websocket_allowed core && core.current_graph_scope = Some scope.graph
          ; wanted_websocket = None
          ; websocket_owner = Some { owner with phase = Retiring }
          }
@@ -4256,7 +4331,7 @@ let step_websocket core event =
        when owner.physical_scope = scope
             && owner.phase <> Retiring
             && connection_is_current core scope
-            && not core.closed ->
+            && websocket_allowed core ->
        let core =
          match event with
          | Websocket_opened _ ->
@@ -4274,33 +4349,13 @@ let step_websocket core event =
        in
        enforce_websocket_owner core transition
      | _ -> unchanged core)
-  | Foreground_changed { foreground; lifecycle_generation } ->
-    if
-      Option.fold
-        ~none:false
-        ~some:(fun previous -> lifecycle_generation <= previous)
-        core.foreground_generation
-    then unchanged core
-    else (
-      let same = foreground = core.foreground in
-      let core =
-        { core with
-          foreground
-        ; foreground_generation = Some lifecycle_generation
-        ; lifecycle_generation
-        }
-      in
-      if same
-      then unchanged core
-      else enforce_websocket_owner core (step_protected core event))
   | Timer_elapsed id
     when Option.fold ~none:false ~some:(fun (timer, _) -> timer = id) core.reconnect_timer
     ->
     let _, scope = Option.get core.reconnect_timer in
     let next = { core with reconnect_timer = None } in
     if
-      core.foreground
-      && (not core.closed)
+      websocket_allowed core
       && core.current_graph_scope = Some scope.graph
       && core.websocket_owner = None
     then enforce_websocket_owner core (start_websocket next scope.graph)
@@ -4338,8 +4393,7 @@ let with_sync_cursor_diagnostics core (state : state) =
 let step_graph_policy core event =
   let transition = step_websocket core event in
   let transition =
-    if transition.next.force_pull_pending && transition.next.foreground
-       && not transition.next.closed && network_allowed transition.next
+    if transition.next.force_pull_pending && websocket_allowed transition.next
     then
       let pulled = request_pull transition.next in
       { pulled with effects = transition.effects @ pulled.effects }
@@ -4395,8 +4449,6 @@ let freeze_session identity core =
   ; saved_queued_authoritative_batch = core.queued_authoritative_batch
   ; saved_deferred_authoritative_owner = core.deferred_authoritative_owner
   ; saved_websocket_live = core.websocket_live
-  ; saved_foreground = core.foreground
-  ; saved_foreground_generation = core.foreground_generation
   ; saved_websocket_owner = core.websocket_owner
   ; saved_wanted_websocket = core.wanted_websocket
   ; saved_reconnect_timer = core.reconnect_timer
@@ -4440,8 +4492,6 @@ let restore_session core session =
   ; queued_authoritative_batch = session.saved_queued_authoritative_batch
   ; deferred_authoritative_owner = session.saved_deferred_authoritative_owner
   ; websocket_live = session.saved_websocket_live
-  ; foreground = session.saved_foreground
-  ; foreground_generation = session.saved_foreground_generation
   ; websocket_owner = session.saved_websocket_owner
   ; wanted_websocket = session.saved_wanted_websocket
   ; reconnect_timer = session.saved_reconnect_timer
@@ -4636,7 +4686,8 @@ let configure_residents core ids =
           host_assets_pending=core.host_assets_pending;user_id=core.user_id;next_effect_id=core.next_effect_id;
           pending_effects=List.filter is_catalog_fetch core.pending_effects;
           resident_order=core.resident_order;resident_enabled=true;resident_sessions=core.resident_sessions;
-          resident_next_generation=core.resident_next_generation;foreground=core.foreground;
+          resident_next_generation=core.resident_next_generation;execution=core.execution;
+          execution_generation=core.execution_generation;last_background_task=core.last_background_task;
           lifecycle_generation=core.lifecycle_generation;public_state=core.public_state} in
         {base with public_state={base.public_state with snapshot={base.public_state.snapshot with
           startup={base.public_state.snapshot.startup with graph_generation=core.resident_next_generation}}}} in
@@ -4851,6 +4902,118 @@ let step_host core = function
     when Option.exists(fun fence->fence.target=All_graphs)core.host_fence->unchanged core
   |event->step_resident_policy core event
 ;;
+
+let finish_background core (lease : lease) result =
+  let core = { core with execution = Suspended } in
+  let event = Foreground_changed { foreground = false; lifecycle_generation = core.lifecycle_generation } in
+  let stopped =
+    if core.current_graph_scope = Some lease.task.graph
+    then step_graph_policy core event
+    else if core.resident_enabled
+    then run_session core lease.task.graph event
+    else unchanged core
+  in
+  { stopped with effects = stopped.effects @ [ Publish (Background_finished (lease.task, result)) ] }
+;;
+
+let background_idle core lease =
+  let sync_phase = core.public_state.snapshot.sync_phase in
+  (sync_phase = Current || sync_phase = Paused)
+  && core.websocket_live
+  && (match core.websocket_owner with
+      | Some { phase = Open; physical_scope } ->
+        lease.caught_up_on = Some physical_scope && connection_is_current core physical_scope
+      | _ -> false)
+  && not (pull_in_progress core)
+  && Option.is_none core.queued_authoritative_batch
+  && Option.is_none core.pending_sync_inspection
+  && Option.is_none core.pending_outbox_transition
+  && Option.is_none core.submission_owner
+  && Option.exists
+       (fun sync ->
+         List.for_all
+           (fun (item : Overlay.submission_descriptor) ->
+              match item.state with
+              | Queued -> not (queued_submission_eligible item)
+              | Submitted _ | Accepted_pending_authoritative _ | Stale_rejected_pending_authoritative _ ->
+                false
+              | Blocked -> true)
+           (Overlay.sync_view_submissions sync))
+       core.sync_view
+;;
+
+let new_background_task core (task : background_task) =
+  Option.for_all (fun previous -> task.task_id > previous) core.last_background_task
+  && background_target_current core task
+;;
+
+let continue transition step =
+  let subsequent = step transition.next in
+  { subsequent with effects = transition.effects @ subsequent.effects }
+;;
+
+let step_execution core event =
+  match core.execution, event with
+  | _, Foreground_changed { foreground; lifecycle_generation } ->
+    if Option.exists (fun previous -> lifecycle_generation <= previous) core.execution_generation
+    then unchanged core
+    else
+      let execution = if foreground then Foreground else Suspended in
+      let revoked =
+        match core.execution with
+        | Background lease -> finish_background core lease Revoked
+        | Foreground | Suspended -> unchanged core
+      in
+      continue revoked (fun core ->
+        let next =
+          { core with execution
+          ; execution_generation = Some lifecycle_generation
+          ; lifecycle_generation
+          }
+        in
+        if execution = core.execution then unchanged next else step_host next event)
+  | Suspended, Background_granted { task; now; soft_deadline } when new_background_task core task ->
+    let delay_seconds = soft_deadline -. now in
+    let core = { core with last_background_task = Some task.task_id } in
+    if not (Float.is_finite delay_seconds) || delay_seconds <= 0.
+    then unchanged core
+    else
+      let deadline_timer = core.next_effect_id in
+      let core =
+        { core with execution = Background { task; deadline_timer; caught_up_on = None }
+        ; next_effect_id = deadline_timer + 1
+        }
+      in
+      let timer = { id = deadline_timer; scope = effect_scope_of_graph task.graph; delay_seconds } in
+      let opening = enforce_websocket_owner core (start_websocket core task.graph) in
+      { opening with effects = Run (Schedule_timer timer) :: opening.effects }
+  | Background lease, Background_expired task when task = lease.task ->
+    finish_background core lease System_expired
+  | Background lease, Timer_elapsed id when id = lease.deadline_timer ->
+    finish_background core lease Soft_deadline_elapsed
+  | (Suspended | Background _), Background_expired task when new_background_task core task ->
+    unchanged { core with last_background_task = Some task.task_id }
+  | Background _, Background_granted { task; _ } when new_background_task core task ->
+    unchanged { core with last_background_task = Some task.task_id }
+  | _, (Background_granted _ | Background_expired _) ->
+    unchanged core
+  | Background lease, (Shutdown | Restore_local_account _ | Account_authenticated { user_id = None }) ->
+    continue (finish_background core lease Revoked) (fun core -> step_host core event)
+  | Background lease, Account_authenticated { user_id } when user_id <> core.user_id ->
+    continue (finish_background core lease Revoked) (fun core -> step_host core event)
+  | Background lease, Online_cancelled scope when startup_scope_is_current core scope ->
+    continue (finish_background core lease Revoked) (fun core -> step_host core event)
+  | Background _, _ ->
+    let transition = step_host core event in
+    (match transition.next.execution with
+     | Background lease when not (background_target_current transition.next lease.task) ->
+       continue transition (fun core -> finish_background core lease Revoked)
+     | Background lease when background_idle transition.next lease ->
+       continue transition (fun core -> finish_background core lease Completed)
+     | _ -> transition)
+  | (Foreground | Suspended), _ -> step_host core event
+;;
+
 let host_fence_active core=core.host_fence
 
 module Machine : Stm_spec.S
@@ -4872,7 +5035,7 @@ module Machine : Stm_spec.S
     }
 
   let initial = initialize
-  let step = step_host
+  let step = step_execution
 
   let show_input_event = function
     | Host_fence_started _ -> "Host_fence_started"
@@ -4899,6 +5062,8 @@ module Machine : Stm_spec.S
     | E2ee_password_submitted _ -> "E2ee_password_submitted"
     | Local_cache_deletion_requested _ -> "Local_cache_deletion_requested"
     | Foreground_changed _ -> "Foreground_changed"
+    | Background_granted _ -> "Background_granted"
+    | Background_expired _ -> "Background_expired"
     | Graph_detached _ -> "Graph_detached"
     | Mirror_deleted _ -> "Mirror_deleted"
     | Mirror_inspected _ -> "Mirror_inspected"
@@ -5085,7 +5250,7 @@ module Test : Stm_spec.TEST
          let retired = Option.for_all
              (fun owner -> owner.physical_scope <> scope) next.websocket_owner in
          let retry_expected =
-           before.reconnect_pending && before.foreground
+           before.reconnect_pending && websocket_allowed before
            && admitted_graph_scope before = Some scope.graph
            && Option.is_none before.wanted_websocket
          in

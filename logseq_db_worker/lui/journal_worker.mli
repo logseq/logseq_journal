@@ -233,6 +233,11 @@ module Private : sig
   val metrics : packed_client -> metrics
   val request_stop : ('request, 'response, 'push) client -> unit
   val request_stop_packed : packed_client -> unit
+
+  (** Read the client phase without delivering any events. True for stopping,
+      stopped, and terminal clients. *)
+  val is_stopping : ('request, 'response, 'push) client -> bool
+
   val await_stopped : ('request, 'response, 'push) client -> unit
   val await_stopped_packed : packed_client -> unit
   val fail_unrecoverable : packed_client -> string -> unit

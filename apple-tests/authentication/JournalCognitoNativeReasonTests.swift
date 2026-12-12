@@ -19,7 +19,13 @@ private enum FixtureSecurity {
     }
   }
   static func update(_ query: CFDictionary, _ attributes: CFDictionary) -> OSStatus {
-    state.withLock { $0.calls.append("update"); return $0.updateStatus }
+    state.withLock {
+      $0.calls.append("update")
+      if $0.updateStatus == errSecSuccess {
+        $0.data = (attributes as NSDictionary)[kSecValueData] as? Data
+      }
+      return $0.updateStatus
+    }
   }
   static func add(_ query: CFDictionary, _ item: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
     state.withLock { $0.calls.append("add"); return $0.status }
@@ -87,20 +93,14 @@ private enum FixtureSecurity {
     }
     FixtureSecurity.state.withLock { $0.status = errSecSuccess }
     let storage = JournalCognitoKeychain()
-    let tokens = JournalCognitoTokens(idToken: "synthetic", accessToken: "synthetic", refreshToken: "synthetic",
-      userID: "synthetic", issuer: "synthetic", clientID: "synthetic", expiresAt: Date())
+    // Original Swift Codable Keychain record including the 2001 reference date.
+    let record = Data(#"{"idToken":"id","accessToken":"access","refreshToken":"refresh","userID":"subject","issuer":"issuer","clientID":"client","expiresAt":123}"#.utf8)
     FixtureSecurity.state.withLock { $0.status = -25308 }
-    try await rejected(["keychainLoad.status", "osstatus -25308"]) { _ = try await storage.load() }
+    try await rejected(["keychainLoad.status", "osstatus -25308"]) { _ = try storage.load() }
     FixtureSecurity.state.withLock { $0.status = errSecSuccess }
-    try await rejected(["keychainLoad.wrongType"]) { _ = try await storage.load() }
+    try await rejected(["keychainLoad.wrongType"]) { _ = try storage.load() }
     FixtureSecurity.state.withLock { $0.data = Data(repeating: 65, count: 131073) }
-    try await rejected(["keychainLoad.responseTooLarge"]) { _ = try await storage.load() }
-    FixtureSecurity.state.withLock { $0.data = Data("private-token-sentinel".utf8) }
-    try await rejected(["keychainLoad.invalidRecord", "decodeCorrupted"]) { _ = try await storage.load() }
-    FixtureSecurity.state.withLock { $0.data = Data("{}".utf8) }
-    try await rejected(["keychainLoad.invalidRecord", "decodeMissingKey"]) { _ = try await storage.load() }
-    FixtureSecurity.state.withLock { $0.data = Data(#"{"idToken":42}"#.utf8) }
-    try await rejected(["keychainLoad.invalidRecord", "decodeTypeMismatch"]) { _ = try await storage.load() }
+    try await rejected(["keychainLoad.responseTooLarge"]) { _ = try storage.load() }
     for (payload, expected) in [("{}", "decodeMissingKey"), ("{", "decodeCorrupted"),
       (#"{"version":"private-token-sentinel"}"#, "decodeTypeMismatch"),
       (#"{"version":2}"#, "decodeMissingKey")] {
@@ -112,21 +112,49 @@ private enum FixtureSecurity {
       }
     }
     FixtureSecurity.state.withLock { $0.updateStatus = -25308 }
-    try await rejected(["keychainSave.status", "osstatus -25308"]) { try await storage.save(tokens) }
+    try await rejected(["keychainSave.status", "osstatus -25308"]) { try storage.save(record) }
     FixtureSecurity.state.withLock { $0.updateStatus = errSecItemNotFound; $0.status = -25299 }
-    try await rejected(["keychainAdd.status", "osstatus -25299"]) { try await storage.save(tokens) }
+    try await rejected(["keychainAdd.status", "osstatus -25299"]) { try storage.save(record) }
     FixtureSecurity.state.withLock { $0.status = -25308 }
-    try await rejected(["keychainClear.status", "osstatus -25308"]) { try await storage.clear() }
-    try await rejected(["legacyClear.status", "osstatus -25308"]) { try await storage.retireLegacy() }
-    let oversized = JournalCognitoTokens(idToken: String(repeating: "a", count: 131073), accessToken: "synthetic",
-      refreshToken: "synthetic", userID: "synthetic", issuer: "synthetic", clientID: "synthetic", expiresAt: Date())
-    try await rejected(["keychainSave.responseTooLarge"]) { try await storage.save(oversized) }
+    try await rejected(["keychainClear.status", "osstatus -25308"]) { try storage.clear() }
+    try await rejected(["legacyClear.status", "osstatus -25308"]) { try storage.retireLegacy() }
+    let oversized = Data(repeating: 65, count: 131073)
+    try await rejected(["keychainSave.responseTooLarge"]) { try storage.save(oversized) }
     FixtureSecurity.state.withLock { $0.status = errSecItemNotFound }
-    let missing = try await storage.load(); precondition(missing == nil)
-    try await storage.clear(); try await storage.retireLegacy()
-    FixtureSecurity.state.withLock { $0.status = errSecSuccess; $0.data = try! JSONEncoder().encode(tokens) }
-    let restored = try await storage.load(); precondition(restored?.idToken == tokens.idToken)
+    let missing = try storage.load(); precondition(missing == nil)
+    try storage.clear(); try storage.retireLegacy()
+    FixtureSecurity.state.withLock { $0.status = errSecSuccess; $0.updateStatus = errSecSuccess; $0.data = record }
+    let restored = try storage.load(); precondition(restored == record)
+    func object(_ data: Data) throws -> [String: Any] {
+      try JSONSerialization.jsonObject(with: data) as! [String: Any]
+    }
+    let loaded = try object(JournalCognitoPrimitives.invoke(Data(#"{"operation":"load"}"#.utf8)))
+    let wireRecord = loaded["value"] as! String
+    precondition(Data(base64Encoded: wireRecord) == record)
+    let save = try JSONSerialization.data(withJSONObject: ["operation": "save", "record": wireRecord])
+    _ = try JournalCognitoPrimitives.invoke(save)
+    precondition(FixtureSecurity.state.withLock { $0.data } == record)
     print("PASS native Keychain load/save/add/clear/legacy, status/type/size/record, missing/success without Security I/O")
+
+    let fixture = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    func fixtureData(_ filename: String) throws -> Data {
+      try Data(contentsOf: fixture.appendingPathComponent(filename))
+    }
+    let modulus = try fixtureData("modulus.bin").base64EncodedString()
+    let signature = try fixtureData("signature.bin").base64EncodedString()
+    func verify(_ message: Data) throws -> [String: Any] {
+      let request = try JSONSerialization.data(withJSONObject: [
+        "operation": "verifyRS256", "modulus": modulus,
+        "exponent": Data([1, 0, 1]).base64EncodedString(),
+        "message": message.base64EncodedString(), "signature": signature
+      ])
+      return try object(JournalCognitoPrimitives.invoke(request))
+    }
+    let verified = try verify(fixtureData("message.bin"))
+    precondition(verified["value"] is NSNull)
+    let tampered = try verify(Data("tampered".utf8))
+    precondition((tampered["failure"] as? [String: Any])?["reason"] as? String == "signatureInvalid")
+    print("PASS native Security RSA verification through the credential bridge")
 
     let browser = JournalCognitoWebSession(), url = URL(string: "https://example.invalid")!
     FixtureBrowserState.anchor = nil

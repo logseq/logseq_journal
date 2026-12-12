@@ -593,7 +593,37 @@ type worker_effect =
   | Apply_outbox_transition of outbox_transition_request
   | Apply_authoritative_batch of authoritative_batch
 
+(** The host allocates increasing task IDs for this reducer's lifetime. The
+    graph scope includes the account identity. The lifecycle generation is the
+    current suspended lifecycle, which can differ from the graph's attach epoch. *)
+type background_task =
+  { task_id : int64
+  ; graph : graph_scope
+  ; lifecycle_generation : lifecycle_generation
+  }
+
+(** Both timestamps are seconds from the same monotonic clock. Sample [now]
+    when dispatching the grant. The grant asserts verified credentials for
+    the task's account. Admission requires a suspended, already attached graph
+    and a positive remaining budget. *)
+type background_grant =
+  { task : background_task
+  ; now : float
+  ; soft_deadline : float
+  }
+
+type background_result =
+  | Completed
+  | System_expired
+  | Soft_deadline_elapsed
+  | Revoked
+
 type output =
+  | Background_finished of background_task * background_result
+  (** Emitted once for an admitted task, when its authority ends. WebSocket
+      retirement may still be settling. On expiration or revocation, already
+      admitted writes may also be settling. The reducer completes the task
+      once opening catch-up and eligible outbox work reach durable idle. *)
   | Asset_finished of asset_output
   | Protected_finished of protected_output
   | State_changed of state
@@ -659,6 +689,8 @@ type timeline_scope =
   ; graph_generation : graph_generation
   }
 
+(** A [Background_expired] event for a fresh, matching task fences its grant
+    even when expiration arrives first. *)
 type event =
   | Host_fence_started of host_fence
   | Host_fence_released of Logseq_db_types.Graph_types.Uuid.t
@@ -687,6 +719,8 @@ type event =
       { foreground : bool
       ; lifecycle_generation : lifecycle_generation
       }
+  | Background_granted of background_grant
+  | Background_expired of background_task
   (** Acknowledges the captured graph close after outstanding database operations,
       subscriptions, storage, and ownership have been released. *)
   | Graph_detached of graph_scope * (unit, string) result

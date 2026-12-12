@@ -8,12 +8,16 @@ let advance_server_cursor cursor count =
 ;;
 
 module Service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
+module Background = Logseq_db_worker_lui.Journal_background
+module Session = Logseq_db_worker_lui.Journal_worker_session
+module Cognito = Logseq_db_worker_lui.Journal_cognito_session
 module Core = Service
 module Worker = Logseq_db_worker_lui.Journal_worker
 module Worker_runtime = Logseq_db_worker_lui.Journal_worker_runtime
 module W = Journal_worker_coordination.Worker_api
 module Support = Managed_sync_e2e_support
 module Probe = Managed_sync_protocol_probe
+module Sync = Logseq_sync_pure_reducer.Core
 module Sync_protocol = Logseq_sync_pure_reducer.Sync_protocol
 module ID = Journal_worker_ids
 
@@ -171,8 +175,9 @@ type client_context =
   ; mutable projection : W.projection option
   ; mutable coordination_started : bool
   ; credentials : Support.credentials
-  ; cognito : Support.cognito_session
-  ; token_requests : (string, unit) Hashtbl.t
+  ; restoring : bool
+  ; credential_loads : int Atomic.t
+  ; drain_events : unit -> Session.event list
   ; mutable selected_graph : Core.graph option
   ; mutable password_submitted : bool
   ; mutable recovery_started : bool
@@ -183,6 +188,8 @@ type client_context =
   ; mutable saw_bootstrap : bool
   ; mutable saw_opening_pull : bool
   ; mutable state_history : string list
+  ; mutable graph_scope : Sync.graph_scope option
+  ; mutable background_finishes : (Sync.background_task * Sync.background_result) list
   }
 
 let send context request = Worker.send context.client request |> accepted
@@ -246,7 +253,7 @@ let handle_public_state context state =
     in
     context.state_history <- take 24 [] (marker :: context.state_history));
   (match snapshot.sync_phase, snapshot.startup.failure with
-   | Failed, Some During_local_restore when not context.recovery_started ->
+   | Failed, Some During_local_restore when not context.restoring && not context.recovery_started ->
      context.recovery_started <- true;
      (match snapshot.selected_graph with
       | Some graph_id -> send_command context (Begin_online_recovery
@@ -272,10 +279,14 @@ let handle_public_state context state =
         when not (Logseq_db_types.Graph_types.Uuid.equal selected.graph_id graph.graph_id)
         -> fail_worker context "catalog" "graph-changed"
       | Some _ -> ()
+      | None when snapshot.selected_graph = Some graph.graph_id ->
+        context.selected_graph <- Some graph
       | None when snapshot.startup.awaiting_selection ->
         context.selected_graph <- Some graph;
         send_command context (Select_graph graph.graph_id)
       | None -> ()));
+  if snapshot.startup.awaiting_e2ee_password && context.restoring
+  then fail_worker context "local-restore" "unexpected-interactive-unlock";
   if snapshot.startup.awaiting_e2ee_password && not context.password_submitted
   then (
     context.password_submitted <- true;
@@ -294,6 +305,15 @@ let handle_graph_state context state =
 ;;
 
 let accept_baseline context value =
+  let state = value.Service.baseline.state in
+  context.graph_scope <-
+    Option.bind state.sync.selected (fun (selected : Sync.timeline_scope) ->
+      List.find_map
+        (fun ((scope : Sync.graph_scope), (graph : Logseq_db_worker.graph_state)) ->
+          if scope.graph_id = selected.graph_id && graph.phase = Graph_open
+          then Some scope
+          else None)
+        state.residents);
   let module I=(val context.issuer:Worker_effect_authority.ISSUER)in
   match I.bootstrap(Service.Coordination_registered value)with
   |Ok(W.Ready projection)->context.projection<-Some projection
@@ -302,13 +322,8 @@ let accept_baseline context value =
 ;;
 
 let handle_push context = function
-  | Service.Need_id_token request ->
-    context.last_event <- "need-id-token";
-    let request_id = Service.token_request_id request in
-    if Hashtbl.mem context.token_requests request_id
-    then fail_worker context "authentication" "repeated-challenge";
-    Hashtbl.add context.token_requests request_id ();
-    send_command context (Provide_token { request; token = context.cognito.id_token })
+  | Service.Need_id_token _ ->
+    fail_worker context "authentication" "unexpected-platform-token-request"
   | Client_state_changed state -> handle_public_state context state
   | Bootstrap_progress _ ->
     context.saw_bootstrap <- true;
@@ -321,6 +336,9 @@ let handle_push context = function
   | Session_states _ -> ()
   | Coordination_updates updates->List.iter(function Service.Coordination_snapshot value->accept_baseline context value|_->())updates
   | Coordination_observations _ | Asset_transfer_progress _ -> ()
+  | Background_finished results ->
+    context.background_finishes <-
+      Rrbvec.fold_left (fun finishes result -> result :: finishes) context.background_finishes results
 ;;
 
 let handle_event context = function
@@ -335,7 +353,8 @@ let handle_event context = function
     fail_worker context "local-copy" "unexpected local-copy response"
   | Response { outcome = Completed (Service.Coordination_asset_demand_finalized _ | Coordination_observation_finalized _ | Coordination_confirmed _ | Coordination_changes_acknowledged _ | Coordination_released _ | Coordination_observed _ | Coordination_observation_released _ | Coordination_mutations_recovered _ | Coordination_mutation_acknowledged _ | Coordination_asset_demand_accepted _ | Coordination_asset_demand_released _ | Coordination_imported _ | Coordination_writers_quiesced _ | Coordination_host_prepared _ | Coordination_host_applied _ | Coordination_host_confirmed _ | Coordination_import_inputs_recovered _ | Coordination_import_input_confirmed _ | Coordination_import_input_acknowledged _); _ } ->
     fail_worker context "coordination" "unexpected unowned coordination response"
-  | Response { outcome = Completed Service.Client_command_completed; _ } -> None
+  | Response { request_id; outcome = Completed Service.Client_command_completed; _ } ->
+    Some (request_id, Service.Client_command_completed)
   | Response { outcome = Completed (Service.Graph_state state); _ } ->
     handle_graph_state context state;
     None
@@ -350,8 +369,7 @@ let handle_event context = function
 ;;
 
 let drain context =
-  Worker.For_testing.drain_events context.client ~max_events:256
-  |> List.filter_map (handle_event context)
+  context.drain_events () |> List.filter_map (handle_event context)
 ;;
 
 let timeout_at seconds = Unix.gettimeofday () +. seconds
@@ -372,26 +390,25 @@ let await_response context ~phase request_id =
   loop ()
 ;;
 
-let opening_complete context =
+let opening_complete ~require_opening_progress context =
   match context.last_state with
   | Some state ->
     state.snapshot.sync_phase = Current
     && Option.is_some state.snapshot.applied_server_t
     && context.saw_catalog
-    && context.saw_bootstrap
-    && context.saw_opening_pull
+    && (not require_opening_progress || (context.saw_bootstrap && context.saw_opening_pull))
     && context.graph_phase = Graph_open
     && Option.exists(fun projection->List.exists(fun resident->resident.W.phase=W.Open)(W.residents projection))context.projection
   | None -> false
 ;;
 
-let await_opening_current ?(timeout_seconds = 300.) context =
+let await_opening_current ?(timeout_seconds = 300.) ?(require_opening_progress = true) context =
   let deadline = timeout_at timeout_seconds in
   let rec loop () =
     if Unix.gettimeofday () >= deadline
     then fail_worker context "cold-bootstrap" "timeout";
     ignore (drain context : (ID.Worker.Request_id.t * Service.response) list);
-    if opening_complete context
+    if opening_complete ~require_opening_progress context
     then (
       match context.last_state, context.selected_graph with
       | Some state, Some graph -> Option.get state.snapshot.applied_server_t, graph
@@ -472,7 +489,7 @@ let require_block context ~block_uuid ~parent_uuid ~title =
     block, basis
 ;;
 
-let run_mutation ?(on_applied=fun()->()) context ~after_server_t phase ~mutation_id command =
+let save_mutation context phase ~mutation_id command =
   report_phase(phase^"-request");
   let session=current_session context in
   let intent=W.mutation_intent session ~mutation_id command|>Result.get_ok in
@@ -480,8 +497,12 @@ let run_mutation ?(on_applied=fun()->()) context ~after_server_t phase ~mutation
    |W.Submission_committed receipt->
      let _,before,after=W.receipt_revisions receipt in
      if before=after then fail_worker context phase "mutation-not-applied";
-     report_phase(phase^"-local-commit");on_applied()
+     report_phase(phase^"-local-commit")
    |_->fail_worker context phase "mutation-not-applied");
+;;
+let run_mutation ?(on_applied=fun()->()) context ~after_server_t phase ~mutation_id command =
+  save_mutation context phase ~mutation_id command;
+  on_applied ();
   let cursor=await_authoritative_current context ~after_server_t phase in
   report_phase(phase^"-authoritative");cursor
 ;;
@@ -493,11 +514,14 @@ let insert_preconditions context parent =
   Worker_pure_data.{blocks=[];pages=[parent,page_revision];
     scopes=[V2_children_scope parent,children.scope_revision]}
 ;;
+let insert_command context ~block_uuid ~parent_uuid ~title =
+  W.Insert_blocks{parent=parent_uuid;roots=[{uuid=block_uuid;title;children=[]}];
+    initial_task_status=None;
+    preconditions=insert_preconditions context parent_uuid}
+;;
 let insert_block context ~block_uuid ~parent_uuid ~title ~after_server_t ~on_applied =
   run_mutation ~on_applied context ~after_server_t "insert-block" ~mutation_id:(fresh_uuid())
-    (W.Insert_blocks{parent=parent_uuid;roots=[{uuid=block_uuid;title;children=[]}];
-      initial_task_status=None;
-      preconditions=insert_preconditions context parent_uuid})
+    (insert_command context ~block_uuid ~parent_uuid ~title)
 ;;
 let delete_block context ~block_uuid ~after_server_t =
   report_phase "delete-precondition-start";
@@ -955,7 +979,7 @@ let run_deployed_protocol_contract
   report_phase "protocol-contract-complete"
 ;;
 
-let config support =
+let config ~base_url support =
   match
     Logseq_db_worker.Config.create
       ~application_support_directory:support
@@ -985,27 +1009,49 @@ let await_runtime_idle label =
   loop ()
 ;;
 
-let with_client ~label ~support ~credentials ~cognito f =
-  let client =
-    match
-      Worker_runtime.start ~runtime_epoch:(next_epoch ()) Service.service (config support)
-    with
-    | Ok client ->
-      runtime_started := true;
-      client
-    | Error _ -> fail "client=%s phase=start reason=failed" label
+let restored_owner (cognito : Support.cognito_session) credential_loads =
+  let configuration : Cognito.configuration =
+    { issuer = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_dtagLnju8"
+    ; client_id = "69cs1lgme7p8kbgld8n5kseii6"
+    ; redirect_uri = "logseqjournal://auth/callback"
+    }
   in
+  let load () =
+    Atomic.incr credential_loads;
+    let str value = `String value in
+    let record =
+      `Assoc
+        [ "idToken", str cognito.id_token; "accessToken", str cognito.access_token
+        ; "refreshToken", str cognito.refresh_token; "userID", str cognito.user_id
+        ; "issuer", str configuration.issuer; "clientID", str configuration.client_id
+        ; "expiresAt", `Float (cognito.expires_at -. 978_307_200.) ]
+      |> Yojson.Safe.to_string
+    in
+    Ok (Some record)
+  in
+  let unsupported = Error (Cognito.Failure `Null) in
+  Cognito.create ~now:Unix.gettimeofday
+    { configuration = (fun () -> Ok configuration); load
+    ; save = (fun _ -> unsupported); clear = (fun () -> unsupported)
+    ; retire_legacy = (fun () -> unsupported); changed = (fun () -> ())
+    ; request = (fun _ _ -> unsupported)
+    ; verify_rs256 = (fun ~modulus:_ ~exponent:_ ~message:_ ~signature:_ -> unsupported)
+    }
+;;
+
+let client_context ~label ~base_url ~credentials ~(cognito : Support.cognito_session)
+    ~restoring ~credential_loads ~drain_events client =
   let issuer=Worker_effect_authority.issuer ~managed_origin:base_url ~user_id:cognito.Support.user_id
     ~runtime_epoch:(Worker.runtime_epoch client) ~worker_generation:(Worker.worker_generation client)|>Result.get_ok in
-  let context =
-    { label
+  { label
     ; client
     ; issuer
     ; projection=None
     ; coordination_started=false
     ; credentials
-    ; cognito
-    ; token_requests = Hashtbl.create 8
+    ; restoring
+    ; credential_loads
+    ; drain_events
     ; selected_graph = None
     ; password_submitted = false
     ; recovery_started = false
@@ -1016,22 +1062,41 @@ let with_client ~label ~support ~credentials ~cognito f =
     ; saw_bootstrap = false
     ; saw_opening_pull = false
     ; state_history = []
-    }
+    ; graph_scope = None
+    ; background_finishes = []
+  }
+;;
+
+let with_client ?(service = Service.service_with_cognito) ?(base_url = base_url) ?(restoring = false)
+    ~label ~support ~credentials ~cognito f =
+  let credential_loads = Atomic.make 0 in
+  let service = service (restored_owner cognito credential_loads) in
+  let client =
+    match Worker_runtime.start ~runtime_epoch:(next_epoch ()) service (config ~base_url support) with
+    | Ok client ->
+      runtime_started := true;
+      client
+    | Error _ -> fail "client=%s phase=start reason=failed" label
+  in
+  let context = client_context ~label ~base_url ~credentials ~cognito ~restoring ~credential_loads
+    ~drain_events:(fun () -> Worker.For_testing.drain_events client ~max_events:256) client
   in
   Fun.protect
     ~finally:(fun () ->
       if not (Worker.For_testing.is_stopping client) then Worker_runtime.stop client;
       await_runtime_idle label)
     (fun () ->
-       send_command context (Request_sign_in {account_generation=0; presentation_generation=0});
-       send_command
-         context
-         (Reconcile_authenticated_user { user_id = Some cognito.user_id });
+       if restoring then (
+         let id = send context (Service.Client_command (Set_foreground false)) in
+         ignore (await_response context ~phase:"suspend" id : Service.response);
+         send_command context (Restore_local_account { user_id = cognito.user_id }))
+       else (
+         send_command context (Request_sign_in {account_generation=0; presentation_generation=0});
+         send_command
+           context
+           (Reconcile_authenticated_user { user_id = Some cognito.user_id }));
        let result = f context in
-       let token_request_count = Hashtbl.length context.token_requests in
-       report_phase (Printf.sprintf "%s-token-request-count-%d" label token_request_count);
-       if token_request_count <> 1
-       then fail_worker context "authentication" "unexpected-token-request-count";
+       report_phase (label ^ "-token-request-count-0");
        result)
 ;;
 
@@ -1223,8 +1288,7 @@ let with_execution_lock f =
        Fun.protect ~finally:(fun () -> Unix.lockf descriptor F_ULOCK 0) f)
 ;;
 
-let run () =
-  require_macos ();
+let authenticate () =
   let credentials =
     match Support.credentials_from_environment Sys.getenv_opt with
     | Ok credentials -> credentials
@@ -1235,6 +1299,161 @@ let run () =
     | Ok session -> session
     | Error message -> fail "%s" message
   in
+  credentials, cognito
+;;
+
+let local_service base_url =
+  let ca_file =
+    match Sys.getenv_opt "LOGSEQ_DB_WORKER_E2E_LOCAL_TLS_CA" with
+    | Some path -> path
+    | None -> fail "LOGSEQ_DB_WORKER_E2E_LOCAL_TLS_CA is required"
+  in
+  if Uri.scheme (Uri.of_string base_url) <> Some "https"
+     || Uri.host (Uri.of_string base_url) <> Some "localhost"
+  then fail "the local E2E origin must be HTTPS on localhost";
+  let module Runner = Logseq_sync_effect_runner.Effect_runner in
+  let module T = Logseq_db_worker_test_support.Test_support in
+  let ca =
+    match X509.Certificate.decode_pem (In_channel.with_open_bin ca_file In_channel.input_all) with
+    | Ok certificate -> certificate
+    | Error _ -> fail "the local E2E CA is invalid"
+  in
+  let authenticator =
+    X509.Authenticator.chain_of_trust ~time:(fun () -> Some (Ptime_clock.now ())) [ca]
+  in
+  Service.create_with_cognito
+    ~dependencies:(Service.dependencies
+      ~overlay:(T.overlay_dependencies ())
+      ~tls_authenticator:(Runner.tls_authenticator authenticator)
+      ~secrets:(Runner.apple_secrets () |> Result.get_ok)
+      ~crypto:(Runner.apple_crypto () |> Result.get_ok))
+;;
+
+let await_worker context phase check =
+  let deadline = timeout_at 45. in
+  let rec loop () =
+    ignore (drain context : (ID.Worker.Request_id.t * Service.response) list);
+    match check () with
+    | Some value -> value
+    | None when Unix.gettimeofday () >= deadline -> fail_worker context phase "timeout"
+    | None ->
+      Unix.sleepf 0.01;
+      loop ()
+  in
+  loop ()
+;;
+
+let await_restored context =
+  await_worker context "local-restore" (fun () ->
+    match context.last_state, context.graph_scope with
+    | Some { snapshot =
+               { sync_phase = Offline
+               ; applied_server_t = Some _
+               ; startup = { network_phase = Local_only; _ }
+               ; _
+               }
+           ; _
+           }, Some scope -> Some scope
+    | _ -> None)
+;;
+
+let with_background ~service ~base_url ~credentials ~cognito ~support f =
+  let label = "headless-background" in
+  let credential_loads = Atomic.make 0 in
+  let owner = restored_owner cognito credential_loads in
+  let service = service owner in
+  let controller =
+    match Background.start ~service ~config:(config ~base_url support) ~cognito:owner
+        ~load_binding:(fun () -> Ok (Some (cognito.Support.user_id, base_url))) ~wakeup:ignore () with
+    | Ok controller -> runtime_started := true; controller
+    | Error _ -> fail "headless worker startup failed"
+  in
+  let session = Background.session controller in
+  let events = Queue.create () in
+  let unsubscribe = Session.subscribe session ~wakeup:ignore (fun event -> Queue.add event events) in
+  let drain_events () =
+    Background.pump controller;
+    let result = List.of_seq (Queue.to_seq events) in
+    Queue.clear events;
+    result
+  in
+  let context = client_context ~label ~base_url ~credentials ~cognito ~restoring:true ~credential_loads
+    ~drain_events (Session.client session) in
+  Fun.protect
+    ~finally:(fun () -> unsubscribe (); Background.stop controller; await_runtime_idle label)
+    (fun () -> f controller context)
+;;
+
+let run_background base_url =
+  let service = local_service base_url in
+  let credentials, cognito = authenticate () in
+  let with_graph ?restoring ~label ~support f =
+    with_client ~service ~base_url ~credentials ~cognito ?restoring ~label ~support f
+  in
+  (* A local server can finish opening before the coalesced phase push is drained. *)
+  let await_open = await_opening_current ~require_opening_progress:false in
+  let local_block = fresh_uuid () in
+  let remote_block = fresh_uuid () in
+  let local_title = "Background outbox " ^ Logseq_db_types.Graph_types.Uuid.to_string local_block in
+  let remote_title = "Background pull " ^ Logseq_db_types.Graph_types.Uuid.to_string remote_block in
+  with_temp_directory "journal-e2e-background-" (fun support ->
+    let initial_cursor, graph, parent_uuid =
+      with_graph ~label:"prepare-local-mirror" ~support (fun client ->
+        let cursor, graph = await_open client in
+        cursor, graph, journal_parent client)
+    in
+    if not graph.encrypted then fail "headless fixture graph must use end-to-end encryption";
+    let graph_id = graph.graph_id in
+    with_graph ~restoring:true ~label:"save-offline-edit" ~support (fun client ->
+      ignore (await_restored client : Sync.graph_scope);
+      save_mutation client "save-offline-edit" ~mutation_id:(fresh_uuid ())
+        (insert_command client ~block_uuid:local_block ~parent_uuid ~title:local_title));
+    let queued = durable_facts support graph_id in
+    if queued.outbox_empty || queued.cursor <> initial_cursor
+    then fail "headless precondition failed: the local edit must be queued at the original cursor";
+    let remote_cursor =
+      with_temp_directory "journal-e2e-remote-writer-" (fun peer ->
+        with_graph ~label:"remote-writer" ~support:peer (fun client ->
+          let cursor, _ = await_open client in
+          insert_block client ~block_uuid:remote_block ~parent_uuid ~title:remote_title
+            ~after_server_t:cursor ~on_applied:(fun () -> ())))
+    in
+    with_background ~service ~base_url ~credentials ~cognito ~support (fun controller client ->
+      let task_id = 1L in
+      if not (Background.deliver controller ~task_id)
+      then fail "headless task was not accepted";
+      let outcome = await_worker client "background-finished" (fun () ->
+        Background.take_outcome controller) in
+      (match outcome, client.background_finishes with
+       | { task_id = id; reason = Completed; success = true; next_wake = After_seconds _ },
+         [task, Sync.Completed] when id = task_id && task.task_id = task_id
+                                    && task.lifecycle_generation = 1L -> ()
+       | _ -> fail_worker client "background-finished" "unexpected-task-or-result");
+      (match client.last_state with
+       | Some { snapshot = { timeline_presentation_pending = true
+                           ; startup = { network_phase = Local_only; _ }; _ }; _ } -> ()
+       | _ -> fail_worker client "background-finished" "unexpected-timeline-admission");
+      Background.expire controller ~task_id;
+      if Background.deliver controller ~task_id
+      then fail "completed task was accepted twice";
+      ignore (require_block client ~block_uuid:local_block ~parent_uuid ~title:local_title);
+      ignore (require_block client ~block_uuid:remote_block ~parent_uuid ~title:remote_title);
+      if Atomic.get client.credential_loads <> 1
+      then fail_worker client "authentication" "expected-one-credential-restore";
+      if Background.take_outcome controller <> None
+      then fail_worker client "background-finished" "duplicate-completion";
+      report_phase "headless-background-token-request-count-0");
+    let synced = durable_facts support graph_id in
+    require_durable_advance synced remote_cursor "headless-background";
+    with_temp_directory "journal-e2e-background-observer-" (fun peer ->
+      with_graph ~label:"verify-remote-acceptance" ~support:peer (fun client ->
+        ignore (await_open client);
+        ignore (require_block client ~block_uuid:local_block ~parent_uuid ~title:local_title)));
+    report_phase "headless-background-complete")
+;;
+
+let run () =
+  let credentials, cognito = authenticate () in
   let block_uuid = fresh_uuid () in
   let marker_title =
     "logseq-worker-e2e-" ^ Logseq_db_types.Graph_types.Uuid.to_string block_uuid
@@ -1352,7 +1571,11 @@ let () =
     try
       if Sys.getenv_opt platform_crypto_provider_marker = Some "1"
       then (
-        with_execution_lock run;
+        with_execution_lock (fun () ->
+          require_macos ();
+          match Sys.getenv_opt "LOGSEQ_DB_WORKER_E2E_LOCAL_ORIGIN" with
+          | Some origin -> run_background origin
+          | None -> run ());
         0)
       else run_with_platform_crypto_provider ()
     with

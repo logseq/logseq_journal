@@ -3,9 +3,12 @@
  (public_name logseq_db_worker.lui)
  (modules
   journal_bounded_mailbox
+  journal_background
+  journal_cognito_session
   journal_worker_eio_backend
   journal_worker_runtime
   journal_worker
+  journal_worker_session
   logseq_db_worker_lui_service)
  (libraries logseq_db_worker.identity
   stm_spec
@@ -29,6 +32,10 @@
   threads
   unix
   uri
+  base64
   yojson
   logseq_db_worker.effect_runner
-  logseq_db_worker.typed_data))
+  logseq_db_worker.typed_data)
+ (foreign_stubs
+  (language c)
+  (names journal_cognito_stubs)))

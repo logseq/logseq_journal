@@ -9,6 +9,17 @@ module Overlay = Logseq_overlay_db.Database
 module ID = Journal_worker_ids
 module Authorized_graphs = Set.Make (String)
 
+let await_cognito_token get_token =
+  Eio.Fiber.check ();
+  let result, completed = Eio.Promise.create ~label:"Cognito token" () in
+  (* A cancelled lease can release its wait while the process-wide owner
+     completes the flight for other callers. *)
+  ignore (Thread.create (fun () ->
+    let outcome = try Ok (get_token ()) with exn -> Error exn in
+    Eio.Promise.resolve completed outcome) () : Thread.t);
+  Eio.Promise.await_exn result
+;;
+
 let unlock_log_count = Atomic.make 0
 
 let unlock_queue_log context =
@@ -222,6 +233,8 @@ type client_command =
   | Submit_e2ee_password of Unlock.unlock_challenge * string
   | Delete_local_cache of Sync.graph_id
   | Set_foreground of bool
+  | Background_granted of Sync.background_grant
+  | Background_expired of Sync.background_task
 
 module Asset = struct
   type priority = Logseq_sync_pure_reducer.Asset_transfer.priority =
@@ -503,6 +516,7 @@ type push =
   | Client_state_changed of state
   | Need_id_token of token_request
   | Bootstrap_progress of bootstrap_progress
+  | Background_finished of (Sync.background_task * Sync.background_result) Rrbvec.t
   | Graph_state_changed of Db.graph_state
   | Asset_notice of
       Logseq_sync_pure_reducer.Core.graph_scope
@@ -518,6 +532,7 @@ let session_topic = ID.Worker.Push_topic.of_int 6
 let coordination_topic = ID.Worker.Push_topic.of_int 7
 let observation_topic = ID.Worker.Push_topic.of_int 8
 let asset_progress_topic = ID.Worker.Push_topic.of_int 9
+let background_topic = ID.Worker.Push_topic.of_int 10
 
 let asset_notices = function
   | Asset_notice (scope, notice) -> [ scope, notice ]
@@ -600,6 +615,8 @@ let merge_observations previous next =
 ;;
 let coalesce_push ~topic previous next =
   match previous,next with
+  | Background_finished previous, Background_finished next ->
+    Background_finished (Rrbvec.append previous next)
   | Asset_transfer_progress previous, Asset_transfer_progress next ->
     let key (scope, (sample : Logseq_db_types.Asset_transfer_progress.t)) =
       scope, sample.asset, sample.direction, sample.version.checksum, sample.version.file_type
@@ -825,9 +842,8 @@ let diagnostic_asset_notice notice =
   | _ -> None
 ;;
 
-let publish context =
+let publish context ~graph_scopes =
   let latest : state option ref = ref None in
-  let resident_scopes = ref [] in
   let owner = ref None in
   let reports = ref [] in
   let with_reports (state : state) =
@@ -877,7 +893,7 @@ let publish context =
     (match output with
      | State_changed state ->
        let state = client_state state in
-       let state = {state with snapshot={state.snapshot with resident_scopes= !resident_scopes}} in
+       let state = {state with snapshot={state.snapshot with resident_scopes=graph_scopes ()}} in
        let scope = state.snapshot.startup.account_generation, state.snapshot.startup.graph_generation in
        if !owner <> Some scope then reports := [];
        owner := Some scope;
@@ -889,12 +905,16 @@ let publish context =
          ~topic:bootstrap_topic
          (Bootstrap_progress (bootstrap_progress progress))
      | Resident_scopes_changed scopes ->
-       resident_scopes:=scopes;
        (match !latest with None->() | Some state->
          let state={state with snapshot={state.snapshot with resident_scopes=scopes}} in
          latest:=Some state;emit state)
      | Session_state_changed (scope,state) ->
        Journal_worker.Session_context.emit context ~topic:session_topic (Session_states [scope,client_state state])
+     | Background_finished (task, result) ->
+       Journal_worker.Session_context.emit
+         context
+         ~topic:background_topic
+         (Background_finished (Rrbvec.singleton (task, result)))
      | Asset_finished _ | Protected_finished _ -> ())
   | Graph_state_changed state ->
     Journal_worker.Session_context.emit
@@ -974,6 +994,8 @@ let client_event = function
   | Delete_local_cache graph_id ->
     Pure.Sync_event (Sync.Local_cache_deletion_requested graph_id)
   | Set_foreground foreground -> Pure.Set_foreground foreground
+  | Background_granted grant -> Pure.Sync_event (Sync.Background_granted grant)
+  | Background_expired task -> Pure.Sync_event (Sync.Background_expired task)
 ;;
 
 let error_message = function
@@ -1018,14 +1040,14 @@ let discarded_asset_retain request response =
   | _->None
 ;;
 
-let create ~(dependencies : dependencies) =
+let build_service ?cognito ~(dependencies : dependencies) () =
   let module Session = struct
     type t =
       { worker : Db.t
       ; application_support_directory : string
       ; mutable catalog_source : Sync.graph list
       ; mutable authorized_graphs : Authorized_graphs.t
-      ; token_cache : Worker_runner.id_token_cache
+      ; token_cache : Worker_runner.id_token_cache option
       ; authenticated_user : string option ref
       ; auth_seen : bool ref
       ; queue_auth : string option -> unit
@@ -1042,7 +1064,7 @@ let create ~(dependencies : dependencies) =
   end
   in
   Journal_worker.Service.create
-    ~push_topic_count:10
+    ~push_topic_count:11
     ~merge_push:coalesce_push
     ~concurrency:(Journal_worker.Service.Concurrent { max_in_flight = 2 })
     ~discard_response:(fun session ~request_id:_ request response->
@@ -1069,12 +1091,11 @@ let create ~(dependencies : dependencies) =
       | _ -> None)
     ~handle_control:(fun session -> function
        | Client_command (Provide_token { request; token }) ->
-         Worker_runner.provide_id_token session.Session.token_cache request.request token
-       | Client_command (Reject_token request) ->
-         Worker_runner.reject_id_token
+         Option.iter (fun cache -> Worker_runner.provide_id_token cache request.request token)
            session.Session.token_cache
-           request.request
-           "host rejected request"
+       | Client_command (Reject_token request) ->
+         Option.iter (fun cache -> Worker_runner.reject_id_token cache request.request "host rejected request")
+           session.Session.token_cache
        | Client_command (Reconcile_authenticated_user { user_id }) ->
          (* Confirming the restored account does not change graph authority.
             Only the first admitted identity can make this transition: a first
@@ -1097,23 +1118,25 @@ let create ~(dependencies : dependencies) =
          (* Every admitted changed key revoked the old reply ticket, including
            A -> B -> A coalescing. Preserve that invalidation even when only
            final A reaches the cache. Identical keys never reach this handler. *)
-         Worker_runner.reconcile_authenticated_user
-           session.Session.token_cache
-           ~user_id:None;
-         Worker_runner.reconcile_authenticated_user session.Session.token_cache ~user_id;
+         Option.iter (fun cache ->
+           Worker_runner.reconcile_authenticated_user cache ~user_id:None;
+           Worker_runner.reconcile_authenticated_user cache ~user_id)
+           session.Session.token_cache;
          session.Session.auth_seen := true;
          session.Session.queue_auth user_id
        | _ -> invalid_arg "Only token replies and authentication state are short controls")
     ~init:(fun context config ->
       let sw = Journal_worker.Session_context.switch context in
       let event_sink = ref (fun (_ : Pure.event) -> ()) in
+      let graph_scopes = ref (fun () -> []) in
       let asset_diagnostic_sink =
         ref (fun ~scope:_ ~operation:_ ~request_operation:_
                  (_ : Logseq_db_types.Failure_diagnostic.t) -> ()) in
 
       let authenticated_user = ref None in
       let token_cache =
-        Worker_runner.id_token_cache
+        if Option.is_some cognito then None else
+        Some (Worker_runner.id_token_cache
           ~wall_clock_s:Unix.gettimeofday
           ~monotonic_ns:Mtime_clock.elapsed_ns
           ~request:(fun request ->
@@ -1123,16 +1146,37 @@ let create ~(dependencies : dependencies) =
               Journal_worker.Session_context.emit
                 context
                 ~topic:auth_topic
-                (Need_id_token { request; control }))
+                (Need_id_token { request; control })))
       in
       let id_token_provider =
+        let acquire (account : Sync.account_scope) =
+          match cognito, token_cache with
+          | Some owner, _ ->
+            await_cognito_token (fun () ->
+              Journal_cognito_session.id_token owner ~user_id:(Some account.user_id))
+            |> Result.map_error (function
+              | Journal_cognito_session.Authentication_required -> "Authentication required."
+              | Cancelled -> "ID token request is no longer current."
+              | Failure _ -> "ID token is unavailable.")
+          | None, Some cache -> Worker_runner.acquire_id_token cache ~account
+          | None, None -> assert false
+        in
         Sync_runner.id_token_provider
           ~acquire:(fun (account : Sync.account_scope) ->
             if !authenticated_user <> Some account.user_id
             then Error "ID token request is no longer current."
-            else Worker_runner.acquire_id_token token_cache ~account)
-          ~invalidate:(fun account ~token ->
-            Worker_runner.invalidate_id_token token_cache ~account ~token)
+            else (
+              let result = acquire account in
+              Eio.Fiber.check ();
+              if !authenticated_user = Some account.user_id then result
+              else Error "ID token request is no longer current."))
+          ~invalidate:(fun (account : Sync.account_scope) ~token ->
+            match cognito, token_cache with
+            | Some owner, _ ->
+              Eio_unix.run_in_systhread ~label:"Cognito invalidate" (fun () ->
+                Journal_cognito_session.invalidate owner ~user_id:account.user_id ~token)
+            | None, Some cache -> Worker_runner.invalidate_id_token cache ~account ~token
+            | None, None -> assert false)
       in
       let (Managed_sync { base_url }) = config.Db.Config.target in
       let selected =
@@ -1184,7 +1228,7 @@ let create ~(dependencies : dependencies) =
                 ~config
                 ~overlay:dependencies.overlay
                 ~sync_runner:selected_sync_runner
-                ~publish:(publish context)
+                ~publish:(publish context ~graph_scopes:(fun () -> !graph_scopes ()))
             with
             | Error error -> Error (worker_dependency_error_message error)
             | Ok runner_dependencies ->
@@ -1192,6 +1236,9 @@ let create ~(dependencies : dependencies) =
                | Error (Db.Invalid_create message) -> Error message
                | Ok worker ->
                  event_sink := Db.post worker;
+                 (* Include the selected graph even for catalogs saved before
+                    multi-graph residency. Sample on the worker domain. *)
+                 graph_scopes := (fun () -> Db.graph_scopes worker);
                  asset_diagnostic_sink := Db.report_asset_diagnostic worker;
                  let auth_seen = ref false in
                  let auth_sequence = ref 0
@@ -1574,13 +1621,12 @@ let create ~(dependencies : dependencies) =
         Result.map(fun()->Client_command_completed)
           (Db.release_asset_file_checked session.worker ~scope ~handle)
       | Client_command (Provide_token { request; token }) ->
-        Worker_runner.provide_id_token session.token_cache request.request token;
+        Option.iter (fun cache -> Worker_runner.provide_id_token cache request.request token)
+          session.token_cache;
         Ok Client_command_completed
       | Client_command (Reject_token request) ->
-        Worker_runner.reject_id_token
-          session.token_cache
-          request.request
-          "host rejected request";
+        Option.iter (fun cache -> Worker_runner.reject_id_token cache request.request "host rejected request")
+          session.token_cache;
         Ok Client_command_completed
       | Client_command (Reconcile_authenticated_user _) ->
         (* Latest controls may coalesce an identical user even after local startup
@@ -1607,12 +1653,16 @@ let create ~(dependencies : dependencies) =
         Ok Client_command_completed
       )
     ~shutdown:(fun session ->
-      Worker_runner.shutdown_id_token_cache session.token_cache;
+      Option.iter Worker_runner.shutdown_id_token_cache session.token_cache;
       Db.shutdown session.worker)
     ()
 ;;
 
-let service = create ~dependencies:(production_dependencies ())
+(* Injected services without an owner support existing host challenge fixtures. *)
+let create ~dependencies = build_service ~dependencies ()
+let create_with_cognito ~dependencies owner = build_service ~dependencies ~cognito:owner ()
+let service_with_cognito owner = create_with_cognito ~dependencies:(production_dependencies ()) owner
+let service = service_with_cognito Journal_cognito_session.production
 
 let answer_token client request answer =
   let command =

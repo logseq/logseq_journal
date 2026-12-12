@@ -62,6 +62,20 @@ enum JournalLocalAccountBindingStore {
     return try decode(data)
   }
 
+  static func backgroundResponse() throws -> Data {
+    // Background execution cannot accept or repair a pending account proposal.
+    // A recovery marker that appears during the read invalidates its result.
+    let before = try loadRecoveryData()
+    let binding = before == nil ? try load() : nil
+    let after = try loadRecoveryData()
+    if before != nil || after != nil {
+      return try JSONSerialization.data(withJSONObject: [
+        "failure": ["category": "storage", "source": "bindingLoad", "reason": "recoveryPending"]
+      ])
+    }
+    return try JSONSerialization.data(withJSONObject: ["value": binding as Any? ?? NSNull()])
+  }
+
   // Opaque snapshots are used only to undo this app's unaccepted write, never
   // to migrate, authorize or expose a rejected account record.
   static func loadData() throws -> Data? {
