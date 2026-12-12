@@ -2215,16 +2215,25 @@ module Test = struct
     let pending = pending_request state in
     let idle = pending_request next = None in
     let same_rows = state.slots == next.slots in
-    let retains_scroll =
+    let valid_scroll =
       match event with
       | Request_top | Request_jump_down | Cancel_scroll | Complete_scroll _ | Prepend_timeline_entry _ -> true
+      | Apply_feed _ | Apply_timeline_entry_page _ ->
+        same_scroll state next
+        || (match state.jump_day, scroll_target state, scroll_target next with
+            | Some _, None, Some (token, _, _, (Center | Top), true) ->
+              next.jump_day = None
+              && token = Int64.succ (scroll_generation state)
+              && scroll_generation next = token
+              && scroll_outcome next = None
+            | _ -> false)
       | _ -> same_scroll state next
     in
     let expected_day = match event with Reset { today } | Set_today { today } -> today | _ -> today state in
     effects = []
     && today next = expected_day
     && (idle || next_request next = None)
-    && retains_scroll
+    && valid_scroll
     && match event with
        | Reset _ ->
          idle && next_request next = None && not (has_retained next) && retained_slot_count next = 0
