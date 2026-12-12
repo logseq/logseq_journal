@@ -8,45 +8,63 @@ import Synchronization
   func cancel()
 }
 
-/// Shares a single completion between the worker and the OS expiration callback.
+/// Shares a single completion between the worker, system expiration and revocation.
 final class JournalBackgroundRefreshRun: Sendable {
+  enum CancellationReason: Sendable, Equatable {
+    case systemExpiration
+    case revoked
+  }
+
   private struct Pending: Sendable {
     let acknowledge: @Sendable (Bool) -> Void
     var job: Task<Void, Never>?
   }
 
-  private let pending: Mutex<Pending?>
+  private enum State: Sendable {
+    case pending(Pending)
+    case finished(CancellationReason?)
+  }
+
+  private let state: Mutex<State>
+
+  var cancellationReason: CancellationReason? {
+    state.withLock {
+      guard case .finished(let reason) = $0 else { return nil }
+      return reason
+    }
+  }
 
   init(acknowledge: @escaping @Sendable (Bool) -> Void) {
-    pending = Mutex(Pending(acknowledge: acknowledge))
+    state = Mutex(.pending(Pending(acknowledge: acknowledge)))
   }
 
   fileprivate func attach(_ job: Task<Void, Never>) {
-    let attached = pending.withLock { state in
-      guard state != nil else { return false }
-      state?.job = job
+    let attached = state.withLock {
+      guard case .pending(var pending) = $0 else { return false }
+      pending.job = job
+      $0 = .pending(pending)
       return true
     }
     if !attached { job.cancel() }
   }
 
   func complete(success: Bool, beforeAcknowledging: () -> Void = {}) {
-    guard let state = takePending() else { return }
+    guard let pending = takePending() else { return }
     beforeAcknowledging()
-    state.acknowledge(success)
+    pending.acknowledge(success)
   }
 
-  func expire() {
-    guard let state = takePending() else { return }
-    state.job?.cancel()
-    state.acknowledge(false)
+  func cancel(_ reason: CancellationReason) {
+    guard let pending = takePending(cancellationReason: reason) else { return }
+    pending.job?.cancel()
+    pending.acknowledge(false)
   }
 
-  private func takePending() -> Pending? {
-    pending.withLock { state in
-      let previous = state
-      state = nil
-      return previous
+  private func takePending(cancellationReason: CancellationReason? = nil) -> Pending? {
+    state.withLock {
+      guard case .pending(let pending) = $0 else { return nil }
+      $0 = .finished(cancellationReason)
+      return pending
     }
   }
 }
@@ -55,6 +73,12 @@ final class JournalBackgroundRefreshRun: Sendable {
   struct TaskContext: Sendable {
     /// This delivery's identity within the current app process.
     let taskID: UInt64
+
+    fileprivate let run: JournalBackgroundRefreshRun
+
+    /// The winning cancellation reason, published before Swift task cancellation.
+    /// It remains nil if normal completion wins.
+    var cancellationReason: JournalBackgroundRefreshRun.CancellationReason? { run.cancellationReason }
   }
 
   enum WakeDecision: Sendable {
@@ -125,7 +149,7 @@ final class JournalBackgroundRefreshRun: Sendable {
   func revoke() {
     revoked = true
     cancelPendingDemand()
-    activeRun?.expire()
+    activeRun?.cancel(.revoked)
   }
 
   func receive(
@@ -133,9 +157,9 @@ final class JournalBackgroundRefreshRun: Sendable {
     acknowledge: @escaping @Sendable (Bool) -> Void
   ) {
     lastTaskID += 1
-    let context = TaskContext(taskID: lastTaskID)
     let run = JournalBackgroundRefreshRun(acknowledge: acknowledge)
-    installExpirationHandler { run.expire() }
+    let context = TaskContext(taskID: lastTaskID, run: run)
+    installExpirationHandler { run.cancel(.systemExpiration) }
     guard !revoked, let execute, activeRun == nil else {
       run.complete(success: false)
       return

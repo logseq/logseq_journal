@@ -27,7 +27,7 @@ import Synchronization
   @MainActor static func main() async throws {
     try await reconcilesPendingRequest()
     acknowledgesFirstTerminalSignal()
-    await forwardsExpirationBeforeWorkRetires()
+    await reportsTheWinningCancellationReason()
     await identifiesDeliveriesAndReconcilesTheirNextWake()
     await reconcilesFailedDeliveries()
     try await cancelsPendingDemandBeforeCompletion()
@@ -60,39 +60,73 @@ import Synchronization
       let results = Mutex<[Bool]>([])
       let appliedWake = Mutex(false)
       let run = JournalBackgroundRefreshRun { success in results.withLock { $0.append(success) } }
-      if expireFirst { run.expire() }
+      if expireFirst { run.cancel(.systemExpiration) }
       run.complete(success: true) { appliedWake.withLock { $0 = true } }
       run.complete(success: false)
-      run.expire()
+      run.cancel(.systemExpiration)
       precondition(results.withLock { $0 } == [!expireFirst], "Only the first terminal signal may acknowledge")
       precondition(appliedWake.withLock { $0 } == !expireFirst, "An expired delivery may not apply its wake decision")
     }
   }
 
-  @MainActor static func forwardsExpirationBeforeWorkRetires() async {
-    let scheduler = Scheduler()
-    let started = AsyncStream<CheckedContinuation<JournalBackgroundRefresh.Outcome, Never>>.makeStream()
-    let cancelled = Mutex(false)
-    let results = Mutex<[Bool]>([])
-    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
-      await withTaskCancellationHandler {
-        await withCheckedContinuation { continuation in
-          started.continuation.yield(continuation)
+  @MainActor static func reportsTheWinningCancellationReason() async {
+    typealias Context = JournalBackgroundRefresh.TaskContext
+    typealias Outcome = JournalBackgroundRefresh.Outcome
+    typealias Reason = JournalBackgroundRefreshRun.CancellationReason
+    for reason: Reason? in [.systemExpiration, .revoked, nil] {
+      let scheduler = Scheduler()
+      let started = AsyncStream<(Context, CheckedContinuation<Outcome, Never>)>.makeStream()
+      let observedReasons = Mutex<[Reason?]>([])
+      let forwardedExpirations = Mutex<[UInt64]>([])
+      let results = Mutex<[Bool]>([])
+      let acknowledged = AsyncStream<Bool>.makeStream()
+      let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { context in
+        await withTaskCancellationHandler {
+          await withCheckedContinuation { continuation in
+            started.continuation.yield((context, continuation))
+          }
+        } onCancel: {
+          let reason = context.cancellationReason
+          observedReasons.withLock { $0.append(reason) }
+          if reason == .systemExpiration {
+            forwardedExpirations.withLock { $0.append(context.taskID) }
+          }
         }
-      } onCancel: {
-        cancelled.withLock { $0 = true }
-      }
-    })
+      })
 
-    var expire: (@Sendable () -> Void)?
-    refresh.receive(installExpirationHandler: { expire = $0 },
-      acknowledge: { success in results.withLock { $0.append(success) } })
-    var starts = started.stream.makeAsyncIterator()
-    let finish = await starts.next()!
-    expire?()
-    precondition(cancelled.withLock { $0 }, "Expiration must synchronously signal cancellation")
-    precondition(results.withLock { $0 } == [false], "The system cannot wait for the owner to retire")
-    finish.resume(returning: .success(nextWake: .at(Date())))
+      var expire: (@Sendable () -> Void)?
+      refresh.receive(installExpirationHandler: { expire = $0 }, acknowledge: { success in
+        results.withLock { $0.append(success) }
+        acknowledged.continuation.yield(success)
+      })
+      var starts = started.stream.makeAsyncIterator()
+      let (context, finish) = await starts.next()!
+      switch reason {
+      case .systemExpiration:
+        expire?()
+        refresh.revoke()
+      case .revoked:
+        refresh.revoke()
+        expire?()
+      case nil:
+        finish.resume(returning: .success(nextWake: .cancel))
+        var completions = acknowledged.stream.makeAsyncIterator()
+        _ = await completions.next()
+        expire?()
+        refresh.revoke()
+      }
+
+      precondition(observedReasons.withLock { $0 } == (reason == nil ? [] : [reason]),
+        "The cancellation handler must synchronously see the winning reason")
+      let expectedExpirations = reason == .systemExpiration ? [context.taskID] : []
+      precondition(forwardedExpirations.withLock { $0 } == expectedExpirations,
+        "Only system expiration should be forwarded, once for this delivery")
+      precondition(context.cancellationReason == reason, "A late terminal signal must not change the reason")
+      precondition(results.withLock { $0 } == [reason == nil], "The winner must acknowledge exactly once")
+      if reason != nil {
+        finish.resume(returning: .success(nextWake: .at(Date())))
+      }
+    }
   }
 
   @MainActor static func identifiesDeliveriesAndReconcilesTheirNextWake() async {
