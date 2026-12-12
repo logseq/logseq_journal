@@ -5850,15 +5850,15 @@ let timeline_ticket core : Core.timeline_scope =
   { startup=startup_ticket core; graph_id=Option.get s.selected_graph
   ; graph_generation=s.startup.graph_generation }
 ;;
-let local_selected ?(encrypted=false) () =
-  let restoring = Core.step (cold_start ()) (Core.Restore_local_account {user_id="user"}) in
+let local_selected ?(encrypted=false) ?(core=cold_start ()) () =
+  let restoring = Core.step core (Core.Restore_local_account {user_id="user"}) in
   let g = if encrypted then encrypted_graph else graph in
   let cache = Core.catalog_cache ~user_id:"user" ~graphs:[g] ~selected_graph:(Some graph_id) in
   let selected = Core.step restoring.next (load_catalog_completion restoring.effects (Some cache)) in
   selected, inspect_mirror_request selected.effects
 ;;
-let local_attached () =
-  let selected, request = local_selected () in
+let local_attached ?core () =
+  let selected, request = local_selected ?core () in
   let attaching = Core.step selected.next (Core.Mirror_inspected (Core.Mirror_available request)) in
   let token = Overlay.sync_token_of_string "sync-token:v1:local-startup" |> Result.get_ok in
   let sync = Overlay.sync_view ~token ~checkpoint:(server_cursor_of_int 0) ~submissions:[] in
@@ -6062,8 +6062,105 @@ let authenticated_local_catalog_refresh_waits_for_permission () =
   Alcotest.(check bool) "completed refresh stops loading" false
     (Core.state refreshed.next).snapshot.startup.catalog_loading
 ;;
+let background_execution_lease () =
+  let background_event = Core.Foreground_changed { foreground = false; lifecycle_generation = 1L } in
+  let grant core : Core.background_grant =
+    let graph = Core.admitted_graph_scope core |> Option.get in
+    { task = { task_id = 1L; graph; lifecycle_generation = 1L }; now = 40.; soft_deadline = 48. }
+  in
+  let check_finished label expected effects =
+    let finished = List.filter_map (function
+      | Core.Publish (Core.Background_finished (task, result)) -> Some (task, result)
+      | _ -> None) effects in
+    Alcotest.(check bool) label true (expected = finished)
+  in
+  let inert label core event = check_instructions label [] (Core.step core event).effects in
+  let local = local_attached () in
+  let suspended = Core.step local.next background_event in
+  let grant_local = grant suspended.next in
+  let task = grant_local.task in
+  let grant_event = Core.Background_granted grant_local in
+  inert "foreground does not admit a background lease" local.next grant_event;
+  inert "stale lifecycle" suspended.next
+    (Core.Background_granted { grant_local with task = { task with lifecycle_generation = 0L } });
+  let earlier = Core.step suspended.next (Core.Background_expired task) in
+  inert "expiration before grant fences the task" earlier.next grant_event;
+  let admitted = Core.step suspended.next grant_event in
+  let connection = match websocket_starts admitted.effects with
+    | [ request ] -> request.scope
+    | _ -> Alcotest.fail "expected one background WebSocket without Timeline"
+  in
+  let timer = websocket_retry_timer admitted.effects in
+  Alcotest.(check (float 0.)) "timer uses remaining monotonic budget" 8. timer.delay_seconds;
+  let snapshot = (Core.state admitted.next).snapshot in
+  Alcotest.(check bool) "admission leaves Timeline and foreground permission pending" true
+    (snapshot.timeline_presentation_pending && snapshot.startup.network_phase = Core.Local_only);
+  inert "duplicate grant" admitted.next grant_event;
+  inert "expiration for a different graph generation" admitted.next
+    (Core.Background_expired { task with
+      graph = { task.graph with graph_generation = task.graph.graph_generation + 1 } });
+  let opened = Core.step admitted.next (Core.Websocket_opened connection) in
+  check_pull_count "background socket pulls without Timeline" 1 opened.effects;
+  inert "normal completion cannot overtake catch-up" opened.next (Core.Background_work_completed task);
+  let current = pull_response opened.next connection ~after:0 0 in
+  let finished =
+    [ Core.Timer_elapsed timer.id, Core.Soft_deadline_elapsed
+    ; Core.Background_expired task, Core.System_expired
+    ; Core.Background_work_completed task, Core.Completed
+    ]
+  in
+  List.iter (fun (event, result) ->
+    let stopped = Core.step current.next event in
+    check_finished "one exact terminal outcome" [ task, result ] stopped.effects;
+    websocket_retirement_required connection stopped.effects;
+    List.iter (fun (late, _) -> inert "late terminal callback" stopped.next late) finished;
+    inert "late socket cannot admit a commit" stopped.next
+      (Core.Websocket_message (connection, Protocol.Server.Pull_ok
+         { t = server_cursor_of_int 1; checksum = None
+         ; txs = [ { t = server_cursor_of_int 1; tx = "[]"; outliner_op = None } ]
+         }));
+    inert "task cannot be granted again" stopped.next grant_event)
+    finished;
+  let signed_out = Core.step admitted.next (Core.Account_authenticated { user_id = None }) in
+  check_finished "sign-out revokes the lease" [ task, Core.Revoked ] signed_out.effects;
+  websocket_retirement_required connection signed_out.effects;
+  let signed_out = Core.step signed_out.next (Core.Websocket_retired connection) in
+  let reattached = local_attached ~core:signed_out.next () in
+  inert "new task ID cannot revive a signed-out account scope" reattached.next
+    (Core.Background_granted { grant_local with task = { task with task_id = 2L } });
+  let switched = Core.step admitted.next (Core.Graph_selected graph_id) in
+  check_finished "graph re-selection revokes the lease" [ task, Core.Revoked ] switched.effects;
+  websocket_retirement_required connection switched.effects;
+  let fixture = Pure_reducer_bad_case_support.connected_fixture () in
+  let suspended = Core.step fixture.attached.next background_event in
+  let retired = Core.step suspended.next (Core.Websocket_retired fixture.connection) in
+  let grant_online = grant retired.next in
+  let admitted = Core.step retired.next (Core.Background_granted grant_online) in
+  let old = recovery_connection admitted.effects in
+  let opened = Core.step admitted.next (Core.Websocket_opened old) in
+  let received = pull_response opened.next old ~after:0 1 in
+  let commit = authoritative_request received.effects in
+  let taken = Core.step received.next (Core.Foreground_changed
+    { foreground = true; lifecycle_generation = 2L }) in
+  check_finished "foreground revokes the lease" [ grant_online.task, Core.Revoked ] taken.effects;
+  websocket_retirement_required old taken.effects;
+  Alcotest.(check int) "takeover waits for physical retirement" 0
+    (List.length (websocket_starts taken.effects));
+  inert "retirement of a different connection is inert" taken.next (Core.Websocket_retired fixture.connection);
+  let retired = Core.step taken.next (Core.Websocket_retired old) in
+  Alcotest.(check int) "retirement alone cannot overtake a durable write" 0
+    (List.length (websocket_starts retired.effects));
+  let sync = recovery_sync fixture.attachment.sync ~checkpoint:1 1 [] in
+  let committed = recovery_apply retired.next commit sync in
+  let replacement = recovery_connection committed.effects in
+  let reopened = Core.step committed.next (Core.Websocket_opened replacement) in
+  Alcotest.(check bool) "replacement pulls from the retired lease's committed cursor" true
+    (old <> replacement && pull_sends reopened.effects = [ replacement, Some (server_cursor_of_int 1) ])
+;;
+
 let scenarios = scenarios @
-  [ Alcotest.test_case "authenticated local catalog refresh waits for permission" `Quick authenticated_local_catalog_refresh_waits_for_permission
+  [ Alcotest.test_case "background execution owns one bounded graph lease" `Quick background_execution_lease
+  ; Alcotest.test_case "authenticated local catalog refresh waits for permission" `Quick authenticated_local_catalog_refresh_waits_for_permission
   ; Alcotest.test_case "cancelled local key crypto completes without reopening password" `Quick cancelled_local_key_crypto_still_completes
   ; Alcotest.test_case "local staged asset publishes offline" `Quick local_staged_asset_publication_is_available_offline
   ; Alcotest.test_case "cancellation fences deferred catalog and snapshot metadata" `Quick cancellation_fences_deferred_catalog_and_snapshot
