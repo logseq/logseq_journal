@@ -5,6 +5,7 @@ let report_warning message =
 
 module Graph = Logseq_db_types.Graph_types
 module Storage = Logseq_db_storage.Logseq_sqlite_storage
+module Storage_session = Logseq_db_storage.Storage_session
 open Types
 open Authoritative_store
 open Overlay_effect
@@ -768,7 +769,10 @@ type t =
   ; graph_name : string
   ; schema : Graph.schema_version
   ; admission_facts : Graph.admission_fact list
-  ; storage_session : Logseq_db_storage.Storage_session.t
+  (* Datascript roots and retained snapshots lazily read through this handle.
+     Only the independently owned writer can be replaced while attached. *)
+  ; reader_callbacks : Storage.callbacks
+  ; mutable storage_session : Storage_session.t option
   ; ownership : Ownership.t
   ; release_slot : t option ref
   ; mutable closed : bool
@@ -2769,6 +2773,78 @@ let ordered_durable_rows rows =
           Int.compare left.sequence right.sequence)
 ;;
 
+let storage_session_error = function
+  | Storage_session.Closed -> "storage session is closed"
+  | Fatal message | Stage_failed message | Persistence_failed message -> message
+  | Already_consumed -> "staged authoritative transaction was already consumed"
+;;
+
+let open_authoritative_writer database previous =
+  let operation = "applyAuthoritative" in
+  let module D = Logseq_db_types.Failure_diagnostic in
+  let restore_error source = D.of_source ~operation ~reason:"restoreFailed" source |> D.encode in
+  let ( let* ) = Result.bind in
+  let* connection =
+    Storage.open_database database.database_path
+    |> Result.map_error (Storage.diagnostic_error ~operation)
+  in
+  let callbacks = Storage.connection_callbacks connection in
+  let adopted = ref false in
+  Fun.protect
+    ~finally:(fun () ->
+      if not !adopted then
+        match Storage.close callbacks with
+        | Ok () -> ()
+        | Error _ -> report_warning "journal: phase=cleanup operation=closeSqlite scope=authoritativeWriter code=closePending\n")
+    (fun () ->
+       let* () =
+         match previous with
+         | None -> Ok ()
+         | Some _ ->
+           (* The overlay holds exclusive mirror ownership and the database
+              lock across recovery. A confirmed rollback before COMMIT covers
+              graph pages and both receipt ledgers in the same transaction.
+              Check the complete checkpoint and outbox against the pre-write
+              durable state before trusting the existing logical graph. *)
+           let* checkpoint, revision, records =
+             Storage.read_sync_state connection |> Result.map_error restore_error
+           in
+           let expected_records =
+             ordered_durable_rows database.durable_outbox
+             |> List.map (fun (row : Logseq_db_storage.Sync_outbox_store.row) -> row.record)
+           in
+           if Logseq_db_types.Sync_checkpoint.equal checkpoint database.checkpoint_metadata
+              && revision = Some database.durable_sync_revision
+              && records = expected_records
+           then Ok ()
+           else Error (D.create ~operation ~reason:"storageRecoveryStateMismatch" () |> D.encode)
+       in
+       let* writer =
+         try
+           Ok
+             (Storage_session.create
+                ~tail:(Datascript.Storage.restore_tail_groups (Storage.datascript_storage connection))
+                ~callbacks)
+         with
+         | (Invalid_argument _ | Failure _ | Sqlite3.Error _ | Sqlite3.SqliteError _
+           | Sqlite3.InternalError _) as error -> Error (restore_error (Printexc.to_string error))
+       in
+       let* () =
+         match previous with
+         | None -> Ok ()
+         | Some session -> Storage_session.close session |> Result.map_error storage_session_error
+       in
+       database.storage_session <- Some writer;
+       adopted := true;
+       Ok writer)
+;;
+
+let authoritative_writer database =
+  match database.storage_session with
+  | Some session when not (Storage_session.can_reopen_after_rollback session) -> Ok session
+  | previous -> open_authoritative_writer database previous
+;;
+
 let outbox_write_set database ~revision records =
   let rows = durable_outbox_rows records in
   let upserts =
@@ -2978,9 +3054,19 @@ let close database =
       List.iter
         (fun (_, (_, waiter)) -> Option.iter Eio.Promise.await waiter)
         stopped_subscriptions;
-      let storage_result =
-        Logseq_db_storage.Storage_session.close database.storage_session
+      let storage_error error =
+        Storage_session.Persistence_failed
+          (Storage.diagnostic_error ~operation:"closeDatabase" error)
       in
+      let checkpoint_result =
+        match database.storage_session with
+        | None -> Storage.checkpoint database.reader_callbacks |> Result.map_error storage_error
+        | Some session -> Storage_session.close session
+      in
+      let reader_result =
+        Storage.close database.reader_callbacks |> Result.map_error storage_error
+      in
+      let storage_result = Result.bind checkpoint_result (fun () -> reader_result) in
       let ownership_result = Ownership.release database.ownership in
       match storage_result, ownership_result with
       | Ok (), Ok () -> Ok ()
@@ -7656,14 +7742,6 @@ let open_owned ~sw dependencies inspection ~graph_name ownership =
                    in
                    installed_listener
                    := Some (authoritative_connection, authoritative_listener);
-                   let storage_session =
-                     Logseq_db_storage.Storage_session.create
-                       ~tail:
-                         (Datascript.Storage.restore_tail_groups
-                            (Storage.datascript_storage connection))
-                       ~callbacks
-                   in
-                   let t_tail = Unix.gettimeofday () in
                    let release_slot = ref None in
                    let checkpoint_metadata =
                      Storage.sync_metadata connection |> Result.get_ok
@@ -7671,14 +7749,13 @@ let open_owned ~sw dependencies inspection ~graph_name ownership =
                    let t_meta = Unix.gettimeofday () in
                    (try
                       Printf.eprintf
-                        "journal-startup: {\"stage\":\"overlay.open_owned\",\"outbox_ms\":%.2f,\"receipts_ms\":%.2f,\"migrate_ms\":%.2f,\"storage_open_ms\":%.2f,\"storage_restore_ms\":%.2f,\"tail_session_ms\":%.2f,\"sync_meta_ms\":%.2f,\"total_ms\":%.2f}\n%!"
+                        "journal-startup: {\"stage\":\"overlay.open_owned\",\"outbox_ms\":%.2f,\"receipts_ms\":%.2f,\"migrate_ms\":%.2f,\"storage_open_ms\":%.2f,\"storage_restore_ms\":%.2f,\"sync_meta_ms\":%.2f,\"total_ms\":%.2f}\n%!"
                         ((t_outbox -. t0) *. 1000.)
                         ((t_receipts -. t_outbox) *. 1000.)
                         ((t_migrate -. t_receipts) *. 1000.)
                         ((t_storage_open -. t_migrate) *. 1000.)
                         ((t_restore -. t_storage_open) *. 1000.)
-                        ((t_tail -. t_restore) *. 1000.)
-                        ((t_meta -. t_tail) *. 1000.)
+                        ((t_meta -. t_restore) *. 1000.)
                         ((t_meta -. t0) *. 1000.)
                     with Sys_error _ -> ());
                    let checkpoint =
@@ -7714,7 +7791,8 @@ let open_owned ~sw dependencies inspection ~graph_name ownership =
                          ; Lossless_codec
                          ; Ownership_verified
                          ]
-                     ; storage_session
+                     ; reader_callbacks = callbacks
+                     ; storage_session = None
                      ; ownership
                      ; release_slot
                      ; closed = false
@@ -7960,7 +8038,18 @@ let write_outbox ?(terminal_batches = []) ?intent_commit ~committed database =
 ;;
 
 let persist_outbox ?terminal_batches ?intent_commit ?(committed = ref false) database =
-  try write_outbox ?terminal_batches ?intent_commit ~committed database with
+  try
+    (* Validate a rolled-back writer before any subsequent outbox commit
+       changes the durable baseline. Ordinary outbox writes need no writer. *)
+    let recovered =
+      match database.storage_session with
+      | Some session when Storage_session.can_reopen_after_rollback session ->
+        Result.map (fun _ -> ()) (open_authoritative_writer database (Some session))
+      | _ -> Ok ()
+    in
+    Result.bind recovered (fun () ->
+      write_outbox ?terminal_batches ?intent_commit ~committed database)
+  with
   | Sqlite3.Error message
   | Sqlite3.SqliteError message
   | Sqlite3.InternalError message when not !committed -> Error message
@@ -11840,12 +11929,6 @@ let logical_change_footprint
   , dependent_overflow || property_overflow || favorite_overflow || asset_overflow || bot_overflow )
 ;;
 
-let storage_session_error = function
-  | Logseq_db_storage.Storage_session.Closed -> "storage session is closed"
-  | Fatal message | Stage_failed message | Persistence_failed message -> message
-  | Already_consumed -> "staged authoritative transaction was already consumed"
-;;
-
 let replay_authoritative database prepared =
   let transactions = prepared.authoritative_transactions in
   let expected = prepared.authoritative_expected_tx_data in
@@ -11944,18 +12027,19 @@ let commit_authoritative_candidate database prepared =
         else if database.sync_revision <> preparation.authoritative_revision
         then None, Error Types.Authoritative_commit_token_conflict
         else (
-          match
-            Logseq_db_storage.Storage_session.stage_transact_batch
-              database.storage_session
-              ~authoritative_before:(authoritative_database database)
-              prepared.authoritative_transactions
-          with
+          let staged =
+            Result.bind (authoritative_writer database) (fun writer ->
+              Storage_session.stage_transact_batch
+                writer
+                ~authoritative_before:(authoritative_database database)
+                prepared.authoritative_transactions
+              |> Result.map (fun staged -> writer, staged)
+              |> Result.map_error storage_session_error)
+          in
+          match staged with
           | Error error ->
-            ( None
-            , Error
-                (Types.Authoritative_commit_persistence_failed
-                   (storage_session_error error)) )
-          | Ok staged ->
+            None, Error (Types.Authoritative_commit_persistence_failed error)
+          | Ok (writer, staged) ->
             let through =
               Types.authoritative_batch_through preparation.authoritative_batch
             in
@@ -12414,10 +12498,9 @@ let commit_authoritative_candidate database prepared =
               List.filter_map Persistence_receipt_v1.encode_mutation candidate_receipts
             in
             (match
-               Logseq_db_storage.Storage_session
-               .commit_staged_with_sync_metadata_outbox_and_receipts
+               Storage_session.commit_staged_with_sync_metadata_outbox_and_receipts
                  ~outbox_delta
-                 database.storage_session
+                 writer
                  staged
                  metadata
                  []

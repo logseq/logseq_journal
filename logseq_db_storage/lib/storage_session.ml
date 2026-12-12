@@ -309,6 +309,7 @@ type t =
   ; mutable unreachable_address_count : int option
   ; mutable garbage_collection_size_baseline : int64
   ; mutable lifecycle : Machine.t
+  ; mutable before_commit_rolled_back : bool
   }
 
 type staged =
@@ -486,6 +487,7 @@ let create ~tail ~(callbacks : Logseq_sqlite_storage.callbacks) =
   ; unreachable_address_count
   ; garbage_collection_size_baseline = callbacks.database_size_bytes ()
   ; lifecycle
+  ; before_commit_rolled_back = false
   }
 ;;
 
@@ -745,7 +747,13 @@ let commit_staged_internal
       ; terminal_batch_receipts
       }
     in
-    let persisted = Logseq_sqlite_storage.commit_batch ?outbox_delta t.callbacks batch in
+    let persisted =
+      Logseq_sqlite_storage.commit_batch_with_outcome ?outbox_delta t.callbacks batch
+      |> Result.map_error (fun (error, outcome) ->
+        t.before_commit_rolled_back <-
+          outcome = Logseq_sqlite_storage.Before_commit_rolled_back;
+        error)
+    in
     (match complete_write t persisted with
      | Error _ as result -> result
      | Ok () ->
@@ -871,3 +879,5 @@ let is_fatal t =
   | Machine.Fatal_state _ -> true
   | Open | Closed_state -> false
 ;;
+
+let can_reopen_after_rollback t = is_fatal t && t.before_commit_rolled_back

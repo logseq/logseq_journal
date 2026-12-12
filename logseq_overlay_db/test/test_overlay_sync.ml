@@ -608,6 +608,74 @@ let queued_local_commit_is_queryable database =
   | _ -> Alcotest.fail "sync view did not expose exactly one queued mutation"
 ;;
 
+let authoritative_writer_recovery scenario () =
+  with_empty_authoritative_storage (fun path _open_database database ->
+    let behavior = "recover authoritative writer on the attached mirror" in
+    let sql command =
+      let db = Sqlite3.db_open ~mode:`NO_CREATE path in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.db_close db))
+        (fun () -> Sqlite3.Rc.check (Sqlite3.exec db command))
+    in
+    if scenario = `Outbox_record_changed then
+      ignore (commit_insert database ~ordinal:299 ~uuid:T.block_uuid behavior);
+    let before = Database.current_snapshot database |> T.require_ok ~behavior in
+    Fun.protect ~finally:(fun () -> Database.release_snapshot before) (fun () ->
+      let original_version = Database.snapshot_version before in
+      let batch = empty_authoritative_batch [ empty_batch_update_wire ] in
+      let apply () =
+        let sync = Database.inspect_sync database |> T.require_ok ~behavior in
+        let prepared, _ =
+          Database.begin_authoritative database ~expected:(sync_view_token sync) batch
+          |> T.require_ok ~behavior
+        in
+        Database.apply_authoritative database prepared ~decrypted:None
+      in
+      (* RAISE(ROLLBACK) ends the transaction before the storage adapter can
+         confirm rollback by issuing ROLLBACK itself. *)
+      let action = if scenario = `Unconfirmed_rollback then "ROLLBACK" else "ABORT" in
+      sql ("CREATE TRIGGER fail_checkpoint BEFORE UPDATE ON sync_meta BEGIN \
+            SELECT RAISE(" ^ action ^ ", 'synthetic checkpoint failure'); END");
+      let expect_persistence_failure = function
+        | Error (Authoritative_commit_persistence_failed source) -> source
+        | _ -> Alcotest.fail "expected authoritative persistence failure"
+      in
+      let first_failure = apply () |> expect_persistence_failure in
+      sql "DROP TRIGGER fail_checkpoint";
+      (match scenario with
+       | `Checkpoint_changed -> sql "UPDATE sync_meta SET checksum = '0000000000000001'"
+       | `Outbox_revision_changed -> sql "UPDATE sync_outbox_metadata SET revision = revision + 1"
+       | `Outbox_record_changed -> sql "UPDATE sync_outbox SET record = record || ' '"
+       | `Clean_rollback | `Unconfirmed_rollback -> ());
+      (match scenario with
+       | `Clean_rollback ->
+         ignore (commit_insert database ~ordinal:300 ~uuid:T.block_uuid behavior);
+         let commit =
+           match apply () |> T.require_ok ~behavior with
+           | Authoritative_applied commit -> commit
+           | Authoritative_deferred _ -> Alcotest.fail "recovery deferred the write"
+         in
+         T.require (Generation.equal commit.generation original_version.generation)
+           "writer replacement changed the graph generation";
+         let _, _, updated = empty_batch_state database in
+         T.require (updated = 1_704_067_200_123L) "recovered write did not apply"
+       | `Unconfirmed_rollback ->
+         T.require (apply () |> expect_persistence_failure = first_failure)
+           "writer recovered without confirming rollback"
+       | `Checkpoint_changed | `Outbox_revision_changed | `Outbox_record_changed ->
+         let module D = Logseq_db_types.Failure_diagnostic in
+         let reason =
+           apply () |> expect_persistence_failure |> D.decode |> Option.map D.reason
+         in
+         T.require (reason = Some "storageRecoveryStateMismatch")
+           "writer did not report a changed durable sync state");
+      match Database.get_outline_blocks before [ T.authoritative_block_uuid ] |> T.require_ok ~behavior with
+      | [ Present_block { value; _ } ] ->
+        T.require (value.block.updated_at_ms <> 1_704_067_200_123L)
+          "snapshot did not retain the original block"
+      | _ -> Alcotest.fail "snapshot lost the original block"))
+;;
+
 let local_submission_uses_normalized_transaction database =
   let behavior = "local submission uses a normalized transaction" in
   let commit = commit_insert database ~ordinal:211 ~uuid:T.block_uuid behavior in
@@ -5670,6 +5738,17 @@ let () =
       ; Alcotest.test_case "storage failure rolls back mixed batch" `Quick (empty_authoritative_failure_is_atomic ~storage:true)
       ; T.database_case "empty payload keeps both token guards" empty_authoritative_keeps_token_guards
       ; T.database_case "malformed neighbours and empty outer batch reject" empty_authoritative_keeps_invalid_input_rejection ]
+    ; "authoritative writer recovery",
+      [ Alcotest.test_case "confirmed rollback preserves the attached mirror" `Quick
+          (authoritative_writer_recovery `Clean_rollback)
+      ; Alcotest.test_case "changed checkpoint refuses recovery" `Quick
+          (authoritative_writer_recovery `Checkpoint_changed)
+      ; Alcotest.test_case "changed outbox revision refuses recovery" `Quick
+          (authoritative_writer_recovery `Outbox_revision_changed)
+      ; Alcotest.test_case "changed outbox encoding refuses recovery" `Quick
+          (authoritative_writer_recovery `Outbox_record_changed)
+      ; Alcotest.test_case "unconfirmed rollback leaves the writer fatal" `Quick
+          (authoritative_writer_recovery `Unconfirmed_rollback) ]
     ; "queued delete own echoes", [
         T.database_case "queued delete survives own append echo"
           (queued_delete_survives_own_append_echo ~remote_change:false);
