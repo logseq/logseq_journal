@@ -621,7 +621,9 @@ type background_result =
 type output =
   | Background_finished of background_task * background_result
   (** Emitted once for an admitted task, when its authority ends. WebSocket
-      retirement and already admitted durable writes may still be settling. *)
+      retirement may still be settling. On expiration or revocation, already
+      admitted writes may also be settling. The reducer completes the task
+      once opening catch-up and eligible outbox work reach durable idle. *)
   | Asset_finished of asset_output
   | Protected_finished of protected_output
   | State_changed of state
@@ -688,8 +690,7 @@ type timeline_scope =
   }
 
 (** A [Background_expired] event for a fresh, matching task fences its grant
-    even when expiration arrives first. [Background_work_completed] is accepted
-    once catch-up and admitted work have reached a durable, idle boundary. *)
+    even when expiration arrives first. *)
 type event =
   | Host_fence_started of host_fence
   | Host_fence_released of Logseq_db_types.Graph_types.Uuid.t
@@ -720,7 +721,6 @@ type event =
       }
   | Background_granted of background_grant
   | Background_expired of background_task
-  | Background_work_completed of background_task
   (** Acknowledges the captured graph close after outstanding database operations,
       subscriptions, storage, and ownership have been released. *)
   | Graph_detached of graph_scope * (unit, string) result
