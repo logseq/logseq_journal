@@ -17,6 +17,8 @@ private func expired() -> Int64
 private func rejectDelivery()
 @_silgen_name("fixture_set_wake_delay")
 private func setWakeDelay(_ delay: Int32)
+@_silgen_name("fixture_set_expiration_delay")
+private func setExpirationDelay(_ delay: Int32)
 
 enum JournalNativeServices {
   static func startupPayload() throws -> Data { Data("LDB1".utf8) }
@@ -38,8 +40,12 @@ enum JournalNativeServices {
   static func main() async throws {
     switch CommandLine.arguments.last {
     case "outcomes": try await outcomesAndSceneExit()
-    case "expiration": await terminalRace(systemExpiration: true)
-    case "revocation": await terminalRace(systemExpiration: false)
+    case "expiration": try await terminalRace(.expire(delay: 317))
+    case "expiration-cancels": try await terminalRace(.expire(delay: -1))
+    case "stale": try await terminalRace(.stale)
+    case "revocation": try await terminalRace(.revoke)
+    case "completed": try await terminalRace(.complete)
+    case "undelivered": expireBeforeDelivery()
     default: preconditionFailure("Expected a background runtime test scenario")
     }
   }
@@ -86,38 +92,93 @@ enum JournalNativeServices {
     precondition(starts() == 1)
   }
 
-  private static func terminalRace(systemExpiration: Bool) async {
+  private enum TerminalSignal {
+    case expire(delay: Int32)
+    case stale
+    case revoke
+    case complete
+  }
+
+  private static func terminalRace(_ signal: TerminalSignal) async throws {
     let scheduler = Scheduler()
-    let completions = Mutex<[Bool]>([])
-    let returned = Mutex(false)
+    let completions = Mutex<[(success: Bool, pending: Date?)]>([])
+    let contexts = AsyncStream<JournalBackgroundRefresh.TaskContext>.makeStream()
+    let retirements = AsyncStream<Void>.makeStream()
     let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { context in
+      contexts.continuation.yield(context)
       let result = await JournalBackgroundRuntime.execute(context)
-      returned.withLock { $0 = true }
+      retirements.continuation.yield(())
       return result
-    })
+    }, onSystemExpiration: JournalBackgroundRuntime.expire)
+    let initial = Date(timeIntervalSinceNow: 900)
+    try await refresh.request(earliestBeginDate: initial)
     var expire: (@Sendable () -> Void)?
     refresh.receive(installExpirationHandler: { expire = $0 },
-      acknowledge: { success in completions.withLock { $0.append(success) } })
+      acknowledge: { success in
+        let pending = MainActor.assumeIsolated { scheduler.pending }
+        completions.withLock { $0.append((success, pending)) }
+      })
     await waitUntil { delivered() == 1 }
-    let pumpCount = pumps()
-    queueOutcome(1, 1, 317)
-    if systemExpiration {
+    var deliveries = contexts.stream.makeAsyncIterator()
+    let context = await deliveries.next()!
+    var retire = retirements.stream.makeAsyncIterator()
+    switch signal {
+    case .expire(let delay):
+      setExpirationDelay(delay)
+      let before = Date()
       expire?()
+      let result = completions.withLock { $0.first! }
+      precondition(!result.success && expires() == 1 && expired() == 1)
+      if delay >= 0 {
+        assertDate(result.pending!, delay: delay, since: before)
+        precondition(scheduler.submissions == [initial, result.pending!])
+      } else {
+        precondition(result.pending == nil && scheduler.submissions == [initial])
+      }
+      queueOutcome(1, 0, delay)
+    case .stale:
+      // The native delivery has already finished but its outcome has yet to reach Swift.
+      queueOutcome(1, 1, 317)
       expire?()
-    } else {
+      precondition(expires() == 1 && expired() == 1)
+      precondition(completions.withLock { $0.first?.pending } == initial)
+      precondition(scheduler.submissions == [initial])
+    case .revoke:
       refresh.revoke()
       expire?()
+      precondition(expires() == 0 && scheduler.submissions == [initial])
+      precondition(completions.withLock { $0.first?.pending } == nil)
+      queueOutcome(1, 1, 317)
+    case .complete:
+      queueOutcome(1, 1, 317)
+      await waitUntil { completions.withLock { !$0.isEmpty } }
+      expire?()
+      precondition(expires() == 0 && context.cancellationReason == nil)
     }
-    precondition(expires() == 0, "Cancellation must schedule the bridge call")
-    await waitUntil { returned.withLock { $0 } && pumps() > pumpCount }
-    if systemExpiration { await waitUntil { expires() == 1 } }
+    _ = await retire.next()
 
+    let expirationCount = expires()
+    let submissions = scheduler.submissions
+    expire?()
     let beforeLateOutcome = pumps()
     queueOutcome(1, 1, 317)
     await waitUntil { pumps() > beforeLateOutcome }
-    precondition(expires() == (systemExpiration ? 1 : 0))
-    precondition(expired() == (systemExpiration ? 1 : 0))
-    precondition(completions.withLock { $0 } == [false] && scheduler.submissions.isEmpty)
+    precondition(expires() == expirationCount && scheduler.submissions == submissions)
+    let success = if case .complete = signal { true } else { false }
+    precondition(completions.withLock { $0.map(\.success) } == [success])
+  }
+
+  private static func expireBeforeDelivery() {
+    let scheduler = Scheduler()
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: JournalBackgroundRuntime.execute,
+      onSystemExpiration: JournalBackgroundRuntime.expire)
+    let completions = Mutex<[Bool]>([])
+    refresh.receive(installExpirationHandler: { handler in
+      handler()
+      handler()
+    }, acknowledge: { success in completions.withLock { $0.append(success) } })
+    precondition(starts() == 0 && delivered() == 0 && expires() == 0)
+    precondition(scheduler.submissions.isEmpty && completions.withLock { $0 } == [false])
   }
 
   private static func assertDate(_ date: Date, delay: Int32, since before: Date) {

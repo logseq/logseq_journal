@@ -248,7 +248,8 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
 
 @MainActor final class JournalIOSApplicationDelegate: NSObject, UIApplicationDelegate {
   static let backgroundRefresh = JournalBackgroundRefresh(
-    scheduler: JournalSystemBackgroundRefreshScheduler(), execute: JournalBackgroundRuntime.execute)
+    scheduler: JournalSystemBackgroundRefreshScheduler(), execute: JournalBackgroundRuntime.execute,
+    onSystemExpiration: JournalBackgroundRuntime.expire)
 
   private static let refreshRegistered = BGTaskScheduler.shared.register(
     forTaskWithIdentifier: JournalSystemBackgroundRefreshScheduler.identifier, using: .main

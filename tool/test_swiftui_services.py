@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='journal-platform-services-') as directo
                     str(root/'swift/JournalBackgroundRefresh.swift'), str(root/'swift/JournalBackgroundRuntime.swift'),
                     str(root/'apple-tests/background-refresh/JournalBackgroundRuntimeTests.swift'), str(bridge_object),
                     '-o', str(runtime)], check=True)
-    for scenario in ['outcomes', 'expiration', 'revocation']:
+    for scenario in ['outcomes', 'expiration', 'expiration-cancels', 'stale', 'revocation', 'completed', 'undelivered']:
         subprocess.run([str(runtime), scenario], check=True, timeout=15)
     print("Journal background runtime bridge checks passed", flush=True)
     diagnostics = Path(directory)/'diagnostic-tests'
