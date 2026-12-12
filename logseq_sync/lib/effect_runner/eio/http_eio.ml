@@ -404,6 +404,19 @@ let perform ?on_transfer_progress ~sw ~authenticator ~network ~clock request =
     | _ -> perform ())
 ;;
 
+(* OAuth requests carry credentials in the body and use a fixed endpoint.
+   Return the original status and body for the caller's validation. *)
+let perform_oauth ~sw ~authenticator ~network ~clock request =
+  Tls_client_eio.initialize_rng ();
+  let deadline = 15. in
+  protected (fun () ->
+    Eio.Time.with_timeout_exn clock deadline (fun () ->
+      request_once ~sw ~authenticator ~network ~clock ~response_budget:(ref deadline) request))
+  |> Result.map_error (function
+    | "HTTP body exceeds its configured bound" -> `Response_too_large
+    | _ -> `Transport)
+;;
+
 let remove_partial path =
   try Sys.remove path with
   | Sys_error _ -> ()

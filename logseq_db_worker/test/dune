@@ -40,6 +40,11 @@
   logseq_db_worker.typed_data))
 
 (test
+ (name test_cognito_session)
+ (modules test_cognito_session)
+ (libraries alcotest base64 logseq_db_worker.lui threads yojson))
+
+(test
  (name test_lui_service)
  (modules test_lui_service)
  (libraries logseq_db_worker.identity
@@ -146,6 +151,7 @@
   melange-transit-native
   tls
   x509
+  yojson
   logseq_db_worker.typed_data))
 
 (rule

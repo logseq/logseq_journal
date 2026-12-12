@@ -109,6 +109,24 @@ let system_tls_authenticator () =
   |> Result.map_error (fun (`Msg message) -> Invalid_dependency message)
 ;;
 
+let oauth_http_request ~tls_authenticator ~network ~clock ~uri ~form ~maximum_response_bytes =
+  let operation, headers =
+    match form with
+    | None -> Http.Get, []
+    | Some fields ->
+      let body =
+        fields |> List.map (fun (key, value) -> key, [value]) |> Uri.encoded_of_query
+      in
+      Http.Post body, ["content-type", "application/x-www-form-urlencoded"]
+  in
+  let request =
+    Http.{ operation; uri; headers; maximum_response_bytes; expected_content_type = Structured_response }
+  in
+  Eio.Switch.run (fun sw ->
+    Http_eio.perform_oauth ~sw ~authenticator:tls_authenticator ~network ~clock request)
+  |> Result.map (fun (response : Http_eio.response) -> response.status, response.body)
+;;
+
 type websocket_liveness =
   | Disabled
   | Ping_pong of

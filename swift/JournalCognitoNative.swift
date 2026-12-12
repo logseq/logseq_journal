@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Foundation
+import Darwin
 import Security
 #if os(iOS)
 import UIKit
@@ -10,10 +11,8 @@ import AppKit
 /// One queue preserves save/clear order and keeps blocking Security calls off the UI actor.
 private final class JournalCognitoKeychain: Sendable {
   private let queue = DispatchQueue(label: "com.logseq.journal.oauth-storage")
-  private func perform<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
-    try await withCheckedThrowingContinuation { continuation in
-      queue.async { continuation.resume(with: Result(catching: operation)) }
-    }
+  private func perform<T>(_ operation: () throws -> T) rethrows -> T {
+    try queue.sync(execute: operation)
   }
   private static var query: [CFString: Any] {
     [kSecClass: kSecClassGenericPassword, kSecAttrService: "com.logseq.journal.cognito.tokens",
@@ -30,8 +29,8 @@ private final class JournalCognitoKeychain: Sendable {
       throw JournalCognitoFailure(category: .storage, detail: .init(source: .legacyClear, reason: .status, osStatus: Int(status)))
     }
   }
-  func load() async throws -> JournalCognitoTokens? {
-    try await perform {
+  func load() throws -> Data? {
+    try perform {
       var query = Self.query
       query[kSecReturnData] = true; query[kSecMatchLimit] = kSecMatchLimitOne
       var item: CFTypeRef?
@@ -46,15 +45,11 @@ private final class JournalCognitoKeychain: Sendable {
       guard data.count <= 131072 else {
         throw JournalCognitoFailure(category: .storage, detail: .init(source: .keychainLoad, reason: .responseTooLarge))
       }
-      do { return try JSONDecoder().decode(JournalCognitoTokens.self, from: data) }
-      catch { throw JournalCognitoFailure(category: .storage, detail: .init(source: .keychainLoad, reason: .invalidRecord, causes: JournalAccountDiagnostic.Cause.chain(error))) }
+      return data
     }
   }
-  func save(_ tokens: JournalCognitoTokens) async throws {
-    try await perform {
-      let data: Data
-      do { data = try JSONEncoder().encode(tokens) }
-      catch { throw JournalCognitoFailure(category: .storage, detail: .init(source: .keychainSave, reason: .invalidRecord, causes: JournalAccountDiagnostic.Cause.chain(error))) }
+  func save(_ data: Data) throws {
+    try perform {
       guard data.count <= 131072 else {
         throw JournalCognitoFailure(category: .storage, detail: .init(source: .keychainSave, reason: .responseTooLarge))
       }
@@ -71,15 +66,15 @@ private final class JournalCognitoKeychain: Sendable {
       }
     }
   }
-  func clear() async throws {
-    try await perform {
+  func clear() throws {
+    try perform {
       let status = SecItemDelete(Self.query as CFDictionary)
       guard status == errSecSuccess || status == errSecItemNotFound else {
         throw JournalCognitoFailure(category: .storage, detail: .init(source: .keychainClear, reason: .status, osStatus: Int(status)))
       }
     }
   }
-  func retireLegacy() async throws { try await perform { try Self.clearLegacySession() } }
+  func retireLegacy() throws { try perform { try Self.clearLegacySession() } }
 }
 
 /// Cancels and resumes exactly once, including late callbacks, start failure and task cancellation.
@@ -148,29 +143,149 @@ private final class JournalCognitoKeychain: Sendable {
   func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { anchor ?? ASPresentationAnchor() }
 }
 
-private final class JournalOAuthRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
-  func urlSession(_ session: URLSession, task: URLSessionTask,
-    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-    completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
+/// Only finite reason codes and numeric metadata cross the credential bridge.
+private struct JournalCognitoDiagnosticWire: Codable {
+  let category: JournalCognitoError
+  let source: JournalAccountDiagnostic.Source
+  let reason: JournalAccountDiagnostic.Reason
+  var httpStatus: Int?
+  var urlCode: Int?
+  var osStatus: Int?
+  var oauth: JournalAccountDiagnostic.OAuth?
+  var causes: [JournalAccountDiagnostic.Cause]?
+  var accountKind: JournalAccountIssue.Kind?
+
+  init(_ error: JournalCognitoFailure) {
+    category = error.category
+    source = error.detail.source
+    reason = error.detail.reason
+    httpStatus = error.detail.httpStatus
+    urlCode = error.detail.urlCode
+    osStatus = error.detail.osStatus
+    oauth = error.detail.oauth
+    causes = error.detail.causes
+    accountKind = error.accountKind
+  }
+
+  var error: JournalCognitoFailure {
+    JournalCognitoFailure(category: category, detail: .init(source: source, reason: reason,
+      httpStatus: httpStatus, urlCode: urlCode, osStatus: osStatus, oauth: oauth, causes: causes ?? []),
+      accountKind: accountKind ?? (reason == .transport ? .network : .unavailable))
+  }
 }
+
+private enum JournalCognitoPrimitives {
+  static let storage = JournalCognitoKeychain()
+
+  struct Request: Decodable {
+    let operation: String
+    var record: Data?
+    var modulus: Data?
+    var exponent: Data?
+    var message: Data?
+    var signature: Data?
+  }
+
+  struct Value<T: Encodable>: Encodable { let value: T }
+  struct Failure: Encodable { let failure: JournalCognitoDiagnosticWire }
+
+  static func invoke(_ data: Data) throws -> Data {
+    let decoder = JSONDecoder(), encoder = JSONEncoder()
+    let request = try decoder.decode(Request.self, from: data)
+    do {
+      switch request.operation {
+      case "load":
+        return try encoder.encode(Value(value: storage.load()))
+      case "save":
+        guard let record = request.record else { throw JournalCognitoError.unavailable }
+        try storage.save(record)
+      case "clear":
+        try storage.clear()
+      case "retireLegacy":
+        try storage.retireLegacy()
+      case "verifyRS256":
+        guard let modulus = request.modulus, let exponent = request.exponent,
+          let message = request.message, let signature = request.signature else {
+          throw JournalCognitoError.unavailable
+        }
+        try JournalCognitoRSA.verify(modulus: modulus, exponent: exponent, message: message, signature: signature)
+      case "changed":
+        DispatchQueue.main.async {
+          NotificationCenter.default.post(name: JournalCognitoSession.changed, object: nil)
+        }
+      default:
+        throw JournalCognitoError.unavailable
+      }
+    } catch let error as JournalCognitoFailure {
+      var issue = error
+      if let status = issue.detail.osStatus,
+        [errSecInteractionNotAllowed, errSecNotAvailable, errSecAuthFailed, errSecMissingEntitlement]
+          .contains(OSStatus(status)) {
+        issue.accountKind = .secureStorageUnavailable
+      }
+      return try encoder.encode(Failure(failure: .init(issue)))
+    }
+    return try encoder.encode(Value(value: Optional<String>.none))
+  }
+}
+
+@_cdecl("journal_cognito_native_json")
+public func journalCognitoNativeJSON(_ request: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+  autoreleasepool {
+    guard let request, let response = try? JournalCognitoPrimitives.invoke(Data(bytes: request, count: strlen(request))),
+      let text = String(data: response, encoding: .utf8) else { return nil }
+    return strdup(text)
+  }
+}
+
+private enum JournalCognitoOCaml {
+  typealias Call = @convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+  typealias Cancel = @convention(c) (UnsafePointer<CChar>?) -> Void
+
+  private struct Response: Decodable {
+    var value: String?
+    var authenticationRequired: Bool?
+    var cancelled: Bool?
+    var failure: JournalCognitoDiagnosticWire?
+  }
+
+  static func call(_ command: JournalCognitoCommand) async throws -> String? {
+    try await withCheckedThrowingContinuation { continuation in
+      DispatchQueue.global(qos: .userInitiated).async {
+        continuation.resume(with: Result {
+          // Resolve the native runtime entry without requiring any app/platform
+          // request handler or a dependency on the UI test harness's stub.
+          guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "journal_ocaml_cognito_json") else {
+            throw JournalCognitoError.unavailable
+          }
+          let call = unsafeBitCast(symbol, to: Call.self)
+          let bytes = try JSONEncoder().encode(command)
+          guard let text = String(data: bytes, encoding: .utf8), let output = text.withCString(call) else {
+            throw JournalCognitoError.unavailable
+          }
+          defer { free(output) }
+          let response = try JSONDecoder().decode(Response.self, from: Data(bytes: output, count: strlen(output)))
+          if response.cancelled == true { throw CancellationError() }
+          if response.authenticationRequired == true { throw JournalPlatformServices.Failure.authenticationRequired }
+          if let failure = response.failure { throw failure.error }
+          return response.value
+        })
+      }
+    }
+  }
+
+  @MainActor static func cancel(_ ticket: String) {
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "journal_ocaml_cognito_cancel") else { return }
+    ticket.withCString(unsafeBitCast(symbol, to: Cancel.self))
+  }
+}
+
 @MainActor enum JournalCognitoNative {
   static let shared: JournalCognitoSession = {
-    let storage = JournalCognitoKeychain(), browser = JournalCognitoWebSession()
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.httpCookieStorage = nil; configuration.urlCache = nil
-    configuration.timeoutIntervalForRequest = 15; configuration.timeoutIntervalForResource = 20
-    let http = URLSession(configuration: configuration, delegate: JournalOAuthRedirectPolicy(), delegateQueue: nil)
+    let browser = JournalCognitoWebSession()
     return JournalCognitoSession(configuration: .production,
-      storage: JournalCognitoStorage(load: { try await storage.load() },
-        save: { try await storage.save($0) }, clear: { try await storage.clear() },
-        retireLegacy: { try await storage.retireLegacy() }),
-      browser: JournalCognitoBrowser(authenticate: { try await browser.authenticate($0, scheme: $1) }, cancel: { browser.cancel() }),
-      transport: { request in
-        let (data, response) = try await http.data(for: request)
-        guard let response = response as? HTTPURLResponse else {
-          throw JournalCognitoFailure(category: .request, detail: .init(source: .network, reason: .responseShape))
-        }
-        return (data, response)
-      })
+      browser: JournalCognitoBrowser(authenticate: { try await browser.authenticate($0, scheme: $1) },
+        cancel: { browser.cancel() }),
+      owner: JournalCognitoOwner(call: JournalCognitoOCaml.call, cancel: JournalCognitoOCaml.cancel))
   }()
 }

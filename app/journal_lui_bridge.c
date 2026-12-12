@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #include <caml/printexc.h>
 #include <caml/signals.h>
 #include <caml/startup.h>
+#include <caml/threads.h>
 
 #if defined(_WIN32)
 #define LUI_EXPORT __declspec(dllexport)
@@ -44,7 +46,7 @@ LUI_EXPORT int32_t journal_ocaml_failure_reason(int32_t operation) {
   return operation == failure_operation ? failure_reason : 0;
 }
 
-static int runtime_started = 0;
+static atomic_bool runtime_started = 0;
 static lui_patch_callback patch_callback = NULL;
 static journal_wakeup_callback wakeup_callback = NULL;
 static journal_platform_request_callback platform_request_callback = NULL;
@@ -132,6 +134,36 @@ static value copy_bytes(const char *data, int32_t length) {
   value text = caml_alloc_string((mlsize_t)length);
   if (length > 0) memcpy(Bytes_val(text), data, (size_t)length);
   return text;
+}
+
+static char *cognito_callback(const char *name, const char *input) {
+  CAMLparam0();
+  CAMLlocal2(request, result);
+  const value *callback = caml_named_value(name);
+  if (callback == NULL) CAMLreturnT(char *, NULL);
+  request = caml_copy_string(input);
+  result = caml_callback_exn(*callback, request);
+  if (Is_exception_result(result)) CAMLreturnT(char *, NULL);
+  CAMLreturnT(char *, strdup(String_val(result)));
+}
+
+/* Called from a native background queue, outside the application patch bridge. */
+LUI_EXPORT char *journal_ocaml_cognito_json(const char *input) {
+  if (!runtime_started || input == NULL || !caml_c_thread_register()) return NULL;
+  caml_acquire_runtime_system();
+  char *output = cognito_callback("journal_ocaml_cognito_json", input);
+  caml_release_runtime_system();
+  caml_c_thread_unregister();
+  return output;
+}
+
+/* The runtime thread can synchronously fence a cancelled browser operation.
+   This callback only modifies an atomic ticket and never waits on Keychain. */
+LUI_EXPORT void journal_ocaml_cognito_cancel(const char *ticket) {
+  if (!runtime_started || ticket == NULL) return;
+  caml_acquire_runtime_system();
+  free(cognito_callback("journal_ocaml_cognito_cancel", ticket));
+  caml_release_runtime_system();
 }
 
 LUI_EXPORT int32_t lui_ocaml_start(
