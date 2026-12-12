@@ -12,7 +12,7 @@ private func journalOCamlBackgroundStart(
 @_silgen_name("journal_ocaml_background_deliver")
 private func journalOCamlBackgroundDeliver(_ taskID: Int64) -> Int32
 @_silgen_name("journal_ocaml_background_expire")
-private func journalOCamlBackgroundExpire(_ taskID: Int64)
+private func journalOCamlBackgroundExpire(_ taskID: Int64) -> Int32
 @_silgen_name("journal_ocaml_background_pump")
 private func journalOCamlBackgroundPump()
 @_silgen_name("journal_ocaml_background_wake_delay")
@@ -23,18 +23,21 @@ private let backgroundWakeup: WakeupCallback = {
 }
 
 private let backgroundOutcome: OutcomeCallback = { taskID, success, _, nextWakeSeconds in
-  let wake: JournalBackgroundRefresh.WakeDecision = nextWakeSeconds < 0
-    ? .cancel : .at(Date(timeIntervalSinceNow: TimeInterval(nextWakeSeconds)))
+  let wake = backgroundWakeDecision(seconds: nextWakeSeconds)
   let outcome: JournalBackgroundRefresh.Outcome = success != 0
     ? .success(nextWake: wake) : .failure(nextWake: wake)
   Task { @MainActor in JournalBackgroundRuntime.receive(taskID, outcome: outcome) }
+}
+
+private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.WakeDecision {
+  seconds < 0 ? .cancel : .at(Date(timeIntervalSinceNow: TimeInterval(seconds)))
 }
 
 /// Shares the foreground runtime's serialized host thread and worker configuration.
 @MainActor enum JournalBackgroundRuntime {
   private static let logger = Logger(subsystem: "com.logseq.journal", category: "background-refresh")
   private static var started: Bool?
-  private static var waiters: [Int64: AsyncStream<JournalBackgroundRefresh.Outcome>.Continuation] = [:]
+  private static var waiters: [Int64: CheckedContinuation<JournalBackgroundRefresh.Outcome, Never>] = [:]
 
   private static func startIfNeeded() -> Bool {
     if let started { return started }
@@ -60,25 +63,35 @@ private let backgroundOutcome: OutcomeCallback = { taskID, success, _, nextWakeS
       !Task.isCancelled, startIfNeeded(), !Task.isCancelled
     else { return unavailable }
 
-    let (outcomes, waiter) = AsyncStream<JournalBackgroundRefresh.Outcome>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    waiters[taskID] = waiter
-    defer { waiters.removeValue(forKey: taskID)?.finish() }
-    guard journalOCamlBackgroundDeliver(taskID) == 1 else { return unavailable }
-
     return await withTaskCancellationHandler {
-      var iterator = outcomes.makeAsyncIterator()
-      return await iterator.next() ?? unavailable
+      await withCheckedContinuation { waiter in
+        waiters[taskID] = waiter
+        if journalOCamlBackgroundDeliver(taskID) != 1 {
+          receive(taskID, outcome: unavailable)
+        }
+      }
     } onCancel: {
-      if context.cancellationReason == .systemExpiration {
-        Task { @MainActor in journalOCamlBackgroundExpire(taskID) }
+      // The adapter forwards expiration before cancelling this task. The
+      // queued native outcome still retires that delivery.
+      if context.cancellationReason != .systemExpiration {
+        Task { @MainActor in receive(taskID, outcome: unavailable) }
       }
     }
   }
 
+  static func expire(_ context: JournalBackgroundRefresh.TaskContext) -> JournalBackgroundRefresh.WakeDecision? {
+    // The adapter's completion gate calls this once. Only an accepted task
+    // still awaiting its outcome can have a native delivery to expire.
+    guard context.cancellationReason == .systemExpiration,
+      let taskID = Int64(exactly: context.taskID), waiters[taskID] != nil
+    else { return nil }
+    let seconds = journalOCamlBackgroundExpire(taskID)
+    // JOURNAL_BACKGROUND_EXPIRATION_IGNORED in journal_background_bridge.h
+    return seconds == -2 ? nil : backgroundWakeDecision(seconds: seconds)
+  }
+
   fileprivate static func receive(_ taskID: Int64, outcome: JournalBackgroundRefresh.Outcome) {
-    guard let waiter = waiters.removeValue(forKey: taskID) else { return }
-    waiter.yield(outcome)
-    waiter.finish()
+    waiters.removeValue(forKey: taskID)?.resume(returning: outcome)
   }
 
   static func requestOnForegroundExit(using refresh: JournalBackgroundRefresh) async throws {

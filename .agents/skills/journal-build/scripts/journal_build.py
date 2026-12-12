@@ -1342,7 +1342,7 @@ int32_t journal_ocaml_background_start(
     void (*outcome)(int64_t, int32_t, int32_t, int32_t))
   { (void)d; (void)l; (void)wakeup; (void)outcome; return -3; }
 int32_t journal_ocaml_background_deliver(int64_t task) { (void)task; return 0; }
-void journal_ocaml_background_expire(int64_t task) { (void)task; }
+int32_t journal_ocaml_background_expire(int64_t task) { (void)task; return -2; }
 void journal_ocaml_background_pump(void) {}
 int32_t journal_ocaml_background_wake_delay(void) { return -1; }"""
 

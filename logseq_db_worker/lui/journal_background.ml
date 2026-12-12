@@ -73,15 +73,15 @@ let recommended_next_wake t =
   else No_wake
 ;;
 
+let decision = function
+  | Completed | Foreground_active -> true, normal_wake
+  | Storage_unavailable | Local_restore_failed | System_expired | Deadline_elapsed | Busy
+  | Worker_unavailable -> false, After_seconds 300
+  | Authentication_required | Unlock_required | Ineligible | Revoked -> false, No_wake
+;;
+
 let report t task_id reason =
-  let success, next_wake =
-    match reason with
-    | Completed | Foreground_active -> true, normal_wake
-    | Storage_unavailable | Local_restore_failed | System_expired | Deadline_elapsed | Busy
-    | Worker_unavailable ->
-      false, After_seconds 300
-    | Authentication_required | Unlock_required | Ineligible | Revoked -> false, No_wake
-  in
+  let success, next_wake = decision reason in
   Queue.add { task_id; reason; success; next_wake } t.outcomes;
   t.wakeup ()
 ;;
@@ -339,11 +339,17 @@ let deliver t ~task_id =
 ;;
 
 let expire t ~task_id =
-  if not t.stopped then (
+  if t.stopped then None
+  else (
     Session.pump t.session;
     match t.active with
-    | Some delivery when delivery.task_id = task_id -> interrupt t delivery System_expired
-    | _ -> ())
+    | Some delivery when delivery.task_id = task_id ->
+      let reason =
+        if delivery.authority_generation = current_authority t then System_expired else Revoked
+      in
+      interrupt t delivery reason;
+      Some (snd (decision reason))
+    | _ -> None)
 ;;
 
 let stop t =

@@ -54,8 +54,9 @@ final class JournalBackgroundRefreshRun: Sendable {
     pending.acknowledge(success)
   }
 
-  func cancel(_ reason: CancellationReason) {
+  func cancel(_ reason: CancellationReason, beforeAcknowledging: () -> Void = {}) {
     guard let pending = takePending(cancellationReason: reason) else { return }
+    beforeAcknowledging()
     pending.job?.cancel()
     pending.acknowledge(false)
   }
@@ -94,18 +95,25 @@ final class JournalBackgroundRefreshRun: Sendable {
   /// The headless owner checks persisted eligibility, observes Swift task cancellation
   /// and returns once its work has retired. Cancellation handlers must return promptly.
   typealias Execute = @Sendable (TaskContext) async -> Outcome
+  /// Returns the live delivery's wake decision. Nil leaves pending demand in place.
+  typealias SystemExpiration = @MainActor (TaskContext) -> WakeDecision?
 
   private static let logger = Logger(subsystem: "com.logseq.journal", category: "background-refresh")
   private let scheduler: any JournalBackgroundRefreshScheduling
   private let execute: Execute?
+  private let onSystemExpiration: SystemExpiration?
   private var demand = UUID()
   private var revoked = false
   private var lastTaskID: UInt64 = 0
   private var activeRun: JournalBackgroundRefreshRun?
 
-  init(scheduler: any JournalBackgroundRefreshScheduling, execute: Execute? = nil) {
+  init(
+    scheduler: any JournalBackgroundRefreshScheduling, execute: Execute? = nil,
+    onSystemExpiration: SystemExpiration? = nil
+  ) {
     self.scheduler = scheduler
     self.execute = execute
+    self.onSystemExpiration = onSystemExpiration
   }
 
   /// Call after registration and when the owner has current eligibility. The date
@@ -146,6 +154,21 @@ final class JournalBackgroundRefreshRun: Sendable {
     scheduler.cancel()
   }
 
+  private func applySystemExpiration(_ context: TaskContext) {
+    demand = UUID()
+    // iOS can suspend the app after acknowledgement, so apply the decision
+    // synchronously without waiting for a pending-request lookup.
+    switch onSystemExpiration?(context) {
+    case .at(let date):
+      do { try scheduler.submit(earliestBeginDate: date) }
+      catch { Self.logger.error("Could not submit the next background refresh: \(error.localizedDescription)") }
+    case .cancel:
+      scheduler.cancel()
+    case nil:
+      break
+    }
+  }
+
   func revoke() {
     revoked = true
     cancelPendingDemand()
@@ -159,8 +182,8 @@ final class JournalBackgroundRefreshRun: Sendable {
     lastTaskID += 1
     let run = JournalBackgroundRefreshRun(acknowledge: acknowledge)
     let context = TaskContext(taskID: lastTaskID, run: run)
-    installExpirationHandler { run.cancel(.systemExpiration) }
     guard !revoked, let execute, activeRun == nil else {
+      installExpirationHandler {}
       run.complete(success: false)
       return
     }
@@ -183,6 +206,16 @@ final class JournalBackgroundRefreshRun: Sendable {
       }
     }
     run.attach(job)
+    let expire: @MainActor @Sendable () -> Void = { [weak self] in
+      run.cancel(.systemExpiration) { self?.applySystemExpiration(context) }
+    }
+    installExpirationHandler {
+      if Thread.isMainThread {
+        MainActor.assumeIsolated { expire() }
+      } else {
+        Task { @MainActor in expire() }
+      }
+    }
   }
 }
 
@@ -215,7 +248,8 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
 
 @MainActor final class JournalIOSApplicationDelegate: NSObject, UIApplicationDelegate {
   static let backgroundRefresh = JournalBackgroundRefresh(
-    scheduler: JournalSystemBackgroundRefreshScheduler(), execute: JournalBackgroundRuntime.execute)
+    scheduler: JournalSystemBackgroundRefreshScheduler(), execute: JournalBackgroundRuntime.execute,
+    onSystemExpiration: JournalBackgroundRuntime.expire)
 
   private static let refreshRegistered = BGTaskScheduler.shared.register(
     forTaskWithIdentifier: JournalSystemBackgroundRefreshScheduler.identifier, using: .main
