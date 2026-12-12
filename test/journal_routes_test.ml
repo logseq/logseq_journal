@@ -3297,7 +3297,7 @@ let test_detail_bot_reply_visibility_edges () =
     (bot_state owner nested_id = Some { expanded = true })
     "nested final bot reply must default to expanded";
   let bot_root_id = generated_block_id 1430 in
-  let bot_root = bot (block ~id:bot_root_id ~child_count:1 ()) in
+  let bot_root = bot (block ~id:bot_root_id ~child_count:2 ()) in
   let existing =
     bot
       (block
@@ -3307,13 +3307,19 @@ let test_detail_bot_reply_visibility_edges () =
          ~order:"a"
          ())
   in
+  let continuation : Journal_graph_projection.block_cursor =
+    { after_sibling_order = Journal_model.sibling_order existing
+    ; after_block_id = Journal_model.id existing
+    ; protocol_cursor = None
+    }
+  in
   let owner =
     Result.get_ok
       (Journal_detail.Test.initial
          { session_number = 152L
          ; projection =
              { root = bot_root
-             ; children = { blocks = [ existing ]; continuation = None }
+             ; children = { blocks = [ existing ]; continuation = Some continuation }
              }
          })
     |> observe_outline
@@ -3322,6 +3328,19 @@ let test_detail_bot_reply_visibility_edges () =
   require
     (block_ids owner = [ bot_root_id ])
     "collapsed bot detail root did not reduce to its top-level block";
+  require
+    (match List.rev (D.rows owner) with
+     | D.More { parent_id; hidden = true; _ } :: _ -> parent_id = bot_root_id
+     | _ -> false)
+    "collapsed bot root must retain its hidden trailing More row";
+  let event = Journal_detail.Request_bottom in
+  let bottom = Journal_detail.Test.step owner event in
+  require
+    (Option.map snd (Journal_detail.bottom_scroll bottom.next) = Some ("block:" ^ bot_root_id))
+    "bottom scroll did not target the last visible detail row";
+  require
+    (Journal_detail.Test.postcond owner event bottom)
+    "Request_bottom postcondition rejected the visible bot root above a hidden More row";
   let editing = (Journal_detail.Test.step owner (Edit_child_source "Follow up")).next in
   let appended_id = generated_block_id 1433 in
   let saving, _ =
@@ -3341,7 +3360,7 @@ let test_detail_bot_reply_visibility_edges () =
       ~order:"z"
       ()
   in
-  let parent = bot (block ~id:bot_root_id ~revision:"after-append" ~child_count:2 ()) in
+  let parent = bot (block ~id:bot_root_id ~revision:"after-append" ~child_count:3 ()) in
   let owner, _ = D.step saving (Child_created { child = appended; parent }) in
   require
     (block_ids owner = [ bot_root_id; Journal_model.id existing; appended_id ])

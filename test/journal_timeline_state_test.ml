@@ -1626,11 +1626,11 @@ let test_jump_down_loads_incomplete_day_before_scrolling () =
     require_day_request (Timeline.next_request waiting) ~day:20260809 "jump pagination"
   in
   let second = block ~order:"z" ~source:"Today last" 612 in
-  let loaded =
-    Timeline.begin_request waiting ~generation:2L request
-    |> fun state ->
-    Timeline.apply_feed state ~generation:2L (feed [ day_feed 20260809 "Today" [ second ] ])
+  let pending = Timeline.begin_request waiting ~generation:2L request in
+  let completion =
+    Timeline.Apply_feed { generation = 2L; feed = feed [ day_feed 20260809 "Today" [ second ] ] }
   in
+  let loaded = Timeline.advance pending completion in
   require
     (Timeline.scroll_target loaded
      = Some
@@ -1639,7 +1639,100 @@ let test_jump_down_loads_incomplete_day_before_scrolling () =
          , "block:" ^ id "block" 612
          , Ui.View.Native_list.Center
          , true ))
-    "completed jump pagination did not center the loaded last block with animation"
+    "completed jump pagination did not center the loaded last block with animation";
+  let replacement =
+    Timeline.Replace_timeline_entry_page
+      { page = page 20260809 "Today"; value = timeline_page [ first; second ] }
+  in
+  let replaced = Timeline.Test.step pending replacement in
+  let token = Int64.succ (Timeline.scroll_generation pending) in
+  require
+    (Timeline.pending_request replaced.next = None
+     && Timeline.scroll_generation replaced.next = token
+     && Timeline.scroll_target replaced.next
+        = Some (token, "20260809", "block:" ^ Journal_model.id second, Ui.View.Native_list.Center, true))
+    "same-day replacement did not center the final block exactly once";
+  require
+    (Timeline.Test.postcond pending replacement replaced)
+    "replacement postcondition rejected the resumed jump";
+  let late = Timeline.Test.step replaced.next completion in
+  require
+    (late.next == replaced.next && late.effects = [])
+    "late feed completion changed the jump after same-day replacement"
+;;
+
+let test_initial_feed_resumes_waiting_jump () =
+  let day = 20260809 in
+  let first = block ~order:"a" 613 in
+  let last = block ~order:"z" 614 in
+  let waiting =
+    Timeline.empty ~today:day
+    |> fun state ->
+    Timeline.begin_request state ~generation:1L (Feed { cursor = None })
+    |> fun state ->
+    Timeline.replace_timeline_entry_page
+      state
+      ~page:(page day "Today")
+      (timeline_page ~continuation:(continuation_of_entries ~more:true [ entry first ]) [ first ])
+    |> Timeline.request_jump_down
+  in
+  require
+    (Timeline.pending_request waiting = Some (1L, Timeline.Feed { cursor = None })
+     && Timeline.scroll_target waiting = None)
+    "downward jump must wait behind the initial feed";
+  let replaced =
+    Timeline.begin_request waiting ~generation:2L (Feed { cursor = None })
+    |> fun state ->
+    Timeline.replace_timeline_entry_page state ~page:(page day "Today") (timeline_page [ first; last ])
+  in
+  List.iter
+    (fun event ->
+       let transition = Timeline.Test.step replaced event in
+       require
+         (transition.next == replaced && Timeline.Test.postcond replaced event transition)
+         "rejected %s resumed a waiting jump from %s to %s"
+         (Timeline.Test.show_input_event event)
+         (Timeline.Test.show replaced)
+         (Timeline.Test.show transition.next))
+    [ Timeline.Apply_feed { generation = 1L; feed = feed [] }
+    ; Timeline.Apply_timeline_entry_page { generation = 2L; value = timeline_page [] }
+    ];
+  let event =
+    Timeline.Apply_feed { generation = 1L; feed = feed [ day_feed day "Today" [ first; last ] ] }
+  in
+  let transition = Timeline.Test.step waiting event in
+  let token = Int64.succ (Timeline.scroll_generation waiting) in
+  require
+    (Timeline.scroll_generation transition.next = token
+     && Timeline.scroll_target transition.next
+        = Some (token, string_of_int day, "block:" ^ Journal_model.id last, Ui.View.Native_list.Center, true))
+    "initial feed completion did not center the waiting jump on the last block";
+  require
+    (Timeline.Test.postcond waiting event transition)
+    "Apply_feed postcondition rejected the native scroll for a waiting downward jump";
+  let wrong_target =
+    Timeline.replace_timeline_entry_page
+      transition.next
+      ~page:(page day "Today")
+      (timeline_page [ first; last; block ~order:"zz" 615 ])
+  in
+  require
+    (not (Timeline.Test.postcond waiting event { transition with next = wrong_target }))
+    "Apply_feed postcondition accepted centering the penultimate block";
+  let visible = Timeline.observe_visible_range waiting ~first_index:0 ~last_exclusive:1 in
+  let older = block ~day:20260808 616 in
+  let event =
+    Timeline.Apply_feed
+      { generation = 1L
+      ; feed = feed [ day_feed day "Today" [ first ]; day_feed 20260808 "Older" [ older ] ]
+      }
+  in
+  let transition = Timeline.Test.step visible event in
+  require
+    (Timeline.scroll_target transition.next
+     = Some (token, "20260808", "block:" ^ Journal_model.id older, Ui.View.Native_list.Top, true)
+     && Timeline.Test.postcond visible event transition)
+    "a waiting jump with the last block visible should advance to the first older block"
 ;;
 
 let test_jump_down_after_first_capture_loads_absent_day () =
@@ -3151,6 +3244,7 @@ let () =
   test_capture_converges_with_later_pagination ();
   test_jump_down_targets_last_block_then_previous_day ();
   test_jump_down_loads_incomplete_day_before_scrolling ();
+  test_initial_feed_resumes_waiting_jump ();
   test_jump_down_after_first_capture_loads_absent_day ();
   test_jump_down_availability_reflects_empty_timeline ();
   test_capture_scroll_commands_are_explicit ();

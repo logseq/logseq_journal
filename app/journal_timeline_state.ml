@@ -2091,16 +2091,22 @@ let complete_scroll state ~token ~outcome =
 ;;
 
 let step state event =
+  let resume_after_completion updated =
+    match state.pending, updated.pending with
+    | Some _, None -> continue_jump updated
+    | _ -> updated
+  in
   let next =
     match event with
     | Reset { today } -> reset state ~today
     | Set_today { today } -> set_today state ~today
     | Begin_request { generation; request } -> begin_request state ~generation request
-    | Apply_feed { generation; feed } -> continue_jump (apply_feed state ~generation feed)
+    | Apply_feed { generation; feed } ->
+      resume_after_completion (apply_feed state ~generation feed)
     | Refresh_feed { generation; complete; feed } ->
       refresh_feed state ~generation ~complete feed
     | Apply_timeline_entry_page { generation; value } ->
-      continue_jump (apply_timeline_entry_page state ~generation value)
+      resume_after_completion (apply_timeline_entry_page state ~generation value)
     | Fail_feed_request { generation } -> fail_feed_request state ~generation
     | Fail_day_request { generation; day; stale_cursor; message } ->
       fail_day_request state ~generation ~day ~stale_cursor ~message
@@ -2109,7 +2115,7 @@ let step state event =
     | Remove_block { block_id } -> remove_block state ~block_id
     | Replace_timeline_entry entry -> replace_timeline_entry state entry
     | Replace_timeline_entry_page { page; value } ->
-      replace_timeline_entry_page state ~page value
+      resume_after_completion (replace_timeline_entry_page state ~page value)
     | Prepend_timeline_entry entry -> prepend_timeline_entry state entry
     | Observe_visible_range { first_index; last_exclusive } ->
       observe_visible_range state ~first_index ~last_exclusive
@@ -2211,20 +2217,54 @@ module Test = struct
       state
   ;;
 
+  let valid_jump_target state day section key anchor =
+    let last, continuation = scan_day state day in
+    day_error state ~day = None
+    && continuation = None
+    && Option.fold ~none:true ~some:(fun knowledge -> knowledge.complete) (Days.find_opt day state.days)
+    && match last with
+       | Some (index, last_key)
+         when index < state.visible_first || index >= state.visible_last_exclusive ->
+         anchor = Journal_view.View.Native_list.Center
+         && section = string_of_int day && key = last_key
+       | _ ->
+         let first_older =
+           Rrbvec.find_map
+             (fun slot ->
+                match slot with
+                | Top_level entry when Journal_model.journal_day entry.block < day ->
+                  Some (string_of_int (Journal_model.journal_day entry.block), slot_key slot)
+                | Feed_continuation _ -> Some ("older-days", slot_key slot)
+                | _ -> None)
+             state.slots
+         in
+         anchor = Journal_view.View.Native_list.Top && first_older = Some (section, key)
+  ;;
+
   let postcond state event { next; effects } =
     let pending = pending_request state in
     let idle = pending_request next = None in
     let same_rows = state.slots == next.slots in
-    let retains_scroll =
+    let valid_scroll =
       match event with
       | Request_top | Request_jump_down | Cancel_scroll | Complete_scroll _ | Prepend_timeline_entry _ -> true
+      | Apply_feed _ | Apply_timeline_entry_page _ | Replace_timeline_entry_page _ ->
+        same_scroll state next
+        || (match state.jump_day, scroll_target state, scroll_target next with
+            | Some day, None, Some (token, section, key, anchor, true) ->
+              next.jump_day = None
+              && token = Int64.succ (scroll_generation state)
+              && scroll_generation next = token
+              && scroll_outcome next = None
+              && valid_jump_target next day section key anchor
+            | _ -> false)
       | _ -> same_scroll state next
     in
     let expected_day = match event with Reset { today } | Set_today { today } -> today | _ -> today state in
     effects = []
     && today next = expected_day
     && (idle || next_request next = None)
-    && retains_scroll
+    && valid_scroll
     && match event with
        | Reset _ ->
          idle && next_request next = None && not (has_retained next) && retained_slot_count next = 0
@@ -2314,8 +2354,11 @@ module Test = struct
          scroll_generation next = token && scroll_outcome next = None
          && first_visible_index next = 0
          && Option.fold ~none:true ~some:(fun (active, _, _, _, _) -> active = token) (scroll_target next)
-       | Replace_block _ | Remove_block _ | Replace_timeline_entry _
-       | Replace_timeline_entry_page _ -> true
+       | Replace_timeline_entry_page { page; _ } ->
+         (match pending with
+          | Some (_, Day { day; _ }) when day = page.day -> idle
+          | _ -> pending_request next = pending && same_scroll state next)
+       | Replace_block _ | Remove_block _ | Replace_timeline_entry _ -> true
   ;;
 
   let fixture_day = 20260809
