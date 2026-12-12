@@ -6,8 +6,8 @@
 
 static journal_background_wakeup_callback wakeup;
 static journal_background_outcome_callback outcome;
-static int32_t starts, pumps, expires, wake_delay = -1;
-static int64_t delivered, expired, result_id;
+static int32_t starts, pumps, expires, wake_delay = -1, expiration_delay;
+static int64_t delivered, active, expired, result_id;
 static int32_t result_success, result_delay;
 static int reject_delivery;
 
@@ -27,13 +27,18 @@ int32_t journal_ocaml_background_start(
 int32_t journal_ocaml_background_deliver(int64_t task_id) {
   assert(pthread_main_np() && task_id > delivered);
   delivered = task_id;
-  return !reject_delivery;
+  if (reject_delivery) return 0;
+  active = task_id;
+  return 1;
 }
 
-void journal_ocaml_background_expire(int64_t task_id) {
+int32_t journal_ocaml_background_expire(int64_t task_id) {
   assert(pthread_main_np());
   ++expires;
   expired = task_id;
+  if (active != task_id) return JOURNAL_BACKGROUND_EXPIRATION_IGNORED;
+  active = 0;
+  return expiration_delay;
 }
 
 void journal_ocaml_background_pump(void) {
@@ -59,6 +64,7 @@ static void *worker_wakeup(void *ignored) {
 
 void fixture_queue_outcome(int64_t task_id, int32_t success, int32_t delay) {
   assert(pthread_main_np());
+  if (active == task_id) active = 0;
   result_id = task_id;
   result_success = success;
   result_delay = delay;
@@ -77,3 +83,4 @@ int64_t fixture_delivered(void) { return delivered; }
 int64_t fixture_expired(void) { return expired; }
 void fixture_reject_delivery(void) { reject_delivery = 1; }
 void fixture_set_wake_delay(int32_t delay) { wake_delay = delay; }
+void fixture_set_expiration_delay(int32_t delay) { expiration_delay = delay; }
