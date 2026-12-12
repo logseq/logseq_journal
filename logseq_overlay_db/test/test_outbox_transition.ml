@@ -175,6 +175,64 @@ let outbox_transport_contract () =
        |> QCheck.Test.check_exn ~rand:(Random.State.make [| 0x4f5554 |]))
     scenarios;
   let config, durable = config (batch [ frozen ]) in
+  let check_batch label config request members expected =
+    let state = Result.get_ok (Test.initial config) in
+    let admitted = begin_request state request in
+    let event = Transition.Captured (batch members) in
+    let result = Test.step admitted.next event in
+    Alcotest.(check bool) (label ^ " effect") true (expected result.effects);
+    Alcotest.(check bool)
+      (label ^ " contract")
+      true
+      (Test.precond admitted.next event && Test.postcond admitted.next event result)
+  in
+  let denied = function
+    | [ Transition.Deny (Outbox_transition_invalid _) ] -> true
+    | _ -> false
+  in
+  let current =
+    { config with checkpoint = at 3; checkpoint_checksum = "checksum:v1:current" }
+  in
+  let barrier = { through = at 3; checksum = checksum current.checkpoint_checksum } in
+  check_batch
+    "nested acceptance checksum"
+    current
+    (Accept_group { batch_id; barrier })
+    [ { frozen with
+        baseline = Some (at 1)
+      ; count = Some 3
+      ; observed_origin = Some (at 2)
+      }
+    ]
+    denied;
+  let partition =
+    { accepted_prefix = []
+    ; failed_member = Some first.id
+    ; unexecuted_suffix = [ second.id ]
+    ; acceptance_barrier = None
+    ; missing_uuids = []
+    ; diagnostics = []
+    }
+  in
+  check_batch
+    "dependent suffix with tied sequences"
+    config
+    (Reject_group
+       { batch_id; resolution = Definitive { reason = Missing_dependencies; partition } })
+    [ { (submitted ~count:2 first) with introduces = [ id 10 ] }
+    ; { (submitted ~count:2 second) with sequence = first.sequence; requires = [ id 10 ] }
+    ]
+    (function
+      | [ Apply (Reject_definitive { accepted = []; blocked; resend = []; _ }) ] ->
+        blocked = [ first.id; second.id ]
+      | _ -> false);
+  let other = Result.get_ok (Submission_batch_id.of_string "submission-batch:v1:other") in
+  check_batch
+    "cross-batch retry"
+    config
+    (Retry_group batch_id)
+    [ { frozen with transport = Submitted other } ]
+    denied;
   let prepare_retry config =
     let state = Result.get_ok (Test.initial config) in
     let admitted = begin_request state (Retry_group batch_id) in
