@@ -1661,6 +1661,23 @@ let test_initial_feed_resumes_waiting_jump () =
     (Timeline.pending_request waiting = Some (1L, Timeline.Feed { cursor = None })
      && Timeline.scroll_target waiting = None)
     "downward jump must wait behind the initial feed";
+  let replaced =
+    Timeline.begin_request waiting ~generation:2L (Feed { cursor = None })
+    |> fun state ->
+    Timeline.replace_timeline_entry_page state ~page:(page day "Today") (timeline_page [ first; last ])
+  in
+  List.iter
+    (fun event ->
+       let transition = Timeline.Test.step replaced event in
+       require
+         (transition.next == replaced && Timeline.Test.postcond replaced event transition)
+         "rejected %s resumed a waiting jump from %s to %s"
+         (Timeline.Test.show_input_event event)
+         (Timeline.Test.show replaced)
+         (Timeline.Test.show transition.next))
+    [ Timeline.Apply_feed { generation = 1L; feed = feed [] }
+    ; Timeline.Apply_timeline_entry_page { generation = 2L; value = timeline_page [] }
+    ];
   let event =
     Timeline.Apply_feed { generation = 1L; feed = feed [ day_feed day "Today" [ first; last ] ] }
   in

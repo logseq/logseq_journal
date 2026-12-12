@@ -2091,16 +2091,22 @@ let complete_scroll state ~token ~outcome =
 ;;
 
 let step state event =
+  let resume_after_completion updated =
+    match state.pending, updated.pending with
+    | Some _, None -> continue_jump updated
+    | _ -> updated
+  in
   let next =
     match event with
     | Reset { today } -> reset state ~today
     | Set_today { today } -> set_today state ~today
     | Begin_request { generation; request } -> begin_request state ~generation request
-    | Apply_feed { generation; feed } -> continue_jump (apply_feed state ~generation feed)
+    | Apply_feed { generation; feed } ->
+      resume_after_completion (apply_feed state ~generation feed)
     | Refresh_feed { generation; complete; feed } ->
       refresh_feed state ~generation ~complete feed
     | Apply_timeline_entry_page { generation; value } ->
-      continue_jump (apply_timeline_entry_page state ~generation value)
+      resume_after_completion (apply_timeline_entry_page state ~generation value)
     | Fail_feed_request { generation } -> fail_feed_request state ~generation
     | Fail_day_request { generation; day; stale_cursor; message } ->
       fail_day_request state ~generation ~day ~stale_cursor ~message
