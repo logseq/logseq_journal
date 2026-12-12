@@ -261,24 +261,26 @@ LUI_EXPORT int32_t journal_ocaml_background_deliver(int64_t task_id) {
   return accepted;
 }
 
-static void expire_background_locked(int64_t task_id) {
+static int32_t expire_background_locked(int64_t task_id) {
   CAMLparam0();
-  CAMLlocal1(task);
+  CAMLlocal2(task, result);
   const value *expire = caml_named_value("journal_ocaml_background_expire");
-  if (expire != NULL) {
-    task = caml_copy_int64(task_id);
-    value result = caml_callback_exn(*expire, task);
-    if (Is_exception_result(result))
-      report_ocaml_exception("journal_ocaml_background_expire", classify_exception(result));
+  if (expire == NULL) CAMLreturnT(int32_t, JOURNAL_BACKGROUND_EXPIRATION_IGNORED);
+  task = caml_copy_int64(task_id);
+  result = caml_callback_exn(*expire, task);
+  if (Is_exception_result(result)) {
+    report_ocaml_exception("journal_ocaml_background_expire", classify_exception(result));
+    CAMLreturnT(int32_t, JOURNAL_BACKGROUND_EXPIRATION_IGNORED);
   }
-  CAMLreturn0;
+  CAMLreturnT(int32_t, Int_val(result));
 }
 
-LUI_EXPORT void journal_ocaml_background_expire(int64_t task_id) {
-  if (background_outcome == NULL) return;
+LUI_EXPORT int32_t journal_ocaml_background_expire(int64_t task_id) {
+  if (background_outcome == NULL) return JOURNAL_BACKGROUND_EXPIRATION_IGNORED;
   caml_leave_blocking_section();
-  expire_background_locked(task_id);
+  int32_t result = expire_background_locked(task_id);
   caml_enter_blocking_section();
+  return result;
 }
 
 static int32_t background_wake_delay_locked(void) {
