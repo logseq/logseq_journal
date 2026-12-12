@@ -916,7 +916,6 @@ type event =
       }
   | Background_granted of background_grant
   | Background_expired of background_task
-  | Background_work_completed of background_task
   | Graph_detached of graph_scope * (unit, string) result
   | Mirror_deleted of mirror_deletion * (unit, string) result
   | Mirror_inspected of mirror_inspection
@@ -1035,7 +1034,12 @@ type graph_session =
   ; saved_closed : bool
   }
 
-type lease = { task : background_task; deadline_timer : timer_id }
+type lease =
+  { task : background_task
+  ; deadline_timer : timer_id
+  (* A reconnect must settle its own opening pull. *)
+  ; caught_up_on : connection_scope option
+  }
 type execution = Foreground | Suspended | Background of lease
 
 type t =
@@ -1970,6 +1974,10 @@ let has_blocked_submissions sync =
     (Overlay.sync_view_submissions sync)
 ;;
 
+let queued_submission_eligible (item : Overlay.submission_descriptor) =
+  item.state = Overlay.Queued && item.dependency_eligible
+;;
+
 let blocked_changes_message =
   "Some local changes could not be synced and are not included in the journal. They \
    remain stored on this device. Do not delete the local graph copy."
@@ -2084,8 +2092,7 @@ let plan_submission core =
            in
            let ids =
              descriptors
-             |> List.filter (fun (item : Overlay.submission_descriptor) ->
-               item.state = Overlay.Queued && item.dependency_eligible)
+             |> List.filter queued_submission_eligible
              |> take core.config.limits.submission_batch_size []
            in
            if ids = []
@@ -2197,10 +2204,20 @@ let request_pull ?through ?(force = false) core =
   | _ -> unchanged core
 ;;
 
+let record_background_catch_up core connection cursor =
+  match core.execution, core.pull_owner with
+  | Background lease, Some owner
+    when owner.pull_connection = connection
+         && not (pull_target_pending core connection.graph cursor) ->
+    { core with execution = Background { lease with caught_up_on = Some connection } }
+  | _ -> core
+;;
+
 let pull_no_progress core (connection : connection_scope) =
   let cursor =
     Option.value core.public_state.snapshot.applied_server_t ~default:Server_cursor.zero
   in
+  let core = record_background_catch_up core connection cursor in
   let core = { core with pull_owner = None } in
   if not (pull_target_pending core connection.graph cursor)
   then unchanged { core with pull_retry_delay = 1. }
@@ -2674,6 +2691,7 @@ let authoritative_applied core (result : authoritative_commit_result) =
       | None -> None
     in
     let queued = core.queued_authoritative_batch in
+    let core = record_background_catch_up core result.request.scope applied_server_t in
     let core =
       set_snapshot
         { core with
@@ -3585,8 +3603,7 @@ let step_graph core event =
       (match core.current_graph_scope with
        | None -> unchanged core
        | Some graph -> start_websocket core graph)
-    | Background_granted _ | Background_expired _ | Background_work_completed _ ->
-      unchanged core
+    | Background_granted _ | Background_expired _ -> unchanged core
     | Timeline_presented scope ->
       if not (timeline_scope_is_current core scope)
         || core.public_state.snapshot.startup.local_access<>Local_available
@@ -4899,6 +4916,32 @@ let finish_background core (lease : lease) result =
   { stopped with effects = stopped.effects @ [ Publish (Background_finished (lease.task, result)) ] }
 ;;
 
+let background_idle core lease =
+  let sync_phase = core.public_state.snapshot.sync_phase in
+  (sync_phase = Current || sync_phase = Paused)
+  && core.websocket_live
+  && (match core.websocket_owner with
+      | Some { phase = Open; physical_scope } ->
+        lease.caught_up_on = Some physical_scope && connection_is_current core physical_scope
+      | _ -> false)
+  && not (pull_in_progress core)
+  && Option.is_none core.queued_authoritative_batch
+  && Option.is_none core.pending_sync_inspection
+  && Option.is_none core.pending_outbox_transition
+  && Option.is_none core.submission_owner
+  && Option.exists
+       (fun sync ->
+         List.for_all
+           (fun (item : Overlay.submission_descriptor) ->
+              match item.state with
+              | Queued -> not (queued_submission_eligible item)
+              | Submitted _ | Accepted_pending_authoritative _ | Stale_rejected_pending_authoritative _ ->
+                false
+              | Blocked -> true)
+           (Overlay.sync_view_submissions sync))
+       core.sync_view
+;;
+
 let new_background_task core (task : background_task) =
   Option.for_all (fun previous -> task.task_id > previous) core.last_background_task
   && background_target_current core task
@@ -4937,29 +4980,22 @@ let step_execution core event =
     else
       let deadline_timer = core.next_effect_id in
       let core =
-        { core with execution = Background { task; deadline_timer }; next_effect_id = deadline_timer + 1 }
+        { core with execution = Background { task; deadline_timer; caught_up_on = None }
+        ; next_effect_id = deadline_timer + 1
+        }
       in
       let timer = { id = deadline_timer; scope = effect_scope_of_graph task.graph; delay_seconds } in
       let opening = enforce_websocket_owner core (start_websocket core task.graph) in
       { opening with effects = Run (Schedule_timer timer) :: opening.effects }
   | Background lease, Background_expired task when task = lease.task ->
     finish_background core lease System_expired
-  | Background lease, Background_work_completed task
-    when task = lease.task
-         && core.public_state.snapshot.sync_phase = Current
-         && core.websocket_live
-         && Option.is_none core.pending_sync_inspection
-         && Option.is_none core.pending_outbox_transition
-         && Option.is_none core.submission_owner
-         && not (pull_in_progress core) ->
-    finish_background core lease Completed
   | Background lease, Timer_elapsed id when id = lease.deadline_timer ->
     finish_background core lease Soft_deadline_elapsed
   | (Suspended | Background _), Background_expired task when new_background_task core task ->
     unchanged { core with last_background_task = Some task.task_id }
   | Background _, Background_granted { task; _ } when new_background_task core task ->
     unchanged { core with last_background_task = Some task.task_id }
-  | _, (Background_granted _ | Background_expired _ | Background_work_completed _) ->
+  | _, (Background_granted _ | Background_expired _) ->
     unchanged core
   | Background lease, (Shutdown | Restore_local_account _ | Account_authenticated { user_id = None }) ->
     continue (finish_background core lease Revoked) (fun core -> step_host core event)
@@ -4967,11 +5003,14 @@ let step_execution core event =
     continue (finish_background core lease Revoked) (fun core -> step_host core event)
   | Background lease, Online_cancelled scope when startup_scope_is_current core scope ->
     continue (finish_background core lease Revoked) (fun core -> step_host core event)
-  | Background lease, _ ->
+  | Background _, _ ->
     let transition = step_host core event in
-    if background_target_current transition.next lease.task
-    then transition
-    else continue transition (fun core -> finish_background core lease Revoked)
+    (match transition.next.execution with
+     | Background lease when not (background_target_current transition.next lease.task) ->
+       continue transition (fun core -> finish_background core lease Revoked)
+     | Background lease when background_idle transition.next lease ->
+       continue transition (fun core -> finish_background core lease Completed)
+     | _ -> transition)
   | (Foreground | Suspended), _ -> step_host core event
 ;;
 
@@ -5025,7 +5064,6 @@ module Machine : Stm_spec.S
     | Foreground_changed _ -> "Foreground_changed"
     | Background_granted _ -> "Background_granted"
     | Background_expired _ -> "Background_expired"
-    | Background_work_completed _ -> "Background_work_completed"
     | Graph_detached _ -> "Graph_detached"
     | Mirror_deleted _ -> "Mirror_deleted"
     | Mirror_inspected _ -> "Mirror_inspected"

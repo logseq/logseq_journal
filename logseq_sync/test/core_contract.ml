@@ -6101,16 +6101,17 @@ let background_execution_lease () =
       graph = { task.graph with graph_generation = task.graph.graph_generation + 1 } });
   let opened = Core.step admitted.next (Core.Websocket_opened connection) in
   check_pull_count "background socket pulls without Timeline" 1 opened.effects;
-  inert "normal completion cannot overtake catch-up" opened.next (Core.Background_work_completed task);
-  let current = pull_response opened.next connection ~after:0 0 in
+  check_finished "opening the socket does not finish catch-up" [] opened.effects;
+  let catch_up = Core.Websocket_message (connection, Protocol.Server.Pull_ok
+    { t = server_cursor_of_int 0; checksum = None; txs = [] }) in
   let finished =
     [ Core.Timer_elapsed timer.id, Core.Soft_deadline_elapsed
     ; Core.Background_expired task, Core.System_expired
-    ; Core.Background_work_completed task, Core.Completed
+    ; catch_up, Core.Completed
     ]
   in
   List.iter (fun (event, result) ->
-    let stopped = Core.step current.next event in
+    let stopped = Core.step opened.next event in
     check_finished "one exact terminal outcome" [ task, result ] stopped.effects;
     websocket_retirement_required connection stopped.effects;
     List.iter (fun (late, _) -> inert "late terminal callback" stopped.next late) finished;
@@ -6121,6 +6122,40 @@ let background_execution_lease () =
          }));
     inert "task cannot be granted again" stopped.next grant_event)
     finished;
+  let inspected = Core.step opened.next (Core.Local_graph_outbox_changed task.graph) in
+  let caught_up = Core.step inspected.next catch_up in
+  check_finished "catch-up waits for the outbox inspection" [] caught_up.effects;
+  let outbox = Pure_reducer_bad_case_support.pending_submission_fixture () in
+  let submitted = List.hd (Overlay.sync_view_submissions outbox.result_sync) in
+  let queued = recovery_sync outbox.result_sync 1 [ { submitted with state = Overlay.Queued } ] in
+  let planned = Core.step caught_up.next (Core.Sync_inspected { scope = task.graph; sync = queued }) in
+  let submit_request = recovery_request planned.effects in
+  check_finished "queued edit waits for the submission write" [] planned.effects;
+  let sent = Core.step planned.next
+    (recovery_commit submit_request outbox.result_sync outbox.commit.submission_batch) in
+  check_finished "persisted submission waits for the server" [] sent.effects;
+  let response = Core.step sent.next (Core.Websocket_message (connection, Protocol.Server.Tx_batch_ok
+    { t = server_cursor_of_int 1; checksum = Some "0123456789abcdef" })) in
+  let accept_request = recovery_request response.effects in
+  check_finished "server acceptance waits for the outbox transition" [] response.effects;
+  let batch_id = Overlay.submission_batch_id (Option.get outbox.commit.submission_batch) in
+  let accepted = recovery_sync queued 2 [ { submitted with state = Overlay.Accepted_pending_authoritative batch_id } ] in
+  let pull = Core.step response.next (recovery_commit accept_request accepted None) in
+  let applying = pull_response pull.next connection ~after:0 1 in
+  let write = authoritative_request applying.effects in
+  check_finished "authoritative response waits for the durable commit" [] applying.effects;
+  let sync = recovery_sync accepted ~checkpoint:1 3 [] in
+  let complete = recovery_apply applying.next write sync in
+  check_finished "outbox completes after the durable commit" [ task, Core.Completed ] complete.effects;
+  websocket_retirement_required connection complete.effects;
+  check_finished "duplicate durable commit cannot finish the task again" []
+    (recovery_apply complete.next write sync).effects;
+  let expired = Core.step applying.next (Core.Background_expired task) in
+  check_finished "expiration wins while the commit is in flight" [ task, Core.System_expired ] expired.effects;
+  let committed = recovery_apply expired.next write sync in
+  check_finished "late durable commit cannot finish the expired task" [] committed.effects;
+  Alcotest.(check (option cursor_testable)) "late commit retains its durable cursor"
+    (Some (server_cursor_of_int 1)) (Core.state committed.next).snapshot.applied_server_t;
   let signed_out = Core.step admitted.next (Core.Account_authenticated { user_id = None }) in
   check_finished "sign-out revokes the lease" [ task, Core.Revoked ] signed_out.effects;
   websocket_retirement_required connection signed_out.effects;
@@ -6140,6 +6175,11 @@ let background_execution_lease () =
   let opened = Core.step admitted.next (Core.Websocket_opened old) in
   let received = pull_response opened.next old ~after:0 1 in
   let commit = authoritative_request received.effects in
+  check_finished "opening catch-up waits for remote changes to commit" [] received.effects;
+  let sync = recovery_sync fixture.attachment.sync ~checkpoint:1 1 [] in
+  let complete = recovery_apply received.next commit sync in
+  check_finished "durable opening catch-up completes an empty outbox"
+    [ grant_online.task, Core.Completed ] complete.effects;
   let taken = Core.step received.next (Core.Foreground_changed
     { foreground = true; lifecycle_generation = 2L }) in
   check_finished "foreground revokes the lease" [ grant_online.task, Core.Revoked ] taken.effects;
@@ -6150,7 +6190,6 @@ let background_execution_lease () =
   let retired = Core.step taken.next (Core.Websocket_retired old) in
   Alcotest.(check int) "retirement alone cannot overtake a durable write" 0
     (List.length (websocket_starts retired.effects));
-  let sync = recovery_sync fixture.attachment.sync ~checkpoint:1 1 [] in
   let committed = recovery_apply retired.next commit sync in
   let replacement = recovery_connection committed.effects in
   let reopened = Core.step committed.next (Core.Websocket_opened replacement) in
