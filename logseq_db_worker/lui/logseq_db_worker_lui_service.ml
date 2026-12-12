@@ -842,9 +842,8 @@ let diagnostic_asset_notice notice =
   | _ -> None
 ;;
 
-let publish context =
+let publish context ~graph_scopes =
   let latest : state option ref = ref None in
-  let resident_scopes = ref [] in
   let owner = ref None in
   let reports = ref [] in
   let with_reports (state : state) =
@@ -894,7 +893,7 @@ let publish context =
     (match output with
      | State_changed state ->
        let state = client_state state in
-       let state = {state with snapshot={state.snapshot with resident_scopes= !resident_scopes}} in
+       let state = {state with snapshot={state.snapshot with resident_scopes=graph_scopes ()}} in
        let scope = state.snapshot.startup.account_generation, state.snapshot.startup.graph_generation in
        if !owner <> Some scope then reports := [];
        owner := Some scope;
@@ -906,7 +905,6 @@ let publish context =
          ~topic:bootstrap_topic
          (Bootstrap_progress (bootstrap_progress progress))
      | Resident_scopes_changed scopes ->
-       resident_scopes:=scopes;
        (match !latest with None->() | Some state->
          let state={state with snapshot={state.snapshot with resident_scopes=scopes}} in
          latest:=Some state;emit state)
@@ -1130,6 +1128,7 @@ let build_service ?cognito ~(dependencies : dependencies) () =
     ~init:(fun context config ->
       let sw = Journal_worker.Session_context.switch context in
       let event_sink = ref (fun (_ : Pure.event) -> ()) in
+      let graph_scopes = ref (fun () -> []) in
       let asset_diagnostic_sink =
         ref (fun ~scope:_ ~operation:_ ~request_operation:_
                  (_ : Logseq_db_types.Failure_diagnostic.t) -> ()) in
@@ -1229,7 +1228,7 @@ let build_service ?cognito ~(dependencies : dependencies) () =
                 ~config
                 ~overlay:dependencies.overlay
                 ~sync_runner:selected_sync_runner
-                ~publish:(publish context)
+                ~publish:(publish context ~graph_scopes:(fun () -> !graph_scopes ()))
             with
             | Error error -> Error (worker_dependency_error_message error)
             | Ok runner_dependencies ->
@@ -1237,6 +1236,9 @@ let build_service ?cognito ~(dependencies : dependencies) () =
                | Error (Db.Invalid_create message) -> Error message
                | Ok worker ->
                  event_sink := Db.post worker;
+                 (* Include the selected graph even for catalogs saved before
+                    multi-graph residency. Sample on the worker domain. *)
+                 graph_scopes := (fun () -> Db.graph_scopes worker);
                  asset_diagnostic_sink := Db.report_asset_diagnostic worker;
                  let auth_seen = ref false in
                  let auth_sequence = ref 0

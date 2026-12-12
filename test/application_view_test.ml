@@ -4620,13 +4620,35 @@ let run_favorites_native_visibility
                  (Atomic.get acquire_entered)
              | `Late | `Late_graph -> assert false
              | `Disposed ->
-               ignore (hooks.dispose ());
-               Logseq_db_worker_lui.Journal_worker_runtime.stop (Option.get !client);
-               Alcotest.(check bool)
-                 "disposing closes Worker resource owner"
-                 true
-                 (Atomic.get shutdown_called);
-               Alcotest.(check int) "disposing removes native root" 0 (hooks.root_node ())
+               let module Session = Logseq_db_worker_lui.Journal_worker_session in
+               let config = Journal_startup.decode (Bytes.of_string startup) |> Result.get_ok in
+               let session = Session.acquire Headless service config |> Result.get_ok in
+               Fun.protect
+                 ~finally:(fun () ->
+                   Atomic.set coordination_release_allowed true;
+                   Session.release session Headless)
+                 (fun () ->
+                   settle_worker ();
+                   let registration = Option.get (Atomic.get coordination_registration) in
+                   Atomic.set coordination_release_entered false;
+                   Atomic.set coordination_release_allowed false;
+                   ignore (hooks.dispose ());
+                   wait "disposal admits unregister before any headless pump"
+                     (fun () -> Atomic.get coordination_release_entered);
+                   Alcotest.(check int) "disposing removes native root" 0 (hooks.root_node ());
+                   let released = ref false in
+                   let unsubscribe = Session.subscribe session ~wakeup:ignore (function
+                     | W.Response { outcome = Completed (Service.Coordination_released id); _ }
+                       when id = registration -> released := true
+                     | _ -> ()) in
+                   Fun.protect ~finally:unsubscribe (fun () ->
+                     Atomic.set coordination_release_allowed true;
+                     wait "headless pump receives the exact unregister acknowledgement"
+                       (fun () -> Session.pump session; !released);
+                     Alcotest.(check bool) "coordinator retired while worker remains alive" true
+                       (Atomic.get coordination_registration = None && not (Atomic.get shutdown_called));
+                     Alcotest.(check int) "retired coordinator cannot remount the UI" 0
+                       (hooks.root_node ())))
              | `Graph ->
                push ();
                Atomic.set graph_generation 2;
@@ -9251,7 +9273,7 @@ let () =
                  ~media_navigation:`Late_graph
                  ())
         ; Alcotest.test_case
-            "disposing retained navigation closes resource owner"
+            "disposing retires coordination while headless worker stays alive"
             `Quick
             (fun () ->
                run_favorites_native_visibility

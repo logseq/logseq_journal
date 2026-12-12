@@ -13,6 +13,8 @@
 #include <caml/startup.h>
 #include <caml/threads.h>
 
+#include "journal_background_bridge.h"
+
 #if defined(_WIN32)
 #define LUI_EXPORT __declspec(dllexport)
 #else
@@ -50,6 +52,8 @@ static atomic_bool runtime_started = 0;
 static lui_patch_callback patch_callback = NULL;
 static journal_wakeup_callback wakeup_callback = NULL;
 static journal_platform_request_callback platform_request_callback = NULL;
+static _Atomic(journal_background_wakeup_callback) background_wakeup = NULL;
+static journal_background_outcome_callback background_outcome = NULL;
 
 static void report_ocaml_exception(const char *where, int reason) {
   /* Exception text may contain credentials, paths or graph content. The return
@@ -166,6 +170,16 @@ LUI_EXPORT void journal_ocaml_cognito_cancel(const char *ticket) {
   caml_release_runtime_system();
 }
 
+static void enter_or_start_runtime(void) {
+  if (!runtime_started) {
+    char *arguments[] = {"journal_lui_ocaml", NULL};
+    caml_startup(arguments);
+    runtime_started = 1;
+  } else {
+    caml_leave_blocking_section();
+  }
+}
+
 LUI_EXPORT int32_t lui_ocaml_start(
     lui_patch_callback callback,
     int32_t platform_code,
@@ -174,13 +188,7 @@ LUI_EXPORT int32_t lui_ocaml_start(
     int32_t payload_length) {
   patch_response response;
   patch_callback = callback;
-  if (!runtime_started) {
-    char *arguments[] = {"journal_lui_ocaml", NULL};
-    caml_startup(arguments);
-    runtime_started = 1;
-  } else {
-    caml_leave_blocking_section();
-  }
+  enter_or_start_runtime();
 
   const value *initialize = caml_named_value("lui_ocaml_init");
   if (initialize == NULL) {
@@ -199,6 +207,144 @@ LUI_EXPORT int32_t lui_ocaml_start(
   response = copy_patch("lui_ocaml_init", result);
   CAMLdrop;
   return release_and_deliver(response);
+}
+
+static int32_t start_background_locked(const char *data, int32_t length) {
+  CAMLparam0();
+  CAMLlocal2(payload, result);
+  const value *start = caml_named_value("journal_ocaml_background_start");
+  if (start == NULL) CAMLreturnT(int32_t, JOURNAL_BACKGROUND_START_UNAVAILABLE);
+  payload = copy_bytes(data, length);
+  result = caml_callback_exn(*start, payload);
+  if (Is_exception_result(result)) {
+    report_ocaml_exception("journal_ocaml_background_start", classify_exception(result));
+    CAMLreturnT(int32_t, JOURNAL_BACKGROUND_START_UNAVAILABLE);
+  }
+  CAMLreturnT(int32_t, Int_val(result));
+}
+
+LUI_EXPORT int32_t journal_ocaml_background_start(
+    const char *data, int32_t length, journal_background_wakeup_callback wakeup,
+    journal_background_outcome_callback outcome) {
+  if (data == NULL || length <= 0 || wakeup == NULL || outcome == NULL)
+    return JOURNAL_BACKGROUND_INVALID_CONFIG;
+  enter_or_start_runtime();
+  int32_t result = start_background_locked(data, length);
+  if (result == JOURNAL_BACKGROUND_STARTED) {
+    background_outcome = outcome;
+    atomic_store(&background_wakeup, wakeup);
+  }
+  caml_enter_blocking_section();
+  if (result == JOURNAL_BACKGROUND_STARTED) wakeup();
+  return result;
+}
+
+static int32_t deliver_background_locked(int64_t task_id) {
+  CAMLparam0();
+  CAMLlocal2(task, result);
+  const value *deliver = caml_named_value("journal_ocaml_background_deliver");
+  if (deliver == NULL) CAMLreturnT(int32_t, 0);
+  task = caml_copy_int64(task_id);
+  result = caml_callback_exn(*deliver, task);
+  if (Is_exception_result(result)) {
+    report_ocaml_exception("journal_ocaml_background_deliver", classify_exception(result));
+    CAMLreturnT(int32_t, 0);
+  }
+  CAMLreturnT(int32_t, Bool_val(result));
+}
+
+LUI_EXPORT int32_t journal_ocaml_background_deliver(int64_t task_id) {
+  if (background_outcome == NULL) return 0;
+  caml_leave_blocking_section();
+  int32_t accepted = deliver_background_locked(task_id);
+  caml_enter_blocking_section();
+  return accepted;
+}
+
+static int32_t expire_background_locked(int64_t task_id) {
+  CAMLparam0();
+  CAMLlocal2(task, result);
+  const value *expire = caml_named_value("journal_ocaml_background_expire");
+  if (expire == NULL) CAMLreturnT(int32_t, JOURNAL_BACKGROUND_EXPIRATION_IGNORED);
+  task = caml_copy_int64(task_id);
+  result = caml_callback_exn(*expire, task);
+  if (Is_exception_result(result)) {
+    report_ocaml_exception("journal_ocaml_background_expire", classify_exception(result));
+    CAMLreturnT(int32_t, JOURNAL_BACKGROUND_EXPIRATION_IGNORED);
+  }
+  CAMLreturnT(int32_t, Int_val(result));
+}
+
+LUI_EXPORT int32_t journal_ocaml_background_expire(int64_t task_id) {
+  if (background_outcome == NULL) return JOURNAL_BACKGROUND_EXPIRATION_IGNORED;
+  caml_leave_blocking_section();
+  int32_t result = expire_background_locked(task_id);
+  caml_enter_blocking_section();
+  return result;
+}
+
+static int32_t background_wake_delay_locked(void) {
+  CAMLparam0();
+  CAMLlocal1(result);
+  const value *query = caml_named_value("journal_ocaml_background_wake_delay");
+  if (query == NULL) CAMLreturnT(int32_t, -1);
+  result = caml_callback_exn(*query, Val_unit);
+  if (Is_exception_result(result)) {
+    report_ocaml_exception("journal_ocaml_background_wake_delay", classify_exception(result));
+    CAMLreturnT(int32_t, -1);
+  }
+  CAMLreturnT(int32_t, Int_val(result));
+}
+
+LUI_EXPORT int32_t journal_ocaml_background_wake_delay(void) {
+  if (background_outcome == NULL) return -1;
+  caml_leave_blocking_section();
+  int32_t seconds = background_wake_delay_locked();
+  caml_enter_blocking_section();
+  return seconds;
+}
+
+struct background_outcome {
+  int64_t task_id;
+  int32_t success, reason, next_wake_seconds;
+};
+
+static int take_background_locked(struct background_outcome *outcome) {
+  CAMLparam0();
+  CAMLlocal2(result, fields);
+  const value *pump = caml_named_value("journal_ocaml_background_pump");
+  if (pump == NULL) CAMLreturnT(int, 0);
+  result = caml_callback_exn(*pump, Val_unit);
+  if (Is_exception_result(result)) {
+    report_ocaml_exception("journal_ocaml_background_pump", classify_exception(result));
+    CAMLreturnT(int, 0);
+  }
+  if (Is_long(result)) CAMLreturnT(int, 0);
+  fields = Field(result, 0);
+  outcome->task_id = Int64_val(Field(fields, 0));
+  outcome->success = Bool_val(Field(fields, 1));
+  outcome->reason = Int_val(Field(fields, 2));
+  outcome->next_wake_seconds = Int_val(Field(fields, 3));
+  CAMLreturnT(int, 1);
+}
+
+LUI_EXPORT void journal_ocaml_background_pump(void) {
+  if (background_outcome == NULL) return;
+  struct background_outcome result;
+  while (1) {
+    caml_leave_blocking_section();
+    int available = take_background_locked(&result);
+    caml_enter_blocking_section();
+    if (!available) return;
+    background_outcome(result.task_id, result.success, result.reason, result.next_wake_seconds);
+  }
+}
+
+CAMLprim value journal_ml_background_wakeup(value unit) {
+  (void)unit;
+  journal_background_wakeup_callback wakeup = atomic_load(&background_wakeup);
+  if (wakeup != NULL) wakeup();
+  return Val_unit;
 }
 
 static int dispatch_long(const char *name, int64_t node) {

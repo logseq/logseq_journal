@@ -4,7 +4,7 @@ module Ui = Journal_view
 module V = Ui.View
 module Graph_service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
 module Worker = Logseq_db_worker_lui.Journal_worker
-module Journal_worker_runtime = Logseq_db_worker_lui.Journal_worker_runtime
+module Worker_session = Logseq_db_worker_lui.Journal_worker_session
 module Journal_worker_ids = Journal_worker_ids
 
 let initial_timeline ~today =
@@ -4120,12 +4120,13 @@ module Action_dispatch = Journal_action_dispatch.Make (struct
 type app_context =
   { app : (state, action) Lui_app.reducer_app
   ; pump : Journal_pump.t
-  ; client :
-      (Graph_service.request, Graph_service.response, Graph_service.push) Worker.client
+  ; session : Worker_session.t
   ; send_action : action -> unit
   ; apply_platform : bytes -> unit Effect.t
   ; fail_platform : int -> string -> (int64 * int64) option -> unit
   ; running : bool ref
+  ; unsubscribe_worker : unit -> unit
+  ; retire_coordination : unit -> unit
   ; release_staging : unit -> unit
   }
 
@@ -4139,13 +4140,15 @@ let report_cleanup_warning message =
 let dispose_context context =
   context.running := false;
   current_app := None;
-  Worker.Private.request_stop context.client;
   let warning operation error =
     let module D=Logseq_db_types.Failure_diagnostic in
     let detail=D.of_source ~operation:"closeDatabase" ~reason:"cleanupFailed" (Printexc.to_string error) in
     report_cleanup_warning ("journal: operation=" ^ operation ^ " " ^ D.message detail ^ "\n") in
+  (try context.retire_coordination () with error -> warning "retireCoordination" error);
+  context.unsubscribe_worker ();
   (try context.release_staging () with error -> warning "releaseDraftStaging" error);
-  (try ignore (Lui_app.dispose context.app) with error -> warning "disposeApplication" error)
+  (try ignore (Lui_app.dispose context.app) with error -> warning "disposeApplication" error);
+  Worker_session.release context.session Foreground_ui
 ;;
 
 let decode_extension_values payload =
@@ -4230,11 +4233,13 @@ let start
       ~filter_preferences
       ~initial_asset_settings
       ~share_inbox
-      ~client
+      ~session
       ~platform_code
       ~host_code
   : app_context
   =
+  let client = Worker_session.client session in
+  let reuse_headless_restore = ref true in
   let filter_preferences = ref filter_preferences in
   let graph_filter_key id =
     String.lowercase_ascii (Logseq_db_types.Graph_types.Uuid.to_string id) in
@@ -4523,7 +4528,7 @@ let start
          let previous_notice_view=ref None in
          match Coordination_host.create ~client
            ~client_id:(Wc.Uuid.of_string id |> Result.get_ok) ~managed_origin:origin ~user_id:user
-           ~enqueue:(Journal_pump.enqueue pump)
+           ~enqueue:(Journal_pump.enqueue_coordination pump)
            ~changed:(fun view->
              let notices=Coordination.changefeed_updates ~previous:!previous_notice_view view in
              let assets=Coordination.asset_updates ~previous:!previous_notice_view view in
@@ -4550,6 +4555,30 @@ let start
     Rrbvec.iter deliver !retired_coordination_hosts;
     prune_retired_coordination_hosts();
     !consumed
+  in
+  let retire_coordination () =
+    Journal_pump.retire_application pump;
+    if Worker_session.has_headless_owner session then (
+      let hosts = all_coordination_hosts () in
+      Rrbvec.iter Coordination_host.detach_ui hosts;
+      shutdown_coordination ();
+      (* Apply shutdown before abandoning the UI event subscription. A full
+         mailbox retries on a later response via the retirement subscription. *)
+      Journal_pump.drain pump;
+      let unfinished = Rrbvec.filter (fun host ->
+        Coordination.shutdown_state (Coordination_host.view host) <> Coordination.Stopped) in
+      let remaining = ref (unfinished hosts) in
+      if not (Rrbvec.is_empty !remaining) then (
+        let unsubscribe = ref ignore in
+        unsubscribe := Worker_session.subscribe session ~wakeup:ignore (function
+          | Worker.Response _ as event ->
+            Rrbvec.iter (fun host ->
+              ignore (Coordination_host.on_event host event)) !remaining;
+            Journal_pump.drain pump;
+            remaining := unfinished !remaining;
+            if Rrbvec.is_empty !remaining then !unsubscribe ()
+          | Worker.Terminal _ -> !unsubscribe ()
+          | Worker.Push _ -> ())))
   in
   let report_worker_refusal (request : Graph_service.request) (refused : Worker.send_result) =
     (* Full keeps the staged latest-authentication control intent. *)
@@ -4604,7 +4633,7 @@ let start
     Journal_worker_admission.create
       ~runtime_epoch:(Worker.runtime_epoch client)
       ~worker_generation:(Worker.worker_generation client)
-      ~send:(Worker.send client)
+      ~send:(Worker_session.send session)
       ~refused:report_worker_refusal
   in
   let worker_owners = Hashtbl.create 64 in
@@ -6950,7 +6979,11 @@ let start
         step_startup_presentation state.startup_presentation (Account(ticket,Local))}))
         ~f:(fun () -> cancel_copy();shutdown_coordination();
           coordination_account := Some (Some binding.user_id);
-          send_manager (Graph_service.Restore_local_account {user_id=binding.user_id}))
+          let reuse = !reuse_headless_restore in
+          reuse_headless_restore := false;
+          if reuse && Worker_session.restoring_headless_account session binding.user_id
+          then Effect.ignore
+          else send_manager (Graph_service.Restore_local_account {user_id=binding.user_id}))
       else unavailable ()
   in
   let revoked_online_scope = ref None in
@@ -10153,10 +10186,6 @@ let start
   let fail_platform tag reason supplied_scope =
     Journal_platform_requests.fail platform_requests ~request_tag:tag ~reason ~supplied_scope
   in
-  let context =
-    { app; pump; client; send_action; apply_platform; fail_platform; running; release_staging }
-  in
-  current_app := Some context;
   ignore (dispatch_worker Graph_service.Get_graph_state : Worker.send_result);
   let owner_of_scope (scope:Graph_service.asset_scope) : Graph_service.timeline_scope =
     {startup={account_generation=scope.account.account_generation;presentation_generation=scope.account.presentation_generation};
@@ -10185,9 +10214,12 @@ let start
             |_->notice in
           Hashtbl.replace pending_change_notices key (notice,deliver))));
   let post_worker_event event =
-    Journal_pump.enqueue pump (fun () ->
-      let coordination_consumed=route_coordination_event event in
-      match (if coordination_consumed then Journal_worker_admission.Unowned_response
+    if !running then Journal_pump.enqueue_coordination pump (fun () ->
+      (* Already delivered responses still belong to coordination retirement
+         after disposal. Only the live UI may apply their presentation effects. *)
+      let coordination_consumed = route_coordination_event event in
+      if !running then (
+      (match (if coordination_consumed then Journal_worker_admission.Unowned_response
         else Journal_worker_admission.receive worker_admission event) with
       | Dropped_envelope -> ()
       | Unowned_response ->
@@ -10236,25 +10268,23 @@ let start
                flush_media_only set_state))
           samples
       | _ -> Effect.run (deliver event));
-      progress_legacy_host_joins();!account_lifecycle_changed()
+      progress_legacy_host_joins();!account_lifecycle_changed()))
   in
-  Worker.on_event client (match defer_host_apply with
-    | None -> post_worker_event
-    | Some defer ->
-      (function
-       | Worker.Response { outcome = Completed (Graph_service.Coordination_host_applied _); _ } as event ->
-         defer (fun () -> post_worker_event event)
-       | event -> post_worker_event event));
-
-  (* The worker fires the wakeup on its own domain whenever output lands;
-     enqueueing hops through the host wakeup onto the UI thread. An OCaml
-     Condition waiter thread would deadlock against the worker domain (the
-     woken waiter holds the output mutex while blocked on its domain lock
-     which the UI thread holds inside its runloop). *)
-  Worker.Private.set_output_wakeup client (fun () ->
-    Journal_pump.enqueue pump (fun () -> ()));
-  (* Kick once to drain any output emitted before the wakeup was installed. *)
-  Journal_pump.enqueue pump (fun () -> ());
+  let unsubscribe_worker =
+    Worker_session.subscribe session ~wakeup:Journal_bridge.wakeup
+      (match defer_host_apply with
+       | None -> post_worker_event
+       | Some defer ->
+         (function
+          | Worker.Response { outcome = Completed (Graph_service.Coordination_host_applied _); _ } as event ->
+            defer (fun () -> post_worker_event event)
+          | event -> post_worker_event event))
+  in
+  let context =
+    { app; pump; session; send_action; apply_platform; fail_platform; running
+    ; release_staging; retire_coordination; unsubscribe_worker }
+  in
+  current_app := Some context;
   ignore
     (Thread.create
        (fun () ->
@@ -10269,16 +10299,6 @@ let start
   if not (Lui_app.start app) then failwith "application.mount.failed";
   ignore (Lui_app.flush app);
   context
-;;
-
-let decode_config payload =
-  match Journal_startup.decode payload with
-  | Ok startup ->
-    let (Managed_sync { base_url }) = startup.Logseq_db_worker.Config.target in
-    managed_sync_origin := base_url;
-    draft_support_directory := Some startup.application_support_directory;
-    Ok startup
-  | Error error -> Error (Journal_startup.Error.to_string error)
 ;;
 
 let create
@@ -10298,16 +10318,16 @@ let create
     let initial_asset_settings, payload = Journal_asset_settings.unwrap_startup payload in
     let filter_preferences, payload = Timeline_filter_preferences.unwrap_startup payload in
     let share_inbox, payload = Journal_platform.Share_inbox.unwrap_startup payload in
-    (match decode_config (Bytes.of_string payload) with
-     | Error source -> raise (Journal_bridge.initialization_failure Decode_startup source)
+    (match Journal_startup.decode (Bytes.of_string payload) with
+     | Error error ->
+       raise (Journal_bridge.initialization_failure Decode_startup (Journal_startup.Error.to_string error))
      | Ok config ->
-       let runtime_epoch =
-         Journal_worker_ids.Runtime.Epoch.of_int64
-           (Int64.of_float (Unix.gettimeofday () *. 1e6))
-       in
-       (match Journal_worker_runtime.start ~runtime_epoch service config with
+       (match Worker_session.acquire Foreground_ui service config with
         | Error source -> raise (Journal_bridge.initialization_failure Start_worker source)
-        | Ok client ->
+        | Ok session ->
+          let (Managed_sync { base_url }) = config.Logseq_db_worker.Config.target in
+          managed_sync_origin := base_url;
+          draft_support_directory := Some config.application_support_directory;
           (try
              ignore
                (start
@@ -10319,17 +10339,16 @@ let create
                   ~filter_preferences
                   ~initial_asset_settings
                   ~share_inbox
-                  ~client
+                  ~session
                   ~platform_code
                   ~host_code);
-             Option.iter (fun observe -> observe client) on_client
+             Option.iter (fun observe -> observe (Worker_session.client session)) on_client
            with
            | error ->
              let backtrace=Printexc.get_raw_backtrace () in
              (match !current_app with
-              | Some context when context.client == client -> dispose_context context
-              | _ -> ());
-             Journal_worker_runtime.stop client;
+              | Some context when context.session == session -> dispose_context context
+              | _ -> Worker_session.release session Foreground_ui);
              Printexc.raise_with_backtrace (Journal_bridge.initialization_exception error) backtrace)));
     !latest_patch
   in
@@ -10384,9 +10403,9 @@ let create
   let pump () =
     latest_patch := "";
     (match !current_app with
-     | Some { app; pump; client; _ } ->
+     | Some { app; pump; session; _ } ->
        Journal_pump.drain pump;
-       Worker.Private.deliver client ~max_events:64;
+       Worker_session.pump session;
        Journal_pump.drain pump;
        ignore (Lui_app.flush app)
      | None -> ());

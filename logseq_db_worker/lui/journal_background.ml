@@ -1,0 +1,362 @@
+module Session = Journal_worker_session
+module Service = Session.Service
+module Worker = Journal_worker
+module Sync = Logseq_sync_pure_reducer.Core
+module Cognito = Journal_cognito_session
+
+type reason =
+  | Completed
+  | Foreground_active
+  | Authentication_required
+  | Unlock_required
+  | Storage_unavailable
+  | Local_restore_failed
+  | Ineligible
+  | System_expired
+  | Deadline_elapsed
+  | Revoked
+  | Busy
+  | Worker_unavailable
+
+type next_wake = No_wake | After_seconds of int
+type outcome = { task_id : int64; reason : reason; success : bool; next_wake : next_wake }
+
+type phase =
+  | Verifying of (string, reason) result option Atomic.t
+  | Restoring of { user_id : string; after_generation : int option }
+  | Reconciling of
+      { graph : Sync.graph_scope
+      ; request_id : Journal_worker_ids.Worker.request_id
+      ; mutable acknowledged : bool
+      }
+  | Granted of Sync.background_task
+
+type delivery =
+  { task_id : int64
+  ; soft_deadline : float
+  ; authority_generation : int64
+  ; live : bool Atomic.t
+  ; mutable phase : phase
+  }
+
+type t =
+  { session : Session.t
+  ; cognito : Cognito.t
+  ; origin : string
+  ; load_binding : unit -> ((string * string) option, Cognito.error) result
+  ; monotonic_now : unit -> float
+  ; wakeup : unit -> unit
+  ; mutable active : delivery option
+  ; mutable last_delivered : int64
+  ; mutable pending_expiration : Sync.background_task option
+  ; mutable credential_owner : int64 option
+  ; mutable worker_terminal : bool
+  ; mutable unsubscribe : unit -> unit
+  ; mutable stopped : bool
+  ; outcomes : outcome Queue.t
+  }
+
+let session t = t.session
+let take_outcome t = Queue.take_opt t.outcomes
+let monotonic_now () = Int64.to_float (Mtime_clock.elapsed_ns ()) *. 1e-9
+
+(* Include local startup in the run budget and reserve time for retirement. *)
+let run_budget_seconds = 20.
+let normal_wake = After_seconds 900
+
+let recommended_next_wake t =
+  if t.stopped || t.worker_terminal || Worker.Private.is_stopping (Session.client t.session)
+  then No_wake
+  else if Option.exists (fun state -> state.Service.snapshot.startup.authenticated)
+      (Session.manager t.session)
+  then normal_wake
+  else No_wake
+;;
+
+let decision = function
+  | Completed | Foreground_active -> true, normal_wake
+  | Storage_unavailable | Local_restore_failed | System_expired | Deadline_elapsed | Busy
+  | Worker_unavailable -> false, After_seconds 300
+  | Authentication_required | Unlock_required | Ineligible | Revoked -> false, No_wake
+;;
+
+let report t task_id reason =
+  let success, next_wake = decision reason in
+  Queue.add { task_id; reason; success; next_wake } t.outcomes;
+  t.wakeup ()
+;;
+
+let finish t (delivery : delivery) reason =
+  Atomic.set delivery.live false;
+  t.active <- None;
+  report t delivery.task_id reason
+;;
+
+let post t command = Session.send t.session (Service.Client_command command)
+
+let flush_expiration t =
+  Option.iter (fun task ->
+    match post t (Background_expired task) with
+    | Accepted _ | Stopping -> t.pending_expiration <- None
+    | Full | Not_ready -> ())
+    t.pending_expiration
+;;
+
+let interrupt t delivery reason =
+  (match delivery.phase with
+   | Granted task -> t.pending_expiration <- Some task; flush_expiration t
+   | Verifying _ | Restoring _ | Reconciling _ -> ());
+  finish t delivery reason
+;;
+
+let current_authority t = Cognito.authority_generation t.cognito
+
+let result_reason : Sync.background_result -> reason = function
+  | Completed -> Completed
+  | System_expired -> System_expired
+  | Soft_deadline_elapsed -> Deadline_elapsed
+  | Revoked -> Revoked
+;;
+
+let on_event t = function
+  | Worker.Push { payload = Service.Background_finished outcomes; _ } ->
+    Rrbvec.iter (fun (task, result) ->
+      match t.active with
+      | Some delivery when delivery.phase = Granted task ->
+        let reason =
+          if delivery.authority_generation <> current_authority t
+          then Revoked else result_reason result
+        in
+        finish t delivery reason
+      | _ -> ()) outcomes
+  | Response { request_id; outcome; _ } ->
+    (match t.active with
+     | Some ({ phase = Reconciling reconciliation; _ } as delivery)
+       when reconciliation.request_id = request_id ->
+       (match outcome with
+        | Completed Service.Client_command_completed -> reconciliation.acknowledged <- true
+        | _ -> finish t delivery Worker_unavailable)
+     | _ -> ())
+  | Terminal _ -> t.worker_terminal <- true
+  | _ -> ()
+;;
+
+let start ?(monotonic_now = monotonic_now) ~service ~config ~cognito ~load_binding ~wakeup () =
+  Result.map (fun session ->
+    let (Logseq_db_worker.Config.Managed_sync { base_url }) = config.Logseq_db_worker.Config.target in
+    let t =
+      { session; cognito; origin = base_url; load_binding; monotonic_now; wakeup; active = None
+      ; last_delivered = 0L; pending_expiration = None; credential_owner = None
+      ; worker_terminal = false; unsubscribe = ignore; stopped = false; outcomes = Queue.create ()
+      }
+    in
+    t.unsubscribe <- Session.subscribe session ~wakeup (on_event t);
+    Cognito.set_authority_wakeup cognito wakeup;
+    t)
+    (Session.acquire Headless service config)
+;;
+
+let verification_error = function
+  | Cognito.Cancelled -> Revoked
+  | Authentication_required -> Authentication_required
+  | Failure (`Assoc fields) ->
+    (match List.assoc_opt "category" fields with
+     | Some (`String ("storage" | "unavailable")) -> Storage_unavailable
+     | Some (`String ("invalidToken" | "invalidGrant")) -> Authentication_required
+     | _ -> Worker_unavailable)
+  | Failure _ -> Worker_unavailable
+;;
+
+let verify t =
+  let open Result in
+  let ( let* ) = bind in
+  let* binding = map_error verification_error (t.load_binding ()) in
+  let* user_id, origin = match binding with Some binding -> Ok binding | None -> Error Authentication_required in
+  if origin <> t.origin then Error Authentication_required else
+  let* user = map_error verification_error (Cognito.current_user t.cognito) in
+  if user = Some user_id then Ok user_id else Error Authentication_required
+;;
+
+let task_scope t user_id (snapshot : Service.snapshot) =
+  let matching (scope : Sync.graph_scope) =
+    Some scope.graph_id = snapshot.selected_graph
+    && scope.graph_generation = snapshot.startup.graph_generation
+    && scope.account.account_generation = snapshot.startup.account_generation
+    && scope.account.user_id = user_id
+    && Uri.equal scope.account.managed_sync_origin (Uri.of_string t.origin)
+  in
+  List.find_opt matching snapshot.resident_scopes
+;;
+
+let reconcile_for_grant t delivery user_id (snapshot : Service.snapshot) =
+  let s = snapshot.startup in
+  let unlocking =
+    match snapshot.unlock with
+    | Service.Unlock.(Unlock_challenge _ | Unlock_running _ | Unlock_bootstrapping _
+                     | Unlock_failed (Retry_password _)) -> true
+    (* Retry_preparation also represents ordinary local restore failures.
+       Use the startup facts to distinguish them from E2EE preparation. *)
+    | _ -> false
+  in
+  if unlocking || s.awaiting_e2ee_password || s.failure = Some During_e2ee
+     || s.local_access = Local_unavailable Local_key_unavailable
+  then finish t delivery Unlock_required
+  else if s.restoring_local || s.catalog_loading then ()
+  else if s.local_access = Local_unavailable Local_mirror_unavailable
+  then finish t delivery Ineligible
+  else if s.local_access = Local_unavailable Local_restore_failed
+          || s.failure = Some During_local_restore || s.failure = Some During_catalog
+  then finish t delivery Local_restore_failed
+  else if s.bootstrapping || snapshot.local_deletion <> None || snapshot.selected_graph = None
+          || s.local_access = Local_unavailable Local_catalog_unavailable
+  then finish t delivery Ineligible
+  else if s.failure <> None then finish t delivery Ineligible
+  else if s.local_access = Local_available && Option.is_some snapshot.applied_server_t then (
+    match task_scope t user_id snapshot with
+    | None -> ()
+    | Some graph ->
+      (* Reconciliation stages the account for the production token provider.
+         Local-only startup intentionally keeps interactive authentication and
+         all Timeline admission closed. *)
+      (match post t (Reconcile_authenticated_user { user_id = Some user_id }) with
+       | Stopping -> finish t delivery Worker_unavailable
+       | Full | Not_ready -> ()
+       | Accepted request_id ->
+         delivery.phase <- Reconciling { graph; request_id; acknowledged = false }))
+;;
+
+let grant t delivery graph =
+  let now = t.monotonic_now () in
+  let task : Sync.background_task =
+    { task_id = delivery.task_id; graph
+    ; lifecycle_generation = Session.lifecycle_generation t.session
+    }
+  in
+  if now >= delivery.soft_deadline then finish t delivery Deadline_elapsed
+  else
+    match post t (Background_granted { task; now; soft_deadline = delivery.soft_deadline }) with
+    | Accepted _ -> delivery.phase <- Granted task
+    | Stopping -> finish t delivery Worker_unavailable
+    | Full | Not_ready -> ()
+;;
+
+let advance t =
+  match t.active with
+  | None -> ()
+  | Some delivery when delivery.authority_generation <> current_authority t ->
+    interrupt t delivery Revoked
+  | Some delivery when t.worker_terminal -> finish t delivery Worker_unavailable
+  | Some delivery when t.monotonic_now () >= delivery.soft_deadline ->
+    interrupt t delivery Deadline_elapsed
+  | Some delivery ->
+    match delivery.phase with
+    | Granted _ -> ()
+    | _ when Session.foreground t.session -> finish t delivery Foreground_active
+    | Reconciling { graph; acknowledged = true; _ } ->
+      let still_current = Option.exists (fun state ->
+        task_scope t graph.account.user_id state.Service.snapshot = Some graph)
+        (Session.manager t.session) in
+      if still_current then grant t delivery graph else finish t delivery Revoked
+    | Reconciling _ -> ()
+    | Verifying verified ->
+      (match Atomic.get verified with
+       | None -> ()
+       | Some (Error reason) -> finish t delivery reason
+       | Some (Ok user_id) ->
+         let state = Session.manager t.session in
+         let snapshot = Option.map (fun state -> state.Service.snapshot) state in
+         if Option.exists (fun s -> Option.is_some (task_scope t user_id s)) snapshot
+         then (
+           t.credential_owner <- Some delivery.authority_generation;
+           delivery.phase <- Restoring { user_id; after_generation = None };
+           Option.iter (reconcile_for_grant t delivery user_id) snapshot)
+         else
+           match Session.restore_headlessly t.session user_id with
+           | Accepted _ ->
+             t.credential_owner <- Some delivery.authority_generation;
+             delivery.phase <- Restoring { user_id; after_generation =
+               Some (Option.fold ~none:0 ~some:(fun s -> s.Service.startup.account_generation) snapshot) }
+           | Stopping -> finish t delivery Worker_unavailable
+           | Full | Not_ready -> ())
+    | Restoring { user_id; after_generation } ->
+      Option.iter (fun state ->
+        let snapshot = state.Service.snapshot in
+        if Option.for_all (fun old -> snapshot.startup.account_generation > old) after_generation
+        then reconcile_for_grant t delivery user_id snapshot)
+        (Session.manager t.session)
+;;
+
+let pump t =
+  if not t.stopped then (
+    Session.pump t.session;
+    flush_expiration t;
+    (match t.credential_owner with
+     | Some generation when generation <> current_authority t ->
+       (* A mounted foreground owner already reconciles browser changes. *)
+       if Session.foreground t.session then t.credential_owner <- None
+       else
+         (match post t (Reconcile_authenticated_user { user_id = None }) with
+          | Accepted _ | Stopping -> t.credential_owner <- None
+          | Full | Not_ready -> ())
+     | _ -> ());
+    advance t)
+;;
+
+let deliver t ~task_id =
+  if t.stopped || task_id <= t.last_delivered then false else (
+    let soft_deadline = t.monotonic_now () +. run_budget_seconds in
+    t.last_delivered <- task_id;
+    pump t;
+    if t.worker_terminal then report t task_id Worker_unavailable
+    else if t.active <> None || t.pending_expiration <> None then report t task_id Busy
+    else if Session.foreground t.session then report t task_id Foreground_active
+    else (
+      let verified = Atomic.make None in
+      let live = Atomic.make true in
+      let wakeup () = if Atomic.get live then t.wakeup () in
+      let authority_generation = current_authority t in
+      let delivery =
+        { task_id; soft_deadline; authority_generation
+        ; live; phase = Verifying verified
+        }
+      in
+      t.active <- Some delivery;
+      (try
+         ignore (Thread.create (fun () ->
+           let result = try verify t with _ -> Error Worker_unavailable in
+           Atomic.set verified (Some result);
+           wakeup ()) ());
+         ignore (Thread.create (fun () ->
+           let rec wait () =
+             if Atomic.get live then (
+               let remaining = soft_deadline -. t.monotonic_now () in
+               if remaining <= 0. then wakeup ()
+               else (Thread.delay (min 1. remaining); wait ()))
+           in
+           wait ()) ())
+       with Sys_error _ -> finish t delivery Worker_unavailable));
+    true)
+;;
+
+let expire t ~task_id =
+  if t.stopped then None
+  else (
+    Session.pump t.session;
+    match t.active with
+    | Some delivery when delivery.task_id = task_id ->
+      let reason =
+        if delivery.authority_generation = current_authority t then System_expired else Revoked
+      in
+      interrupt t delivery reason;
+      Some (snd (decision reason))
+    | _ -> None)
+;;
+
+let stop t =
+  if not t.stopped then (
+    Option.iter (fun delivery -> interrupt t delivery Revoked) t.active;
+    t.stopped <- true;
+    Cognito.set_authority_wakeup t.cognito ignore;
+    t.unsubscribe ();
+    Session.release t.session Headless)
+;;

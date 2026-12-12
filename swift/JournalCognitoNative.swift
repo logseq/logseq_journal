@@ -196,6 +196,8 @@ private enum JournalCognitoPrimitives {
       switch request.operation {
       case "load":
         return try encoder.encode(Value(value: storage.load()))
+      case "loadBackgroundBinding":
+        return try JournalLocalAccountBindingStore.backgroundResponse()
       case "save":
         guard let record = request.record else { throw JournalCognitoError.unavailable }
         try storage.save(record)
@@ -224,6 +226,11 @@ private enum JournalCognitoPrimitives {
         issue.accountKind = .secureStorageUnavailable
       }
       return try encoder.encode(Failure(failure: .init(issue)))
+    } catch let error as JournalAccountIssue where request.operation == "loadBackgroundBinding" {
+      let category = error.kind == .secureStorageUnavailable ? "storage" : "invalidToken"
+      return try JSONSerialization.data(withJSONObject: [
+        "failure": ["category": category, "source": "bindingLoad", "reason": "unavailable"]
+      ])
     }
     return try encoder.encode(Value(value: Optional<String>.none))
   }

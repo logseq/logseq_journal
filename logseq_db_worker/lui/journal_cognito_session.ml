@@ -39,12 +39,15 @@ type t =
   ; mutable flight : flight option
   ; mutable signing_out : bool
   ; sign_in : sign_in option Atomic.t
+  ; authority_generation : int64 Atomic.t
+  ; authority_changed : (unit -> unit) Atomic.t
   }
 
 let create ~now backend =
   { backend; now; lock = Mutex.create (); changed = Condition.create ()
   ; loaded = false; tokens = None; force_refresh = false; flight = None
   ; signing_out = false; sign_in = Atomic.make None
+  ; authority_generation = Atomic.make 0L; authority_changed = Atomic.make ignore
   }
 ;;
 
@@ -276,10 +279,18 @@ let restore t =
 ;;
 
 let publish t tokens =
+  let user = Option.map (fun (token : tokens) -> token.user_id) in
+  let revoked = tokens = None || user t.tokens <> user tokens in
   t.loaded <- true;
   t.force_refresh <- false;
-  t.tokens <- tokens
+  t.tokens <- tokens;
+  if revoked then (
+    Atomic.set t.authority_generation (Int64.succ (Atomic.get t.authority_generation));
+    (Atomic.get t.authority_changed) ())
 ;;
+
+let authority_generation t = Atomic.get t.authority_generation
+let set_authority_wakeup t wake = Atomic.set t.authority_changed wake
 
 let settle t flight outcome =
   flight.outcome <- Some outcome;
@@ -555,6 +566,11 @@ let invoke operation args decode =
 ;;
 
 let unit _ = ()
+
+let load_background_binding () =
+  invoke "loadBackgroundBinding" [] (optional (fun value ->
+    utf8 "userId" value, utf8 "managedSyncOrigin" value))
+;;
 
 let production_config =
   { issuer = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_dtagLnju8"
