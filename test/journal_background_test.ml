@@ -93,10 +93,15 @@ let test_headless_and_ui () =
   let client = ref None in
   let roots = ref 0 in
   let platform_timeline = ref false in
+  let binding_requested = ref false in
   let hooks = Application.For_testing.app_with_service fixture
       ~on_client:(fun value -> client := Some value)
       ~on_platform_request:(fun request ->
-        if Bytes.length request >= 8 && Bytes.get_uint16_le request 6 = 22 then platform_timeline := true)
+        if Bytes.length request >= 8 then
+          match Bytes.get_uint16_le request 6 with
+          | 20 -> binding_requested := true
+          | 22 -> platform_timeline := true
+          | _ -> ())
       ~on_view_region:(fun _ -> incr roots) in
   let background = start () in
   let session = Background.session background in
@@ -176,6 +181,20 @@ let test_headless_and_ui () =
       unsubscribe_headless ();
       check "accept task before mirror restore fails" (deliver 3L);
       outcome ~next_wake:(After_seconds 300) 3L Local_restore_failed;
+      binding_requested := false;
+      ignore (hooks.init 2 2 payload : string);
+      let pump_ui () = ignore (hooks.pump () : string) in
+      await pump_ui "foreground requests its saved binding" (fun () -> !binding_requested);
+      let body = Printf.sprintf {|{"userId":"fixture","managedSyncOrigin":"%s"}|} origin in
+      let reply = Bytes.make (32 + String.length body) '\000' in
+      Bytes.blit_string "LJP2" 0 reply 0 4;
+      Bytes.set_uint16_le reply 4 2;
+      Bytes.set_uint16_le reply 6 21;
+      Bytes.set_int32_le reply 24 (Int32.of_int (String.length body));
+      Bytes.blit_string body 0 reply 32 (String.length body);
+      hooks.platform_response (Bytes.to_string reply);
+      await pump_ui "foreground retries the failed headless restore" (fun () -> Atomic.get restored = 3);
+      ignore (hooks.dispose () : string);
       Atomic.set hold_binding true;
       Atomic.set entered_binding false;
       check "accept task before sign-out" (deliver 4L);

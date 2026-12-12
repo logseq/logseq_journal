@@ -11,6 +11,12 @@ type subscription =
   ; event : event -> unit
   }
 
+type headless_restore =
+  { user_id : string
+  ; request_id : Journal_worker_ids.Worker.request_id
+  ; after_generation : int
+  }
+
 type t =
   { client : client
   ; service :
@@ -21,7 +27,7 @@ type t =
   ; mutable foreground : bool
   ; mutable suspend_pending : bool
   ; mutable lifecycle_generation : int64
-  ; mutable headless_account : string option
+  ; mutable headless_restore : headless_restore option
   ; mutable manager_event : event option
   ; mutable pumping : bool
   ; subscribers : subscription list Atomic.t
@@ -32,7 +38,9 @@ let next_epoch = ref 0L
 let client t = t.client
 let foreground t = t.foreground
 let lifecycle_generation t = t.lifecycle_generation
-let restoring_headless_account t user = t.headless_account = Some user
+let restoring_headless_account t user =
+  Option.exists (fun restore -> restore.user_id = user) t.headless_restore
+;;
 
 let manager t =
   match t.manager_event with
@@ -48,16 +56,44 @@ let send t request =
      t.suspend_pending <- false;
      t.lifecycle_generation <- Int64.succ t.lifecycle_generation
    | Accepted _, Client_command (Reconcile_authenticated_user { user_id })
-     when t.headless_account <> user_id ->
-     t.headless_account <- None
+     when Option.map (fun restore -> restore.user_id) t.headless_restore <> user_id ->
+     t.headless_restore <- None
+   | Accepted _, Client_command (Restore_local_account _) ->
+     t.headless_restore <- None
    | _ -> ());
   result
 ;;
 
 let restore_headlessly t user_id =
+  let after_generation =
+    Option.fold ~none:0
+      ~some:(fun state -> state.Service.snapshot.startup.account_generation)
+      (manager t)
+  in
   let result = send t (Client_command (Restore_local_account { user_id })) in
-  (match result with Accepted _ -> t.headless_account <- Some user_id | _ -> ());
+  (match result with
+   | Accepted request_id -> t.headless_restore <- Some { user_id; request_id; after_generation }
+   | _ -> ());
   result
+;;
+
+let observe_event t event =
+  match event with
+  | Worker.Push { payload = Service.Client_state_changed state; _ } ->
+    t.manager_event <- Some event;
+    let startup = state.snapshot.startup in
+    if Option.exists (fun restore -> startup.account_generation > restore.after_generation)
+         t.headless_restore
+    then (
+      match startup.local_access, startup.failure with
+      | Local_unavailable _, _ | _, Some (During_catalog | During_local_restore) ->
+        t.headless_restore <- None
+      | _ -> ())
+  | Worker.Response { request_id; outcome = (Failed _ | Cancelled | Shutdown); _ }
+    when Option.exists (fun restore -> restore.request_id = request_id) t.headless_restore ->
+    t.headless_restore <- None
+  | Worker.Terminal _ -> t.headless_restore <- None
+  | _ -> ()
 ;;
 
 let set_foreground t foreground = send t (Client_command (Set_foreground foreground))
@@ -75,14 +111,12 @@ let start service config =
   Result.map (fun client ->
     let t =
       { client; service; config; ui = false; headless = false; foreground = true
-      ; suspend_pending = false; lifecycle_generation = 0L; headless_account = None
+      ; suspend_pending = false; lifecycle_generation = 0L; headless_restore = None
       ; manager_event = None; pumping = false; subscribers = Atomic.make []
       }
     in
     Worker.on_event client (fun event ->
-      (match event with
-       | Worker.Push { payload = Service.Client_state_changed _; _ } -> t.manager_event <- Some event
-       | _ -> ());
+      observe_event t event;
       List.iter (fun subscription ->
         if Atomic.get subscription.live then subscription.event event)
         (Atomic.get t.subscribers));
