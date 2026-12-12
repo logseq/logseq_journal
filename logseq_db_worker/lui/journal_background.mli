@@ -46,7 +46,11 @@ val recommended_next_wake : t -> next_wake
     controller derives the soft deadline from the clock and its run budget.
     The caller schedules a pump on every wakeup, including while UI is absent. *)
 val deliver : t -> task_id:int64 -> bool
-val expire : t -> task_id:int64 -> unit
+
+(** Interrupts the live delivery with this ID and returns the same wake decision
+    as its queued outcome. [None] means the ID has no live delivery. *)
+val expire : t -> task_id:int64 -> next_wake option
+
 val pump : t -> unit
 val take_outcome : t -> outcome option
 val stop : t -> unit

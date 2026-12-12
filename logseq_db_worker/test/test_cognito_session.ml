@@ -230,12 +230,83 @@ let sign_out () =
     (!result = Error C.Cancelled && !(f.durable) = None && C.current_user f.owner = Ok None)
 ;;
 
+let sign_out_during_background_refresh () =
+  let open Logseq_db_worker_lui in
+  let module Background = Journal_background in
+  let module Session = Journal_worker_session in
+  let release_response = Semaphore.Binary.make false in
+  let refreshing = Atomic.make None in
+  let f = fixture ~token:(fun () ->
+    Atomic.set refreshing (Some (Thread.self ()));
+    Semaphore.Binary.acquire release_response;
+    response (token_body ())) () in
+  let config = Logseq_db_worker.Config.create
+      ~application_support_directory:"/tmp/journal-background-cognito-test"
+      ~target:(Managed_sync { base_url = "https://sync.example" })
+      ~compatibility_profile:Logseq_65_33_or_newer
+      ~response_budget_bytes:262_144 ~default_page_size:25
+    |> Result.get_ok in
+  let suspensions = Atomic.make 0 in
+  let admission_started = Atomic.make false in
+  let service = Journal_worker.Service.create ~push_topic_count:9 ~concurrency:Serial
+      ~init:(fun _ _ -> Ok ())
+      ~handle:(fun _ () request ->
+        (match request with
+         | Session.Service.Client_command (Set_foreground false) -> Atomic.incr suspensions
+         | Client_command (Restore_local_account _ | Reconcile_authenticated_user { user_id = Some _ }
+                          | Background_granted _) -> Atomic.set admission_started true
+         | _ -> ());
+        Ok Session.Service.Client_command_completed)
+      ~shutdown:ignore () in
+  let controller = Background.start ~service ~config ~cognito:f.owner
+      ~load_binding:(fun () -> Ok (Some (stored.user_id, "https://sync.example")))
+      ~wakeup:ignore () |> Result.get_ok in
+  let await label ready =
+    let deadline = Unix.gettimeofday () +. 5. in
+    let rec loop () =
+      Background.pump controller;
+      if not (ready ()) then (
+        if Unix.gettimeofday () >= deadline then A.fail label;
+        Thread.delay 0.001;
+        loop ())
+    in
+    loop ()
+  in
+  Fun.protect ~finally:(fun () ->
+    Semaphore.Binary.release release_response;
+    Background.stop controller) (fun () ->
+    await "cold worker suspends" (fun () -> Atomic.get suspensions = 1);
+    let task_id = 1L in
+    A.(check bool) "delivery accepted" true (Background.deliver controller ~task_id);
+    await "credential refresh reaches token endpoint" (fun () -> Option.is_some (Atomic.get refreshing));
+    A.(check bool) "sign-out completes while the refresh response is held" true (C.sign_out f.owner = Ok ());
+    Background.pump controller;
+    A.(check bool) "one revoked failure with no wake" true
+      (Background.take_outcome controller =
+        Some { task_id; reason = Revoked; success = false; next_wake = No_wake });
+    Semaphore.Binary.release release_response;
+    Thread.join (Option.get (Atomic.get refreshing));
+    Background.pump controller;
+    (match Session.send (Background.session controller) (Client_command (Set_foreground false)) with
+     | Accepted _ -> ()
+     | _ -> A.fail "worker refused the ordering barrier");
+    await "worker drains requests after refresh" (fun () -> Atomic.get suspensions = 2);
+    A.(check bool) "late response cannot restore the signed-out account" true
+      (!(f.durable) = None && C.current_user f.owner = Ok None);
+    A.(check bool) "no restore, account reconciliation or lease grant" false (Atomic.get admission_started);
+    A.(check bool) "no second task outcome" true (Background.take_outcome controller = None))
+;;
+
 let () =
+  at_exit Logseq_db_worker_lui.Journal_worker_runtime.For_testing.final_shutdown;
   A.run "Cognito credential owner"
     ["session",
       [ A.test_case "validate durable restore and reuse valid credentials" `Quick restore
       ; A.test_case "enforce JWT, JWKS, response and nonce contracts" `Quick validation
       ; A.test_case "share the refresh flight across foreground and worker" `Quick refresh_single_flight
       ; A.test_case "invalid grant revokes cached and durable credentials" `Quick invalid_grant
-      ; A.test_case "sign-out fences the late refresh" `Quick sign_out ]]
+      ; A.test_case "sign-out fences the late refresh" `Quick sign_out ]
+    ; "headless controller",
+      [ A.test_case "sign-out during refresh revokes background admission" `Quick
+          sign_out_during_background_refresh ]]
 ;;
