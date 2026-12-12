@@ -4102,7 +4102,11 @@ let enforce_websocket_owner before (transition : transition) =
   in
   let target_changed = before.current_graph_scope <> next.current_graph_scope in
   let next, cancelled =
-    if target_changed || (not next.foreground) || next.closed || not (network_allowed next)
+    if target_changed
+       || before.connection_generation <> next.connection_generation
+       || not next.foreground
+       || next.closed
+       || not (network_allowed next)
     then cancel_reconnect next
     else next, []
   in
@@ -4165,7 +4169,11 @@ let enforce_websocket_owner before (transition : transition) =
           || next.closed
           || not (network_allowed next))
     then
-      { next = { next with websocket_owner = Some { owner with phase = Retiring } }
+      { next =
+          { next with
+            websocket_live = false
+          ; websocket_owner = Some { owner with phase = Retiring }
+          }
       ; effects = cancelled @ effects @ [ Run (Close_websocket owner.physical_scope) ]
       }
     else { next; effects = cancelled @ effects }
@@ -4301,7 +4309,7 @@ let step_websocket core event =
     if
       core.foreground
       && (not core.closed)
-      && core.current_graph_scope = Some scope.graph
+      && connection_is_current core scope
       && core.websocket_owner = None
     then enforce_websocket_owner core (start_websocket next scope.graph)
     else unchanged next
