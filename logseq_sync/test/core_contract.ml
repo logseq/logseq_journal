@@ -5922,15 +5922,15 @@ let timeline_ticket core : Core.timeline_scope =
   { startup=startup_ticket core; graph_id=Option.get s.selected_graph
   ; graph_generation=s.startup.graph_generation }
 ;;
-let local_selected ?(encrypted=false) () =
-  let restoring = Core.step (cold_start ()) (Core.Restore_local_account {user_id="user"}) in
+let local_selected ?(encrypted=false) ?(core=cold_start ()) () =
+  let restoring = Core.step core (Core.Restore_local_account {user_id="user"}) in
   let g = if encrypted then encrypted_graph else graph in
   let cache = Core.catalog_cache ~user_id:"user" ~graphs:[g] ~selected_graph:(Some graph_id) in
   let selected = Core.step restoring.next (load_catalog_completion restoring.effects (Some cache)) in
   selected, inspect_mirror_request selected.effects
 ;;
-let local_attached () =
-  let selected, request = local_selected () in
+let local_attached ?core () =
+  let selected, request = local_selected ?core () in
   let attaching = Core.step selected.next (Core.Mirror_inspected (Core.Mirror_available request)) in
   let token = Overlay.sync_token_of_string "sync-token:v1:local-startup" |> Result.get_ok in
   let sync = Overlay.sync_view ~token ~checkpoint:(server_cursor_of_int 0) ~submissions:[] in
@@ -6134,8 +6134,179 @@ let authenticated_local_catalog_refresh_waits_for_permission () =
   Alcotest.(check bool) "completed refresh stops loading" false
     (Core.state refreshed.next).snapshot.startup.catalog_loading
 ;;
+let background_execution_lease () =
+  let background_event = Core.Foreground_changed { foreground = false; lifecycle_generation = 1L } in
+  let grant core : Core.background_grant =
+    let graph = Core.admitted_graph_scope core |> Option.get in
+    { task = { task_id = 1L; graph; lifecycle_generation = 1L }; now = 40.; soft_deadline = 48. }
+  in
+  let check_finished label expected effects =
+    let finished = List.filter_map (function
+      | Core.Publish (Core.Background_finished (task, result)) -> Some (task, result)
+      | _ -> None) effects in
+    Alcotest.(check bool) label true (expected = finished)
+  in
+  let inert label core event = check_instructions label [] (Core.step core event).effects in
+  let local = local_attached () in
+  let suspended = Core.step local.next background_event in
+  let grant_local = grant suspended.next in
+  let task = grant_local.task in
+  let grant_event = Core.Background_granted grant_local in
+  inert "foreground does not admit a background lease" local.next grant_event;
+  inert "stale lifecycle" suspended.next
+    (Core.Background_granted { grant_local with task = { task with lifecycle_generation = 0L } });
+  let earlier = Core.step suspended.next (Core.Background_expired task) in
+  inert "expiration before grant fences the task" earlier.next grant_event;
+  let admitted = Core.step suspended.next grant_event in
+  let connection = match websocket_starts admitted.effects with
+    | [ request ] -> request.scope
+    | _ -> Alcotest.fail "expected one background WebSocket without Timeline"
+  in
+  let timer = websocket_retry_timer admitted.effects in
+  Alcotest.(check (float 0.)) "timer uses remaining monotonic budget" 8. timer.delay_seconds;
+  let snapshot = (Core.state admitted.next).snapshot in
+  Alcotest.(check bool) "admission leaves Timeline and foreground permission pending" true
+    (snapshot.timeline_presentation_pending && snapshot.startup.network_phase = Core.Local_only);
+  inert "duplicate grant" admitted.next grant_event;
+  inert "expiration for a different graph generation" admitted.next
+    (Core.Background_expired { task with
+      graph = { task.graph with graph_generation = task.graph.graph_generation + 1 } });
+  let opened = Core.step admitted.next (Core.Websocket_opened connection) in
+  check_pull_count "background socket pulls without Timeline" 1 opened.effects;
+  check_finished "opening the socket does not finish catch-up" [] opened.effects;
+  let catch_up = Core.Websocket_message (connection, Protocol.Server.Pull_ok
+    { t = server_cursor_of_int 0; checksum = None; txs = [] }) in
+  let finished =
+    [ Core.Timer_elapsed timer.id, Core.Soft_deadline_elapsed
+    ; Core.Background_expired task, Core.System_expired
+    ; catch_up, Core.Completed
+    ]
+  in
+  List.iter (fun (event, result) ->
+    let stopped = Core.step opened.next event in
+    check_finished "one exact terminal outcome" [ task, result ] stopped.effects;
+    websocket_retirement_required connection stopped.effects;
+    List.iter (fun (late, _) -> inert "late terminal callback" stopped.next late) finished;
+    inert "late socket cannot admit a commit" stopped.next
+      (Core.Websocket_message (connection, Protocol.Server.Pull_ok
+         { t = server_cursor_of_int 1; checksum = None
+         ; txs = [ { t = server_cursor_of_int 1; tx = "[]"; outliner_op = None } ]
+         }));
+    inert "task cannot be granted again" stopped.next grant_event)
+    finished;
+  let inspected = Core.step opened.next (Core.Local_graph_outbox_changed task.graph) in
+  let caught_up = Core.step inspected.next catch_up in
+  check_finished "catch-up waits for the outbox inspection" [] caught_up.effects;
+  let outbox = Pure_reducer_bad_case_support.pending_submission_fixture () in
+  let submitted = List.hd (Overlay.sync_view_submissions outbox.result_sync) in
+  let queued = recovery_sync outbox.result_sync 1 [ { submitted with state = Overlay.Queued } ] in
+  let planned = Core.step caught_up.next (Core.Sync_inspected { scope = task.graph; sync = queued }) in
+  let submit_request = recovery_request planned.effects in
+  check_finished "queued edit waits for the submission write" [] planned.effects;
+  let sent = Core.step planned.next
+    (recovery_commit submit_request outbox.result_sync outbox.commit.submission_batch) in
+  check_finished "persisted submission waits for the server" [] sent.effects;
+  let response = Core.step sent.next (Core.Websocket_message (connection, Protocol.Server.Tx_batch_ok
+    { t = server_cursor_of_int 1; checksum = Some "0123456789abcdef" })) in
+  let accept_request = recovery_request response.effects in
+  check_finished "server acceptance waits for the outbox transition" [] response.effects;
+  let batch_id = Overlay.submission_batch_id (Option.get outbox.commit.submission_batch) in
+  let accepted = recovery_sync queued 2 [ { submitted with state = Overlay.Accepted_pending_authoritative batch_id } ] in
+  let pull = Core.step response.next (recovery_commit accept_request accepted None) in
+  let applying = pull_response pull.next connection ~after:0 1 in
+  let write = authoritative_request applying.effects in
+  check_finished "authoritative response waits for the durable commit" [] applying.effects;
+  let sync = recovery_sync accepted ~checkpoint:1 3 [] in
+  let complete = recovery_apply applying.next write sync in
+  check_finished "outbox completes after the durable commit" [ task, Core.Completed ] complete.effects;
+  websocket_retirement_required connection complete.effects;
+  check_finished "duplicate durable commit cannot finish the task again" []
+    (recovery_apply complete.next write sync).effects;
+  let expired = Core.step applying.next (Core.Background_expired task) in
+  check_finished "expiration wins while the commit is in flight" [ task, Core.System_expired ] expired.effects;
+  let committed = recovery_apply expired.next write sync in
+  check_finished "late durable commit cannot finish the expired task" [] committed.effects;
+  Alcotest.(check (option cursor_testable)) "late commit retains its durable cursor"
+    (Some (server_cursor_of_int 1)) (Core.state committed.next).snapshot.applied_server_t;
+  let signed_out = Core.step admitted.next (Core.Account_authenticated { user_id = None }) in
+  check_finished "sign-out revokes the lease" [ task, Core.Revoked ] signed_out.effects;
+  websocket_retirement_required connection signed_out.effects;
+  let signed_out = Core.step signed_out.next (Core.Websocket_retired connection) in
+  let reattached = local_attached ~core:signed_out.next () in
+  inert "new task ID cannot revive a signed-out account scope" reattached.next
+    (Core.Background_granted { grant_local with task = { task with task_id = 2L } });
+  let switched = Core.step admitted.next (Core.Graph_selected graph_id) in
+  check_finished "graph re-selection revokes the lease" [ task, Core.Revoked ] switched.effects;
+  websocket_retirement_required connection switched.effects;
+  let fixture = Pure_reducer_bad_case_support.connected_fixture () in
+  let suspended = Core.step fixture.attached.next background_event in
+  let retired = Core.step suspended.next (Core.Websocket_retired fixture.connection) in
+  let grant_online = grant retired.next in
+  let admitted = Core.step retired.next (Core.Background_granted grant_online) in
+  let old = recovery_connection admitted.effects in
+  let opened = Core.step admitted.next (Core.Websocket_opened old) in
+  let received = pull_response opened.next old ~after:0 1 in
+  let commit = authoritative_request received.effects in
+  check_finished "opening catch-up waits for remote changes to commit" [] received.effects;
+  let sync = recovery_sync fixture.attachment.sync ~checkpoint:1 1 [] in
+  let complete = recovery_apply received.next commit sync in
+  check_finished "durable opening catch-up completes an empty outbox"
+    [ grant_online.task, Core.Completed ] complete.effects;
+  let taken = Core.step received.next (Core.Foreground_changed
+    { foreground = true; lifecycle_generation = 2L }) in
+  check_finished "foreground revokes the lease" [ grant_online.task, Core.Revoked ] taken.effects;
+  websocket_retirement_required old taken.effects;
+  Alcotest.(check int) "takeover waits for physical retirement" 0
+    (List.length (websocket_starts taken.effects));
+  inert "retirement of a different connection is inert" taken.next (Core.Websocket_retired fixture.connection);
+  let retired = Core.step taken.next (Core.Websocket_retired old) in
+  Alcotest.(check int) "retirement alone cannot overtake a durable write" 0
+    (List.length (websocket_starts retired.effects));
+  let committed = recovery_apply retired.next commit sync in
+  let replacement = recovery_connection committed.effects in
+  let reopened = Core.step committed.next (Core.Websocket_opened replacement) in
+  Alcotest.(check bool) "replacement pulls from the retired lease's committed cursor" true
+    (old <> replacement && pull_sends reopened.effects = [ replacement, Some (server_cursor_of_int 1) ])
+;;
+
+let suspended_outbox_changes_are_observed_on_resume () =
+  let fixture = Pure_reducer_bad_case_support.connected_fixture () in
+  let scope = fixture.attachment.scope in
+  let suspended = Core.step fixture.opened.next (Core.Foreground_changed
+    { foreground = false; lifecycle_generation = 1L }) in
+  let changed = Core.step suspended.next (Core.Local_graph_outbox_changed scope) in
+  check_instructions "suspended edit requests a local outbox inspection"
+    [ Core.Delegate (Core.Inspect_sync scope) ] changed.effects;
+  let queued : Overlay.submission_descriptor =
+    { mutation_id = graph_id
+    ; fingerprint = Overlay.Mutation_fingerprint.of_string "mutation-fingerprint:v1:suspended-edit"
+        |> Result.get_ok
+    ; state = Overlay.Queued
+    ; operation = Overlay.Save_block_operation
+    ; dependency_eligible = true
+    ; attempt_count = 0
+    ; plaintext_bytes = 16
+    ; protected_bytes = None
+    }
+  in
+  let sync = recovery_sync fixture.attachment.sync 1 [ queued ] in
+  let inspected = Core.step changed.next (Core.Sync_inspected { scope; sync }) in
+  check_instructions "suspension observes edits without submitting" [] inspected.effects;
+  let retired = Core.step inspected.next (Core.Websocket_retired fixture.connection) in
+  let resumed = Core.step retired.next (Core.Foreground_changed
+    { foreground = true; lifecycle_generation = 2L }) in
+  let connection = recovery_connection resumed.effects in
+  let opened = Core.step resumed.next (Core.Websocket_opened connection) in
+  let current = pull_response opened.next connection ~after:0 0 in
+  let submit = recovery_request current.effects in
+  Alcotest.(check bool) "unchanged server still submits the edit saved during suspension" true
+    (submit.transition = Overlay.Submit_group [ queued.mutation_id ])
+;;
+
 let scenarios = scenarios @
-  [ Alcotest.test_case "authenticated local catalog refresh waits for permission" `Quick authenticated_local_catalog_refresh_waits_for_permission
+  [ Alcotest.test_case "background execution owns one bounded graph lease" `Quick background_execution_lease
+  ; Alcotest.test_case "suspended outbox changes are observed on resume" `Quick suspended_outbox_changes_are_observed_on_resume
+  ; Alcotest.test_case "authenticated local catalog refresh waits for permission" `Quick authenticated_local_catalog_refresh_waits_for_permission
   ; Alcotest.test_case "cancelled local key crypto completes without reopening password" `Quick cancelled_local_key_crypto_still_completes
   ; Alcotest.test_case "local staged asset publishes offline" `Quick local_staged_asset_publication_is_available_offline
   ; Alcotest.test_case "cancellation fences deferred catalog and snapshot metadata" `Quick cancellation_fences_deferred_catalog_and_snapshot
