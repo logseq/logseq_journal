@@ -182,18 +182,22 @@ let reconcile_for_grant t delivery user_id (snapshot : Service.snapshot) =
   let s = snapshot.startup in
   let unlocking =
     match snapshot.unlock with
-    | Service.Unlock.(Unlock_challenge _ | Unlock_running _ | Unlock_bootstrapping _ | Unlock_failed _) -> true
+    | Service.Unlock.(Unlock_challenge _ | Unlock_running _ | Unlock_bootstrapping _
+                     | Unlock_failed (Retry_password _)) -> true
+    (* Retry_preparation also represents ordinary local restore failures.
+       Use the startup facts to distinguish them from E2EE preparation. *)
     | _ -> false
   in
   if unlocking || s.awaiting_e2ee_password || s.failure = Some During_e2ee
      || s.local_access = Local_unavailable Local_key_unavailable
   then finish t delivery Unlock_required
   else if s.restoring_local || s.catalog_loading then ()
+  else if s.local_access = Local_unavailable Local_mirror_unavailable
+  then finish t delivery Ineligible
   else if s.local_access = Local_unavailable Local_restore_failed
           || s.failure = Some During_local_restore || s.failure = Some During_catalog
   then finish t delivery Local_restore_failed
   else if s.bootstrapping || snapshot.local_deletion <> None || snapshot.selected_graph = None
-          || s.local_access = Local_unavailable Local_mirror_unavailable
           || s.local_access = Local_unavailable Local_catalog_unavailable
   then finish t delivery Ineligible
   else if s.failure <> None then finish t delivery Ineligible
