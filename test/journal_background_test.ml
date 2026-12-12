@@ -40,10 +40,28 @@ let test_headless_and_ui () =
   let fixture =
     Worker.Service.create ~push_topic_count:9 ~concurrency:Serial
       ~init:(fun _ _ -> Ok ())
-      ~handle:(fun _ () request ->
+      ~handle:(fun context () request ->
         (match request with
          | Service.Client_command (Set_foreground false) -> Atomic.set suspended true
-         | Client_command (Restore_local_account _) -> Atomic.incr restored
+         | Client_command (Restore_local_account _) ->
+           if Atomic.fetch_and_add restored 1 = 1 then (
+             let snapshot : Service.snapshot =
+               { sync_phase = Failed; catalog = []; selected_graph = None
+               ; resident_graphs = []; resident_scopes = []; applied_server_t = None
+               ; timeline_presentation_pending = false; local_deletion = None
+               ; unlock = Unlock_failed (Retry_preparation "local mirror could not be opened")
+               ; last_error = None; last_error_attention = None
+               ; startup =
+                   { authenticated = false; local_access = Local_unavailable Local_restore_failed
+                   ; network_phase = Local_only; catalog_loading = false; awaiting_selection = false
+                   ; restoring_local = false; bootstrapping = false; awaiting_e2ee_password = false
+                   ; failure = Some During_local_restore
+                   ; account_generation = 2; graph_generation = 0; presentation_generation = 0
+                   }
+               }
+             in
+             Worker.Request_context.emit context ~topic:(Journal_worker_ids.Worker.Push_topic.of_int 1)
+               (Service.Client_state_changed { snapshot; diagnostics = { groups = [] } }))
          | Client_command (Acknowledge_timeline_presented _) -> Atomic.set timeline true
          | _ -> ());
         Ok Service.Client_command_completed)
@@ -84,13 +102,15 @@ let test_headless_and_ui () =
   let session = Background.session background in
   let pump () = Background.pump background in
   let deliver task_id = Background.deliver background ~task_id in
-  let outcome id reason =
+  let outcome ?next_wake id reason =
     let received = ref None in
     await pump "task outcome" (fun () ->
       received := Background.take_outcome background;
       Option.is_some !received);
     match !received with
-    | Some outcome -> check "matching task and reason" (outcome.task_id = id && outcome.reason = reason)
+    | Some outcome ->
+      check "matching task and reason" (outcome.task_id = id && outcome.reason = reason);
+      Option.iter (fun wake -> check "matching retry decision" (outcome.next_wake = wake)) next_wake
     | None -> assert false
   in
   Fun.protect
@@ -154,15 +174,17 @@ let test_headless_and_ui () =
       check "disposed owner no longer consumes events"
         (not (contains second !foreground_events) && hooks.pump () = "" && not (Atomic.get shutdown));
       unsubscribe_headless ();
+      check "accept task before mirror restore fails" (deliver 3L);
+      outcome ~next_wake:(After_seconds 300) 3L Local_restore_failed;
       Atomic.set hold_binding true;
       Atomic.set entered_binding false;
-      check "accept task before sign-out" (deliver 3L);
+      check "accept task before sign-out" (deliver 4L);
       await pump "verification in flight" (fun () -> Atomic.get entered_binding);
       ignore (Cognito.sign_out owner |> Result.get_ok : unit);
-      outcome 3L Revoked;
-      check "accept task with a soft deadline" (deliver 4L);
+      outcome 4L Revoked;
+      check "accept task with a soft deadline" (deliver 5L);
       Atomic.set clock 200.;
-      outcome 4L Deadline_elapsed;
+      outcome 5L Deadline_elapsed;
       Atomic.set hold_binding false;
       ignore (hooks.init 2 2 payload : string);
       Background.stop background;
