@@ -23,6 +23,10 @@ xcrun simctl get_app_container "$SIM_UDID" "$BUNDLE_ID" data
 
 Run install/launch only within the task's existing authorization. Re-resolve the container after installation. Do not erase a shared simulator, remove a mirror, clear caches, sign out or mutate a graph as troubleshooting without matching authorization. Use existing secure sign-in/unlock handling only when a live account/graph test is requested; never infer graph identity from list position or ciphertext names.
 
+When hosted Cognito sign-in inside `ASWebAuthenticationSession` ignores accessibility `set_text` or ordinary typing, copy the secret to the Simulator pasteboard with `xcrun simctl pbcopy <udid>` and use the field's long-press Paste menu; never print the secret. Verify the field and origin before pasting. Inspecting the field afterwards may expose a non-password username in accessibility output.
+
+Journal's bottom floating controls can expose correct accessibility labels while automation hit-testing reports an unnamed full-control overlay. A visual coordinate tap may still work. Treat this as an accessibility/hit-testing ambiguity rather than automatically as an app UI failure, and report it separately.
+
 ## Diagnose the observed failure
 
 Capture the failing action, console, current source/dependency revision, SDK/device, build manifest and a fresh screenshot. For launch diagnostics, use `xcrun simctl launch --console-pty "$SIM_UDID" "$BUNDLE_ID"` with output in external evidence; set launch environment through `SIMCTL_CHILD_<NAME>`, not trailing `KEY=VALUE` arguments. Logs may contain private data: inspect and redact before delivery.
