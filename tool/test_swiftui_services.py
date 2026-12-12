@@ -5,6 +5,12 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='journal-platform-services-') as directory:
+    refresh = Path(directory)/'background-refresh-tests'
+    subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-module-cache-path', str(Path(directory)/'modules'),
+                    str(root/'swift/JournalBackgroundRefresh.swift'),
+                    str(root/'apple-tests/background-refresh/JournalBackgroundRefreshTests.swift'),
+                    '-o', str(refresh)], check=True)
+    subprocess.run([str(refresh)], check=True, timeout=15)
     diagnostics = Path(directory)/'diagnostic-tests'
     subprocess.run(['xcrun','swiftc','-swift-version','6','-module-cache-path',str(Path(directory)/'modules'),
                     str(root/'swift/JournalSafeDiagnostic.swift'),

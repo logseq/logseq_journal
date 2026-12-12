@@ -41,6 +41,14 @@
   </array>
   <key>ITSAppUsesNonExemptEncryption</key>
   <false/>
+  <key>BGTaskSchedulerPermittedIdentifiers</key>
+  <array>
+    <string>com.logseq.journal.background-refresh</string>
+  </array>
+  <key>UIBackgroundModes</key>
+  <array>
+    <string>fetch</string>
+  </array>
   <key>NSCameraUsageDescription</key>
   <string>Take a photo to attach to a journal entry.</string>
   <key>NSPhotoLibraryAddUsageDescription</key>
