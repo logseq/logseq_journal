@@ -281,6 +281,27 @@ LUI_EXPORT void journal_ocaml_background_expire(int64_t task_id) {
   caml_enter_blocking_section();
 }
 
+static int32_t background_wake_delay_locked(void) {
+  CAMLparam0();
+  CAMLlocal1(result);
+  const value *query = caml_named_value("journal_ocaml_background_wake_delay");
+  if (query == NULL) CAMLreturnT(int32_t, -1);
+  result = caml_callback_exn(*query, Val_unit);
+  if (Is_exception_result(result)) {
+    report_ocaml_exception("journal_ocaml_background_wake_delay", classify_exception(result));
+    CAMLreturnT(int32_t, -1);
+  }
+  CAMLreturnT(int32_t, Int_val(result));
+}
+
+LUI_EXPORT int32_t journal_ocaml_background_wake_delay(void) {
+  if (background_outcome == NULL) return -1;
+  caml_leave_blocking_section();
+  int32_t seconds = background_wake_delay_locked();
+  caml_enter_blocking_section();
+  return seconds;
+}
+
 struct background_outcome {
   int64_t task_id;
   int32_t success, reason, next_wake_seconds;

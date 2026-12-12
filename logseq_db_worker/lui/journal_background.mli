@@ -36,6 +36,11 @@ val start
 
 val session : t -> Journal_worker_session.t
 
+(** Initial foreground-exit demand, based on the latest observed worker
+    snapshot and live client phase. This reads memory without pumping the
+    controller, verifying credentials, or producing a task outcome. *)
+val recommended_next_wake : t -> next_wake
+
 (** IDs are positive and strictly increasing per controller. A duplicate or
     stale delivery returns false and never produces another outcome. The
     controller derives the soft deadline from the clock and its run budget.
