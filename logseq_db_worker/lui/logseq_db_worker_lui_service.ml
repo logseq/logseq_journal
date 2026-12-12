@@ -9,6 +9,17 @@ module Overlay = Logseq_overlay_db.Database
 module ID = Journal_worker_ids
 module Authorized_graphs = Set.Make (String)
 
+let await_cognito_token get_token =
+  Eio.Fiber.check ();
+  let result, completed = Eio.Promise.create ~label:"Cognito token" () in
+  (* A cancelled lease can release its wait while the process-wide owner
+     completes the flight for other callers. *)
+  ignore (Thread.create (fun () ->
+    let outcome = try Ok (get_token ()) with exn -> Error exn in
+    Eio.Promise.resolve completed outcome) () : Thread.t);
+  Eio.Promise.await_exn result
+;;
+
 let unlock_log_count = Atomic.make 0
 
 let unlock_queue_log context =
@@ -1142,7 +1153,7 @@ let build_service ?cognito ~(dependencies : dependencies) () =
         let acquire (account : Sync.account_scope) =
           match cognito, token_cache with
           | Some owner, _ ->
-            Eio_unix.run_in_systhread ~label:"Cognito token" (fun () ->
+            await_cognito_token (fun () ->
               Journal_cognito_session.id_token owner ~user_id:(Some account.user_id))
             |> Result.map_error (function
               | Journal_cognito_session.Authentication_required -> "Authentication required."
