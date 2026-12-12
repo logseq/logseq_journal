@@ -1604,11 +1604,14 @@ module Test = struct
       let owner_id = match entry_id with Some _ -> entry_id | None -> active_entry_id before in
       (match owner_id with
        | Some id ->
-         (match Option.bind (live before id) view_block_id with
-          | Some block_id ->
+         (match live before id with
+          | Some (Detail_loading_view { block_id; _ }
+                 | Detail_view { block_id; _ }
+                 | Failed_detail_view { block_id; _ }
+                 | Missing_detail_view { block_id; _ }) ->
             same_stack && keeps_other_owners before next id && loading next id request_generation
             && requested effects ~block_id ~request_generation
-          | None -> unchanged)
+          | None | Some (Timeline_view | Code_detail_view _) -> unchanged)
        | None -> unchanged)
     | Observe_loading_delay { entry_id; request_generation; elapsed } ->
       (match live before entry_id, live next entry_id with

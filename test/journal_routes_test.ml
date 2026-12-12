@@ -2435,6 +2435,12 @@ let test_code_detail_lifecycle () =
     "code detail snapshot missing";
   require (R.detail opened = None) "code detail invented a block detail";
   let entry_id = Option.get (R.active_entry_id opened) in
+  let retry =
+    check_route_step opened (Retry_detail { entry_id = Some entry_id; request_generation = 1L })
+  in
+  require
+    (R.code_detail retry.next = R.code_detail opened && retry.effects = [])
+    "retry changed the code snapshot or emitted effects";
   let replay = check_route_step opened (Open_code_detail (target, "other", None)) in
   require (replay.next == opened && replay.effects = []) "stale code open replaced the live entry";
   let replaced = (check_route_step opened Runtime_replaced).next in
