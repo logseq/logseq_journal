@@ -1433,7 +1433,8 @@ let run_background base_url =
        | Some { snapshot = { timeline_presentation_pending = true
                            ; startup = { network_phase = Local_only; _ }; _ }; _ } -> ()
        | _ -> fail_worker client "background-finished" "unexpected-timeline-admission");
-      Background.expire controller ~task_id;
+      if Background.expire controller ~task_id <> None
+      then fail "completed task returned an expiration wake";
       if Background.deliver controller ~task_id
       then fail "completed task was accepted twice";
       ignore (require_block client ~block_uuid:local_block ~parent_uuid ~title:local_title);

@@ -130,9 +130,11 @@ let test_headless_and_ui () =
       Atomic.set hold_binding true;
       check "accept task while headless" (deliver 1L);
       await pump "begin binding verification" (fun () -> Atomic.get entered_binding);
-      Background.expire background ~task_id:1L;
-      outcome 1L System_expired;
-      Background.expire background ~task_id:1L;
+      check "unknown task has no expiration wake" (Background.expire background ~task_id:2L = None);
+      let wake = Background.expire background ~task_id:1L in
+      check "live task returns a retry" (wake = Some (After_seconds 300));
+      outcome ?next_wake:wake 1L System_expired;
+      check "retired task has no expiration wake" (Background.expire background ~task_id:1L = None);
       check "reject duplicate task" (not (deliver 1L));
       check "no duplicate outcome" (Background.take_outcome background = None);
       Atomic.set hold_binding false;

@@ -27,11 +27,15 @@ let deliver task_id =
   Option.exists (fun (_, t) -> Background.deliver t ~task_id) !controller
 ;;
 
-let expire task_id = Option.iter (fun (_, t) -> Background.expire t ~task_id) !controller
-
 let wake_delay = function
   | Background.No_wake -> -1
   | After_seconds seconds -> seconds
+;;
+
+let expire task_id =
+  match Option.bind !controller (fun (_, t) -> Background.expire t ~task_id) with
+  | Some wake -> wake_delay wake
+  | None -> -2
 ;;
 
 let recommended_wake_delay () =
