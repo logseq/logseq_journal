@@ -10,12 +10,18 @@ import AppKit
   #if os(macOS)
   @State private var initialSetup: Result<JournalRuntimeSetup, Error>
   @NSApplicationDelegateAdaptor(JournalApplicationDelegate.self) private var delegate
+  #elseif os(iOS)
+  @UIApplicationDelegateAdaptor(JournalIOSApplicationDelegate.self) private var delegate
   #endif
 
   init() {
-    let platform = JournalApplicationPlatform(services: JournalNativeServices.makePlatformServices())
+    let services = JournalNativeServices.makePlatformServices()
     #if os(iOS)
+    let platform = JournalApplicationPlatform(services: services,
+      revokeBackgroundRefresh: { JournalIOSApplicationDelegate.backgroundRefresh.revoke() })
     platform.startupClock.begin()
+    #else
+    let platform = JournalApplicationPlatform(services: services)
     #endif
     _platform = State(initialValue: platform)
     #if os(macOS)
