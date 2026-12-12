@@ -222,6 +222,8 @@ type client_command =
   | Submit_e2ee_password of Unlock.unlock_challenge * string
   | Delete_local_cache of Sync.graph_id
   | Set_foreground of bool
+  | Background_granted of Sync.background_grant
+  | Background_expired of Sync.background_task
 
 module Asset = struct
   type priority = Logseq_sync_pure_reducer.Asset_transfer.priority =
@@ -503,6 +505,7 @@ type push =
   | Client_state_changed of state
   | Need_id_token of token_request
   | Bootstrap_progress of bootstrap_progress
+  | Background_finished of (Sync.background_task * Sync.background_result) Rrbvec.t
   | Graph_state_changed of Db.graph_state
   | Asset_notice of
       Logseq_sync_pure_reducer.Core.graph_scope
@@ -518,6 +521,7 @@ let session_topic = ID.Worker.Push_topic.of_int 6
 let coordination_topic = ID.Worker.Push_topic.of_int 7
 let observation_topic = ID.Worker.Push_topic.of_int 8
 let asset_progress_topic = ID.Worker.Push_topic.of_int 9
+let background_topic = ID.Worker.Push_topic.of_int 10
 
 let asset_notices = function
   | Asset_notice (scope, notice) -> [ scope, notice ]
@@ -600,6 +604,8 @@ let merge_observations previous next =
 ;;
 let coalesce_push ~topic previous next =
   match previous,next with
+  | Background_finished previous, Background_finished next ->
+    Background_finished (Rrbvec.append previous next)
   | Asset_transfer_progress previous, Asset_transfer_progress next ->
     let key (scope, (sample : Logseq_db_types.Asset_transfer_progress.t)) =
       scope, sample.asset, sample.direction, sample.version.checksum, sample.version.file_type
@@ -895,7 +901,12 @@ let publish context =
          latest:=Some state;emit state)
      | Session_state_changed (scope,state) ->
        Journal_worker.Session_context.emit context ~topic:session_topic (Session_states [scope,client_state state])
-     | Asset_finished _ | Protected_finished _ | Background_finished _ -> ())
+     | Background_finished (task, result) ->
+       Journal_worker.Session_context.emit
+         context
+         ~topic:background_topic
+         (Background_finished (Rrbvec.singleton (task, result)))
+     | Asset_finished _ | Protected_finished _ -> ())
   | Graph_state_changed state ->
     Journal_worker.Session_context.emit
       context
@@ -974,6 +985,8 @@ let client_event = function
   | Delete_local_cache graph_id ->
     Pure.Sync_event (Sync.Local_cache_deletion_requested graph_id)
   | Set_foreground foreground -> Pure.Set_foreground foreground
+  | Background_granted grant -> Pure.Sync_event (Sync.Background_granted grant)
+  | Background_expired task -> Pure.Sync_event (Sync.Background_expired task)
 ;;
 
 let error_message = function
@@ -1042,7 +1055,7 @@ let create ~(dependencies : dependencies) =
   end
   in
   Journal_worker.Service.create
-    ~push_topic_count:10
+    ~push_topic_count:11
     ~merge_push:coalesce_push
     ~concurrency:(Journal_worker.Service.Concurrent { max_in_flight = 2 })
     ~discard_response:(fun session ~request_id:_ request response->
