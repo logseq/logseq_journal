@@ -349,6 +349,7 @@ type t =
   ; watches : watch Rrbvec.t ref
   ; host_watches : (Worker.handoff_id * (Worker.handoff_state -> unit))Rrbvec.t ref
   ; source_reads : Pure_source_recovery.t ref
+  ; changed : (Core.view -> unit) option ref
   }
 
 let apply_effects state runner next effects =
@@ -390,7 +391,9 @@ let flush host =
      the watch lists, without an extra queue gap in which its logical result
      could be retired/replanned before a captured callback is applied. *)
   Rrbvec.iter (fun deliver -> deliver ()) !reads;
-  List.iter host.enqueue (List.rev !callbacks)
+  List.iter (fun callback ->
+    host.enqueue (fun () -> if Option.is_some !(host.changed) then callback ()))
+    (List.rev !callbacks)
 ;;
 
 let create ~client ~client_id ~managed_origin ~user_id ~enqueue ~changed =
@@ -401,21 +404,23 @@ let create ~client ~client_id ~managed_origin ~user_id ~enqueue ~changed =
   in
   let state = ref initial
   and runner = ref None
-  and host = ref None in
+  and host = ref None
+  and changed = ref (Some changed) in
   let post event =
     enqueue (fun () ->
       Option.iter (fun runner -> apply_event state runner event) !runner)
   in
   Runner.create ~client ~managed_origin ~user_id ~post ~publish:(fun view ->
     enqueue (fun () ->
-      changed view;
-      Option.iter flush !host))
+      Option.iter (fun changed ->
+        changed view;
+        Option.iter flush !host) !changed))
   |> Result.map (fun value ->
     runner := Some value;
     let source_reads =
       ref (Result.get_ok (Pure_source_recovery.initial { coordinator = !state; sample_inputs = [] }))
     in
-    let value = { state; runner = value; enqueue; watches = ref Rrbvec.empty; host_watches = ref Rrbvec.empty; source_reads } in
+    let value = { state; runner = value; enqueue; watches = ref Rrbvec.empty; host_watches = ref Rrbvec.empty; source_reads; changed } in
     host := Some value;
     value)
 ;;
@@ -454,6 +459,12 @@ let post host event =
 
 let on_event host event = Runner.on_event host.runner event
 let shutdown host = Runner.shutdown host.runner
+
+let detach_ui host =
+  host.changed := None;
+  host.watches := Rrbvec.empty;
+  host.host_watches := Rrbvec.empty
+;;
 
 let plan_query host ~owner ~maximum_items ~maximum_bytes query =
   Core.plan_query !(host.state) ~owner ~maximum_items ~maximum_bytes query
