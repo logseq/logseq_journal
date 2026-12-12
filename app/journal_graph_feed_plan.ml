@@ -402,6 +402,7 @@ let root_failure batch message =
 ;;
 
 let make_root_batch t ~ports owner ~page_uuid (page : Projection.page) cursor limit =
+  let limit = min limit Worker_pure_data.maximum_page_size in
   let limit = match owner with
     | Changed_roots refresh when refresh.refresh_prefix = None ->
       min limit (max 1 (refresh.refresh_prefix_limit - Rrbvec.length refresh.refresh_entries))

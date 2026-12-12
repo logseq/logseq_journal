@@ -93,7 +93,8 @@ include Stm_spec.S
     refreshes. [Superseded] consumes a fenced read and can restart its active
     demand. [Abandon] consumes a request the runtime no longer owns.
 
-    [Reconcile_page] ignores nonpositive limits.
+    [Reconcile_page] ignores nonpositive limits and caps each root read at
+    [Worker_pure_data.maximum_page_size] while preserving the reconciliation target.
 
     Scope changes discard the affected prefix and can restart at most twice.
     A stale day continuation reports a scoped stale-cursor failure so the
