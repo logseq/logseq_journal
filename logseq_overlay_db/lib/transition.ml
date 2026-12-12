@@ -199,16 +199,16 @@ let submit config members = function
     else Apply (Submit (member_ids members))
 ;;
 
-let has_submitted_wire member =
+let submitted_to id member =
   match member.transport with
-  | Submitted _ -> true
+  | Submitted batch_id -> same_batch batch_id id
   | _ -> false
 ;;
 
 let retry id members =
   if members = []
   then invalid "retry batch is missing"
-  else if not (List.for_all has_submitted_wire members)
+  else if not (List.for_all (submitted_to id) members)
   then invalid "retry batch is not transport-uncertain"
   else if not (List.for_all (fun member -> member.has_protected_wire) members)
   then invalid "retry batch has no protected bytes"
@@ -562,17 +562,17 @@ module Test = struct
     | _ -> false
   ;;
 
-  let current_checksum_matches state (barrier : Types.acceptance_barrier) =
-    let token = Types.Checksum.to_string barrier.checksum in
-    token = state.checkpoint_checksum
-    || token = "checksum:v1:" ^ state.checkpoint_checksum
+  let checkpoint_token state =
+    if String.starts_with ~prefix:"checksum:v1:" state.checkpoint_checksum
+    then state.checkpoint_checksum
+    else "checksum:v1:" ^ state.checkpoint_checksum
   ;;
 
   let accepts_live_batch state barrier members =
     members <> []
     && List.for_all (proves_acceptance state.checkpoint barrier) members
     && ((not (Cursor.equal barrier.Types.through state.checkpoint))
-        || current_checksum_matches state barrier)
+        || Types.Checksum.to_string barrier.checksum = checkpoint_token state)
   ;;
 
   let definite_contract
@@ -595,12 +595,10 @@ module Test = struct
         List.filter (fun member_id -> uuid_member member_id ids) suffix
       in
       let introduction_is_unavailable ~before required =
-        List.exists
-          (fun member ->
-             member.sequence < before
-             && uuid_member member.id blocked
-             && uuid_member required member.introduces)
-          members
+        members
+        |> List.take_while (fun member -> not (Graph.Uuid.equal member.id before))
+        |> List.exists (fun member ->
+          uuid_member member.id blocked && uuid_member required member.introduces)
       in
       same_batch batch_id id
       && valid
@@ -615,7 +613,7 @@ module Test = struct
                   List.exists
                     (fun required ->
                        uuid_member required partition.missing_uuids
-                       || introduction_is_unavailable ~before:member.sequence required)
+                       || introduction_is_unavailable ~before:member.id required)
                     member.requires
                 in
                 uuid_member member.id blocked = must_block
@@ -795,13 +793,8 @@ module Test = struct
   let alternate_checksum = Result.get_ok (Types.Checksum.of_string "checksum:v1:other")
 
   let barrier_at state through =
-    let token =
-      if String.starts_with ~prefix:"checksum:v1:" state.checkpoint_checksum
-      then state.checkpoint_checksum
-      else "checksum:v1:" ^ state.checkpoint_checksum
-    in
     let checksum =
-      Types.Checksum.of_string token
+      Types.Checksum.of_string (checkpoint_token state)
       |> Result.fold ~ok:Fun.id ~error:(fun _ -> alternate_checksum)
     in
     Types.{ through; checksum }
