@@ -10183,7 +10183,7 @@ let start
             |_->notice in
           Hashtbl.replace pending_change_notices key (notice,deliver))));
   let post_worker_event event =
-    Journal_pump.enqueue pump (fun () ->
+    let process_event () =
       let coordination_consumed=route_coordination_event event in
       match (if coordination_consumed then Journal_worker_admission.Unowned_response
         else Journal_worker_admission.receive worker_admission event) with
@@ -10233,8 +10233,14 @@ let start
                Journal_media_runtime.transfer_progress (!media_runtime_cell) ~scope sample;
                flush_media_only set_state))
           samples
-      | _ -> Effect.run (deliver event));
-      progress_legacy_host_joins();!account_lifecycle_changed()
+      | _ -> Effect.run (deliver event)
+    in
+    Journal_pump.enqueue pump (fun () ->
+      process_event ();
+      (* The last response can clear the final worker owner. Recheck the
+         handoff after processing it, even if no further event arrives. *)
+      progress_legacy_host_joins ();
+      !account_lifecycle_changed ())
   in
   Worker.on_event client (match defer_host_apply with
     | None -> post_worker_event

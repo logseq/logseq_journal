@@ -2606,10 +2606,22 @@ end
 module Orphan_cleanup = struct
   type resource = { scope : Logseq_sync_pure_reducer.Core.graph_scope; handle : string }
 
+  let resource_key { scope; handle } =
+    let account = scope.account in
+    ( Uri.to_string account.managed_sync_origin
+    , account.user_id
+    , account.account_generation
+    , account.presentation_generation
+    , account.lifecycle_generation
+    , scope.graph_id
+    , scope.graph_generation
+    , handle )
+  ;;
+
   module Resources = Map.Make (struct
       type t = resource
 
-      let compare = Stdlib.compare
+      let compare a b = Stdlib.compare (resource_key a) (resource_key b)
     end)
 
   module Queue = Map.Make (Int64)
@@ -2715,9 +2727,12 @@ module Orphan_cleanup = struct
     let postcond t event { next; effects } =
       let queue = Queue.bindings t.ready in
       let next_queue = Queue.bindings next.ready in
+      let same_queue =
+        List.equal (fun (i, a) (j, b) -> i = j && resource_key a = resource_key b) next_queue
+      in
       let same_entries = Resources.equal ( = ) in
       let unchanged () =
-        effects = [] && same_entries next.resources t.resources && next_queue = queue && next.serial = t.serial
+        effects = [] && same_entries next.resources t.resources && same_queue queue && next.serial = t.serial
       in
       let only_changed resource expected =
         Resources.find_opt resource next.resources = expected
@@ -2726,7 +2741,7 @@ module Orphan_cleanup = struct
       let enqueued resource failures =
         effects = []
         && only_changed resource (Some (Queued failures))
-        && next_queue = queue @ [ t.serial, resource ]
+        && same_queue (queue @ [ t.serial, resource ])
         && next.serial = Int64.succ t.serial
       in
       match event with
@@ -2739,9 +2754,9 @@ module Orphan_cleanup = struct
            (match Resources.find_opt resource t.resources with
             | Some (Queued failures) ->
               only_changed resource (Some (In_flight (attempt, failures)))
-              && next_queue = tail
+              && same_queue tail
               && next.serial = t.serial
-              && release.resource = resource
+              && resource_key release.resource = resource_key resource
               && release.attempt = attempt
               && release.report_failure = (failures = 0)
               && Float.abs (release.retry_delay -. delays.(failures)) < 1e-9
@@ -2752,7 +2767,7 @@ module Orphan_cleanup = struct
          | Some (In_flight (current, failures)) when attempt = current ->
            (match result with
             | Ok () ->
-              effects = [] && only_changed resource None && next_queue = queue && next.serial = t.serial
+              effects = [] && only_changed resource None && same_queue queue && next.serial = t.serial
             | Error _ -> enqueued resource (if failures < 6 then failures + 1 else 6))
          | _ -> unchanged ())
     ;;
@@ -3995,7 +4010,13 @@ module Host_handoff = struct
                 | None -> true
                 | Some old ->
                   not old.settlement_pending
-                  && (match old.phase with Failed _ -> true | _ -> false)
+                  && old.request.id <> request.id
+                  && old.request.change = request.change
+                  && same_owner old.request.owner request.owner
+                  && (match old.phase with
+                      | Failed _ -> true
+                      | Safe _ -> not (owns_frame facts old.request)
+                      | Preparing | Consumed _ -> false)
                   && Ids.mem old.request.id next.retired)
             && (match next.active with
                 | Some entry -> entry.request=request && entry.attempt=attempt

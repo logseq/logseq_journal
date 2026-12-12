@@ -293,7 +293,7 @@ let status t =
     | Some failure -> Some (Failed_upload failure)
     | None ->
       let phase = Option.map (fun intent -> intent.Intent.phase) t.durable in
-      if t.cancel_requested && phase <> Some Intent.Cancelled
+      if t.cancel_requested && not (Option.exists terminal t.durable)
       then Some Cancelling
       else (
         match t.pending, t.retry, phase with

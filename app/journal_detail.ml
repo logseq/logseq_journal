@@ -1562,7 +1562,16 @@ struct
         | Observe_bottom value ->
           effects = [] && next.at_bottom = value && same_outline t next && same_composer t next
         | Request_bottom ->
-          let last_key = List.fold_left (fun _ row -> Some (row_key row)) None (rows t) in
+          let last_key =
+            List.fold_left
+              (fun last row ->
+                 match row with
+                 | Block { hidden = false; _ } | More { hidden = false; _ } ->
+                   Some (row_key row)
+                 | Block { hidden = true; _ } | More { hidden = true; _ } -> last)
+              None
+              (rows t)
+          in
           (match last_key with
            | None -> unchanged
            | Some key ->

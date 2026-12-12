@@ -402,6 +402,7 @@ let root_failure batch message =
 ;;
 
 let make_root_batch t ~ports owner ~page_uuid (page : Projection.page) cursor limit =
+  let limit = min limit Worker_pure_data.maximum_page_size in
   let limit = match owner with
     | Changed_roots refresh when refresh.refresh_prefix = None ->
       min limit (max 1 (refresh.refresh_prefix_limit - Rrbvec.length refresh.refresh_entries))
@@ -1608,11 +1609,15 @@ let has_initial_feed t = Option.is_some t.initial_feed_spec
 let refresh_initial t ~ports ~request_generation =
   Option.map (fun (root_limit,day_limit) -> start_feed_scan t ~ports ~cursor:None ~root_limit ~day_limit ~request_generation ~reuse:true ())
     t.initial_feed_spec
+let can_reconcile_page t (page : Projection.page) ~limit =
+  limit > 0
+  && Option.fold ~none:true ~some:(fun (first, last) -> page.day >= first && page.day <= last) t.days
+  && Result.is_ok (Graph.Uuid.of_string page.id)
+
 let reconcile_page t ~ports ~page ~limit =
-  if Option.exists (fun (first, last) -> page.Projection.day < first || page.day > last) t.days
-  then None else match Graph.Uuid.of_string page.Projection.id with
-  | Error _ -> None
-  | Ok _ -> read_changed_roots t ~ports page limit |> Result.to_option
+  if can_reconcile_page t page ~limit then
+    read_changed_roots t ~ports page limit |> Result.to_option
+  else None
 
 let no_facts =
   { session_check = None; today = None; local_times = Times.empty
@@ -1693,11 +1698,10 @@ let capture t ?(host = default_host) command =
   let facts = match command with
     | Load_feed _ | Refresh_initial _ | Superseded _ -> snd (with_context None)
     | Load_day _ -> snd (with_context (Option.map host.validate_session t.session))
-    | Reconcile_page {page;_} ->
-      if Option.exists (fun (first, last) -> page.day < first || page.day > last) t.days
-         || Result.is_error (Graph.Uuid.of_string page.id)
-      then no_facts
-      else {no_facts with anchors = [page.id, host.retained_anchor ~page_id:page.id]}
+    | Reconcile_page {page;limit} ->
+      if can_reconcile_page t page ~limit
+      then {no_facts with anchors = [page.id, host.retained_anchor ~page_id:page.id]}
+      else no_facts
     | Complete (operation, Query_result (session, query, value)) ->
       (match find_pending t operation with
        | Some pending when pending_is_current t pending && accepts_query pending query ->
@@ -1868,6 +1872,8 @@ module Test = struct
       terminal operation &&
       (match find_pending t operation, completion with
        | None, _ -> effects = []
+       | Some (Root_dates _ as plan), _ when not (pending_is_current t plan) ->
+         effects = []
        | Some (Root_dates (_, params)), Read_failed Response_too_large ->
          if params.limit > 1 then
            (match reads with
