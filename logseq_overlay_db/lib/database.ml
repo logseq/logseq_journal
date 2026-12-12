@@ -2832,7 +2832,10 @@ let open_authoritative_writer database previous =
        let* () =
          match previous with
          | None -> Ok ()
-         | Some session -> Storage_session.close session |> Result.map_error storage_session_error
+         | Some session ->
+           (* An attached mirror can keep using its WAL across writer handoff.
+              Final graph close still checkpoints it. *)
+           Storage_session.retire_after_rollback session |> Result.map_error storage_session_error
        in
        database.storage_session <- Some writer;
        adopted := true;

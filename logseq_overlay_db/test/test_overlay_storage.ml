@@ -3649,6 +3649,48 @@ let storage_commit_retains_stage stage expected_reason () =
         Alcotest.(check string) "underlying SQLite cause" "sqlite-full" (D.source_class diagnostic)))
 ;;
 
+let rolled_back_writer_retries_physical_release () =
+  let module Storage = Logseq_db_storage.Logseq_sqlite_storage in
+  let module Session = Logseq_db_storage.Storage_session in
+  let module D = Logseq_db_types.Failure_diagnostic in
+  T.with_temp_directory "storage-retire-writer-" (fun directory ->
+    let path = Filename.concat directory "mirror.sqlite" in
+    T.copy_storage_fixture path;
+    let connection = Storage.open_database path |> Result.get_ok in
+    let base = Storage.connection_callbacks connection in
+    let release_blocked = ref true in
+    let released = ref false in
+    let callbacks =
+      { base with
+        upsert = (fun _ -> Error "SQLITE_FULL")
+      ; checkpoint = (fun () -> Error "SQLITE_IOERR")
+      ; close = (fun () ->
+          if !release_blocked then Error "SQLITE_BUSY"
+          else Result.map (fun () -> released := true) (base.close ()))
+      }
+    in
+    Fun.protect ~finally:(fun () -> if not !released then ignore (Storage.close base))
+      (fun () ->
+         let before = Storage.restore_database connection |> Result.get_ok in
+         let writer = Session.create ~tail:[] ~callbacks in
+         let staged = Session.stage_transact writer ~authoritative_before:before []
+           |> Result.get_ok in
+         T.require (Result.is_error (Session.commit_staged writer staged)) "expected a failed write";
+         T.require (Session.can_reopen_after_rollback writer) "expected rollback proof";
+         (match Session.retire_after_rollback writer with
+          | Error (Session.Persistence_failed encoded) ->
+            let diagnostic = D.decode encoded |> Option.get in
+            Alcotest.(check string) "release failure" "storageCloseFailed" (D.reason diagnostic)
+          | _ -> Alcotest.fail "blocked release must fail");
+         T.require (Session.can_reopen_after_rollback writer) "failed release lost rollback proof";
+         release_blocked := false;
+         Session.retire_after_rollback writer |> T.require_ok ~behavior:"retire rolled-back writer";
+         T.require !released "old SQLite handle was not released";
+         match Session.stage_transact writer ~authoritative_before:before [] with
+         | Error Session.Closed -> ()
+         | _ -> Alcotest.fail "retired writer was not closed"))
+;;
+
 let codec_preserves_structural_cause () =
   let module D = Logseq_db_types.Failure_diagnostic in
   match Codec.decode_storage_payload "{}" with
@@ -3809,6 +3851,8 @@ let () =
         ; Alcotest.test_case "close retains both failures" `Quick (storage_close_retains_both_causes ~checkpoint_raises:false)
         ; Alcotest.test_case "throwing checkpoint still closes" `Quick
             (storage_close_retains_both_causes ~checkpoint_raises:true)
+        ; Alcotest.test_case "rolled-back writer retries physical release" `Quick
+            rolled_back_writer_retries_physical_release
         ; Alcotest.test_case "malformed Transit survives open" `Quick
             (storage_open_preserves_codec_cause "{SECRET-synthetic-invalid" "codecMalformedTransit")
         ; Alcotest.test_case "unsupported tag survives open" `Quick

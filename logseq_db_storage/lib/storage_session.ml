@@ -881,3 +881,11 @@ let is_fatal t =
 ;;
 
 let can_reopen_after_rollback t = is_fatal t && t.before_commit_rolled_back
+
+let retire_after_rollback t =
+  if not (can_reopen_after_rollback t)
+  then invalid_arg "retiring a writer requires confirmed rollback";
+  match Logseq_sqlite_storage.close t.callbacks with
+  | Error error -> Error (Persistence_failed (storage_error_message error))
+  | Ok () -> complete t (Close_completed { checkpoint = Ok (); release = Ok () })
+;;

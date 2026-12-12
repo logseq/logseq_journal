@@ -398,6 +398,7 @@ let prepare_connection sqlite ~on_prepare =
           Sqlite3.prepare sqlite "SELECT content, addresses FROM kvs WHERE addr = ?"
         in
         on_prepare restore_statement;
+        let restore_statement_finalized = ref false in
         let active_restore_cache : (string, Datascript.storage_payload) Hashtbl.t option ref =
           ref None
         in
@@ -661,7 +662,9 @@ let prepare_connection sqlite ~on_prepare =
           ; close =
               (fun () ->
                 active_restore_cache := None;
-                ignore (Sqlite3.finalize restore_statement);
+                if not !restore_statement_finalized then (
+                  ignore (Sqlite3.finalize restore_statement);
+                  restore_statement_finalized := true);
                 if Sqlite3.db_close sqlite then Ok () else Error (Sqlite3.errmsg sqlite))
           }
         in
