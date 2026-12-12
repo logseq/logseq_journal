@@ -40,6 +40,43 @@ let catalog_ownership () =
   Alcotest.(check bool) "original snapshot still owns its read" true
     (Feed.is_current state original && Test.postcond state input (Test.step state input))
 
+let reconciliation_ignores_zero_limit () =
+  let initial = Result.get_ok (Feed.initial ()) in
+  let page : Feed.Projection.page =
+    { id = "a1000000-0000-4000-8000-000000000001"; day = 20260901; title = "Example" } in
+  let input = Feed.capture initial (Reconcile_page {page;limit=0}) in
+  let transition = Feed.step initial input in
+  let budgets = List.filter_map (function
+    | Feed.Read {maximum_items;_} -> Some maximum_items
+    | _ -> None) transition.effects in
+  Alcotest.(check (list int)) "zero limit issues no read budget" [] budgets;
+  Alcotest.(check bool) "zero limit produces no effects" true (transition.effects = []);
+  Alcotest.(check bool) "contract accepts the no-op" true
+    (Test.precond initial input && Test.postcond initial input transition)
+
+let superseded_date_failure_is_silent () =
+  let load state ~day_limit ~request_generation =
+    let input = Feed.capture state
+      (Load_feed {cursor=None;root_limit=30;day_limit;request_generation}) in
+    let transition = Feed.step state input in
+    match reads transition with
+    | [operation] -> transition.next, operation
+    | _ -> Alcotest.fail "expected one date read" in
+  let initial = Result.get_ok (Feed.initial ()) in
+  let first, old_read = load initial ~day_limit:2 ~request_generation:1L in
+  let second, current_read = load first ~day_limit:1 ~request_generation:2L in
+  let failure = Feed.Complete (old_read, Read_failed Response_too_large) in
+  let input = Feed.capture second failure in
+  let transition = Feed.step second input in
+  Alcotest.(check bool) "the fenced handle is still pending" true (Test.precond second input);
+  Alcotest.(check bool) "late oversize failure produces no effects" true (transition.effects = []);
+  Alcotest.(check bool) "the fenced handle was consumed" false
+    (Test.precond transition.next (Feed.capture transition.next failure));
+  Alcotest.(check bool) "replacement read is still current" true
+    (Feed.is_current transition.next current_read);
+  Alcotest.(check bool) "contract accepts the silent completion" true
+    (Test.postcond second input transition)
+
 let previews_are_isolated () =
   let _, _, _, session = Coordination_test_fixture.fixture 43L in
   let host : Feed.host_facts =
@@ -109,5 +146,7 @@ let previews_are_isolated () =
 let () =
   Alcotest.run "Timeline Feed STM"
     [ "catalog", [Alcotest.test_case "bounded retries and request ownership" `Quick catalog_ownership]
+    ; "reconciliation", [Alcotest.test_case "zero limit is ignored" `Quick reconciliation_ignores_zero_limit]
+    ; "supersession", [Alcotest.test_case "late oversized date read is retired" `Quick superseded_date_failure_is_silent]
     ; "previews", [Alcotest.test_case "concurrent completions preserve both branches" `Quick previews_are_isolated]
     ]
