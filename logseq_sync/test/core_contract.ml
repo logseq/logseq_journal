@@ -5279,6 +5279,52 @@ let reconnect_terminal_failures_do_not_retry () =
     ]
 ;;
 
+let reauthentication_supersedes_reconnect_timer () =
+  let scope, core = reconnect_fixture () in
+  let closed =
+    Core.step core
+      (Core.Websocket_closed
+         (scope, Core.Recoverable_close { message = None; attention = Requires_attention }))
+  in
+  let retired = Core.step closed.next (Core.Websocket_retired scope) in
+  let timer = websocket_retry_timer retired.effects in
+  let resumed = Core.step retired.next (Core.Account_authenticated { user_id = Some "user" }) in
+  let replacement = recovery_connection resumed.effects in
+  let rejected = Core.Websocket_closed (replacement, Core.Authentication_failure "401") in
+  Alcotest.(check bool) "replacement close is admitted" true
+    (Core.Test.precond resumed.next rejected);
+  let failed = Core.step resumed.next rejected in
+  let retired = Core.step failed.next (Core.Websocket_retired replacement) in
+  let late = Core.step retired.next (Core.Timer_elapsed timer.id) in
+  Alcotest.(check (pair bool int)) "close contract and starts from superseded retry"
+    (true, 0)
+    (Core.Test.postcond resumed.next rejected failed, List.length (websocket_starts late.effects));
+  Alcotest.(check bool) "reauthentication cancels the old retry scope" true
+    (List.exists
+       (function Core.Run (Core.Cancel_effects scope) -> scope = timer.scope | _ -> false)
+       resumed.effects)
+;;
+
+let protocol_error_fences_outbox () =
+  let fixture = Pure_reducer_bad_case_support.connected_fixture () in
+  let connection = fixture.connection in
+  let error = Protocol.decode_server_message "{" |> Result.get_error in
+  let failed = Core.step fixture.opened.next (Core.Websocket_protocol_error (connection, error)) in
+  websocket_retirement_required connection failed.effects;
+  let retired = Core.step failed.next (Core.Websocket_retired connection) in
+  let inspecting = Core.step retired.next Core.Local_outbox_changed in
+  check_instructions "inspect local changes after retirement"
+    [ Core.Delegate (Core.Inspect_sync connection.graph) ] inspecting.effects;
+  let sync =
+    Pure_reducer_bad_case_support.queued_sync
+      (token Overlay.sync_token_of_string "sync-token:v1:offline")
+      (recovery_cursor 0)
+      (List.hd mutation_ids)
+  in
+  let planned = Core.step inspecting.next (Core.Sync_inspected { scope = connection.graph; sync }) in
+  check_instructions "retired socket cannot submit queued work" [] planned.effects
+;;
+
 let reconnect_background_shutdown_and_scope_fence () =
   let scope, core = reconnect_fixture () in
   let closed =
@@ -5405,6 +5451,9 @@ let scenarios =
         "reconnect terminal failures do not retry"
         `Quick
         reconnect_terminal_failures_do_not_retry
+    ; Alcotest.test_case "reauthentication supersedes reconnect timer" `Quick
+        reauthentication_supersedes_reconnect_timer
+    ; Alcotest.test_case "protocol error fences outbox" `Quick protocol_error_fences_outbox
     ; Alcotest.test_case
         "reconnect background shutdown and scope fencing"
         `Quick
