@@ -142,12 +142,12 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
   private static let refreshRegistered = BGTaskScheduler.shared.register(
     forTaskWithIdentifier: JournalSystemBackgroundRefreshScheduler.identifier, using: .main
   ) { task in
+    // The SDK does not mark BGTask Sendable. Installation runs on the scheduler's
+    // main queue, and the delivery gate arbitrates the worker and expiration callbacks.
+    nonisolated(unsafe) let deliveredTask = task
     MainActor.assumeIsolated {
-      // Apple's expiration callback and the worker can both acknowledge the task.
-      // The delivery gate serializes these calls and permits exactly one acknowledgement.
-      nonisolated(unsafe) let deliveredTask = task
       backgroundRefresh.receive(
-        installExpirationHandler: { task.expirationHandler = $0 },
+        installExpirationHandler: { deliveredTask.expirationHandler = $0 },
         acknowledge: { deliveredTask.setTaskCompleted(success: $0) })
     }
   }
