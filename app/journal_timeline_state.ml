@@ -2115,7 +2115,7 @@ let step state event =
     | Remove_block { block_id } -> remove_block state ~block_id
     | Replace_timeline_entry entry -> replace_timeline_entry state entry
     | Replace_timeline_entry_page { page; value } ->
-      replace_timeline_entry_page state ~page value
+      resume_after_completion (replace_timeline_entry_page state ~page value)
     | Prepend_timeline_entry entry -> prepend_timeline_entry state entry
     | Observe_visible_range { first_index; last_exclusive } ->
       observe_visible_range state ~first_index ~last_exclusive
@@ -2248,7 +2248,7 @@ module Test = struct
     let valid_scroll =
       match event with
       | Request_top | Request_jump_down | Cancel_scroll | Complete_scroll _ | Prepend_timeline_entry _ -> true
-      | Apply_feed _ | Apply_timeline_entry_page _ ->
+      | Apply_feed _ | Apply_timeline_entry_page _ | Replace_timeline_entry_page _ ->
         same_scroll state next
         || (match state.jump_day, scroll_target state, scroll_target next with
             | Some day, None, Some (token, section, key, anchor, true) ->
@@ -2354,8 +2354,11 @@ module Test = struct
          scroll_generation next = token && scroll_outcome next = None
          && first_visible_index next = 0
          && Option.fold ~none:true ~some:(fun (active, _, _, _, _) -> active = token) (scroll_target next)
-       | Replace_block _ | Remove_block _ | Replace_timeline_entry _
-       | Replace_timeline_entry_page _ -> true
+       | Replace_timeline_entry_page { page; _ } ->
+         (match pending with
+          | Some (_, Day { day; _ }) when day = page.day -> idle
+          | _ -> pending_request next = pending && same_scroll state next)
+       | Replace_block _ | Remove_block _ | Replace_timeline_entry _ -> true
   ;;
 
   let fixture_day = 20260809
