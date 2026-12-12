@@ -241,6 +241,7 @@ public func journalCognitoNativeJSON(_ request: UnsafePointer<CChar>?) -> Unsafe
 private enum JournalCognitoOCaml {
   typealias Call = @convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
   typealias Cancel = @convention(c) (UnsafePointer<CChar>?) -> Void
+  private static let signInStarts = DispatchQueue(label: "com.logseq.journal.cognito-sign-in")
 
   private struct Response: Decodable {
     var value: String?
@@ -249,9 +250,12 @@ private enum JournalCognitoOCaml {
     var failure: JournalCognitoDiagnosticWire?
   }
 
-  static func call(_ command: JournalCognitoCommand) async throws -> String? {
+  @MainActor static func call(_ command: JournalCognitoCommand) async throws -> String? {
     try await withCheckedThrowingContinuation { continuation in
-      DispatchQueue.global(qos: .userInitiated).async {
+      // Enqueue browser starts on the main actor in the order they were
+      // requested. A cancelled start can never overtake its replacement.
+      let queue = command.operation == "beginSignIn" ? signInStarts : .global(qos: .userInitiated)
+      queue.async {
         continuation.resume(with: Result {
           // Resolve the native runtime entry without requiring any app/platform
           // request handler or a dependency on the UI test harness's stub.
