@@ -122,8 +122,7 @@ let test_headless_and_ui () =
     ~finally:(fun () ->
       Atomic.set hold_binding false;
       ignore (hooks.dispose () : string);
-      Background.stop background;
-      Journal_worker_runtime.For_testing.final_shutdown ())
+      Background.stop background)
     (fun () ->
       await pump "cold worker suspends" (fun () -> Atomic.get suspended);
       check "no UI root before foreground init" (!roots = 0 && hooks.pump () = "");
@@ -213,6 +212,89 @@ let test_headless_and_ui () =
           (Session.client (Background.session attached) == Session.client session)))
 ;;
 
-let () = Alcotest.run "Journal background" [
-  "shared runtime", [Alcotest.test_case "headless tasks and foreground ownership" `Quick test_headless_and_ui]
-]
+let test_initial_wake_demand () =
+  let origin = "https://example.invalid" in
+  let authenticated = Atomic.make true in
+  let credential_calls = Atomic.make 0 in
+  let unexpected () =
+    Atomic.incr credential_calls;
+    Error (Cognito.Failure `Null)
+  in
+  let owner =
+    Cognito.create ~now:Unix.gettimeofday
+      { configuration = unexpected
+      ; load = unexpected
+      ; save = (fun _ -> unexpected ()); clear = unexpected
+      ; retire_legacy = unexpected; changed = ignore
+      ; request = (fun _ _ -> unexpected ())
+      ; verify_rs256 = (fun ~modulus:_ ~exponent:_ ~message:_ ~signature:_ -> unexpected ())
+      }
+  in
+  let fixture =
+    Worker.Service.create ~push_topic_count:9 ~concurrency:Serial
+      ~init:(fun _ _ -> Ok ())
+      ~handle:(fun context () request ->
+        (match request with
+         | Service.Get_graph_state ->
+           let startup : Service.startup_facts =
+             { authenticated = Atomic.get authenticated; local_access = Local_pending
+             ; network_phase = Local_only; catalog_loading = false; awaiting_selection = false
+             ; restoring_local = false; bootstrapping = false; awaiting_e2ee_password = false
+             ; failure = None; account_generation = 1; graph_generation = 0
+             ; presentation_generation = 0
+             }
+           in
+           let snapshot : Service.snapshot =
+             { sync_phase = Offline; catalog = []; selected_graph = None
+             ; resident_graphs = []; resident_scopes = []; applied_server_t = None
+             ; timeline_presentation_pending = false; local_deletion = None
+             ; unlock = Unlock_inactive; last_error = None; last_error_attention = None; startup
+             }
+           in
+           Worker.Request_context.emit context ~topic:Service.manager_topic
+             (Service.Client_state_changed { snapshot; diagnostics = { groups = [] } })
+         | Client_command (Set_foreground false) -> ()
+         | _ -> failwith "Initial wake query sent an unexpected worker request");
+        Ok Service.Client_command_completed)
+      ~shutdown:ignore ()
+  in
+  let background =
+    Background.start ~service:fixture ~config:(config origin) ~cognito:owner
+      ~load_binding:unexpected ~wakeup:ignore ()
+    |> Result.get_ok
+  in
+  let session = Background.session background in
+  Fun.protect ~finally:(fun () -> Background.stop background) (fun () ->
+    let demand () = Background.recommended_next_wake background in
+    let publish value =
+      Atomic.set authenticated value;
+      (match Session.send session Service.Get_graph_state with
+       | Accepted _ -> ()
+       | _ -> Alcotest.fail "worker refused snapshot request");
+      await (fun () -> Background.pump background) "account snapshot observed" (fun () ->
+        Option.exists (fun state -> state.Service.snapshot.startup.authenticated = value)
+          (Session.manager session))
+    in
+    check "no wake without a snapshot" (demand () = No_wake);
+    publish true;
+    check "authenticated account requests the normal interval even without a selected graph"
+      (demand () = After_seconds 900);
+    publish false;
+    check "signed-out snapshot requests no wake" (demand () = No_wake);
+    publish true;
+    Worker.Private.fail_unrecoverable
+      (Worker.Private.pack_client (Session.client session)) "test worker terminal";
+    check "terminal worker requests no wake before the terminal event is pumped"
+      (demand () = No_wake);
+    check "initial wake query never contacts the credential owners" (Atomic.get credential_calls = 0);
+    check "initial wake query produces no task outcome" (Background.take_outcome background = None))
+;;
+
+let () =
+  at_exit Journal_worker_runtime.For_testing.final_shutdown;
+  Alcotest.run "Journal background"
+    [ "shared runtime",
+      [ Alcotest.test_case "headless tasks and foreground ownership" `Quick test_headless_and_ui
+      ; Alcotest.test_case "foreground exit reads current wake demand" `Quick test_initial_wake_demand
+      ]
+    ]

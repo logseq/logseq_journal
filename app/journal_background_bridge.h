@@ -46,4 +46,12 @@ int32_t journal_ocaml_background_deliver(int64_t task_id);
 void journal_ocaml_background_expire(int64_t task_id);
 void journal_ocaml_background_pump(void);
 
+/* Synchronous foreground-exit demand on the serialized host thread.
+   Returns an OCaml-owned delay in seconds or a negative value for no wake.
+   Reads the latest observed worker state without starting the runtime,
+   pumping events, accessing credentials, or invoking the outcome callback.
+   Use the normal pump separately to observe queued state updates.
+   Delivered tasks still check eligibility. */
+int32_t journal_ocaml_background_wake_delay(void);
+
 #endif

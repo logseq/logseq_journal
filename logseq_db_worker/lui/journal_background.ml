@@ -62,11 +62,21 @@ let monotonic_now () = Int64.to_float (Mtime_clock.elapsed_ns ()) *. 1e-9
 
 (* Include local startup in the run budget and reserve time for retirement. *)
 let run_budget_seconds = 20.
+let normal_wake = After_seconds 900
+
+let recommended_next_wake t =
+  if t.stopped || t.worker_terminal || Worker.Private.is_stopping (Session.client t.session)
+  then No_wake
+  else if Option.exists (fun state -> state.Service.snapshot.startup.authenticated)
+      (Session.manager t.session)
+  then normal_wake
+  else No_wake
+;;
 
 let report t task_id reason =
   let success, next_wake =
     match reason with
-    | Completed | Foreground_active -> true, After_seconds 900
+    | Completed | Foreground_active -> true, normal_wake
     | Storage_unavailable | Local_restore_failed | System_expired | Deadline_elapsed | Busy
     | Worker_unavailable ->
       false, After_seconds 300

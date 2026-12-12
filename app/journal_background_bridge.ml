@@ -29,6 +29,16 @@ let deliver task_id =
 
 let expire task_id = Option.iter (fun (_, t) -> Background.expire t ~task_id) !controller
 
+let wake_delay = function
+  | Background.No_wake -> -1
+  | After_seconds seconds -> seconds
+;;
+
+let recommended_wake_delay () =
+  Option.fold ~none:(-1) ~some:(fun (_, t) -> wake_delay (Background.recommended_next_wake t))
+    !controller
+;;
+
 (* Keep the fixed protocol in journal_background_bridge.h in sync. *)
 let reason_code : Background.reason -> int = function
   | Completed -> 1
@@ -49,10 +59,7 @@ let pump () =
   Option.bind !controller (fun (_, t) ->
     Background.pump t;
     Option.map (fun (outcome : Background.outcome) ->
-      let delay =
-        match outcome.next_wake with No_wake -> -1 | After_seconds seconds -> seconds
-      in
-      outcome.task_id, outcome.success, reason_code outcome.reason, delay)
+      outcome.task_id, outcome.success, reason_code outcome.reason, wake_delay outcome.next_wake)
       (Background.take_outcome t))
 ;;
 
@@ -60,5 +67,6 @@ let register () =
   Callback.register "journal_ocaml_background_start" start;
   Callback.register "journal_ocaml_background_deliver" deliver;
   Callback.register "journal_ocaml_background_expire" expire;
+  Callback.register "journal_ocaml_background_wake_delay" recommended_wake_delay;
   Callback.register "journal_ocaml_background_pump" pump
 ;;
