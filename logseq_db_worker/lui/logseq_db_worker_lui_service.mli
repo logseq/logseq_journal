@@ -151,6 +151,13 @@ type client_command =
   | Submit_e2ee_password of Unlock.unlock_challenge * string
   | Delete_local_cache of graph_id
   | Set_foreground of bool
+  (** Each posted lifecycle command advances the worker's lifecycle generation,
+      which starts at zero. The attached graph may retain an earlier epoch. *)
+  | Background_granted of Logseq_sync_pure_reducer.Core.background_grant
+  (** Grants execution to the selected, open graph under the current suspended
+      lifecycle. Reconcile the host's authenticated identity for token requests
+      before granting execution. Command completion acknowledges posting. *)
+  | Background_expired of Logseq_sync_pure_reducer.Core.background_task
 
 module Asset : sig
   type priority = Logseq_sync_pure_reducer.Asset_transfer.priority =
@@ -411,6 +418,11 @@ type push =
   | Client_state_changed of state
   | Need_id_token of token_request
   | Bootstrap_progress of bootstrap_progress
+  | Background_finished of
+      (Logseq_sync_pure_reducer.Core.background_task
+       * Logseq_sync_pure_reducer.Core.background_result) Rrbvec.t
+  (** Completions of admitted tasks, in publication order. Multiple
+      completions can share one push when the host has yet to drain it. *)
   | Graph_state_changed of Logseq_db_worker.graph_state
   | Asset_notice of
       Logseq_sync_pure_reducer.Core.graph_scope
@@ -422,6 +434,7 @@ val auth_topic : Journal_worker_ids.Worker.Push_topic.t
 val bootstrap_topic : Journal_worker_ids.Worker.Push_topic.t
 val graph_state_topic : Journal_worker_ids.Worker.Push_topic.t
 val asset_topic : Journal_worker_ids.Worker.Push_topic.t
+val background_topic : Journal_worker_ids.Worker.Push_topic.t
 
 (** Pending latest asset facts, in arrival order. Other push kinds return []. *)
 val asset_notices : push -> (asset_scope * asset_notice) list
@@ -429,7 +442,8 @@ val asset_notices : push -> (asset_scope * asset_notice) list
 (** Worker topic merge policy. Snapshot topics replace; independent asset facts
     survive together, up to 4096 distinct pending facts. Observation invalidations
     retain each binding/ID's greatest epoch up to 512 entries; overflow emits an
-    explicit resync wake-up instead of silently dropping an interest. *)
+    explicit resync wake-up instead of silently dropping an interest. Background
+    completions accumulate until the host drains their topic. *)
 val coalesce_push : topic:Journal_worker_ids.Worker.push_topic -> push -> push -> push
 
 type dependencies
