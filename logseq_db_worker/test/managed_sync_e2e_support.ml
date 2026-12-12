@@ -8,6 +8,9 @@ type credentials =
 type cognito_session =
   { user_id : string
   ; id_token : string
+  ; access_token : string
+  ; refresh_token : string
+  ; expires_at : float
   }
 
 let maximum_credential_bytes = 4_096
@@ -116,15 +119,19 @@ let cognito_session_of_response response =
   else (
     try
       let open Yojson.Safe.Util in
-      let id_token =
-        Yojson.Safe.from_string response
-        |> member "AuthenticationResult"
-        |> member "IdToken"
-        |> to_string
-      in
+      let result = Yojson.Safe.from_string response |> member "AuthenticationResult" in
+      let id_token = result |> member "IdToken" |> to_string in
+      let access_token = result |> member "AccessToken" |> to_string in
+      let refresh_token = result |> member "RefreshToken" |> to_string in
+      let lifetime = result |> member "ExpiresIn" |> to_int in
       match token_subject id_token with
       | Error _ as error -> error
-      | Ok user_id -> Ok { user_id; id_token }
+      | Ok user_id ->
+        if access_token = "" || refresh_token = "" || lifetime <= 0
+        then Error "Cognito authentication returned incomplete credentials"
+        else
+          Ok { user_id; id_token; access_token; refresh_token
+             ; expires_at = Unix.gettimeofday () +. float_of_int lifetime }
     with
     | _ -> Error "Cognito authentication did not return an ID token")
 ;;

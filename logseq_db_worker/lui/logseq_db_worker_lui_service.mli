@@ -459,8 +459,19 @@ val dependencies
     Returns only the actual result's lease and owner, never the lookup handle. *)
 val discarded_asset_retain : request -> response -> (asset_scope * string) option
 
+(** Construct a fixture service using the host token challenge protocol. *)
 val create
   :  dependencies:dependencies
+  -> (Logseq_db_worker.Config.t, request, response, push) Journal_worker.Service.t
+
+(** Construct a service that obtains tokens from the shared credential owner. *)
+val create_with_cognito
+  :  dependencies:dependencies
+  -> Journal_cognito_session.t
+  -> (Logseq_db_worker.Config.t, request, response, push) Journal_worker.Service.t
+
+val service_with_cognito
+  :  Journal_cognito_session.t
   -> (Logseq_db_worker.Config.t, request, response, push) Journal_worker.Service.t
 
 val service

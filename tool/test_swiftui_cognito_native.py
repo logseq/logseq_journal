@@ -1,4 +1,4 @@
-"""Exercise native adapters with only OS entry points replaced; never runs GUI or Keychain."""
+"""Exercise Keychain and browser adapters with fixtures and verify real Security RSA."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -34,6 +34,17 @@ with tempfile.TemporaryDirectory(prefix='journal-cognito-native-') as directory:
     command = ['xcrun','swiftc','-swift-version','6','-Xfrontend','-disable-sandbox',
         '-module-cache-path',str(destination/'modules'),*[str(root/'swift'/s) for s in sources]]
     subprocess.run([*command,str(fixture),'-o',str(destination/'tests')],check=True)
-    subprocess.run([str(destination/'tests')],check=True,timeout=30)
+    # OpenSSL creates a disposable test key. Production imports only its public components.
+    private_key = destination/'issuer.pem'
+    message = destination/'message.bin'
+    message.write_bytes(b'synthetic-header.synthetic-payload')
+    subprocess.run(['openssl', 'genrsa', '-out', str(private_key), '2048'],
+                   check=True, capture_output=True)
+    modulus = subprocess.check_output(
+        ['openssl', 'rsa', '-in', str(private_key), '-noout', '-modulus'], text=True)
+    (destination/'modulus.bin').write_bytes(bytes.fromhex(modulus.strip().removeprefix('Modulus=')))
+    subprocess.run(['openssl', 'dgst', '-sha256', '-sign', str(private_key),
+                    '-out', str(destination/'signature.bin'), str(message)], check=True)
+    subprocess.run([str(destination/'tests'), str(destination)],check=True,timeout=30)
     # The actual native framework types must still compile, without launching.
     subprocess.run([*command,str(root/'swift/JournalCognitoNative.swift'),'-typecheck'],check=True)
