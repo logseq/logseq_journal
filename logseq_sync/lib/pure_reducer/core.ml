@@ -3451,11 +3451,11 @@ let step_graph core event =
         | _ -> unchanged next in
       {next=resumed.next;effects=authenticated.effects @ resumed.effects}
     | Account_authenticated { user_id = None } -> sign_out core
-    | Local_outbox_changed when not (websocket_allowed core) -> unchanged core
     | Local_outbox_changed ->
       (match core.current_graph_scope with
-       | Some scope -> inspect_sync core scope
-       | None -> unchanged core)
+       | Some scope when Option.is_some core.sync_view || network_allowed core ->
+         inspect_sync core scope
+       | Some _ | None -> unchanged core)
     | Runner_completed completion -> consume_completion core completion
     | Graph_selected graph_id -> select_graph core graph_id
     | Graph_detached (scope, result) -> graph_detached core scope result

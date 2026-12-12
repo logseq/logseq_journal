@@ -6158,8 +6158,43 @@ let background_execution_lease () =
     (old <> replacement && pull_sends reopened.effects = [ replacement, Some (server_cursor_of_int 1) ])
 ;;
 
+let suspended_outbox_changes_are_observed_on_resume () =
+  let fixture = Pure_reducer_bad_case_support.connected_fixture () in
+  let scope = fixture.attachment.scope in
+  let suspended = Core.step fixture.opened.next (Core.Foreground_changed
+    { foreground = false; lifecycle_generation = 1L }) in
+  let changed = Core.step suspended.next (Core.Local_graph_outbox_changed scope) in
+  check_instructions "suspended edit requests a local outbox inspection"
+    [ Core.Delegate (Core.Inspect_sync scope) ] changed.effects;
+  let queued : Overlay.submission_descriptor =
+    { mutation_id = graph_id
+    ; fingerprint = Overlay.Mutation_fingerprint.of_string "mutation-fingerprint:v1:suspended-edit"
+        |> Result.get_ok
+    ; state = Overlay.Queued
+    ; operation = Overlay.Save_block_operation
+    ; dependency_eligible = true
+    ; attempt_count = 0
+    ; plaintext_bytes = 16
+    ; protected_bytes = None
+    }
+  in
+  let sync = recovery_sync fixture.attachment.sync 1 [ queued ] in
+  let inspected = Core.step changed.next (Core.Sync_inspected { scope; sync }) in
+  check_instructions "suspension observes edits without submitting" [] inspected.effects;
+  let retired = Core.step inspected.next (Core.Websocket_retired fixture.connection) in
+  let resumed = Core.step retired.next (Core.Foreground_changed
+    { foreground = true; lifecycle_generation = 2L }) in
+  let connection = recovery_connection resumed.effects in
+  let opened = Core.step resumed.next (Core.Websocket_opened connection) in
+  let current = pull_response opened.next connection ~after:0 0 in
+  let submit = recovery_request current.effects in
+  Alcotest.(check bool) "unchanged server still submits the edit saved during suspension" true
+    (submit.transition = Overlay.Submit_group [ queued.mutation_id ])
+;;
+
 let scenarios = scenarios @
   [ Alcotest.test_case "background execution owns one bounded graph lease" `Quick background_execution_lease
+  ; Alcotest.test_case "suspended outbox changes are observed on resume" `Quick suspended_outbox_changes_are_observed_on_resume
   ; Alcotest.test_case "authenticated local catalog refresh waits for permission" `Quick authenticated_local_catalog_refresh_waits_for_permission
   ; Alcotest.test_case "cancelled local key crypto completes without reopening password" `Quick cancelled_local_key_crypto_still_completes
   ; Alcotest.test_case "local staged asset publishes offline" `Quick local_staged_asset_publication_is_available_offline
