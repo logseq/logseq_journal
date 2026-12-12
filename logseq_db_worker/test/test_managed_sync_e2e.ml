@@ -8,6 +8,7 @@ let advance_server_cursor cursor count =
 ;;
 
 module Service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
+module Cognito = Logseq_db_worker_lui.Journal_cognito_session
 module Core = Service
 module Worker = Logseq_db_worker_lui.Journal_worker
 module Worker_runtime = Logseq_db_worker_lui.Journal_worker_runtime
@@ -172,9 +173,8 @@ type client_context =
   ; mutable projection : W.projection option
   ; mutable coordination_started : bool
   ; credentials : Support.credentials
-  ; cognito : Support.cognito_session
   ; restoring : bool
-  ; token_requests : (string, unit) Hashtbl.t
+  ; credential_loads : int Atomic.t
   ; mutable selected_graph : Core.graph option
   ; mutable password_submitted : bool
   ; mutable recovery_started : bool
@@ -319,13 +319,8 @@ let accept_baseline context value =
 ;;
 
 let handle_push context = function
-  | Service.Need_id_token request ->
-    context.last_event <- "need-id-token";
-    let request_id = Service.token_request_id request in
-    if Hashtbl.mem context.token_requests request_id
-    then fail_worker context "authentication" "repeated-challenge";
-    Hashtbl.add context.token_requests request_id ();
-    send_command context (Provide_token { request; token = context.cognito.id_token })
+  | Service.Need_id_token _ ->
+    fail_worker context "authentication" "unexpected-platform-token-request"
   | Client_state_changed state -> handle_public_state context state
   | Bootstrap_progress _ ->
     context.saw_bootstrap <- true;
@@ -1012,8 +1007,40 @@ let await_runtime_idle label =
   loop ()
 ;;
 
-let with_client ?(service = Service.service) ?(base_url = base_url) ?(restoring = false)
+let restored_owner (cognito : Support.cognito_session) credential_loads =
+  let configuration : Cognito.configuration =
+    { issuer = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_dtagLnju8"
+    ; client_id = "69cs1lgme7p8kbgld8n5kseii6"
+    ; redirect_uri = "logseqjournal://auth/callback"
+    }
+  in
+  let load () =
+    Atomic.incr credential_loads;
+    let str value = `String value in
+    let record =
+      `Assoc
+        [ "idToken", str cognito.id_token; "accessToken", str cognito.access_token
+        ; "refreshToken", str cognito.refresh_token; "userID", str cognito.user_id
+        ; "issuer", str configuration.issuer; "clientID", str configuration.client_id
+        ; "expiresAt", `Float (cognito.expires_at -. 978_307_200.) ]
+      |> Yojson.Safe.to_string
+    in
+    Ok (Some record)
+  in
+  let unsupported = Error (Cognito.Failure `Null) in
+  Cognito.create ~now:Unix.gettimeofday
+    { configuration = (fun () -> Ok configuration); load
+    ; save = (fun _ -> unsupported); clear = (fun () -> unsupported)
+    ; retire_legacy = (fun () -> unsupported); changed = (fun () -> ())
+    ; request = (fun _ _ -> unsupported)
+    ; verify_rs256 = (fun ~modulus:_ ~exponent:_ ~message:_ ~signature:_ -> unsupported)
+    }
+;;
+
+let with_client ?(service = Service.service_with_cognito) ?(base_url = base_url) ?(restoring = false)
     ~label ~support ~credentials ~cognito f =
+  let credential_loads = Atomic.make 0 in
+  let service = service (restored_owner cognito credential_loads) in
   let client =
     match
       Worker_runtime.start ~runtime_epoch:(next_epoch ()) service (config ~base_url support)
@@ -1032,9 +1059,8 @@ let with_client ?(service = Service.service) ?(base_url = base_url) ?(restoring 
     ; projection=None
     ; coordination_started=false
     ; credentials
-    ; cognito
     ; restoring
-    ; token_requests = Hashtbl.create 8
+    ; credential_loads
     ; selected_graph = None
     ; password_submitted = false
     ; recovery_started = false
@@ -1064,10 +1090,7 @@ let with_client ?(service = Service.service) ?(base_url = base_url) ?(restoring 
            context
            (Reconcile_authenticated_user { user_id = Some cognito.user_id }));
        let result = f context in
-       let token_request_count = Hashtbl.length context.token_requests in
-       report_phase (Printf.sprintf "%s-token-request-count-%d" label token_request_count);
-       if not restoring && token_request_count <> 1
-       then fail_worker context "authentication" "unexpected-token-request-count";
+       report_phase (label ^ "-token-request-count-0");
        result)
 ;;
 
@@ -1292,7 +1315,7 @@ let local_service base_url =
   let authenticator =
     X509.Authenticator.chain_of_trust ~time:(fun () -> Some (Ptime_clock.now ())) [ca]
   in
-  Service.create
+  Service.create_with_cognito
     ~dependencies:(Service.dependencies
       ~overlay:(T.overlay_dependencies ())
       ~tls_authenticator:(Runner.tls_authenticator authenticator)
@@ -1324,8 +1347,7 @@ let await_restored context =
                ; _
                }
            ; _
-           }, Some scope
-      when Hashtbl.length context.token_requests = 0 -> Some scope
+           }, Some scope -> Some scope
     | _ -> None)
 ;;
 
@@ -1365,6 +1387,8 @@ let run_background base_url =
     with_graph ~restoring:true ~label:"headless-background" ~support (fun client ->
       let graph = await_restored client in
       ignore (require_block client ~block_uuid:local_block ~parent_uuid ~title:local_title);
+      if Atomic.get client.credential_loads <> 0
+      then fail_worker client "headless-background" "credentials-read-before-background-grant";
       if Result.is_ok (read_block client remote_block)
       then fail_worker client "headless-background" "remote-edit-present-before-grant";
       (* This client sent exactly one lifecycle command, before restoring the graph. *)
@@ -1388,10 +1412,10 @@ let run_background base_url =
         | [finished, Sync.Completed] when finished = task -> Some ()
         | _ -> fail_worker client "background-finished" "unexpected-task-or-result");
       ignore (require_block client ~block_uuid:remote_block ~parent_uuid ~title:remote_title);
+      if Atomic.get client.credential_loads <> 1
+      then fail_worker client "authentication" "expected-one-credential-restore";
       if client.background_finishes <> [task, Sync.Completed]
-      then fail_worker client "background-finished" "duplicate-completion";
-      if Hashtbl.length client.token_requests <> 1
-      then fail_worker client "authentication" "expected-one-headless-token-request");
+      then fail_worker client "background-finished" "duplicate-completion");
     let synced = durable_facts support graph_id in
     require_durable_advance synced remote_cursor "headless-background";
     with_temp_directory "journal-e2e-background-observer-" (fun peer ->

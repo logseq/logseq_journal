@@ -1031,14 +1031,14 @@ let discarded_asset_retain request response =
   | _->None
 ;;
 
-let create ~(dependencies : dependencies) =
+let build_service ?cognito ~(dependencies : dependencies) () =
   let module Session = struct
     type t =
       { worker : Db.t
       ; application_support_directory : string
       ; mutable catalog_source : Sync.graph list
       ; mutable authorized_graphs : Authorized_graphs.t
-      ; token_cache : Worker_runner.id_token_cache
+      ; token_cache : Worker_runner.id_token_cache option
       ; authenticated_user : string option ref
       ; auth_seen : bool ref
       ; queue_auth : string option -> unit
@@ -1082,12 +1082,11 @@ let create ~(dependencies : dependencies) =
       | _ -> None)
     ~handle_control:(fun session -> function
        | Client_command (Provide_token { request; token }) ->
-         Worker_runner.provide_id_token session.Session.token_cache request.request token
-       | Client_command (Reject_token request) ->
-         Worker_runner.reject_id_token
+         Option.iter (fun cache -> Worker_runner.provide_id_token cache request.request token)
            session.Session.token_cache
-           request.request
-           "host rejected request"
+       | Client_command (Reject_token request) ->
+         Option.iter (fun cache -> Worker_runner.reject_id_token cache request.request "host rejected request")
+           session.Session.token_cache
        | Client_command (Reconcile_authenticated_user { user_id }) ->
          (* Confirming the restored account does not change graph authority.
             Only the first admitted identity can make this transition: a first
@@ -1110,10 +1109,10 @@ let create ~(dependencies : dependencies) =
          (* Every admitted changed key revoked the old reply ticket, including
            A -> B -> A coalescing. Preserve that invalidation even when only
            final A reaches the cache. Identical keys never reach this handler. *)
-         Worker_runner.reconcile_authenticated_user
-           session.Session.token_cache
-           ~user_id:None;
-         Worker_runner.reconcile_authenticated_user session.Session.token_cache ~user_id;
+         Option.iter (fun cache ->
+           Worker_runner.reconcile_authenticated_user cache ~user_id:None;
+           Worker_runner.reconcile_authenticated_user cache ~user_id)
+           session.Session.token_cache;
          session.Session.auth_seen := true;
          session.Session.queue_auth user_id
        | _ -> invalid_arg "Only token replies and authentication state are short controls")
@@ -1126,7 +1125,8 @@ let create ~(dependencies : dependencies) =
 
       let authenticated_user = ref None in
       let token_cache =
-        Worker_runner.id_token_cache
+        if Option.is_some cognito then None else
+        Some (Worker_runner.id_token_cache
           ~wall_clock_s:Unix.gettimeofday
           ~monotonic_ns:Mtime_clock.elapsed_ns
           ~request:(fun request ->
@@ -1136,16 +1136,37 @@ let create ~(dependencies : dependencies) =
               Journal_worker.Session_context.emit
                 context
                 ~topic:auth_topic
-                (Need_id_token { request; control }))
+                (Need_id_token { request; control })))
       in
       let id_token_provider =
+        let acquire (account : Sync.account_scope) =
+          match cognito, token_cache with
+          | Some owner, _ ->
+            Eio_unix.run_in_systhread ~label:"Cognito token" (fun () ->
+              Journal_cognito_session.id_token owner ~user_id:(Some account.user_id))
+            |> Result.map_error (function
+              | Journal_cognito_session.Authentication_required -> "Authentication required."
+              | Cancelled -> "ID token request is no longer current."
+              | Failure _ -> "ID token is unavailable.")
+          | None, Some cache -> Worker_runner.acquire_id_token cache ~account
+          | None, None -> assert false
+        in
         Sync_runner.id_token_provider
           ~acquire:(fun (account : Sync.account_scope) ->
             if !authenticated_user <> Some account.user_id
             then Error "ID token request is no longer current."
-            else Worker_runner.acquire_id_token token_cache ~account)
-          ~invalidate:(fun account ~token ->
-            Worker_runner.invalidate_id_token token_cache ~account ~token)
+            else (
+              let result = acquire account in
+              Eio.Fiber.check ();
+              if !authenticated_user = Some account.user_id then result
+              else Error "ID token request is no longer current."))
+          ~invalidate:(fun (account : Sync.account_scope) ~token ->
+            match cognito, token_cache with
+            | Some owner, _ ->
+              Eio_unix.run_in_systhread ~label:"Cognito invalidate" (fun () ->
+                Journal_cognito_session.invalidate owner ~user_id:account.user_id ~token)
+            | None, Some cache -> Worker_runner.invalidate_id_token cache ~account ~token
+            | None, None -> assert false)
       in
       let (Managed_sync { base_url }) = config.Db.Config.target in
       let selected =
@@ -1587,13 +1608,12 @@ let create ~(dependencies : dependencies) =
         Result.map(fun()->Client_command_completed)
           (Db.release_asset_file_checked session.worker ~scope ~handle)
       | Client_command (Provide_token { request; token }) ->
-        Worker_runner.provide_id_token session.token_cache request.request token;
+        Option.iter (fun cache -> Worker_runner.provide_id_token cache request.request token)
+          session.token_cache;
         Ok Client_command_completed
       | Client_command (Reject_token request) ->
-        Worker_runner.reject_id_token
-          session.token_cache
-          request.request
-          "host rejected request";
+        Option.iter (fun cache -> Worker_runner.reject_id_token cache request.request "host rejected request")
+          session.token_cache;
         Ok Client_command_completed
       | Client_command (Reconcile_authenticated_user _) ->
         (* Latest controls may coalesce an identical user even after local startup
@@ -1620,12 +1640,16 @@ let create ~(dependencies : dependencies) =
         Ok Client_command_completed
       )
     ~shutdown:(fun session ->
-      Worker_runner.shutdown_id_token_cache session.token_cache;
+      Option.iter Worker_runner.shutdown_id_token_cache session.token_cache;
       Db.shutdown session.worker)
     ()
 ;;
 
-let service = create ~dependencies:(production_dependencies ())
+(* Injected services without an owner support existing host challenge fixtures. *)
+let create ~dependencies = build_service ~dependencies ()
+let create_with_cognito ~dependencies owner = build_service ~dependencies ~cognito:owner ()
+let service_with_cognito owner = create_with_cognito ~dependencies:(production_dependencies ()) owner
+let service = service_with_cognito Journal_cognito_session.production
 
 let answer_token client request answer =
   let command =

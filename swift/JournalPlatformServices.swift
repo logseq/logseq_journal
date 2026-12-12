@@ -1,6 +1,6 @@
 import Foundation
 
-enum JournalCognitoError: String, Error, Equatable, Sendable, LocalizedError {
+enum JournalCognitoError: String, Error, Equatable, Sendable, Codable, LocalizedError {
   case configuration, callback, expired, invalidToken, storage, unavailable, request, invalidGrant
   var errorDescription: String? {
     switch self {
@@ -18,13 +18,13 @@ enum JournalCognitoError: String, Error, Equatable, Sendable, LocalizedError {
 
 /// Producer-owned tags and numbers only; never retains external error strings.
 struct JournalAccountDiagnostic: Equatable, Sendable {
-  enum Source: String {
+  enum Source: String, Codable {
     case keychainLoad, keychainSave, keychainAdd, keychainClear, legacyClear, browser
     case token, jwks, tokenValidation, tokenHeader, tokenClaims, sessionRestore, revoke, network, secureStorage, recovery
     case bindingLoad, bindingWrite, bindingAdd, bindingRestore, bindingClear
     case recoveryLoad, recoveryWrite, recoveryAdd, recoveryClear, native
   }
-  enum Reason: String {
+  enum Reason: String, Codable {
     case status, wrongType, responseTooLarge, invalidRecord, operationInProgress
     case missingAnchor, startRejected, browserFailed, redirect, httpStatus, responseShape
     case transport, verificationFailed, unsupportedFormat
@@ -35,15 +35,15 @@ struct JournalAccountDiagnostic: Equatable, Sendable {
     case tokenUseMismatch, issuedAtInvalid, subjectInvalid, subjectMismatch, accountMismatch
     case tokenTypeInvalid, expiresInInvalid, refreshTokenTooLarge, idTokenMissing, accessTokenMissing
   }
-  enum OAuth: String {
+  enum OAuth: String, Codable {
     case invalid_request, invalid_client, invalid_grant, unauthorized_client
     case unsupported_grant_type, invalid_scope, access_denied, server_error, temporarily_unavailable, unknown
     init(safeCode: String) { self = Self(rawValue: safeCode) ?? .unknown }
   }
   /// Bounded causal chain. Do not retain descriptions, coding keys, userInfo,
   /// arbitrary domains, URLs or payloads, even for errors from unknown providers.
-  struct Cause: Equatable, Sendable {
-    enum Kind: String, Sendable {
+  struct Cause: Equatable, Sendable, Codable {
+    enum Kind: String, Sendable, Codable {
       case decodeTypeMismatch, decodeMissingKey, decodeMissingValue, decodeCorrupted
       case encodeInvalidValue, cocoa, posix, url, osStatus, webAuthentication, other
     }
@@ -107,7 +107,7 @@ struct JournalCognitoFailure: Error, Equatable, Sendable, LocalizedError {
 
 /// Only bounded diagnostic metadata crosses the native account boundary.
 struct JournalAccountIssue: Error, Equatable, Sendable, LocalizedError {
-  enum Kind: String { case unsupportedFormat, corruptBinding, secureStorageUnavailable, network, signInRequired, accountChangeBlocked, unavailable }
+  enum Kind: String, Codable { case unsupportedFormat, corruptBinding, secureStorageUnavailable, network, signInRequired, accountChangeBlocked, unavailable }
   enum Stage: String { case bindingRead, bindingWrite, identityLookup }
   let kind: Kind
   let stage: Stage

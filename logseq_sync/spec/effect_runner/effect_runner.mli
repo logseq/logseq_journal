@@ -29,6 +29,17 @@ type authenticated_failure =
 val tls_authenticator : X509.Authenticator.t -> tls_authenticator
 val system_tls_authenticator : unit -> (tls_authenticator, dependency_error) result
 
+(** Bounded HTTPS request to the caller's OAuth endpoint. Redirects are
+    returned as status responses and never followed. *)
+val oauth_http_request
+  :  tls_authenticator:tls_authenticator
+  -> network:_ Eio.Net.t
+  -> clock:_ Eio.Time.clock
+  -> uri:Uri.t
+  -> form:(string * string) list option
+  -> maximum_response_bytes:int
+  -> (int * string, [ `Response_too_large | `Transport ]) result
+
 type websocket_liveness =
   | Disabled
   | Ping_pong of

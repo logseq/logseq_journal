@@ -4224,6 +4224,7 @@ let graph_switch_enabled state =
 let start
       ~on_view_region
       ~on_platform_request
+      ~allow_test_token_challenges
       ~defer_host_apply
       ~calendar_sampler
       ~filter_preferences
@@ -6782,7 +6783,7 @@ let start
       (match !processing_owner with
        |None->apply_manager_transition set_root_state set_root_state_and_effect manager_state
        |Some _->apply_manager_transition set_state set_state_and_effect manager_state)
-    | Worker.Push { payload = Need_id_token challenge; _ } ->
+    | Worker.Push { payload = Need_id_token challenge; _ } when allow_test_token_challenges ->
       platform_request (Journal_platform.id_token_request challenge) ~f:(fun response ->
         let answer =
           Result.bind response (fun payload ->
@@ -6798,6 +6799,7 @@ let start
           | Control_not_ready
           | Control_stopping -> ()
           | Control_unsupported -> failwith "Graph Service has no token control handler"))
+    | Worker.Push { payload = Need_id_token _; _ } -> Effect.ignore
     | Worker.Push { payload = Bootstrap_progress progress; _ } ->
       set_state (fun state ->
         match state.manager with
@@ -10282,6 +10284,7 @@ let decode_config payload =
 let create
       ?(on_view_region = fun _ -> ())
       ?(on_platform_request = fun _ -> ())
+      ?(allow_test_token_challenges = false)
       ?on_client
       ?defer_host_apply
       ?(calendar_sampler = fun () -> Journal_calendar.Sampler.create ())
@@ -10310,6 +10313,7 @@ let create
                (start
                   ~on_view_region
                   ~on_platform_request
+                  ~allow_test_token_challenges
                   ~defer_host_apply
                   ~calendar_sampler:(calendar_sampler ())
                   ~filter_preferences
@@ -10569,7 +10573,8 @@ module For_testing = struct
         service
     =
     let calendar_sampler = Option.map (fun sampler () -> sampler) calendar_sampler in
-    create ?on_client ?defer_host_apply ?on_view_region ?on_platform_request ?calendar_sampler ~service ()
+    create ?on_client ?defer_host_apply ?on_view_region ?on_platform_request
+      ?calendar_sampler ~allow_test_token_challenges:true ~service ()
   ;;
 end
 
