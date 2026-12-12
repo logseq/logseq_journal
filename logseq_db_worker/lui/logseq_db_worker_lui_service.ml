@@ -895,7 +895,7 @@ let publish context =
          latest:=Some state;emit state)
      | Session_state_changed (scope,state) ->
        Journal_worker.Session_context.emit context ~topic:session_topic (Session_states [scope,client_state state])
-     | Asset_finished _ | Protected_finished _ -> ())
+     | Asset_finished _ | Protected_finished _ | Background_finished _ -> ())
   | Graph_state_changed state ->
     Journal_worker.Session_context.emit
       context
