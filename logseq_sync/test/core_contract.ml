@@ -5325,6 +5325,27 @@ let protocol_error_fences_outbox () =
   check_instructions "retired socket cannot submit queued work" [] planned.effects
 ;;
 
+let resident_protocol_error_fences_unowned_events () =
+  let fixture = Pure_reducer_bad_case_support.connected_fixture () in
+  let connection = fixture.connection in
+  let timer = pull_timer fixture.opened.effects in
+  let resident =
+    Core.step fixture.opened.next (Core.Resident_graphs_changed [ connection.graph.graph_id ])
+  in
+  let error = Protocol.decode_server_message "{" |> Result.get_error in
+  let failed = Core.step resident.next (Core.Websocket_protocol_error (connection, error)) in
+  websocket_retirement_required connection failed.effects;
+  let retired = Core.step failed.next (Core.Websocket_retired connection) in
+  let inspecting = Core.step retired.next Core.Local_outbox_changed in
+  let late = Core.step retired.next (Core.Timer_elapsed timer.id) in
+  Alcotest.(check (pair int int)) "socket starts from outbox change and late pull timer"
+    (0, 0)
+    (List.length (websocket_starts inspecting.effects), List.length (websocket_starts late.effects));
+  check_instructions "resident still inspects local changes"
+    [ Core.Delegate (Core.Inspect_sync connection.graph) ] inspecting.effects;
+  check_instructions "retired pull timer is inert" [] late.effects
+;;
+
 let reconnect_background_shutdown_and_scope_fence () =
   let scope, core = reconnect_fixture () in
   let closed =
@@ -5454,6 +5475,8 @@ let scenarios =
     ; Alcotest.test_case "reauthentication supersedes reconnect timer" `Quick
         reauthentication_supersedes_reconnect_timer
     ; Alcotest.test_case "protocol error fences outbox" `Quick protocol_error_fences_outbox
+    ; Alcotest.test_case "resident protocol error fences unowned events" `Quick
+        resident_protocol_error_fences_unowned_events
     ; Alcotest.test_case
         "reconnect background shutdown and scope fencing"
         `Quick
