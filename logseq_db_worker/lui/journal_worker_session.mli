@@ -22,7 +22,8 @@ val lifecycle_generation : t -> int64
 val manager : t -> Service.state option
 val restore_headlessly : t -> string -> Journal_worker.send_result
 
-(** A UI attaching to a matching restore must preserve its account generation. *)
+(** A UI attaching to a matching in-flight or successful restore preserves its
+    account generation. A failed restore allows the UI to request a fresh one. *)
 val restoring_headless_account : t -> string -> bool
 
 (** Replays the manager snapshot to a late subscriber. The returned function
