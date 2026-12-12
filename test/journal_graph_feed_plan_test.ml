@@ -40,19 +40,24 @@ let catalog_ownership () =
   Alcotest.(check bool) "original snapshot still owns its read" true
     (Feed.is_current state original && Test.postcond state input (Test.step state input))
 
-let reconciliation_ignores_zero_limit () =
+let reconciliation_limits () =
   let initial = Result.get_ok (Feed.initial ()) in
   let page : Feed.Projection.page =
     { id = "a1000000-0000-4000-8000-000000000001"; day = 20260901; title = "Example" } in
-  let input = Feed.capture initial (Reconcile_page {page;limit=0}) in
-  let transition = Feed.step initial input in
-  let budgets = List.filter_map (function
-    | Feed.Read {maximum_items;_} -> Some maximum_items
-    | _ -> None) transition.effects in
-  Alcotest.(check (list int)) "zero limit issues no read budget" [] budgets;
-  Alcotest.(check bool) "zero limit produces no effects" true (transition.effects = []);
-  Alcotest.(check bool) "contract accepts the no-op" true
-    (Test.precond initial input && Test.postcond initial input transition)
+  let check_limit limit expected =
+    let input = Feed.capture initial (Reconcile_page {page;limit}) in
+    let transition = Feed.step initial input in
+    let budgets = List.filter_map (function
+      | Feed.Read {maximum_items;_} -> Some maximum_items
+      | _ -> None) transition.effects in
+    Alcotest.(check (list int)) "reconciliation read budgets" expected budgets;
+    Alcotest.(check bool) "contract accepts the transition" true
+      (Test.precond initial input && Test.postcond initial input transition);
+    transition.effects in
+  let ignored = check_limit 0 [] in
+  Alcotest.(check bool) "zero limit produces no effects" true (ignored = []);
+  let cap = Worker_pure_data.maximum_page_size in
+  ignore (check_limit (cap + 1) [cap])
 
 let superseded_date_failure_is_silent () =
   let load state ~day_limit ~request_generation =
@@ -146,7 +151,7 @@ let previews_are_isolated () =
 let () =
   Alcotest.run "Timeline Feed STM"
     [ "catalog", [Alcotest.test_case "bounded retries and request ownership" `Quick catalog_ownership]
-    ; "reconciliation", [Alcotest.test_case "zero limit is ignored" `Quick reconciliation_ignores_zero_limit]
+    ; "reconciliation", [Alcotest.test_case "ignore zero and cap oversized reads" `Quick reconciliation_limits]
     ; "supersession", [Alcotest.test_case "late oversized date read is retired" `Quick superseded_date_failure_is_silent]
     ; "previews", [Alcotest.test_case "concurrent completions preserve both branches" `Quick previews_are_isolated]
     ]
