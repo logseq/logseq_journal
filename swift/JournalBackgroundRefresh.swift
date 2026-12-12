@@ -214,8 +214,8 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
 }
 
 @MainActor final class JournalIOSApplicationDelegate: NSObject, UIApplicationDelegate {
-  // Supply the headless owner here once available. Until then, scheduling is dormant.
-  static let backgroundRefresh = JournalBackgroundRefresh(scheduler: JournalSystemBackgroundRefreshScheduler())
+  static let backgroundRefresh = JournalBackgroundRefresh(
+    scheduler: JournalSystemBackgroundRefreshScheduler(), execute: JournalBackgroundRuntime.execute)
 
   private static let refreshRegistered = BGTaskScheduler.shared.register(
     forTaskWithIdentifier: JournalSystemBackgroundRefreshScheduler.identifier, using: .main
