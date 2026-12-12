@@ -1272,7 +1272,17 @@ let decrypt_submitted_request request behavior =
   request, plaintexts
 ;;
 
-let atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up ~reopen database =
+let reverse_transit_operations transaction =
+  let module Transit = Transit_core.Json in
+  let module Codec = Transit_native.Transit.Json in
+  match Codec.of_string transaction with
+  | Transit.Array operations ->
+    Codec.to_string ~mode:Codec.Verbose (Transit.Array (List.rev operations))
+  | _ -> Alcotest.fail "server transaction was not a Transit array"
+;;
+
+let atomic_append_submits_and_replays_complete_tree
+      ?(reorder_wire = Fun.id) ~remote_day ~clear_follow_up ~reopen database =
   let behavior="atomic append submission and authoritative echo" in
   T.seed_task_statuses database;
   let module Uuid = Logseq_db_types.Graph_types.Uuid in
@@ -1433,9 +1443,12 @@ let atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up
   let wires = submission_batch_wires submitted in
   T.require(List.length wires = List.length mutation_ids) "append split one atomic action into separate outbox transactions";
   let transactions = List.mapi (fun offset wire ->
-    let transaction = server_normalized_transaction
-      ~mutation_id:(submission_wire_mutation_id wire) ~operation:""
-      (submission_wire_protected_transaction wire) in
+    let transaction =
+      server_normalized_transaction
+        ~mutation_id:(submission_wire_mutation_id wire) ~operation:""
+        (submission_wire_protected_transaction wire)
+      |> reorder_wire
+    in
     authoritative_transaction ~cursor:(server_cursor (echo_cursor + offset))
       ~transaction:(encoded ~maximum_bytes:65536 transaction)) wires in
   let through = server_cursor (echo_cursor + List.length wires - 1) in
@@ -1530,9 +1543,9 @@ let with_reopened_overlay name run =
             run ~reopen !current)))))
 ;;
 
-let atomic_append_with_reopen ?(clear_follow_up = false) name ~remote_day =
+let atomic_append_with_reopen ?(clear_follow_up = false) ?reorder_wire name ~remote_day =
   with_reopened_overlay name
-    (atomic_append_submits_and_replays_complete_tree ~remote_day ~clear_follow_up)
+    (atomic_append_submits_and_replays_complete_tree ?reorder_wire ~remote_day ~clear_follow_up)
 ;;
 
 let insert_bot_follow_up_with_status ~reopen database =
@@ -2898,17 +2911,9 @@ let accepted_member_terminalizes_at_its_authoritative_barrier database =
 ;;
 
 let accepted_member_allows_reordered_normalized_datoms database =
-  let module Transit = Transit_core.Json in
-  let module Codec = Transit_native.Transit.Json in
-  let reorder_wire transaction =
-    match Codec.of_string transaction with
-    | Transit.Array operations ->
-      Codec.to_string ~mode:Codec.Verbose (Transit.Array (List.rev operations))
-    | _ -> Alcotest.fail "server transaction was not a Transit array"
-  in
   accepted_member_terminalizes_at_its_authoritative_barrier_with
     ~behavior:"accepted member allows reordered normalized datoms"
-    ~reorder_wire
+    ~reorder_wire:reverse_transit_operations
     database
 ;;
 
@@ -5645,6 +5650,9 @@ let () =
     [ "atomic append",[T.database_case "tail survives later submitted shadow" atomic_append_tail_includes_later_submitted_shadow;
       T.database_case "mixed-day queued prefix uses incremental owners" atomic_append_queue_replans_actual_owners;
       atomic_append_with_reopen "complete protected transaction echoes atomically" ~remote_day:false;
+      atomic_append_with_reopen
+        "complete protected transaction accepts server-reordered datoms"
+        ~remote_day:false ~reorder_wire:reverse_transit_operations;
       atomic_append_with_reopen "accepted Bot capture settles after clearing its default TODO" ~remote_day:false ~clear_follow_up:true;
       with_reopened_overlay "inserted Bot follow-ups preserve initial task status" insert_bot_follow_up_with_status;
       atomic_append_with_reopen "queued append adopts remote day and follows its tail" ~remote_day:true;

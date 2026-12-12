@@ -9398,7 +9398,65 @@ let expected_record_transaction_report database record =
   | exn -> Error (simulation_failure_context exn)
 ;;
 
-let equal_transaction_data left right = List.sort compare left = List.sort compare right
+(* Authoritative wires are normalized transaction data. Their order need not
+   preserve the submission's tempid allocation order, so local numeric entity
+   IDs are implementation details; compare stable UUID/ident identity instead. *)
+let logical_entity_ref root_before root_after entity =
+  let stable root =
+    match uuid_of_entity root entity with
+    | Some uuid ->
+      Some
+        (Datascript.Lookup_ref
+           ("block/uuid", Datascript.Uuid (Graph.Uuid.to_string uuid)))
+    | None ->
+      (match one root entity "db/ident" with
+       | Some (Datascript.Keyword ident) ->
+         Some (Datascript.Lookup_ref ("db/ident", Datascript.Keyword ident))
+       | Some (Datascript.String ident) ->
+         Some (Datascript.Lookup_ref ("db/ident", Datascript.Keyword ident))
+       | Some _ | None -> None)
+  in
+  match stable root_before with
+  | Some reference -> reference
+  | None ->
+    (match stable root_after with
+     | Some reference -> reference
+     | None -> Datascript.Entity_id entity)
+;;
+
+let rec logical_transaction_value root_before root_after value =
+  match value with
+  | Datascript.Ref entity ->
+    Datascript.Ref_to (logical_entity_ref root_before root_after entity)
+  | List values -> List (List.map (logical_transaction_value root_before root_after) values)
+  | Vector values -> Vector (List.map (logical_transaction_value root_before root_after) values)
+  | Map entries ->
+    Map
+      (List.map
+         (fun (key, value) ->
+            ( logical_transaction_value root_before root_after key
+            , logical_transaction_value root_before root_after value ))
+         entries)
+  | Set values -> Set (List.map (logical_transaction_value root_before root_after) values)
+  | Tuple values ->
+    Tuple (List.map (Option.map (logical_transaction_value root_before root_after)) values)
+  | Nil | Int64 _ | Float _ | String _ | Symbol _ | Bool _ | Keyword _ | Uuid _
+  | Instant _ | Regex _ | TxRef | Ref_to _ -> value
+;;
+
+let logical_transaction_datum root_before root_after (datom : Datascript.datom) =
+  ( logical_entity_ref root_before root_after datom.e
+  , datom.a
+  , logical_transaction_value root_before root_after datom.v
+  , datom.added )
+;;
+
+let equal_transaction_data
+      ~root_before ~expected_after ~actual_after expected_data actual_data =
+  let normalize root_after datoms =
+    List.sort compare (List.map (logical_transaction_datum root_before root_after) datoms)
+  in
+  normalize expected_after expected_data = normalize actual_after actual_data
 
 let delete_origin_datoms ~root_before ~root_after datoms =
   (* db-sync can collapse a retract followed by a re-add of a surviving ref. *)
@@ -9441,11 +9499,19 @@ let transaction_matches_record_at_cursor record cursor ~root_before ~root_after 
         (match expected_record_transaction_report root_before record with
          | Error _ -> false
          | Ok expected ->
-           equal_transaction_data expected.tx_data transaction_data
+           equal_transaction_data
+             ~root_before
+             ~expected_after:expected.db_after
+             ~actual_after:root_after
+             expected.tx_data
+             transaction_data
            ||
            (match record.mutation with
             | Delete_blocks _ ->
               equal_transaction_data
+                ~root_before
+                ~expected_after:expected.db_after
+                ~actual_after:root_after
                 (delete_origin_datoms ~root_before ~root_after:expected.db_after expected.tx_data)
                 (delete_origin_datoms ~root_before ~root_after transaction_data)
             | _ -> false)))
