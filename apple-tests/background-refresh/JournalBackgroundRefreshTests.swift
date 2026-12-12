@@ -2,23 +2,25 @@ import Foundation
 import Synchronization
 
 @MainActor private final class Scheduler: JournalBackgroundRefreshScheduling {
-  private nonisolated let submitted = Mutex<[Date]>([])
-  var pending: Date?
-  nonisolated var submissions: [Date] { submitted.withLock { $0 } }
-  var lookup: (() -> Void)?
+  private nonisolated let state = Mutex((pending: Date?.none, submissions: [Date]()))
+  nonisolated var pending: Date? { state.withLock { $0.pending } }
+  nonisolated var submissions: [Date] { state.withLock { $0.submissions } }
+  var lookup: (@MainActor () async -> Void)?
 
   func pendingEarliestBeginDate() async -> Date? {
     let date = pending
-    lookup?()
+    await lookup?()
     return date
   }
 
   func submit(earliestBeginDate: Date) throws {
-    pending = earliestBeginDate
-    submitted.withLock { $0.append(earliestBeginDate) }
+    state.withLock {
+      $0.pending = earliestBeginDate
+      $0.submissions.append(earliestBeginDate)
+    }
   }
 
-  func cancel() { pending = nil }
+  func cancel() { state.withLock { $0.pending = nil } }
 }
 
 @main struct JournalBackgroundRefreshTests {
@@ -28,12 +30,13 @@ import Synchronization
     await forwardsExpirationBeforeWorkRetires()
     await identifiesDeliveriesAndReconcilesTheirNextWake()
     await reconcilesFailedDeliveries()
+    try await cancelsPendingDemandBeforeCompletion()
     print("Journal background refresh scheduling and delivery checks passed")
   }
 
   @MainActor static func reconcilesPendingRequest() async throws {
     let scheduler = Scheduler()
-    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in .failure() })
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in .failure(nextWake: .cancel) })
     let earliest = Date(timeIntervalSince1970: 2_000_000_000)
     try await refresh.request(earliestBeginDate: earliest)
     try await refresh.request(earliestBeginDate: earliest)
@@ -55,12 +58,14 @@ import Synchronization
   static func acknowledgesFirstTerminalSignal() {
     for expireFirst in [true, false] {
       let results = Mutex<[Bool]>([])
+      let appliedWake = Mutex(false)
       let run = JournalBackgroundRefreshRun { success in results.withLock { $0.append(success) } }
       if expireFirst { run.expire() }
-      run.complete(success: true)
+      run.complete(success: true) { appliedWake.withLock { $0 = true } }
       run.complete(success: false)
       run.expire()
       precondition(results.withLock { $0 } == [!expireFirst], "Only the first terminal signal may acknowledge")
+      precondition(appliedWake.withLock { $0 } == !expireFirst, "An expired delivery may not apply its wake decision")
     }
   }
 
@@ -87,7 +92,7 @@ import Synchronization
     expire?()
     precondition(cancelled.withLock { $0 }, "Expiration must synchronously signal cancellation")
     precondition(results.withLock { $0 } == [false], "The system cannot wait for the owner to retire")
-    finish.resume(returning: .success(nextEarliestBeginDate: Date()))
+    finish.resume(returning: .success(nextWake: .at(Date())))
   }
 
   @MainActor static func identifiesDeliveriesAndReconcilesTheirNextWake() async {
@@ -97,7 +102,7 @@ import Synchronization
     let nextDate = Mutex(earliest)
     let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { context in
       taskIDs.withLock { $0.append(context.taskID) }
-      return .success(nextEarliestBeginDate: nextDate.withLock { $0 })
+      return .success(nextWake: .at(nextDate.withLock { $0 }))
     })
     let results = AsyncStream<Bool>.makeStream()
     var completions = results.stream.makeAsyncIterator()
@@ -130,14 +135,14 @@ import Synchronization
     let scheduler = Scheduler()
     let retry = Date(timeIntervalSince1970: 2_000_000_000)
     let later = retry.addingTimeInterval(60)
-    let nextDate = Mutex<Date?>(nil)
+    let nextDate = Mutex(retry)
     let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
-      .failure(nextEarliestBeginDate: nextDate.withLock { $0 })
+      .failure(nextWake: .at(nextDate.withLock { $0 }))
     })
     let results = AsyncStream<(success: Bool, submissions: [Date])>.makeStream()
     var completions = results.stream.makeAsyncIterator()
     var expire: (@Sendable () -> Void)?
-    func deliver(retryAt date: Date?) async -> (success: Bool, submissions: [Date]) {
+    func deliver(retryAt date: Date) async -> (success: Bool, submissions: [Date]) {
       nextDate.withLock { $0 = date }
       refresh.receive(installExpirationHandler: { expire = $0 },
         acknowledge: { results.continuation.yield(($0, scheduler.submissions)) })
@@ -149,10 +154,6 @@ import Synchronization
 
     let repeated = await deliver(retryAt: retry)
     precondition(!repeated.success && repeated.submissions == [retry], "An unchanged retry date must coalesce")
-
-    scheduler.lookup = { preconditionFailure("A failure without a retry date should skip scheduling") }
-    let noRetry = await deliver(retryAt: nil)
-    precondition(!noRetry.success && scheduler.pending == retry, "A failure without a retry must simply acknowledge")
 
     var expiredDuringLookup = false
     scheduler.lookup = {
@@ -168,5 +169,38 @@ import Synchronization
     scheduler.lookup = nil
     precondition(!revoked.success && scheduler.submissions == [retry] && scheduler.pending == nil,
       "Revocation during lookup must cancel the pending wake and prevent retry")
+  }
+
+  @MainActor static func cancelsPendingDemandBeforeCompletion() async throws {
+    for success in [true, false] {
+      let scheduler = Scheduler()
+      let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
+        success ? .success(nextWake: .cancel) : .failure(nextWake: .cancel)
+      })
+      let earliest = Date(timeIntervalSince1970: 2_000_000_000)
+      try await refresh.request(earliestBeginDate: earliest)
+
+      let lookupStarted = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+      scheduler.lookup = {
+        await withCheckedContinuation { lookupStarted.continuation.yield($0) }
+      }
+      let inFlight = Task { try await refresh.request(earliestBeginDate: earliest.addingTimeInterval(60)) }
+      var lookups = lookupStarted.stream.makeAsyncIterator()
+      let finishLookup = await lookups.next()!
+      scheduler.lookup = { preconditionFailure("Cancellation should not require a pending request lookup") }
+
+      let results = AsyncStream<(success: Bool, pending: Date?)>.makeStream()
+      refresh.receive(installExpirationHandler: { _ in },
+        acknowledge: { results.continuation.yield(($0, scheduler.pending)) })
+      var completions = results.stream.makeAsyncIterator()
+      let completion = await completions.next()!
+      precondition(completion.success == success && completion.pending == nil,
+        "Either result must cancel demand before acknowledging")
+
+      finishLookup.resume()
+      try await inFlight.value
+      precondition(scheduler.pending == nil && scheduler.submissions == [earliest],
+        "A lookup already in flight must not rearm cancelled demand")
+    }
   }
 }

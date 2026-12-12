@@ -57,9 +57,14 @@ final class JournalBackgroundRefreshRun: Sendable {
     let taskID: UInt64
   }
 
+  enum WakeDecision: Sendable {
+    case at(Date)
+    case cancel
+  }
+
   enum Outcome: Sendable {
-    case success(nextEarliestBeginDate: Date? = nil)
-    case failure(nextEarliestBeginDate: Date? = nil)
+    case success(nextWake: WakeDecision)
+    case failure(nextWake: WakeDecision)
   }
 
   /// The headless owner checks persisted eligibility, observes Swift task cancellation
@@ -112,10 +117,14 @@ final class JournalBackgroundRefreshRun: Sendable {
     }
   }
 
-  func revoke() {
+  private func cancelPendingDemand() {
     demand = UUID()
-    revoked = true
     scheduler.cancel()
+  }
+
+  func revoke() {
+    revoked = true
+    cancelPendingDemand()
     activeRun?.expire()
   }
 
@@ -135,14 +144,19 @@ final class JournalBackgroundRefreshRun: Sendable {
     let job = Task { [weak self] in
       defer { self?.activeRun = nil }
       guard !Task.isCancelled else { return }
-      let (success, nextDate) = switch await execute(context) {
-      case .success(let date): (true, date)
-      case .failure(let date): (false, date)
+      let (success, nextWake) = switch await execute(context) {
+      case .success(let wake): (true, wake)
+      case .failure(let wake): (false, wake)
       }
-      if let nextDate {
+      switch nextWake {
+      case .at(let nextDate):
         try? await self?.reconcile(earliestBeginDate: nextDate, completing: (run, success))
+        run.complete(success: success)
+      case .cancel:
+        run.complete(success: success) {
+          self?.cancelPendingDemand()
+        }
       }
-      run.complete(success: success)
     }
     run.attach(job)
   }
