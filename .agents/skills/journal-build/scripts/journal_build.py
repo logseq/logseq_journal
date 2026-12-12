@@ -1336,7 +1336,15 @@ void journal_ocaml_platform_response(const char *d, int32_t l) { (void)d; (void)
 void journal_ocaml_platform_failure(const char *d, int32_t l) { (void)d; (void)l; }
 void journal_ocaml_set_wakeup_callback(wakeup_cb cb) { (void)cb; }
 void journal_ocaml_set_platform_request_callback(platform_request_cb cb) { (void)cb; }
-void journal_ocaml_set_filter_commit_callback(int32_t (*cb)(const char *, int32_t)) { (void)cb; }"""
+void journal_ocaml_set_filter_commit_callback(int32_t (*cb)(const char *, int32_t)) { (void)cb; }
+int32_t journal_ocaml_background_start(
+    const char *d, int32_t l, wakeup_cb wakeup,
+    void (*outcome)(int64_t, int32_t, int32_t, int32_t))
+  { (void)d; (void)l; (void)wakeup; (void)outcome; return -3; }
+int32_t journal_ocaml_background_deliver(int64_t task) { (void)task; return 0; }
+int32_t journal_ocaml_background_expire(int64_t task) { (void)task; return -2; }
+void journal_ocaml_background_pump(void) {}
+int32_t journal_ocaml_background_wake_delay(void) { return -1; }"""
 
 
 if __name__ == "__main__":

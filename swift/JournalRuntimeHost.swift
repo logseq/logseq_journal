@@ -267,9 +267,25 @@ struct JournalHost: View {
       do { setup = .success(try await prepare()) }
       catch { if !Task.isCancelled { setup = .failure(error) } }
     }
-    .onChange(of: scenePhase, initial: true) { _, phase in
-      if phase == .background { lifecycle(backgrounded: true) }
-      else if phase == .active { lifecycle(backgrounded: false) }
+    .onChange(of: scenePhase, initial: true) { previous, phase in
+      if phase == .background {
+        lifecycle(backgrounded: true)
+        #if os(iOS)
+        if previous != .background {
+          Task {
+            do {
+              try await JournalBackgroundRuntime.requestOnForegroundExit(
+                using: JournalIOSApplicationDelegate.backgroundRefresh)
+            } catch {
+              Logger(subsystem: "com.logseq.journal", category: "background-refresh")
+                .error("Could not request background refresh: \(error.localizedDescription)")
+            }
+          }
+        }
+        #endif
+      } else if phase == .active {
+        lifecycle(backgrounded: false)
+      }
     }
     .onChange(of: platform.authenticationRequired, initial: true) { _, required in
       if required && platform.localAccountAvailable == false && !signInPresented {

@@ -11,6 +11,18 @@ with tempfile.TemporaryDirectory(prefix='journal-platform-services-') as directo
                     str(root/'apple-tests/background-refresh/JournalBackgroundRefreshTests.swift'),
                     '-o', str(refresh)], check=True)
     subprocess.run([str(refresh)], check=True, timeout=15)
+    runtime = Path(directory)/'background-runtime-tests'
+    bridge_object = Path(directory)/'background-runtime-bridge.o'
+    subprocess.run(['xcrun', 'clang', '-c',
+                    str(root/'apple-tests/background-refresh/JournalBackgroundRuntimeBridge.c'),
+                    '-o', str(bridge_object)], check=True)
+    subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-module-cache-path', str(Path(directory)/'modules'),
+                    str(root/'swift/JournalBackgroundRefresh.swift'), str(root/'swift/JournalBackgroundRuntime.swift'),
+                    str(root/'apple-tests/background-refresh/JournalBackgroundRuntimeTests.swift'), str(bridge_object),
+                    '-o', str(runtime)], check=True)
+    for scenario in ['outcomes', 'expiration', 'expiration-cancels', 'stale', 'revocation', 'completed', 'undelivered']:
+        subprocess.run([str(runtime), scenario], check=True, timeout=15)
+    print("Journal background runtime bridge checks passed", flush=True)
     diagnostics = Path(directory)/'diagnostic-tests'
     subprocess.run(['xcrun','swiftc','-swift-version','6','-module-cache-path',str(Path(directory)/'modules'),
                     str(root/'swift/JournalSafeDiagnostic.swift'),
