@@ -43,7 +43,17 @@ int32_t journal_ocaml_background_start(
    accepted delivery, which queues exactly one outcome, or 0 for a
    duplicate/stale ID or bridge failure. */
 int32_t journal_ocaml_background_deliver(int64_t task_id);
-void journal_ocaml_background_expire(int64_t task_id);
+
+enum journal_background_expiration_result {
+  JOURNAL_BACKGROUND_EXPIRATION_CANCEL_WAKE = -1,
+  JOURNAL_BACKGROUND_EXPIRATION_IGNORED = -2,
+};
+
+/* Synchronously returns the retry delay (seconds) or CANCEL_WAKE for the live
+   delivery. IGNORED means there is no matching live delivery. iOS expiration
+   cannot await the outcome queue before acknowledging the system task. An
+   accepted delivery still queues one outcome for executor retirement and audit. */
+int32_t journal_ocaml_background_expire(int64_t task_id);
 void journal_ocaml_background_pump(void);
 
 /* Synchronous foreground-exit demand on the serialized host thread.

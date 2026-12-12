@@ -42,7 +42,7 @@
 (test
  (name test_cognito_session)
  (modules test_cognito_session)
- (libraries alcotest base64 logseq_db_worker.lui threads yojson))
+ (libraries alcotest base64 logseq_db_worker logseq_db_worker.lui threads unix yojson))
 
 (test
  (name test_lui_service)
