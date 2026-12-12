@@ -4780,7 +4780,15 @@ let step_residents core event =
           remember_current {transition.next with resident_sessions=List.filter
             (fun session->session.saved_identity<>old) transition.next.resident_sessions}
         | _->remember_current transition.next in
-      let resumed=resume_resident_network next in
+      (* Only a new network grant or explicit reauthentication may wake all
+         residents. An unowned event must respect terminal failures and backoff. *)
+      let resumed =
+        match event with
+        | Account_authenticated { user_id = Some _ } -> resume_resident_network next
+        | _ when core.public_state.snapshot.startup.network_phase = Local_only ->
+          resume_resident_network next
+        | _ -> unchanged next
+      in
       let transition={next=resumed.next;effects=transition.effects @ resumed.effects} in
       let next=transition.next in
       (* Catalog/authentication have one authority. Revoke removed sessions. *)
