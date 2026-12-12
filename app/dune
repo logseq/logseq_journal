@@ -52,6 +52,7 @@
   journal_asset_settings
   journal_asset_runtime
   journal_asset_policy
+  journal_background_bridge
   journal_capture
   journal_detail
   journal_graph_runtime
