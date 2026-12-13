@@ -1318,6 +1318,8 @@ void journal_ocaml_platform_failure(const char *d, int32_t l) { (void)d; (void)l
 void journal_ocaml_set_wakeup_callback(wakeup_cb cb) { (void)cb; }
 void journal_ocaml_set_platform_request_callback(platform_request_cb cb) { (void)cb; }
 void journal_ocaml_set_filter_commit_callback(int32_t (*cb)(const char *, int32_t)) { (void)cb; }
+void journal_ocaml_set_unread_callbacks(int64_t (*cutoff)(void), void (*update)(const char *, int32_t))
+  { (void)cutoff; (void)update; }
 int32_t journal_ocaml_background_start(
     const char *d, int32_t l, wakeup_cb wakeup,
     void (*outcome)(int64_t, int32_t, int32_t, int32_t))

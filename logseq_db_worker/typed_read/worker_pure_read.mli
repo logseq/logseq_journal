@@ -195,6 +195,13 @@ module Timeline : sig
     | Roots_through_grandchildren : { page : Graph.page_uuid; tags : Uuid.t list; statuses : Uuid.t list }
         -> Data.tree_member query
     | Preview_children : { parent : Graph.block_uuid; overflow_fallback : bool } -> Data.child_member query
+    | Unread :
+        { from_day : Day.t
+        ; through_day : Day.t
+        ; since_ms : int64
+        ; tags : Uuid.t list
+        ; statuses : Uuid.t list
+        } -> Uuid.t list query
   type invalidation = Owner_changed | Scope_changed
   type error =
     | Invalid_request of string
@@ -231,6 +238,15 @@ module Timeline : sig
   val filtered_preview_children : parent:Graph.block_uuid -> Data.child_member query
   (** Ordinary preview, falling back to the bounded prefix on structural overflow. *)
 
+  val unread
+    : from_day:Day.t -> through_day:Day.t -> since_ms:int64
+    -> tags:Uuid.t list -> statuses:Uuid.t list -> Uuid.t list query
+  (** Each packet holds one list of unread UUIDs from a bounded page of visible roots.
+      Empty lists can have a continuation. Publish only after reaching [End].
+      Ordinary descendants updated strictly after [since_ms] count at any depth,
+      subject to the Timeline candidate bound of 10,000 entries per parent.
+      The receipt covers the snapshot projection because edits can occur at any depth. *)
+
   (**
       Cursors and receipts bind the exact session owner, query and write-maintained
       DB scope version. They contain bounded values only and do not survive owner
@@ -238,8 +254,8 @@ module Timeline : sig
       exhausted receipt. Drop that scope's prefix before reloading; another scope
       may remain loaded. [Timeline_check] checks its bounded vector against one
       borrowed snapshot, preserves input order and returns every concrete cause.
-      Freshness uses authoritative lookups, never collection scans or global
-      projection revisions. Dates cover the journal index. Roots and previews
+      Paged reads use authoritative scope lookups for freshness.
+      Dates cover the journal index. Roots and previews
       cover direct members, with descendant coverage for filtered roots and
       descendant membership for overflow previews. A packet bound includes the
       final enriched DTOs, receipt and continuation. Oversized singletons fail.

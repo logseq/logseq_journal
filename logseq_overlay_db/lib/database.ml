@@ -757,6 +757,7 @@ let timeline_bucket key = Hashtbl.hash key mod 64
 type t =
   { lock : Eio.Mutex.t
   ; task_catalog_cache : task_catalog_cache option Atomic.t
+  ; unread_continuation : (string * (Graph.block_uuid Rrbvec.t * int)) option Atomic.t
   ; tag_catalog_cache : (string * Logseq_db_types.Tag_catalog.t) option Atomic.t
   ; notification_lock : Eio.Mutex.t
   ; sw : Eio.Switch.t
@@ -5229,11 +5230,11 @@ let logical_tree_candidate snapshot cache uuid =
     candidate
 ;;
 
-let ordered_tree_children snapshot cache parent =
+let tree_child_uuids snapshot cache parent =
   let database = Option.get snapshot.authoritative_database in
   let authoritative =
     match tree_entity snapshot cache parent with
-    | None -> []
+    | None -> Seq.empty
     | Some entity ->
       Datascript.datoms
         database
@@ -5243,14 +5244,14 @@ let ordered_tree_children snapshot cache parent =
         ()
       |> Seq.filter_map (fun (d : Datascript.datom) ->
         cached_uuid_of_entity database cache.hydration d.e)
-      |> List.of_seq
   in
   let local =
     Uuid_map.find_opt (Graph.Uuid.to_string parent) (Option.get snapshot.children_effects)
     |> Option.value ~default:[]
-    |> List.concat_map (fun (record : outbox_record) ->
+    |> List.to_seq
+    |> Seq.flat_map (fun (record : outbox_record) ->
       if not (record_is_logically_active record)
-      then []
+      then Seq.empty
       else (
         let inserted =
           match record.mutation with
@@ -5287,10 +5288,16 @@ let ordered_tree_children snapshot cache parent =
               else None)
           else []
         in
-        inserted @ shadows))
-    |> List.filter (fun uuid -> not (block_is_tombstoned snapshot uuid))
+        Seq.append (List.to_seq inserted) (List.to_seq shadows)))
+    |> Seq.filter (fun uuid -> not (block_is_tombstoned snapshot uuid))
   in
-  List.sort_uniq Graph.Uuid.compare (authoritative @ local)
+  Seq.append authoritative local
+;;
+
+let ordered_tree_children snapshot cache parent =
+  tree_child_uuids snapshot cache parent
+  |> List.of_seq
+  |> List.sort_uniq Graph.Uuid.compare
   |> List.filter_map (fun uuid ->
     match logical_tree_candidate snapshot cache uuid with
     | Some candidate when Graph.Uuid.equal candidate.tree_parent parent -> Some candidate
@@ -5689,6 +5696,13 @@ let get_timeline_roots snapshot ~page ~limit ~after =
     (timeline_direct_members snapshot (Page_roots page) ~parent:page ~limit ~after)
 ;;
 
+let timeline_filter_matches ~tags ~statuses (record : Types.block_record) =
+  List.exists (fun tag -> List.exists (Graph.Uuid.equal tag) tags) record.block.tags
+  || match record.task_status with
+     | Some (Status_uuid uuid) -> List.exists (Graph.Uuid.equal uuid) statuses
+     | Some (Legacy_status_ident _) | None -> false
+;;
+
 let get_timeline_roots_through_grandchildren snapshot ~page ~tags ~statuses ~limit ~after =
   let ( let* ) = Result.bind in
   let invalid = Error (Types.Invalid_read_request "invalid filtered Timeline position or limits") in
@@ -5742,11 +5756,7 @@ let get_timeline_roots_through_grandchildren snapshot ~page ~tags ~statuses ~lim
           (read_block (Lazy.force context) candidate.tree_uuid)) in
       Ok (one, offset + 1 < total) in
   let roots_cache = ref None and children_cache = ref None and grandchildren_cache = ref None in
-  let matches (record : Types.block_record) =
-    List.exists (fun tag -> List.exists (Graph.Uuid.equal tag) tags) record.block.tags
-    || match record.task_status with
-       | Some (Status_uuid uuid) -> List.exists (Graph.Uuid.equal uuid) statuses
-       | Some (Legacy_status_ident _) | None -> false in
+  let matches = timeline_filter_matches ~tags ~statuses in
   let resume = ref ([], root, child, grandchild) in
   let rec scan fuel remaining items root child grandchild =
     resume := (items, root, child, grandchild);
@@ -5789,6 +5799,174 @@ let get_timeline_roots_through_grandchildren snapshot ~page ~tags ~statuses ~lim
     | Candidate_budget_spent ->
       let items, root, child, grandchild = !resume in
       Ok (List.rev items, Some (position root child grandchild)))
+;;
+
+let ordinary_timeline_block ~page (block : Graph.block) =
+  Graph.Uuid.equal block.page page
+  && not (List.exists (fun (property : Graph.property_summary) ->
+    property.ident = "logseq.property/created-from-property" && property.values <> [])
+    block.properties)
+;;
+
+let visible_timeline_root (block : Graph.block) =
+  String.trim block.title <> "" || block.tags <> []
+  || List.exists (fun (property : Graph.property_summary) ->
+    List.exists (function
+      | Graph.Asset_value _ -> true
+      | Node_value _ | Entity_value _ -> property.ident = "logseq.property/asset"
+      | String_value value -> property.ident = "logseq.property.asset/type" && String.trim value <> ""
+      | _ -> false) property.values) block.properties
+;;
+
+let maximum_unread_blocks = 10_000
+
+let logical_unread_roots snapshot ~page ~since_ms ~tags ~statuses ~block_budget =
+  let context = read_context snapshot in
+  let cache = timeline_tree_cache (Option.get snapshot.authoritative_database) in
+  let remaining = ref block_budget and roots = ref Rrbvec.empty in
+  let seen = Hashtbl.create 64 in
+  let children parent =
+    if !remaining = 0 then Seq.empty
+    else
+      tree_child_uuids snapshot cache parent
+      |> Seq.filter_map (fun uuid ->
+        if Hashtbl.mem seen uuid then None
+        else match logical_tree_candidate snapshot cache uuid with
+          | Some candidate when Graph.Uuid.equal candidate.tree_parent parent ->
+            Hashtbl.add seen uuid ();
+            (match read_block context uuid with
+             | Some record when Graph.Uuid.equal record.block.page page ->
+               decr remaining;
+               if !remaining mod maximum_read_page_size = 0 then Eio.Fiber.yield ();
+               Some record
+             | _ -> None)
+          | _ -> None) in
+  let visit_group (root : Types.block_record) =
+    let changed = ref false and matches = ref (tags = [] && statuses = []) in
+    let inspect depth ordinary (record : Types.block_record) =
+      if depth <= 2 && timeline_filter_matches ~tags ~statuses record then matches := true;
+      if ordinary && record.block.updated_at_ms > since_ms then changed := true in
+    let rec visit = function
+      | [] -> ()
+      | _ when !remaining = 0 -> ()
+      | (depth, ordinary, candidates) :: rest ->
+        match candidates () with
+        | Seq.Nil -> visit rest
+        | Seq.Cons ((record : Types.block_record), siblings) ->
+          let pending = (depth, ordinary, siblings) :: rest in
+          let ordinary = ordinary && ordinary_timeline_block ~page record.block in
+          inspect depth ordinary record;
+          if ordinary || depth < 2 then
+            visit ((depth + 1, ordinary, children record.block.uuid) :: pending)
+          else visit pending in
+    inspect 0 true root;
+    visit [1, true, children root.block.uuid];
+    if !changed && !matches then roots := Rrbvec.push_back !roots root.block.uuid in
+  let rec visit_roots candidates =
+    if !remaining > 0 then
+      match candidates () with
+      | Seq.Nil -> ()
+      | Seq.Cons ((root : Types.block_record), siblings) ->
+        if ordinary_timeline_block ~page root.block && visible_timeline_root root.block then
+          visit_group root;
+        visit_roots siblings in
+  visit_roots (children page);
+  !roots, !remaining
+;;
+
+let indexed_unread_roots snapshot ~page ~since_ms ~block_budget page_entity =
+  let database = Option.get snapshot.authoritative_database in
+  let members () =
+    Datascript.datoms database Datascript.Avet ~a:"block/page" ~v:(Datascript.Ref page_entity) ()
+    |> Seq.take block_budget in
+  let selected = Hashtbl.create 64 in
+  members () |> Seq.iter (fun (d : Datascript.datom) -> Hashtbl.replace selected d.e ());
+  let context = read_context snapshot in
+  let roots = ref Rrbvec.empty and seen = Hashtbl.create 64 in
+  let rec ascend ~first entity =
+    if Hashtbl.mem selected entity && not (Hashtbl.mem seen entity) then (
+      let datoms = entity_datoms database entity in
+      let field = one_in_datoms datoms in
+      let changed () =
+        let updated = Option.bind (field "block/updated-at") int_of_value in
+        Int64.of_int (Option.value updated ~default:0) > since_ms in
+      if not first || changed () then (
+        Hashtbl.add seen entity ();
+        if Hashtbl.length seen mod maximum_read_page_size = 0 then Eio.Fiber.yield ();
+        match field "block/page", field "block/parent", field "block/uuid",
+              field "block/title", field "block/order" with
+        | Some (Ref owner), Some (Ref parent), Some (Uuid raw), Some (String title), Some (String _)
+          when owner = page_entity ->
+          let root = parent = page_entity in
+          let visible uuid =
+            if (root && String.trim title = "")
+               || values_in_datoms datoms "logseq.property/created-from-property" <> []
+            then (match read_block context uuid with
+              | Some record -> ordinary_timeline_block ~page record.block
+                               && (not root || visible_timeline_root record.block)
+              | None -> false)
+            else true in
+          (match Graph.Uuid.of_string raw with
+           | Ok uuid when visible uuid ->
+             if root then roots := Rrbvec.push_back !roots uuid else ascend ~first:false parent
+           | _ -> ())
+        | _ -> ())) in
+  let updates =
+    Datascript.seek_datoms database Datascript.Avet ~a:"block/updated-at"
+      ~v:(Datascript.Int64 (Int64.succ since_ms)) ()
+    |> Seq.take_while (fun (d : Datascript.datom) -> d.a = "block/updated-at") in
+  let rec scan_updates fuel candidates =
+    match candidates () with
+    | Seq.Nil -> ()
+    | Seq.Cons _ when fuel = 0 ->
+      members () |> Seq.iter (fun (d : Datascript.datom) -> ascend ~first:true d.e)
+    | Seq.Cons ((datom : Datascript.datom), rest) ->
+      ascend ~first:true datom.e;
+      scan_updates (fuel - 1) rest in
+  scan_updates maximum_unread_blocks updates;
+  !roots, block_budget - Hashtbl.length selected
+;;
+
+let get_timeline_unread_roots snapshot ~page ~since_ms ~tags ~statuses ~block_budget ~limit ~after =
+  let ( let* ) = Result.bind in
+  if not (valid_page_limit limit) || block_budget <= 0 || block_budget > maximum_unread_blocks
+     || List.compare_length_with tags 200 > 0 || List.compare_length_with statuses 200 > 0
+  then Error (Types.Invalid_read_request "invalid Timeline unread limits")
+  else with_snapshot_read snapshot (fun snapshot ->
+    let scope = Page_roots page in
+    let* _ = timeline_version_at snapshot scope in
+    let database = Option.get snapshot.authoritative_database in
+    let version = state_digest (snapshot.version, page, since_ms, tags, statuses, block_budget) in
+    let logical_version = "logical:" ^ version in
+    let indexed_version = "indexed:" ^ version in
+    let can_index =
+      tags = [] && statuses = [] && snapshot.outbox = Some []
+      && since_ms >= 0L && since_ms < Int64.max_int
+      && List.for_all (Datascript.Schema.schema_attr_is_avet_accessible database.schema)
+           ["block/updated-at"; "block/page"] in
+    let resume_logical =
+      Option.is_some after && Result.is_ok (timeline_member_offset scope logical_version after) in
+    let indexed_page = if can_index && not resume_logical then entity_of_uuid database page else None in
+    let version = if Option.is_some indexed_page then indexed_version else logical_version in
+    let* offset = timeline_member_offset scope version after in
+    let cache = snapshot.owner.unread_continuation in
+    let roots, remaining = match after, Atomic.get cache with
+      | Some _, Some (key, results) when key = version -> results
+      | _ ->
+        let results = match indexed_page with
+          | Some entity -> indexed_unread_roots snapshot ~page ~since_ms ~block_budget entity
+          | None -> logical_unread_roots snapshot ~page ~since_ms ~tags ~statuses ~block_budget in
+        if Rrbvec.length (fst results) > limit then Atomic.set cache (Some (version, results));
+        results in
+    let total = Rrbvec.length roots in
+    if offset > total then Error (Types.Invalid_read_request "unread offset exceeds scope")
+    else
+      let count = min limit (total - offset) in
+      let items = List.init count (fun i -> Rrbvec.nth roots (offset + i)) in
+      let consumed = offset + count in
+      let next = if consumed < total then Some (Printf.sprintf "tm1|%s|%s|%d"
+        (timeline_scope_key scope) version consumed) else None in
+      Ok (items, next, remaining))
 ;;
 
 exception Timeline_proof_limit
@@ -7788,6 +7966,7 @@ let open_owned ~sw dependencies inspection ~graph_name ownership =
                    let database =
                      { lock = Eio.Mutex.create ()
                         ; task_catalog_cache = Atomic.make None
+                        ; unread_continuation = Atomic.make None
                         ; tag_catalog_cache = Atomic.make None
                         ; notification_lock = Eio.Mutex.create ()
                      ; sw

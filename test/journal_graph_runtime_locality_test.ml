@@ -17,6 +17,7 @@ let query_sample produce = function
 
 let fixture_scope : type a. a Read.Timeline.query -> string = function
   | Read.Timeline.Dates _ -> "dates"
+  | Read.Timeline.Unread _ -> "unread"
   | Read.Timeline.Roots page -> "roots:" ^ Graph.Uuid.to_string page
   | Read.Timeline.Roots_through_grandchildren {page;_} -> "roots:" ^ Graph.Uuid.to_string page
   | Read.Timeline.Preview_children {parent;_} -> "preview:" ^ Graph.Uuid.to_string parent

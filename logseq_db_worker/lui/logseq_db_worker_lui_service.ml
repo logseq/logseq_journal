@@ -393,6 +393,14 @@ type request =
         request_id:Logseq_db_types.Graph_types.Uuid.t; intent:Logseq_db_worker_contract.Worker_pure_mutation.durable_intent;
         original:(string * string * string) option }
   | Get_graph_state_at of timeline_scope
+  | Get_timeline_unread of
+      { scope : asset_scope
+      ; from_day : int
+      ; through_day : int
+      ; since_ms : int64
+      ; tags : graph_id list
+      ; statuses : graph_id list
+      }
   | Asset_command_at of timeline_scope * asset_command
   | Import_asset_at of timeline_scope * Logseq_db_types.Asset_import.t
   | Inspect_local_copy of local_copy_request
@@ -483,6 +491,7 @@ type response =
   | Client_command_completed
   | Asset_file of (string * string) option
   | Graph_state of Db.graph_state
+  | Timeline_unread of graph_id Rrbvec.t
 
 type asset_fact =
   | Availability_fact of string * Logseq_db_types.Graph_types.Uuid.t
@@ -1034,6 +1043,47 @@ let discarded_asset_retain request response =
   | _->None
 ;;
 
+let read_timeline_unread context worker ~limits ~(scope : asset_scope)
+    ~from_day ~through_day ~since_ms ~tags ~statuses =
+  let module Context = Journal_worker.Request_context in
+  let module F = Read.For_worker in
+  let module Timeline = Read.Timeline in
+  let ( let* ) = Result.bind in
+  let* from_day = Timeline.Day.create from_day in
+  let* through_day = Timeline.Day.create through_day in
+  let account = scope.account in
+  let incarnation = Read.worker_incarnation ~runtime_epoch:(Context.runtime_epoch context)
+    ~worker_generation:(Context.worker_generation context) in
+  let binding = F.binding ~serial:(ID.Worker.Request_id.to_int64 (Context.request_id context))
+    ~incarnation ~origin:(Uri.to_string account.managed_sync_origin) ~user:account.user_id in
+  let timeline : timeline_scope =
+    { startup = { account_generation = account.account_generation
+                ; presentation_generation = account.presentation_generation }
+    ; graph_id = scope.graph_id
+    ; graph_generation = scope.graph_generation } in
+  let owner = F.session ~binding ~graph:scope.graph_id ~account:account.account_generation
+    ~lifecycle:account.lifecycle_generation ~generation:scope.graph_generation
+    ~scope:timeline ~asset_scope:scope ~limits in
+  let budget = F.read_budget ~owner ~maximum_items:1 ~maximum_bytes:limits.response_budget_bytes in
+  let query = Timeline.unread ~from_day ~through_day ~since_ms ~tags ~statuses in
+  let rec pages after collected =
+    let read = F.pack_query budget (Read.Timeline_read {query; after}) in
+    match Db.read_for_scope worker ~scope read with
+    | Read.Query_answer (_, _, Error error) -> Error (Timeline.error_message (Read_failed error))
+    | Read.Query_answer (_, Read.Timeline_read _, Ok (Error error)) -> Error (Timeline.error_message error)
+    | Read.Query_answer (_, Read.Timeline_read {query=Timeline.Unread _; _}, Ok (Ok packet)) ->
+      (match Rrbvec.to_list packet.items with
+       | [roots] ->
+         let collected = Rrbvec.append collected (Rrbvec.of_list roots) in
+         (match packet.next with
+          | Timeline.End -> Ok (Timeline_unread collected)
+          | More cursor -> pages (Some cursor) collected)
+       | _ -> Error "Incomplete unread timeline result.")
+    | _ -> Error "Unexpected unread timeline response."
+  in
+  pages None Rrbvec.empty
+;;
+
 let build_service ?cognito ~(dependencies : dependencies) () =
   let module Session = struct
     type t =
@@ -1524,6 +1574,23 @@ let build_service ?cognito ~(dependencies : dependencies) () =
       | Get_graph_state_at owner ->
         (match Option.bind (resolve owner) (fun scope->Db.graph_state_for_scope session.worker ~scope) with
          | Some state -> Ok (Graph_state state) | None -> Error "The graph session is no longer open.")
+      | Get_timeline_unread {scope; from_day; through_day; since_ms; tags; statuses} ->
+        let auth = !(session.auth_sequence) in
+        let presentation = (Db.view session.worker).sync.snapshot.startup.presentation_generation in
+        let current () =
+          let snapshot = (Db.view session.worker).sync.snapshot in
+          snapshot.selected_graph = Some scope.graph_id
+          && snapshot.startup.presentation_generation = presentation
+          && auth = !(session.auth_sequence)
+          && (not !(session.auth_seen) || !(session.authenticated_user) = Some scope.account.user_id)
+          && match Db.graph_state_for_scope session.worker ~scope with
+             | Some {phase=Graph_open; _} -> true
+             | _ -> false in
+        let retired = Error "The unread timeline graph session is no longer current." in
+        if not (current ()) then retired else
+        let result = read_timeline_unread context session.worker ~limits:session.coordination_limits
+          ~scope ~from_day ~through_day ~since_ms ~tags ~statuses in
+        if current () then result else retired
       | Import_asset_at (owner,source) ->
         (match resolve owner with Some scope ->
            let current()=resolve owner=Some scope && (not !(session.auth_seen) || !(session.authenticated_user)=Some scope.account.user_id) in

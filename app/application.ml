@@ -4310,7 +4310,8 @@ let start
   let retired_runtimes = Hashtbl.create 3 in
   let active_runtime = ref None in
   let owner_key (owner:Graph_service.timeline_scope) =
-    string_of_int owner.startup.account_generation ^ ":" ^ Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id ^ ":" ^ string_of_int owner.graph_generation in
+    Journal_ids.graph_page_key ~account:owner.startup.account_generation
+      ~graph:owner.graph_id ~generation:owner.graph_generation in
   let graph_handoff_owner=ref None in
   let coordination_owner_allowed=ref(fun (_:Graph_service.timeline_scope)->true) in
   let runtime_owner_is_live state owner=
@@ -4572,6 +4573,7 @@ let start
         | Acquire_imported_file _ | Acquire_asset_file _ -> "acquireAssetFile"
         | Release_asset_file _ -> "releaseAssetFile"
         | Get_graph_state | Get_graph_state_at _ -> "getGraphState"
+        | Get_timeline_unread _ -> "getTimelineUnread"
         | Register_coordination _ -> "registerCoordination"
         | Release_coordination _ -> "releaseCoordination"
         | Coordination_acknowledge_changes _ -> "acknowledgeChanges"
@@ -6737,7 +6739,7 @@ let start
       else Effect.ignore
     | Worker.Response { outcome = Completed (Asset_file _); _ } -> Effect.ignore
     | Worker.Response { outcome = Completed (Local_copy_inspected _ | Local_copy_deleted _); _ } -> Effect.ignore
-    | Worker.Response { outcome = Completed Client_command_completed; _ } -> Effect.ignore
+    | Worker.Response { outcome = Completed (Client_command_completed | Timeline_unread _); _ } -> Effect.ignore
     | Worker.Response { outcome = Completed (Graph_state graph_state); _ }
     | Worker.Push { payload = Graph_state_changed graph_state; _ } ->
       observe_graph_state set_state set_state_and_effect graph_state
@@ -6812,6 +6814,67 @@ let start
   in
   let flush_restart_drafts = ref (fun () -> ()) in
   let calendar_foreground = ref true in
+  let unread_context = ref None in
+  let unread_pending = ref None in
+  let unread_dirty = ref false in
+  let unread_retried = ref false in
+  let invalidate_unread () =
+    unread_retried := false;
+    unread_dirty := true
+  in
+  let cancel_unread () =
+    Option.iter (fun (request_id, _) -> Worker.cancel client ~request_id) !unread_pending;
+    unread_pending := None;
+    invalidate_unread ()
+  in
+  let refresh_unread () =
+    match !unread_context, !unread_pending with
+    | Some (scope, today, criteria), None
+      when !unread_dirty && !calendar_foreground && Worker_session.foreground session ->
+      unread_dirty := false;
+      (match Journal_background_bridge.unread_request scope ~today ~criteria with
+       | None -> ()
+       | Some (request, publish) ->
+         match Worker_session.send session request with
+         | Accepted id -> unread_pending := Some (id, publish)
+         | Full | Not_ready -> unread_dirty := true
+         | Stopping -> ())
+    | _ -> ()
+  in
+  let sync_unread state =
+    let context = match state.manager, state.calendar, state.graph_state.graph_id with
+      | Some manager, Some calendar, Some id
+        when !calendar_foreground && state.graph_ready && state.filters_restored
+          && manager.selected_graph = Some id ->
+        List.find_opt (fun (scope : Graph_service.asset_scope) ->
+          scope.graph_id = id && scope.graph_generation = state.graph_state.generation
+          && scope.account.account_generation = manager.startup.account_generation)
+          manager.resident_scopes
+        |> Option.map (fun scope ->
+          scope, Journal_calendar.local_day calendar, Timeline_filter.applied state.filters)
+      | _ -> None in
+    if context <> !unread_context then (
+      if !calendar_foreground then Journal_background_bridge.set_unread_filter context;
+      unread_context := context;
+      cancel_unread ());
+    refresh_unread ()
+  in
+  let unread_event = function
+    | Worker.Response { request_id; outcome; _ } ->
+      (match !unread_pending with
+       | Some (id, publish) when id = request_id ->
+         unread_pending := None;
+         (match outcome with
+          | Completed (Graph_service.Timeline_unread roots)
+            when not !unread_dirty && !calendar_foreground -> publish roots
+          | Failed _ when not !unread_dirty && not !unread_retried ->
+            unread_retried := true;
+            unread_dirty := true
+          | _ -> ())
+       | _ -> ());
+      refresh_unread ()
+    | _ -> ()
+  in
   let refresh_share_inbox = ref true in
   let sample_calendar () =
     Effect.of_thunk (fun () -> Journal_calendar.Sampler.sample calendar_sampler)
@@ -6822,6 +6885,8 @@ let start
     | Ok (Backgrounded _) ->
       !flush_restart_drafts ();
       calendar_foreground := false;
+      unread_context := None;
+      cancel_unread ();
       Effect.bind (set_state (fun state -> {state with startup_presentation=
         step_startup_presentation state.startup_presentation (Foreground false)}))
         ~f:(fun () -> send_manager (Graph_service.Set_foreground false))
@@ -8801,6 +8866,7 @@ let start
       | None->() | Some(notice,build)->Hashtbl.remove pending_change_notices key;Effect.run(build notice)) (timeline_scope model);
     let model=sync_startup_presentation model |> run_edge_callbacks ~visible |> prune_resident_models in
     let model=if visible then prepare_presentation model else model in
+    if visible then sync_unread model;
     state_ref:=model;save_runtime ();processing_owner:=previous;
     if visible then (retire_absent_runtimes model;drain_retired_runtimes ();
       Journal_pump.enqueue pump(fun()-> !account_lifecycle_changed()));model in
@@ -10101,10 +10167,13 @@ let start
            |Some(_,host)->Result.is_ok(Coordination_host.validate_session host ~owner notice.Wc.notice_session) in
       let deliver notice=
         if not(current notice) then Effect.ignore
-        else Effect.bind
-          (Effect.bind (process_change_signal notice.Wc.notice) ~f:drain_startup_commands)
-          ~f:(fun()->Effect.bind(flush_media set_state) ~f:(fun()->
-            Effect.bind(drain_focus_refresh()) ~f:finish_termination)) in
+        else (
+          invalidate_unread ();
+          refresh_unread ();
+          Effect.bind
+            (Effect.bind (process_change_signal notice.Wc.notice) ~f:drain_startup_commands)
+            ~f:(fun()->Effect.bind(flush_media set_state) ~f:(fun()->
+              Effect.bind(drain_focus_refresh()) ~f:finish_termination))) in
       if current notice then (
         let key=owner_key owner in
         if model_key !state_ref=Some key then run_owned(Some owner)(fun()->deliver notice)
@@ -10168,6 +10237,7 @@ let start
         let coordination_consumed = route_coordination_event event in
         if !running
         then (
+          unread_event event;
           process_event coordination_consumed ();
           progress_legacy_host_joins ();
           !account_lifecycle_changed ()))
@@ -10181,6 +10251,10 @@ let start
           | Worker.Response { outcome = Completed (Graph_service.Coordination_host_applied _); _ } as event ->
             defer (fun () -> post_worker_event event)
           | event -> post_worker_event event))
+  in
+  let unsubscribe_worker () =
+    cancel_unread ();
+    unsubscribe_worker ()
   in
   let context =
     { app; pump; session; send_action; apply_platform; fail_platform; running

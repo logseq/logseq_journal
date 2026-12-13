@@ -1480,6 +1480,46 @@ let typed_read_error ?code error =
       "Fatal_read_state" "The read storage requires recovery."
 ;;
 
+let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses ~position =
+  let ( let* ) = Result.bind in
+  let limit = Worker_pure_data.maximum_page_size in
+  let encode_position journal member block_budget =
+    let encode f = function None -> `Null | Some value -> `String (f value) in
+    Yojson.Safe.to_string (`List [encode Database.journal_position_to_string journal;
+      encode Database.member_position_to_string member; `Int block_budget]) in
+  let invalid = Error (Overlay.Invalid_read_request "Invalid unread timeline cursor") in
+  let decode f = function
+    | `Null -> Ok None
+    | `String value -> Result.map Option.some (f value)
+    | _ -> invalid in
+  let* journal, member, block_budget = match position with
+    | None -> Ok (None, None, Database.maximum_unread_blocks)
+    | Some value ->
+      (match Yojson.Safe.from_string value with
+       | `List [date; root; `Int budget] when budget > 0 && budget <= Database.maximum_unread_blocks ->
+         let* journal = decode Database.journal_position_of_string date in
+         let* member = decode Database.member_position_of_string root in
+         Ok (journal, member, budget)
+       | _ | exception Yojson.Json_error _ -> invalid) in
+  Eio.Fiber.yield ();
+  let* dates, next_date =
+    Database.get_timeline_journals snapshot ~from_day ~through_day ~limit:1 ~after:journal in
+  let* unread, next_root, remaining = match dates with
+    | [item] ->
+      let page = item.page.page in
+      (match page.kind with
+       | Graph.Journal_page _ when not page.recycled ->
+         Database.get_timeline_unread_roots snapshot ~page:page.uuid ~since_ms ~tags ~statuses
+           ~block_budget ~limit ~after:member
+       | _ -> Ok ([], None, block_budget))
+    | _ -> Ok ([], None, block_budget) in
+  let next = match next_root, next_date with
+    | Some _, _ -> Some (encode_position journal next_root block_budget)
+    | None, Some _ when remaining > 0 -> Some (encode_position next_date None remaining)
+    | None, _ -> None in
+  Ok (Rrbvec.singleton unread, next)
+;;
+
 let read_typed
   : type a. ?snapshot:Database.snapshot -> ?release_snapshot:bool
     -> maximum_bytes:int -> changes:(generation:string -> after:string option -> limit:int -> (Read.change_batch,Read.error)result)
@@ -1527,13 +1567,18 @@ let read_typed
         | Root_and_descendant_membership -> Database.Journal_root_and_descendant_membership)
         (Read.Timeline.coverage_scope query) in
     let timeline_version : type item. _ -> item Read.Timeline.query -> _ = fun snapshot query ->
-      let scope = match query with
-        | Read.Timeline.Dates _ -> Database.Journal_index
-        | Roots page -> Page_roots page
-        | Roots_through_grandchildren {page;_} -> Page_roots page
-        | Preview_children {parent;_} -> Parent_children parent in
-      Result.bind (Database.timeline_scope_version snapshot scope) (fun version ->
-        let version = Database.timeline_scope_version_to_string version in
+      let version scope = Database.timeline_scope_version snapshot scope
+        |> Result.map Database.timeline_scope_version_to_string in
+      let primary = match query with
+        | Read.Timeline.Dates _ -> version Journal_index
+        | Roots page -> version (Page_roots page)
+        | Roots_through_grandchildren {page;_} -> version (Page_roots page)
+        | Preview_children {parent;_} -> version (Parent_children parent)
+        | Unread _ ->
+          let snapshot = Database.snapshot_version snapshot in
+          Ok (Overlay.Generation.to_string snapshot.generation ^ "/" ^
+            Overlay.Projection_revision.to_string snapshot.projection_revision) in
+      Result.bind primary (fun version ->
         match query with
         | Preview_children {overflow_fallback=true;_} ->
           Database.timeline_scope_version snapshot Journal_root_and_descendant_membership
@@ -1564,6 +1609,10 @@ let read_typed
           let decode_position decode=match position with None->Ok None|Some value->Result.map Option.some(decode value) in
           let read : type item. item Timeline.query -> int -> (item Rrbvec.t * string option,Timeline.error)result =
             fun query limit->match query with
+            | Unread {from_day; through_day; since_ms; tags; statuses} ->
+              timeline_unread snapshot ~from_day:(F.journal_day_value from_day)
+                ~through_day:(F.journal_day_value through_day) ~since_ms ~tags ~statuses ~position
+              |> Result.map_error source_error
             |Dates {from_day;through_day;_}->
               Result.bind(decode_position Database.journal_position_of_string)(fun after->
                 Database.get_timeline_journals snapshot ~from_day:(F.journal_day_value from_day)
@@ -1612,7 +1661,8 @@ let read_typed
             let packet=F.timeline_packet ~receipt ~items ~next in
             if Read.encoded_value_bytes query (Ok packet)<=min maximum_bytes(F.read_budget_maximum_bytes budget)
             then Ok packet
-            else if limit>1 then bounded(max 1(limit/2))
+            else if limit>1 && (match timeline_query with Unread _ -> false | _ -> true)
+            then bounded(max 1(limit/2))
             else Error(Timeline.Limit_exceeded "Timeline packet exceeds its final encoded byte bound")) in
           bounded limit))) in
       (let elapsed_ms = (Unix.gettimeofday () -. t_query_start) *. 1000. in
@@ -1622,6 +1672,7 @@ let read_typed
            | Roots _ -> "roots"
            | Roots_through_grandchildren _ -> "roots_filtered"
            | Preview_children _ -> "preview_children"
+           | Unread _ -> "unread"
          in
          (try
             Printf.eprintf
@@ -3844,10 +3895,13 @@ let await_reply t ~id ~read ~post =
   let key = Core.request_id_to_int64 id in
   Eio.Mutex.use_rw ~protect:true t.waiter_lock (fun () ->
     Hashtbl.replace t.waiters key { read; resolve });
-  post ();
-  let response = Eio.Promise.await promise in
-  Eio.Mutex.use_rw ~protect:true t.waiter_lock (fun () -> Hashtbl.remove t.waiters key);
-  response
+  Fun.protect
+    ~finally:(fun () ->
+      Eio.Cancel.protect (fun () ->
+        Eio.Mutex.use_rw ~protect:true t.waiter_lock (fun () -> Hashtbl.remove t.waiters key)))
+    (fun () ->
+      post ();
+      Eio.Promise.await promise)
 ;;
 
 let submit t instruction =
@@ -3857,7 +3911,9 @@ let submit t instruction =
     Eio.Mutex.use_rw ~protect:true t.waiter_lock (fun () ->
       match Hashtbl.find_opt t.waiters key with
       | None -> ()
-      | Some waiter -> Eio.Promise.resolve waiter.resolve response)
+      | Some waiter ->
+        Hashtbl.remove t.waiters key;
+        Eio.Promise.resolve waiter.resolve response)
   | instruction -> submit t instruction
 ;;
 

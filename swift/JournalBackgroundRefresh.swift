@@ -254,7 +254,11 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
 
 @MainActor final class JournalIOSApplicationDelegate: NSObject, UIApplicationDelegate {
   static let backgroundRefresh = JournalBackgroundRefresh(
-    scheduler: JournalSystemBackgroundRefreshScheduler(), execute: JournalBackgroundRuntime.execute,
+    scheduler: JournalSystemBackgroundRefreshScheduler(), execute: { context in
+      let outcome = await JournalBackgroundRuntime.execute(context)
+      await JournalTimelineUnread.shared.finishBadgeUpdate()
+      return outcome
+    },
     onSystemExpiration: JournalBackgroundRuntime.expire)
 
   private static let refreshRegistered = BGTaskScheduler.shared.register(

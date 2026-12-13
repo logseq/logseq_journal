@@ -154,6 +154,13 @@ module Timeline = struct
     | Roots_through_grandchildren : { page : Graph.page_uuid; tags : Uuid.t list; statuses : Uuid.t list }
         -> Data.tree_member query
     | Preview_children : { parent : Graph.block_uuid; overflow_fallback : bool } -> Data.child_member query
+    | Unread :
+        { from_day : Day.t
+        ; through_day : Day.t
+        ; since_ms : int64
+        ; tags : Uuid.t list
+        ; statuses : Uuid.t list
+        } -> Uuid.t list query
   type invalidation = Owner_changed | Scope_changed
   type error =
     | Invalid_request of string
@@ -173,7 +180,7 @@ module Timeline = struct
     | Dates {coverage_scope;_} -> Some coverage_scope
     | Roots _ -> Some Root_membership
     | Roots_through_grandchildren _ -> Some Root_and_descendant_membership
-    | Preview_children _ -> None
+    | Preview_children _ | Unread _ -> None
   let equal_coverage (Receipt left) (Receipt right) =
     left.coverage_only && right.coverage_only && left.version = right.version
     && left.owner = right.owner && coverage_scope left.query = coverage_scope right.query
@@ -183,6 +190,8 @@ module Timeline = struct
   let roots_through_grandchildren ~page ~tags ~statuses = Roots_through_grandchildren {page;tags;statuses}
   let preview_children ~parent = Preview_children {parent; overflow_fallback=false}
   let filtered_preview_children ~parent = Preview_children {parent; overflow_fallback=true}
+  let unread ~from_day ~through_day ~since_ms ~tags ~statuses =
+    Unread {from_day; through_day; since_ms; tags; statuses}
   let worker_error_message = function
     |Revoked_session->"Worker session was revoked"
     |Invalid_input message|Stale_read message|Resync_required message|Protocol_mismatch message
@@ -223,6 +232,10 @@ module Timeline = struct
       Uuid.equal left.page right.page && left.tags = right.tags && left.statuses = right.statuses
     | Preview_children left,Preview_children right ->
       Uuid.equal left.parent right.parent && left.overflow_fallback = right.overflow_fallback
+    | Unread left, Unread right ->
+      Day.value left.from_day = Day.value right.from_day
+      && Day.value left.through_day = Day.value right.through_day
+      && left.since_ms = right.since_ms && left.tags = right.tags && left.statuses = right.statuses
     | Roots _,Roots_through_grandchildren _ | Roots_through_grandchildren _,Roots _ -> false
   let result_equality : type a b. a query -> b query -> (a,b) equality option = fun left right ->
     match left,right with
@@ -230,6 +243,7 @@ module Timeline = struct
     | Roots _,Roots _ -> Some Refl
     | Roots_through_grandchildren _,Roots_through_grandchildren _ -> Some Refl
     | Preview_children _,Preview_children _ -> Some Refl
+    | Unread _, Unread _ -> Some Refl
     | _ -> None
   let query_json : type a. a query -> Yojson.Safe.t = function
     | Dates {from_day;through_day;coverage_scope} ->
@@ -243,6 +257,10 @@ module Timeline = struct
         `List (List.map Uuid.to_yojson tags); `List (List.map Uuid.to_yojson statuses)]
     | Preview_children {parent;overflow_fallback} ->
       `List [`String (if overflow_fallback then "Filtered_preview_children" else "Preview_children");Uuid.to_yojson parent]
+    | Unread {from_day; through_day; since_ms; tags; statuses} ->
+      `List [`String "Unread"; `Int (Day.value from_day); `Int (Day.value through_day);
+        `String (Int64.to_string since_ms); `List (List.map Uuid.to_yojson tags);
+        `List (List.map Uuid.to_yojson statuses)]
   let owner_json (owner:session) =
     `List [`Intlit(Int64.to_string owner.binding.serial);
       `String(Int64.to_string(Journal_worker_ids.Runtime.Epoch.to_int64 owner.binding.incarnation.runtime_epoch));
@@ -259,7 +277,8 @@ module Timeline = struct
     let encode : a -> Yojson.Safe.t = match query with
       |Dates _->Data.journal_item_to_yojson|Roots _->Data.tree_member_to_yojson
       |Roots_through_grandchildren _->Data.tree_member_to_yojson
-      |Preview_children _->Data.child_member_to_yojson in
+      |Preview_children _->Data.child_member_to_yojson
+      |Unread _->fun roots -> `List (List.map Uuid.to_yojson roots) in
     `Assoc ["items",`List(List.map encode(Rrbvec.to_list packet.items));"receipt",receipt_json packet.receipt;
       "next",(match packet.next with End->`Null|More cursor->cursor_json cursor)]
   let check_json checks = `Assoc ["results",`List(List.map(function
@@ -585,6 +604,10 @@ let checked_query : type a. session -> read_budget -> a query -> (Graph.Cursor.t
   if not(equal_session session budget.owner) then Error Revoked_session
   else if count>budget.maximum_items then Error(Invalid_input "Lookup exceeds item budget") else
   let valid=match query with
+    | Timeline_read { query = Timeline.Unread {from_day; through_day; tags; statuses; _}; _ } ->
+      Timeline.Day.value from_day <= Timeline.Day.value through_day
+      && List.compare_length_with tags 200 <= 0
+      && List.compare_length_with statuses 200 <= 0
     |Tag_search{prefix;_}->String.length prefix <= 1024 && budget.maximum_items <= 200
     |Bot_pages _->budget.maximum_items <= 200
     |Assets{roots;_}->List.compare_length_with roots Data.maximum_filter_values<=0

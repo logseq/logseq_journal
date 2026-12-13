@@ -1912,6 +1912,8 @@ struct JournalSheetDismissButton: SwiftUI.View {
   struct View: SwiftUI.View {
     let context: LUIAppleExtensionViewContext
     @Environment(\.journalTimelineDetails) private var timelineDetails
+    @Environment(\.journalGraphScrollScope) private var graphScope
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.journalReadingFont) private var readingFont
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsTimelineDetails = false
@@ -1931,6 +1933,18 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
     private var timelineModeAnimation: Animation? {
       reduceMotion ? nil : .easeInOut(duration: 0.24)
+    }
+
+    @ViewBuilder private func unreadBackground(_ unread: Bool) -> some SwiftUI.View {
+      if unread {
+        let color = scheme == .dark
+          ? Color(red: 20/255, green: 52/255, blue: 49/255)
+          : Color(red: 227/255, green: 244/255, blue: 242/255)
+        RoundedRectangle(cornerRadius: 10)
+          .fill(color)
+          .padding(-10)
+          .allowsHitTesting(false)
+      }
     }
 
     private func child(_ index: Int) -> AnyView {
@@ -1997,6 +2011,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
           }
         }
       case .timelineRow:
+        let unread = JournalTimelineUnread.shared.contains(properties?.id, owner: graphScope?.pageID)
         if let details = timelineDetails, let time = properties?.text, context.childIDs.count == 1 {
           let detailed = details.wrappedValue
           TimelineRowLayout(detailProgress: detailed ? 1 : 0) {
@@ -2010,8 +2025,12 @@ struct JournalSheetDismissButton: SwiftUI.View {
               .allowsHitTesting(false)
           }
           .animation(timelineModeAnimation, value: detailed)
+          .background { unreadBackground(unread) }
+          .accessibilityValue("Unread", isEnabled: unread)
         } else {
           timelineRowContent(enabled: properties?.enabled)
+            .background { unreadBackground(unread) }
+            .accessibilityValue("Unread", isEnabled: unread)
         }
       case .rowMetadata:
         HStack(alignment: .top, spacing: 8) {

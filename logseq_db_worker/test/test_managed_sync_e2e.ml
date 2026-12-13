@@ -355,6 +355,8 @@ let handle_event context = function
     fail_worker context "coordination" "unexpected unowned coordination response"
   | Response { request_id; outcome = Completed Service.Client_command_completed; _ } ->
     Some (request_id, Service.Client_command_completed)
+  | Response { outcome = Completed (Service.Timeline_unread _); _ } ->
+    fail_worker context "timeline" "unexpected unread response"
   | Response { outcome = Completed (Service.Graph_state state); _ } ->
     handle_graph_state context state;
     None

@@ -46,9 +46,13 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
   private static func startIfNeeded() -> Bool {
     if let started { return started }
     started = false
-    guard let payload = try? JournalNativeServices.startupPayload(),
-      let length = Int32(exactly: payload.count), length > 0
-    else { return false }
+    guard let startup = try? JournalNativeServices.startupPayload() else { return false }
+    #if os(iOS)
+    let payload = JournalTimelineFilterPreferences(defaults: .standard).wrapStartup(startup)
+    #else
+    let payload = startup
+    #endif
+    guard let length = Int32(exactly: payload.count), length > 0 else { return false }
     let result = payload.withUnsafeBytes { bytes in
       journalOCamlBackgroundStart(
         bytes.baseAddress?.assumingMemoryBound(to: CChar.self), length, backgroundWakeup, backgroundOutcome)

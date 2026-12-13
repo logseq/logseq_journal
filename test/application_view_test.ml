@@ -1646,6 +1646,7 @@ let run_favorites_native_visibility
           else Ok(Service.Coordination_mutations_recovered{request_id;page})
         | Coordination_recover_mutations _ | Coordination_acknowledge_mutation _ -> Error "Unused durable coordination fixture"
         | Service.Inspect_local_copy _ | Service.Delete_local_copy _ -> Error "Unused fixture local-copy query"
+        | Service.Get_timeline_unread _ -> Ok (Service.Timeline_unread Rrbvec.empty)
         | Service.Get_graph_state | Get_graph_state_at _ ->
           Option.iter(fun registration->W.Request_context.emit context
             ~topic:(Journal_worker_ids.Worker.Push_topic.of_int 7)
@@ -5366,6 +5367,7 @@ let test_reference_outer_terminals cancel =
           Error "Observation is not used by this fixture"
         | Coordination_mutation _ | Coordination_confirm _ | Coordination_recover_mutations _ | Coordination_acknowledge_mutation _ -> Error "Unused durable coordination fixture"
         | Service.Inspect_local_copy _ | Service.Delete_local_copy _ -> Error "Unused fixture local-copy query"
+        | Service.Get_timeline_unread _ -> Ok (Service.Timeline_unread Rrbvec.empty)
         | Service.Get_graph_state | Get_graph_state_at _ ->
           if Atomic.exchange refresh false
           then
@@ -6503,6 +6505,7 @@ let unlock_fixture ?(worker_failure = false) ?(queue_full = false) ?(fail_init =
           Error "Observation is not used by this fixture"
         | Coordination_mutation _ | Coordination_confirm _ | Coordination_acknowledge_changes _ | Coordination_recover_mutations _ | Coordination_acknowledge_mutation _ -> Error "Unused durable coordination fixture"
         | Service.Inspect_local_copy _ | Service.Delete_local_copy _ -> Error "Unused fixture local-copy query"
+        | Service.Get_timeline_unread _ -> Ok (Service.Timeline_unread Rrbvec.empty)
         | Service.Get_graph_state | Get_graph_state_at _ ->
           if queue_full && Atomic.fetch_and_add graph_reads 1 > 1
           then
@@ -7810,6 +7813,7 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
               while not (Atomic.get release_graph_terminal) do Eio.Fiber.yield () done))
         | Service.Get_graph_state_at scope when retry_close ->
           Ok(Service.Graph_state{generation=scope.graph_generation;graph_id=Some scope.graph_id;phase=Graph_open;error=None})
+        | Service.Get_timeline_unread _ -> Ok (Service.Timeline_unread Rrbvec.empty)
         | Service.Get_graph_state | Get_graph_state_at _ ->
           let value = Atomic.get current in
           Ok (Service.Graph_state { generation = value.snapshot.startup.graph_generation

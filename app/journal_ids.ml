@@ -1,3 +1,7 @@
+let graph_page_key ~account ~graph ~generation =
+  Printf.sprintf "%d:%s:%d" account (Logseq_db_types.Graph_types.Uuid.to_string graph) generation
+;;
+
 module type Int64_id = sig
   type t = private int64
 

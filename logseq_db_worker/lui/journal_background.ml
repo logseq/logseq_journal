@@ -30,6 +30,13 @@ type phase =
       ; mutable acknowledged : bool
       }
   | Granted of Sync.background_task
+  | Pending_unread of Sync.background_task * bool
+  | Reading_unread of
+      { task : Sync.background_task
+      ; retried : bool
+      ; request_id : Journal_worker_ids.Worker.request_id
+      ; publish : Service.graph_id Rrbvec.t -> unit
+      }
 
 type delivery =
   { task_id : int64
@@ -41,6 +48,7 @@ type delivery =
 
 type t =
   { session : Session.t
+  ; unread : Service.asset_scope -> (Service.request * (Service.graph_id Rrbvec.t -> unit)) option
   ; cognito : Cognito.t
   ; origin : string
   ; load_binding : unit -> ((string * string) option, Cognito.error) result
@@ -104,7 +112,8 @@ let flush_expiration t =
 let interrupt t delivery reason =
   (match delivery.phase with
    | Granted task -> t.pending_expiration <- Some task; flush_expiration t
-   | Verifying _ | Restoring _ | Reconciling _ -> ());
+   | Reading_unread read -> Worker.cancel (Session.client t.session) ~request_id:read.request_id
+   | Pending_unread _ | Verifying _ | Restoring _ | Reconciling _ -> ());
   finish t delivery reason
 ;;
 
@@ -117,19 +126,55 @@ let result_reason : Sync.background_result -> reason = function
   | Revoked -> Revoked
 ;;
 
+let still_current t (task : Sync.background_task) =
+  not (Session.foreground t.session)
+  && Session.lifecycle_generation t.session = task.lifecycle_generation
+  && Option.exists (fun state ->
+       let snapshot = state.Service.snapshot in
+       snapshot.selected_graph = Some task.graph.graph_id
+       && List.mem task.graph snapshot.resident_scopes)
+       (Session.manager t.session)
+;;
+
+let read_unread t delivery (task : Sync.background_task) ~retried =
+  if Session.foreground t.session then finish t delivery Foreground_active
+  else if not (still_current t task) then finish t delivery Revoked
+  else if t.monotonic_now () >= delivery.soft_deadline then finish t delivery Deadline_elapsed
+  else match t.unread task.graph with
+  | None -> finish t delivery Completed
+  | Some (request, publish) ->
+    match Session.send t.session request with
+    | Accepted request_id -> delivery.phase <- Reading_unread { task; retried; request_id; publish }
+    | Full | Not_ready -> delivery.phase <- Pending_unread (task, retried)
+    | Stopping -> finish t delivery Worker_unavailable
+;;
+
 let on_event t = function
   | Worker.Push { payload = Service.Background_finished outcomes; _ } ->
     Rrbvec.iter (fun (task, result) ->
       match t.active with
-      | Some delivery when delivery.phase = Granted task ->
+      | Some ({ phase = Granted granted; _ } as delivery) when granted = task ->
         let reason =
           if delivery.authority_generation <> current_authority t
           then Revoked else result_reason result
         in
-        finish t delivery reason
+        if reason = Completed
+        then read_unread t delivery task ~retried:false
+        else finish t delivery reason
       | _ -> ()) outcomes
   | Response { request_id; outcome; _ } ->
     (match t.active with
+     | Some ({ phase = Reading_unread read; _ } as delivery) when read.request_id = request_id ->
+       if delivery.authority_generation <> current_authority t then finish t delivery Revoked
+       else if Session.foreground t.session then finish t delivery Foreground_active
+       else if not (still_current t read.task) then finish t delivery Revoked
+       else if t.monotonic_now () >= delivery.soft_deadline then finish t delivery Deadline_elapsed
+       else (match outcome with
+         | Completed (Service.Timeline_unread roots) ->
+           read.publish roots;
+           finish t delivery Completed
+         | Failed _ when not read.retried -> delivery.phase <- Pending_unread (read.task, true)
+         | _ -> finish t delivery Worker_unavailable)
      | Some ({ phase = Reconciling reconciliation; _ } as delivery)
        when reconciliation.request_id = request_id ->
        (match outcome with
@@ -140,11 +185,12 @@ let on_event t = function
   | _ -> ()
 ;;
 
-let start ?(monotonic_now = monotonic_now) ~service ~config ~cognito ~load_binding ~wakeup () =
+let start ?(monotonic_now = monotonic_now) ?(unread = fun _ -> None)
+    ~service ~config ~cognito ~load_binding ~wakeup () =
   Result.map (fun session ->
     let (Logseq_db_worker.Config.Managed_sync { base_url }) = config.Logseq_db_worker.Config.target in
     let t =
-      { session; cognito; origin = base_url; load_binding; monotonic_now; wakeup; active = None
+      { session; unread; cognito; origin = base_url; load_binding; monotonic_now; wakeup; active = None
       ; last_delivered = 0L; pending_expiration = None; credential_owner = None
       ; worker_terminal = false; unsubscribe = ignore; stopped = false; outcomes = Queue.create ()
       }
@@ -245,7 +291,9 @@ let advance t =
   | Some delivery ->
     match delivery.phase with
     | Granted _ -> ()
-    | _ when Session.foreground t.session -> finish t delivery Foreground_active
+    | _ when Session.foreground t.session -> interrupt t delivery Foreground_active
+    | Reading_unread _ -> ()
+    | Pending_unread (task, retried) -> read_unread t delivery task ~retried
     | Reconciling { graph; acknowledged = true; _ } ->
       let still_current = Option.exists (fun state ->
         task_scope t graph.account.user_id state.Service.snapshot = Some graph)

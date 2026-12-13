@@ -313,6 +313,14 @@ type request =
         request_id:Logseq_db_types.Graph_types.Uuid.t; intent:Logseq_db_worker_contract.Worker_pure_mutation.durable_intent;
         original:(string * string * string) option }
   | Get_graph_state_at of timeline_scope
+  | Get_timeline_unread of
+      { scope : asset_scope
+      ; from_day : int
+      ; through_day : int
+      ; since_ms : int64
+      ; tags : graph_id list
+      ; statuses : graph_id list
+      }
   | Asset_command_at of timeline_scope * asset_command
   | Import_asset_at of timeline_scope * Logseq_db_types.Asset_import.t
   | Inspect_local_copy of local_copy_request
@@ -403,6 +411,7 @@ type response =
   | Client_command_completed
   | Asset_file of (string * string) option
   | Graph_state of Logseq_db_worker.graph_state
+  | Timeline_unread of graph_id Rrbvec.t
 
 type asset_notice_batch
 
