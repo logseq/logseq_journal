@@ -443,7 +443,6 @@ let with_snapshot ~behavior f =
       (fun () -> f database snapshot))
 ;;
 
-(* Synthetic authoritative transactions for catalog lifecycle tests. *)
 let apply_test_transaction database ~cursor operations =
   let behavior = "apply synthetic catalog transaction" in
   let transaction =

@@ -294,8 +294,6 @@ module Test : Stm_spec.TEST
       (match draft_error state.sheet with
        | Some _ as error -> error
        | None ->
-         (* Validate the name and capacity. Successful submissions check the
-            actual saved criteria separately. *)
          match preferences ~definitions:(state.preferences.definitions @ [name, all])
                  ~selected_name:(Some (String.trim name)) with
          | Ok _ -> None
@@ -367,7 +365,6 @@ module Test : Stm_spec.TEST
   let arb_input_event state =
     let names = List.map fst state.preferences.definitions in
     let fresh_name =
-      (* Six candidates suffice for at most five saved names. *)
       List.init 6 (fun index -> Printf.sprintf "Filter %d" index)
       |> List.find (fun name -> not (List.mem name names))
     in

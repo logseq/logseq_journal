@@ -233,8 +233,6 @@ let with_attempt ?on_upload_progress ~sw ~authenticator ~network ~clock ~respons
                       | Get, _ -> Httpun.Body.Writer.close writer);
                      Eio.Promise.await completed;
                      Eio.Fiber.check ();
-                     (* Cancellation of this private switch interrupts blocked I/O and joins
-              the adapter. Fence its cleanup callbacks before that cancellation. *)
                      fenced := true;
                      raise Retire_attempt))))
      with
@@ -493,7 +491,6 @@ let download_once
          match !partial, !channel with
          | Some path, Some output ->
            (try
-              (* The attempt has retired; no network callback survives publication. *)
               flush output;
               close_out output;
               channel := None;

@@ -90,7 +90,6 @@ CAMLprim value logseq_journal_crypto_binary_call(
       free(copy);
     }
   }
-  /* Check signed sentinels before converting lengths or touching native bytes. */
   if (response == NULL) {
     payload = caml_copy_string(failure);
     result = caml_alloc(1, 1); /* Error */
@@ -110,7 +109,6 @@ CAMLprim value logseq_journal_crypto_binary_call(
 
 #include "transport_dns_stubs.h"
 
-/* Restore a retired directory without overwriting a concurrently created copy. */
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>

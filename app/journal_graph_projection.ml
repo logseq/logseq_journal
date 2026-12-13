@@ -294,8 +294,6 @@ let property_value_block (block : Graph.block) =
     p.ident = "logseq.property/created-from-property" && p.values <> []) block.properties
 ;;
 
-(* Stop once three ordinary children are found; property values must not
-   allocate an intermediate copy of the complete child page. *)
 let preview_children children =
   let rec take remaining reversed = function
     | _ when remaining = 0 -> List.rev reversed
@@ -393,7 +391,6 @@ let timeline_entry_page
                 ; source = child.block.title
                 ; asset_file_type = asset_file_type child.block
                 })
-             (* Preview only: raw tree members and child_count stay complete. *)
              (preview_children children)
          in
          project ({ block; child_summaries } :: reversed) rest)

@@ -1392,7 +1392,6 @@ let run_background base_url =
   let with_graph ?restoring ~label ~support f =
     with_client ~service ~base_url ~credentials ~cognito ?restoring ~label ~support f
   in
-  (* A local server can finish opening before the coalesced phase push is drained. *)
   let await_open = await_opening_current ~require_opening_progress:false in
   let local_block = fresh_uuid () in
   let remote_block = fresh_uuid () in

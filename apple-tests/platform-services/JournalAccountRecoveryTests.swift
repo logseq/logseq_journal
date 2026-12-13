@@ -1,8 +1,6 @@
 import Foundation
 import Security
 
-// A native decode failure cannot originate in the OCaml reducer. Exercise the
-// owning public services with real codecs and synthetic storage/authentication.
 @MainActor private final class RecoveryAuth: JournalAuthCapability {
   var user: String? = "verified-user"
   var failure: Error?
@@ -88,7 +86,7 @@ import Security
       catch JournalPlatformServices.Failure.authenticationRequired { }
       catch { failures.append(name + ": missing identity must reach sign-in instead of decode failure") }
       check(store.bytes == bytes && store.writes == 0 && store.clears == 0, name + ": retain record until verified sign-in")
-      auth.user = "verified-user" // A verified identity after the user's browser sign-in.
+      auth.user = "verified-user"
       do { _ = try await services.explicitOnlineResponse(for: .authenticatedUser) }
       catch { failures.append(name + ": successful sign-in cannot rebuild") }
       check(store.writes == 1, name + ": successful sign-in commits binding")
@@ -138,8 +136,6 @@ import Security
     do { _ = try await retiredFailure.value; failures.append("retired failure accepted") }
     catch is CancellationError { }
     catch { failures.append("retired network failure must not replace current recovery state") }
-    // Existing graph-session publication clears private UI drafts on an account
-    // boundary. A replacement identity must be stopped before that publication.
     auth.suspended = false; auth.user = "original-user"
     store.bytes = try JournalLocalAccountBindingStore.encode(userID: "original-user", managedSyncOrigin: origin)
     _ = try await services.response(for: .localAccount)
@@ -238,7 +234,6 @@ import Security
   }
 }
 
-// The existing storage/undo scenarios exercise user-authorized online recovery.
 @MainActor private extension JournalPlatformServices {
   func explicitOnlineResponse(for request:JournalPlatformWire.Request) async throws -> JournalPlatformWire.Response {
     _ = try await response(for:.onlineRequested)

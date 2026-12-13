@@ -16,8 +16,6 @@ let route_graph_requests routes event =
   next, requests
 ;;
 
-(* Synthetic Timeline packets use a stable scope version. Keep their typed
-   receipts and cursor positions on the same owner/query as the real protocol. *)
 let fixture_timeline_packet budget query ~items ~next =
   let module F = Read.For_worker in
   let receipt = F.timeline_receipt ~owner:(F.read_budget_owner budget)
@@ -46,8 +44,6 @@ let fixture_read_cursor : type a. Read.read_budget -> a Read.query ->
       |> Result.get_ok
 ;;
 
-(* Synthetic observation registration uses the same query handler, while
-   preserving the real Service envelopes, identity, epochs and release ACK. *)
 let fixture_observations ?(observed=(fun _->())) ?(released=(fun _->()))
     ?(asset_scope=(fun (_:Service.timeline_scope)->None)) ?(asset_request=(fun _->())) handle =
   let registrations=Hashtbl.create 16 in
@@ -95,9 +91,6 @@ let fixture_observations ?(observed=(fun _->())) ?(released=(fun _->()))
     | _->handle context state request
 ;;
 
-(* Synthetic owners declare the same baseline protocol as the production
-   Service. These fixtures control UI events; the separate runtime test uses the
-   actual database Service for protocol conformance. *)
 let fixture_scope (manager:Service.state) graph_id : Service.asset_scope =
   match List.find_opt(fun(scope:Service.asset_scope)->scope.graph_id=graph_id)
       manager.snapshot.resident_scopes with
@@ -146,8 +139,6 @@ let fixture_coordination ?account ?(version=1L) ?(phase=Logseq_db_worker.Graph_o
         ({graph_id=Some scope.graph_id;generation=scope.graph_generation;phase;error=None}:Logseq_db_worker.graph_state)) scopes}}}
 ;;
 
-(* A UI fixture uses the public pure permission owner. It proves wiring and
-   one-use envelopes only; physical settlement has separate real Service tests. *)
 module Host_handoff_fixture = struct
   include Logseq_db_worker_pure_reducer.Core.Host_handoff
 
@@ -634,9 +625,6 @@ let test_root_navigation_capture_lifecycle () =
      && Rrbvec.is_empty (Journal_routes.Favorites.items (R.favorites replaced)))
 ;;
 
-(* Fixture teardown is outside pure reducer ownership: dispose requests an
-   asynchronous stop on the process-wide Worker Domain. Check its public
-   lifecycle before another fixture can attach. *)
 let check_fixture_worker_idle () =
   let module Runtime = Logseq_db_worker_lui.Journal_worker_runtime in
   let diagnostics = Runtime.For_testing.diagnostics () in
@@ -1032,8 +1020,6 @@ let run_favorites_native_visibility
     ; diagnostics = { groups = [] }
     }
   in
-  (* Copy specifically exercises ordinary single-graph/native authority. Other
-     UI fixtures declare their synthetic manager owner directly. *)
   let manager =
     if check_timeline_metadata then
       { manager with snapshot = { manager.snapshot with resident_scopes = [ scope ] } }
@@ -1194,9 +1180,6 @@ let run_favorites_native_visibility
          | Service.Coordination_query{read=Read.Read_query(_,Read.Assets{recursive=true;_});_}->
            Atomic.incr offline_scans
          | _->());
-        (* Only the mounted App adapter knows these Media reads are descendants
-           of this Changes delivery. Feeding an incomplete expansion to Core is
-           not a reproduction of that missing production ownership boundary. *)
         (match request with
          | Service.Coordination_query{read=Read.Read_query(_,Read.Outline_block{uuid=block;_});_}
            when check_media_change_ack && G.Uuid.equal block (uuid 1) ->
@@ -1291,8 +1274,6 @@ let run_favorites_native_visibility
             | parent ->
               if Atomic.get detail_fixture && (check_detail_discovery || check_detail_wait) && G.Uuid.equal parent (uuid 2)
               then Atomic.set discovery_reads (limit :: Atomic.get discovery_reads);
-              (* Initial first pages complete before publication. The wait
-                 scenario delays only a later explicit continuation read. *)
               if Atomic.get detail_fixture && check_detail_wait && G.Uuid.equal parent (uuid 2) && cursor <> None then
                 while not (Atomic.get detail_wait_release) do
                   Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
@@ -1368,7 +1349,6 @@ let run_favorites_native_visibility
                 ~next:(Option.map G.Cursor.to_string next)))
             | Read.Timeline_check receipts -> Ok (fixture_timeline_check budget receipts)
             | Read.Journals _ ->
-              (* Offline asset discovery still uses the general journal catalog. *)
               Ok (F.slice ~items:[ Worker_pure_data.{ page; journal_day = 20260901; revision = "p" } ]
                 ~next:(next None))
             | Read.Changes {generation;after} ->
@@ -1692,8 +1672,6 @@ let run_favorites_native_visibility
           let error = Atomic.exchange publish_error None in
           let attention = Atomic.exchange publish_attention None in
           let manager = if check_error_control || capture_case=Some `Reopen_pending then Atomic.get latest_error_manager else manager in
-          (* A current graph must carry the same manager generation. The
-             startup owner deliberately rejects mixed old/new graph snapshots. *)
           if sync_phase <> None || error <> None
              || (capture_case<>Some `Reopen_pending && Atomic.get graph_generation <> manager.snapshot.startup.graph_generation)
           then (
@@ -2183,9 +2161,6 @@ let run_favorites_native_visibility
          Unix.sleepf 0.001
        done;
        if check_initial_feed then (
-         (* Application owns the feed-completion gate but does not expose a
-            public pure reducer. Exercise its mounted service boundary with a
-            real bounded first feed and hold only its continuation read. *)
          wait "initial feed publishes a prefix before its final read" (fun () ->
            Atomic.get initial_feed_continuation);
          let deadline = Unix.gettimeofday () +. 0.15 in
@@ -2387,8 +2362,6 @@ let run_favorites_native_visibility
          let third = request () in
          completion (Yojson.Safe.Util.member "token" third) "succeeded";
          Alcotest.(check bool) "successful completion clears request" true (request () = `Null);
-         (* Root_navigation's opaque public state has no route-open event or scroll
-            observation. The mounted Application is the narrow public boundary. *)
          press "Journals";
          let label = Option.get (find "text" "Timeline fixture 1") in
          dispatch (Lui_protocol.Press (ancestor_property label "press-enabled"));
@@ -2403,10 +2376,7 @@ let run_favorites_native_visibility
          in
          hooks.extension_event nav "path-changed" (payload ()) |> consume;
          hooks.extension_event nav "settled" (payload ()) |> consume;
-         (* A hidden/disabled native extension is allowed to drop its completion. *)
          Alcotest.(check bool) "Detail cancels without requiring a native completion" true (request () = `Null));
-       (* OCaml event decoding belongs to the mounted view adapter, outside
-          Root_navigation's public reducer events. Exercise the real decoder. *)
        Option.iter (fun mode ->
          let identifier, payload, operation = match mode with
            | `List -> "journal-list", "private-malformed-event", "decodeListEvent"
@@ -2465,9 +2435,6 @@ let run_favorites_native_visibility
          Alcotest.(check int) "opening Diagnostics does not acknowledge recovery" 0
            (Atomic.get source_acks + Atomic.get typed_status_acks);
          dispatch (Lui_protocol.Press(Option.get(find "accessibility-identifier" "journal-diagnostics-close"))));
-       (* Delete admission is private to Application, absent from Root_navigation's
-          public pure events. Use its existing public bridge and controlled Worker
-          fixture to execute the actual UI admission/completion boundary. *)
        Option.iter (fun scenario ->
          let send_delete () =
            let list = Option.get (find "_extension" "journal-list") in
@@ -2868,11 +2835,6 @@ let run_favorites_native_visibility
            [ 128 ]
            (Atomic.get discovery_reads);
          Atomic.set detail_fixture false);
-       (* Detail/Routes already own text admission, retry, outline ordering and
-          retained drafts, covered by their pure public reducer tests. They
-          cannot reproduce native Capture placement, shared Composer wiring,
-          picker callbacks or asynchronous Worker import ownership. Exercise
-          only that missing boundary through the public mounted Application. *)
        Option.iter
          (fun scenario ->
             let all key value =
@@ -2881,8 +2843,6 @@ let run_favorites_native_visibility
                    if List.assoc_opt key values = Some (`String value) then id :: ids else ids)
                 props []
             in
-            (* A child preview may repeat a top-level title. Select the
-               retained UUID row before comparing its native content node. *)
             let timeline_title n =
               let row = "journal-row-label:" ^ G.Uuid.to_string (uuid (n + 1)) in
               let rec in_row id =
@@ -2989,9 +2949,6 @@ let run_favorites_native_visibility
                  wait "recovered observation retains the Composer source" (fun()->
                    Option.is_some(find "text" "observation retained source"));
                  edit "";collapse();back();
-                 (* No public pure App reducer exposes this producer's event
-                    choice. Favorites.Hide_target itself is intentionally
-                    permanent, so exercise the mounted observation outlet. *)
                  press_root "Favorites";
                  load_all_favorites "observation recovery refreshes Favorites";
                  wait "temporary observed absence does not permanently hide a favorite" (fun()->
@@ -3016,9 +2973,6 @@ let run_favorites_native_visibility
                    (Option.is_none(find "text" "Retry observation"))
                | None->()));
             if scenario = "legacy-interrupted" then (
-              (* No pure reducer owns native completion copy or the Worker queue.
-                 The existing non-staged adapter is tested via its public callback;
-                 it has no visible iOS opener, so this is not a GUI claim. *)
               let adapter = Hashtbl.fold (fun id values found ->
                        match
                          ( List.assoc_opt "_extension" values
@@ -3169,8 +3123,6 @@ let run_favorites_native_visibility
                      ("composer-attachment:" ^ G.Uuid.to_string (uuid 30002)))
                 = 1);
               if scenario = "attachment-limit" then (
-                (* Capture.can_attach already rejects the tenth pick; only the
-                   real view boundary owns disabled controls and cap feedback. *)
                 let check enabled = List.iter (fun label ->
                   let node = Option.get (find "accessibility-label" label) in
                   Alcotest.(check (option bool)) (label ^ " enabled matches capacity")
@@ -3274,10 +3226,6 @@ let run_favorites_native_visibility
                 dispatch(Lui_protocol.Press(Option.get(find "accessibility-label" "Details")));
                 wait "retained imports keep existing entry" (fun()->Option.is_some(find "text" "Your journal entry and other attachments are kept."));
                 dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Close")));
-                (* Routes reducers own the path, but cannot express native
-                   feedback ancestry or layout. Mount the real failure through the
-                   public Application boundary; navigation must cover the
-                   root feedback together with the root page. *)
                 let rec navigation_page id =
                   let values = Option.value (Hashtbl.find_opt props id) ~default:[] in
                   if List.assoc_opt "_extension" values = Some (`String "navigation-page")
@@ -3399,8 +3347,6 @@ let run_favorites_native_visibility
                   (Option.is_none (find "text" "Fixture partial selection failed")))))
          detail_capture;
        if Option.is_none detail_capture then (
-       (* Routes reducers cannot own LUI mount/subscription retention. The
-          public mounted Application boundary reproduces top-only teardown. *)
        if check_navigation
        then (
          let root_list = Option.get (find "_extension" "journal-list") in
@@ -3536,13 +3482,8 @@ let run_favorites_native_visibility
                 0
                 (Option.value (Hashtbl.find_opt regions name) ~default:0))
            [ "root"; "timeline"; "timeline-row" ]);
-       (* Media reducers own transfer state, but cannot reproduce the defect:
-          only the public mounted Application owns LUI subscription invalidation.
-          Drive actual Worker notices/completions and native appearance events. *)
        if check_copy
        then (
-         (* The pure Copy owner verifies traversal. This boundary verifies the
-            mounted menus and Worker cancellation ownership before clipboard I/O. *)
          let send_copy ?(key = "copy") list row =
            let payload =
              Yojson.Safe.to_string (`Assoc [ "key", `String key; "row", `String row ])
@@ -3608,8 +3549,6 @@ let run_favorites_native_visibility
              (find
                 "accessibility-identifier"
                 ("detail-block:" ^ G.Uuid.to_string (uuid 1))));
-         (* Pure routes retain navigation but do not issue Application's
-            ordinary Open block read; inspect that public worker boundary. *)
          Alcotest.(check (option int)) "ordinary Detail first-page budget"
            (Some 128) (Atomic.get detail_initial_limit);
          let detail_list =
@@ -3626,8 +3565,6 @@ let run_favorites_native_visibility
          in
          check_clipboard "Timeline fixture 1" (fun () -> send_copy detail_list row);
          check_clipboard reference (fun () -> send_copy ~key:"copy-reference" detail_list row);
-         (* Copy's pure reducer cannot reproduce the Detail toolbar binding or
-            host acknowledgement feedback. Exercise their public app boundary. *)
          let current_root = ref (uuid 1) in
          let rec under owner id =
            id = owner || match Hashtbl.find_opt parents id with
@@ -3732,8 +3669,6 @@ let run_favorites_native_visibility
          wait "retry succeeds without the previous failure" (fun () ->
            Option.is_some (find_current "text" "Copied block and descendants")
            && Option.is_none (find_current "text" "Copy failed: Clipboard write was not acknowledged."));
-         (* App termination joins the real coordinator host; a manager transition
-            alone cannot acknowledge a still-registered baseline subscription. *)
          Atomic.set coordination_release_entered false;
          Atomic.set coordination_release_allowed false;
          let packet = Bytes.make 32 '\000' in
@@ -3790,7 +3725,6 @@ let run_favorites_native_visibility
            "one mounted asset slot per root"
            count
            (List.length waiting);
-         (* Show one descriptor (two independent consumers for a shared asset). *)
          let shown_count = if shared_media then 2 else 1 in
          let rec within node ancestor =
            node = ancestor
@@ -3927,8 +3861,6 @@ let run_favorites_native_visibility
              else wait "Changes ACK progresses after Media DTO and descendants apply"
                (fun()->Atomic.get changes_acknowledged))
          ) else if check_media_rebind then (
-           (* Core already retires real leases correctly. Its public reducer does
-              not own Application's kept native rows or binding-ready callback. *)
            Atomic.set acquire_release true;
            publish(Service.Asset.Ready "before-rebind");
            wait "ordinary file is rendered before binding retirement" (fun()->
@@ -4057,7 +3989,6 @@ let run_favorites_native_visibility
              let detail_list =
                List.find (fun id -> id <> list_node) (all "_extension" "journal-list")
              in
-             (* Public native appearance of the retained Detail media slot. *)
              List.iter
                (fun id ->
                   if within id detail_list then appear_with_ancestors id detail_list)
@@ -4069,7 +4000,6 @@ let run_favorites_native_visibility
            if scenario = `Opening
            then (
              push ();
-             (* Native List ranges precede navigation callbacks on real Back. *)
              native_range 0 (count + 1);
              native_path 0);
            let stale_acquire = scenario = `Late || scenario = `Late_graph in
@@ -4184,8 +4114,6 @@ let run_favorites_native_visibility
                    match List.assoc_opt "accessibility-identifier" fields with
                    |Some(`String identifier) when String.starts_with ~prefix:"journal-media:" identifier->
                      let logical=String.sub identifier 14(String.length identifier-14) in
-                     (* Relate actual rendered presentation tokens to this fixture's
-                        actual Service consumer; do not duplicate its wire codec. *)
                      if String.ends_with ~suffix:(":"^logical)consumer
                      then id::found else found
                    |_->found)props []
@@ -4499,8 +4427,6 @@ let run_favorites_native_visibility
                  "Detail retains root after Timeline offscreen"
                  0
                  (Atomic.get released_files);
-               (* On return, root range/appearance arrive before path-changed.
-                  Root and leaf are real retained Timeline nodes, not forged events. *)
                native_range 0 (count + 1);
                List.iter
                  (fun id ->
@@ -4674,8 +4600,6 @@ let run_favorites_native_visibility
            settle ();
            record "failed";
            check_media_counts "Failed" shown_count;
-           (* Retry uses the current UI action and the public Worker command.
-            Ready is a separate notice; hold Acquire to observe both phases. *)
            Hashtbl.clear regions;
            let failed = Option.get (find "text" "Unable to download file") in
            let failed_parent = Hashtbl.find parents failed in
@@ -4756,9 +4680,6 @@ let run_favorites_native_visibility
        else (
          if check_capture_imports
          then (
-           (* Application owns the asynchronous import queue; its pure navigation
-              reducer cannot observe Worker handler overlap or file release.
-              Two Worker lanes make accidental parallel submission observable. *)
            press_root "Capture";
            dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Files")));
            let adapter =
@@ -4959,10 +4880,6 @@ let run_favorites_native_visibility
            settle_worker ();
            Alcotest.(check bool) "durable original remains present" true
              (List.for_all Sys.file_exists (Atomic.get durable_paths));
-           (* Application owns async owner admission. A pure navigation/media
-              test cannot execute this completion gate; returning a valid receipt
-              through the public Worker service reproduces it without injecting
-              an incorrect current flag. No upload or network operation exists. *)
            Alcotest.(check int) "Capture retains local lease before any upload" 0
              (Atomic.get released_files);
            Alcotest.(check (list string))
@@ -5004,7 +4921,6 @@ let run_favorites_native_visibility
              true
              (Option.is_some (find "style-class" "composer-input"));
            let editor = Option.get (find "style-class" "composer-input") in
-           (* Navigation/Capture reducers cannot express the native keyboard label. *)
            Alcotest.(check (option bool)) "multiline composer requests Return"
              (Some false)
              (Option.map Yojson.Safe.Util.to_bool
@@ -5166,8 +5082,6 @@ let run_favorites_native_visibility
            Atomic.set reported_graph_generation (Some 2);
            issue (Some Service.Requires_attention) (Some "Synthetic new-scope integrity failure");
            Atomic.set reported_graph_generation (Some 3);
-           (* This fixture publishes the delayed graph transition as the actual
-              Worker does. An unregistered read reply is not an App update. *)
            Atomic.set publish_delayed_graph true;
            ignore (W.send (Option.get !client) Service.Get_graph_state);
            settle_worker ();
@@ -5202,8 +5116,6 @@ let run_favorites_native_visibility
          if check_favorite_targets then
            Alcotest.(check bool) "Timeline root retains Capture" true
              (Option.is_some (find "accessibility-identifier" "journal-capture-open"));
-         (* A retained draft starts through the Journals opener; Favorites no longer
-            has a Capture opener of its own. *)
          if check_draft then
            press_root "Capture";
          if not(List.mem capture_case [Some `Closed_import;Some `Closed_failed_import]) then (
@@ -5293,7 +5205,6 @@ let run_favorites_native_visibility
              "draft input does not construct Timeline"
              0
              (Option.value (Hashtbl.find_opt regions "timeline") ~default:0);
-           (* Return to Favorites so this fixture's native visibility checks still apply. *)
            let favorites = Option.get (find "accessibility-label" "Favorites") in
            dispatch (Lui_protocol.Press favorites));
          if check_detail
@@ -5356,9 +5267,6 @@ let run_favorites_native_visibility
 
 ;;
 
-(* The root reducer has no Worker accepted-ID/terminal-event boundary. This
-   fixture exercises the production adapter with a real Worker Domain and a
-   controlled service, without a database, native host, or cloud peer. *)
 let test_reference_outer_terminals cancel =
   let module W = Logseq_db_worker_lui.Journal_worker in
   let module G = Logseq_db_types.Graph_types in
@@ -5514,8 +5422,6 @@ let test_reference_outer_terminals cancel =
                in
                if cancel
                then (
-                 (* Return an old value even after cancel was requested. The real
-                   Worker must emit Cancelled and suppress this late completion. *)
                  Eio.Cancel.protect wait;
                  Atomic.incr late_returns;
                  completed query
@@ -5690,9 +5596,6 @@ let test_reference_outer_terminals cancel =
        Alcotest.(check bool) "late cancelled completion never rendered" false !saw_late)
 ;;
 
-(* Media scope belongs to rendering, which Root_navigation's pure boundary
-   does not expose. Mount the actual row renderer and drive public route events;
-   no Worker service or copied scope calculation is needed. *)
 let with_timeline_media_row run =
   let block =
     Journal_model.create
@@ -5893,9 +5796,6 @@ let with_chrome_payloads initial build run =
     run app payloads)
 ;;
 
-(* Property naming/deduplication is owned by the renderer, with no public pure
-   reducer presentation boundary. Mount that renderer using public route/model
-   values; page children intentionally retain their canonical parent_id=None. *)
 let test_detail_page_property_value_presentation () =
   let module G = Logseq_db_types.Graph_types in
   let id n = Printf.sprintf "86000000-0000-4000-8000-%012d" n in
@@ -5955,9 +5855,6 @@ let test_detail_page_property_value_presentation () =
     [true;false]
 ;;
 
-(* The public Favorites mount has no shared-lookup input. Exercise the narrow
-   Application ownership/renderer boundary with a real Worker and correct page
-   data; Runtime discovery itself is covered by its pure owner regressions. *)
 let test_favorite_page_uses_shared_reference_lookup () =
   let module W = Logseq_db_worker_lui.Journal_worker in
   let module G = Logseq_db_types.Graph_types in
@@ -6168,8 +6065,6 @@ let test_favorites_compact_shared_titles () =
             !ops))
 ;;
 
-(* Header control placement has no public reducer event/state; exercise the
-   public OCaml header mount, including disabled and enabled capture gates. *)
 let test_root_capture_placement () =
   List.iter (fun platform ->
     List.iter (fun favorites ->
@@ -6283,10 +6178,8 @@ let test_timeline_relative_date_headers () =
   let sample seconds offset = Journal_calendar.Sampler.create
       ~clock:(fun () -> seconds) ~localtime:(fun instant -> Unix.gmtime (instant +. offset)) ()
     |> Journal_calendar.Sampler.sample |> Result.get_ok |> Journal_calendar.local_day in
-  (* The same instant is yesterday in UTC-8 and today in UTC+8. *)
   check ~today:(sample 1_788_537_600. (-28_800.)) ~yesterday:20260903 ~other:20260905;
   check ~today:(sample 1_788_537_600. 28_800.) ~yesterday:20260904 ~other:20260903;
-  (* Before/after local midnight, independent of UTC midnight. *)
   check ~today:(sample 1_786_204_740. 28_800.) ~yesterday:20260807 ~other:20260809;
   check ~today:(sample 1_786_204_800. 28_800.) ~yesterday:20260808 ~other:20260807
 ;;
@@ -6516,7 +6409,6 @@ let test_fixture_exception_cleanup exception_ =
   check_fixture_worker_idle ()
 ;;
 
-(* Exercise password-field and worker wiring through mounted Application. *)
 let unlock_fixture ?(worker_failure = false) ?(queue_full = false) ?(fail_init = false) ?(cold_start = false)
     ?(attach_mirror = false) ?(graph_first = false)
     ?(attachment_stage = Atomic.make 0) ?(finish_attachment = Atomic.make true)
@@ -6786,7 +6678,6 @@ let unlock_fixture ?(worker_failure = false) ?(queue_full = false) ?(fail_init =
 ;;
 
 let test_failed_init_disposes_context () =
-  (* Startup failure belongs to the public native hook, outside Root_navigation. *)
   let hooks, _, release, client = unlock_fixture ~fail_init:true () in
   let startup = Logseq_db_worker.Config.create
       ~application_support_directory:"/tmp/journal-init-synthetic"
@@ -6858,8 +6749,6 @@ let test_repeated_native_sign_in_intent_receives_permission () =
       Alcotest.(check int) "queued cancellation fences old-scope retry" before (permit_count ()))
 ;;
 
-(* Local-account completion and request continuations belong to Application,
-   not Root_navigation. Drive a genuine failed platform request and its Retry. *)
 let test_local_account_failure_retries_local_discovery ?(typed_reason=false) ?(retired_scope=false) () =
   let requests = ref [] in
   let hooks, _, release, client = unlock_fixture ~cold_start:true
@@ -6917,8 +6806,6 @@ let test_local_account_failure_retries_local_discovery ?(typed_reason=false) ?(r
       (List.exists (fun bytes -> Bytes.get_uint16_le bytes 6 = 30) !requests))
 ;;
 
-(* The App owns deferred admission; public Worker delivery lets a newer native
-   event run before a capacity-release callback, without replacing either owner. *)
 let worker_data_capacity = 128
 
 let test_pending_auth_never_replays_older_identity ~newer_accepted () =
@@ -6988,9 +6875,6 @@ let test_pending_auth_never_replays_older_identity ~newer_accepted () =
     ignore (hooks.pump ());
     Alcotest.(check bool) "newer native identity reached admission" true (List.mem (Some "B") !observed);
     Atomic.set release true;
-    (* Queue/active/output counts can all be zero between dequeue and handler
-       activation. Settle the actual accepted requests instead: B's response also
-       proves its Latest control barrier was applied before its data handler. *)
     wait "deferred commands drained" (fun () ->
       ignore (hooks.pump ());
       List.for_all (Hashtbl.mem completed_graph_reads) !filled_requests
@@ -7002,8 +6886,6 @@ let test_pending_auth_never_replays_older_identity ~newer_accepted () =
       (List.mem (Some "A") (after_newer !observed)))
 ;;
 
-(* Native auth and delayed local-cache replies are owned by the mounted App,
-   before the asynchronous manager can advance its account generation. *)
 let test_native_authority_precedes_delayed_local_binding () =
   List.iter (fun (user, expected_restores) ->
     let requests = ref [] and local_commands = Atomic.make 0 in
@@ -7259,8 +7141,6 @@ let run_unlock_application ?(worker_failure = false) ?(queue_full = false)
          Option.is_none (find "accessibility-identifier" "e2ee-password-editor"));
        let graph = find "text" "Private Journal" |> Option.get in
        dispatch (Lui_protocol.Press graph);
-       (* Native list activation is exercised on Simulator. Headless assertions
-         above cover the shared Return/button admission and cancel boundary. *)
        ()))
 ;;
 
@@ -7361,11 +7241,6 @@ let test_unlock_attached_mirror ~graph_first () =
       (Logseq_db_types.Graph_types.Uuid.to_string scope.graph_id))
 ;;
 
-(* Root_navigation public reducer events do not own platform continuations,
-   Worker.send admission, or token-cache effects. A pure reducer cannot produce
-   Full here. Exercise the narrow production Application adapter with the real
-   graph Service, a real opaque challenge and a valid host envelope. The token
-   is invalid by design so token resolution occurs before any HTTP request. *)
 let test_application_token_control ~saturated ~failure () =
   let module W = Logseq_db_worker_lui.Journal_worker in
   let module R = Logseq_db_worker_lui.Journal_worker_runtime in
@@ -7542,8 +7417,6 @@ let test_application_token_control ~saturated ~failure () =
          !token_error)
 ;;
 
-(* Picker presentation and native controls are owned by Application; Root_navigation
-   has no public picker event. Exercise its mounted public hooks and worker lane. *)
 let test_picker_presence_native_patch_lifecycle () =
   let module M = Journal_manager_view in
   let ids=List.init 4 (fun n->Printf.sprintf "96000000-0000-4000-8000-%012d" (n+1)) in
@@ -7973,16 +7846,12 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
              publish { previous with snapshot = { previous.snapshot with startup =
                { previous.snapshot.startup with authenticated = true; catalog_loading = true } } }
            | Set_foreground false when restored_catalog ->
-             (* The test releases the simulated Fetch_catalog completion after
-                the renderer has applied the verified identity. *)
              publish { previous with snapshot = { previous.snapshot with
                startup = { previous.snapshot.startup with catalog_loading = false };
                catalog = List.rev previous.snapshot.catalog } }
            | Refresh_catalog _ when scenario = `Refresh_failure || scenario = `Refresh_after_presence_failure ->
              publish { previous with snapshot = { previous.snapshot with
                last_error = Some "Synthetic catalog refresh failed. Try again." } }
-           (* Root_navigation has no manager/worker delivery input. Exercise
-              this ordering through the public application service boundary. *)
            | Configure_resident_graphs ids when reordered ->
              W.Request_context.emit context ~topic:Service.graph_state_topic
                (Service.Graph_states [resident_scope second 2,
@@ -8056,8 +7925,6 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
         | W.Push {payload=Service.Client_state_changed state;_}
             when scenario=`Reordered_full && state.snapshot.selected_graph=Some second
               && not(Atomic.get refresh_full) ->
-          (* Fill the real bounded Worker lane before Application receives the
-             focus publication; the first accepted filler holds the service. *)
           Atomic.set refresh_full true;
           let rec fill count = if count>1024 then failwith "fixture lane did not fill" else
             match W.send value (Service.Client_command (Set_foreground true)) with
@@ -8225,8 +8092,6 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
               member "mode" json=`String "graph-pages" && member "enabled" json=`Bool true with _->false)
           | _->false));
       if scenario = `Current then (
-        (* Graph names are owned by the catalog and transported by the native
-           renderer, outside the pure route reducer's state/effects. *)
         let page = Hashtbl.to_seq_values props |> Seq.find_map (fun fields ->
           match List.assoc_opt "payload" fields with
           | Some (`String payload) ->
@@ -8274,8 +8139,6 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
           (Option.map Yojson.Safe.Util.to_bool (List.assoc_opt "enabled" (Hashtbl.find props delete)));
         Alcotest.(check bool) "offline deletion explains authentication" true
           (Option.is_some (find "text" "Connect your account to manage local copies."));
-        (* Authentication is the only changed public manager field. Renderer
-           ownership cannot be reproduced by a pure navigation reducer. *)
         press (node "graph-picker-refresh");
         wait "authenticated menu enables deletion" (fun () ->
           let delete=node ("graph-picker-delete:" ^ Logseq_db_types.Graph_types.Uuid.to_string second) in
@@ -8366,8 +8229,6 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
         Alcotest.(check int) "only the account/stop prepare reaches the Service" 1(List.length(Atomic.get prepare_attempts));
         Alcotest.(check int) "only the newer host permission is applied" 1(Atomic.get host_applied)
       | `Remove_retry | `Remove_retry_reopen | `Remove_retry_generation | `Remove_retry_sign_out | `Remove_retry_terminate | `Remove_retry_registration_failure ->
-        (* Root_navigation does not own host retry/rebinding or manager pushes.
-           Hold the mounted Service at the real registration boundary. *)
         press(node("graph-resident-remove:" ^ Logseq_db_types.Graph_types.Uuid.to_string second));
         wait "first close preparation is held" (fun()->Atomic.get prepare_held);
         Atomic.set release_prepare true;
@@ -8416,8 +8277,6 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
             wait "new graph generation remains interactive" (fun()->(Atomic.get current).snapshot.selected_graph=Some second
               && (Atomic.get current).snapshot.startup.graph_generation=4)))
       | `Remove_reopen | `Remove_select | `Remove_cancel | `Remove_failure | `Remove_sign_out ->
-        (* Application owns manager command admission; its public pure route
-           reducer has no handoff completion input. Exercise the mounted owner. *)
         press(node("graph-resident-remove:" ^ Logseq_db_types.Graph_types.Uuid.to_string second));
         wait "real close preparation is held" (fun()->Atomic.get prepare_held);
         press(node("graph-picker:" ^ Logseq_db_types.Graph_types.Uuid.to_string second));
@@ -8446,9 +8305,6 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
         Alcotest.(check int) "close permit consumed only after success"
           (if scenario=`Remove_failure then 0 else 1)(Atomic.get host_applied)
       | `Remove | `Remove_current ->
-        (* Picker admission/completion is private to Application, absent from
-           Root_navigation's public pure event/state surface. Drive its actual
-           mounted command with the real manager fallback-selection shape. *)
         let removed=if scenario=`Remove_current then first else second in
         if hold_graph_refresh then
           wait "graph refresh in flight before close" (fun () -> Atomic.get graph_read_started);
@@ -8659,8 +8515,6 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
           (Option.is_some (find "text" "Switch graphs first."))))
 ;;
 
-(* Compose the production runtime's public completions with the Application
-   reducer. The injected clock is a host capability, not an injected issue. *)
 let test_detail_reconciliation_diagnostics mode =
   let module G = Logseq_db_types.Graph_types in
   let module R = Journal_graph_runtime in
@@ -8756,8 +8610,6 @@ let test_detail_reconciliation_diagnostics mode =
     (List.length (complete()).responses)
 ;;
 
-(* Root_navigation owns acceptance of feed completions and its issue ledger.
-   Generate the failure through the real graph runtime, then retire its owner. *)
 let test_integrity_attention_survives_unrelated_read_success () =
   let module A = Root_state in
   let module G = Logseq_db_types.Graph_types in

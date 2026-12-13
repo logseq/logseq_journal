@@ -39,6 +39,10 @@ jobs:
       DUNE_CACHE_STORAGE_MODE: copy
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
       - name: Initialize CI reports and runner-local Dune cache path
         run: |
           mkdir -p .ci-reports
@@ -150,6 +154,10 @@ jobs:
           done
           wait "$regression_pid" || result=1
           exit "$result"
+      - name: Verify Journal background wake reconciliation
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/journal-wake-cache
+        run: python3 .agents/skills/journal-background-wake-verification/scripts/check.py
       - name: Verify final cache inputs and seal installed state
         run: python3 .agents/skills/journal-build/scripts/prepare_ci_dependencies.py --seal-cache
       - name: Bound content-addressed build artifact storage

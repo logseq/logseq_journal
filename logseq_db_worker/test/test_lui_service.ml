@@ -106,7 +106,6 @@ let test_coordination_registration () =
     T.require (changed ()) "registered state change was lost between sample and notification";
     (match send (Service.Release_coordination 10L) with
      | Coordination_released 10L -> () | _ -> T.fail "missing exact unregister ACK");
-    (* A release of a known future registration fences its delayed first send. *)
     (match send (Service.Release_coordination 20L) with
      | Coordination_released 20L -> () | _ -> T.fail "missing pre-registration release ACK");
     let id=Worker.send client (Service.Register_coordination 20L) |> accepted in
@@ -124,8 +123,6 @@ let test_coordination_registration () =
     T.require ((baseline 21L).registration=21L) "old unregister retired a newer binding"))
 ;;
 
-(* Service owns registration and serial handoff commands. Core-only tests
-   cannot prove that this real mailbox routes a receipt to its physical owner. *)
 let test_host_handoff_real_service_single_use () =
   let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
   T.with_managed(fun fixture->with_client fixture.config(fun client->
@@ -186,8 +183,6 @@ let test_managed_client_command_is_accepted () =
       | _ -> T.fail "managed client command returned the wrong response"))
 ;;
 
-(* Build opaque unlock evidence through the production reducer, including its
-   actual key-package and attachment owners. No boolean-to-receipt fixture. *)
 let synthetic_unlock_prompt graph_id =
   let module C = Logseq_sync_pure_reducer.Core in
   let limits = C.limits ~maximum_response_bytes:Logseq_db_types.Limits.maximum_response_bytes
@@ -480,8 +475,6 @@ let test_background_completions_survive_coalescing () =
   | _ -> T.fail "expected pending background completions"
 ;;
 
-(* No pure DB/Core reducer owns Worker admission, tickets or handler permits.
-   These public Service/client tests exercise only that scheduling boundary. *)
 let control_wait label predicate =
   let deadline = Unix.gettimeofday () +. 2. in
   while (not (predicate ())) && Unix.gettimeofday () < deadline do
@@ -490,8 +483,6 @@ let control_wait label predicate =
   T.require (predicate ()) label
 ;;
 
-(* A successful I/O result may be produced after cancellation was requested.
-   Only the Mailbox owner knows whether that result becomes externally visible. *)
 let test_discarded_success_is_settled ?(slow = false) ending () =
   let started = Atomic.make false
   and release = Atomic.make false in
@@ -597,8 +588,6 @@ let test_discarded_success_is_settled ?(slow = false) ending () =
          "delivered resource was released as an orphan")
 ;;
 
-(* Admission and the handler nursery are effect-owned. The public pure DB
-   reducers cannot witness a creator which was cancelled before its handler ran. *)
 let test_queued_creators_settle_without_starting () =
   let entered=Atomic.make false and release=Atomic.make false in
   let handled=Atomic.make 0 and settled=Array.init 4(fun _->Atomic.make 0) in
@@ -759,8 +748,6 @@ let test_control_client_epoch_and_stop () =
       "stop has priority over control traffic")
 ;;
 
-(* The mailbox owns exception-to-terminal conversion; the pure reducer cannot
-   execute a failing service callback. Use the actual codec diagnostic producer. *)
 let test_control_preserves_encoded_failure () =
   let module D = Logseq_db_types.Failure_diagnostic in
   let module Codec = Logseq_db_storage.Logseq_sqlite_codec in
@@ -889,8 +876,6 @@ let test_control_pressure_is_bounded_and_fair () =
     T.require (Atomic.get count <= 5001) "no extra or duplicated control execution")
 ;;
 
-(* A serial data handler keeps FIFO order while a mirrored control version is
-   pending. The existing scheduler hook bounds the pause for cancellation tests. *)
 let test_control_barrier ~ending () =
   let applied = Atomic.make (-1)
   and handled = Atomic.make []
@@ -1038,8 +1023,6 @@ let test_control_barrier ~ending () =
            "barrier shutdown clears control state")
 ;;
 
-(* Worker owns dequeue/claim and invalidation scheduling; no pure reducer owns
-   these transitions. Use its declared Private host hook and Service interface. *)
 let with_review_host service ~on_control_taken run =
   let client, startup =
     Worker.Private.prepare
@@ -1226,8 +1209,6 @@ let test_all_invalidators_block_reply ?(second_topic = 2) ~newer () =
          "all invalidators finish and fresh ticket is available")
 ;;
 
-(* Pause the actual Worker coordinator through its existing public private-host
-   scheduler hook. No production callback is blocked or implementation copied. *)
 let test_real_auth_control ~transition () =
   T.with_managed (fun fixture ->
     let service = Service.create ~dependencies in
@@ -1398,8 +1379,6 @@ let test_real_auth_control ~transition () =
                = Worker.Full)
               "latest auth has no ordinary data admission"
           | `Worker_owned ->
-            (* No Application continuation is needed: invalidation identifies the
-            Worker-owned current capability without Application continuation state. *)
             ignore
               (Worker.send
                  client
@@ -1572,9 +1551,6 @@ let test_local_copy_presence mode () =
       | _ -> T.fail "presence request returned another response"))
 ;;
 
-(* The missing owner boundary is the production service publisher: the pure
-   reducer already emits Diagnostic. Corrupt only a synthetic mirror, then
-   observe the real service's existing Client_state_changed/Diagnostics push. *)
 let test_restore_error_reaches_diagnostics () =
   let module Core = Logseq_sync_pure_reducer.Core in
   let module G = Logseq_db_types.Graph_types in
@@ -1626,7 +1602,6 @@ let test_restore_error_reaches_diagnostics () =
           | _ -> ()); !cleared)))
 ;;
 
-(* The row allowlist belongs to the service publisher, not the pure reducer. *)
 let test_authoritative_diagnostic_rows () =
   List.iter (fun (category, expected) ->
     let operation, phase, message = Service.diagnostic_report
@@ -1696,8 +1671,6 @@ let test_authoritative_detail_rows () =
   T.require (not (contains legacy "PRIVATE_SYNTHETIC_PAYLOAD")) "legacy raw string leaked"
 ;;
 
-(* Integrity text originates below the pure reducer; this public publisher boundary
-   owns validating and displaying its bounded carrier. *)
 let test_asset_failure_rows () =
   let module A=Logseq_sync_pure_reducer.Asset_transfer in
   let module U=Logseq_db_worker_pure_reducer.Asset_upload in

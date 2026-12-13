@@ -106,8 +106,6 @@ let dropped_wire_nodes ops =
   dropped
 ;;
 
-(* Rendering work has no Runtime reducer owner: this public callback boundary
-   verifies bounded source/media work and allocation before a native mount. *)
 let test_timeline_media_targets () =
   let run count =
     let summaries =
@@ -380,8 +378,6 @@ let has_row_metadata ops field expected =
     ops
 ;;
 
-(* Loading layout is owned by the mounted shared component, not a reducer.
-   Check its public wire output alongside the source-boundary contract. *)
 let test_loading_keeps_indicator_and_message () =
   let cases =
     [ Journal_timeline.loading_view (), "Loading journal", Lui_protocol.Column, true
@@ -481,9 +477,6 @@ let test_timeline_has_no_chevron () =
       "timeline still draws a trailing chevron")
 ;;
 
-(* Row-action callback binding is owned by the mounted Native_list wrapper.
-   Pure Application events already execute these commands; they cannot recreate
-   the missing extension-event -> captured row callback binding. *)
 let native_list_node ops =
   List.find_map
     (function
@@ -551,8 +544,6 @@ let timeline_action_view ~enabled received =
   |> V.Body.Private.to_widget
 ;;
 
-(* The Timeline reducer cannot see the synthetic empty-Today heading inserted
-   by presentation. Target resolution belongs to this public mounted view. *)
 let test_timeline_return_targets_presented_first_date () =
   let module Timeline = Journal_timeline_state in
   let today = 20260808 in
@@ -860,9 +851,6 @@ let test_mounted_input_revisions_remain_independent () =
          "simultaneous composer/password mounts shared revisions or changed Unicode text")
 ;;
 
-(* Row layout has no pure reducer owner: exercise the mounted production
-   renderer's full text and native line policy, including short sources whose
-   visual wrapping cannot be inferred from character count. *)
 let test_timeline_body_four_lines () =
   let sources =
     [ "Short"
@@ -1301,8 +1289,6 @@ let test_attachment_unavailable_keeps_retry () =
          "unavailable image lost its real placeholder or retry")
 ;;
 
-(* A resident graph can resolve its creator names before its first mount.
-   The pure Timeline reducer only owns entries, so exercise the mounted Store. *)
 let test_preloaded_timeline_creator_survives_presentation_reset () =
   let module Store = Journal_timeline.Store in
   let module Timeline = Journal_timeline_state in
@@ -1356,8 +1342,6 @@ let test_empty_media_has_no_attachment_chrome () =
       "empty media created attachment layout")
 ;;
 
-(* Status/tag rendering has no pure reducer owner; the public mounted row is
-   the narrowest boundary that executes native metadata presentation. *)
 let test_status_and_tags_mount () =
   let cases =
     [ []
@@ -1427,7 +1411,6 @@ let test_status_and_tags_mount () =
          "Block Detail lost tags")
 ;;
 
-(* Title layout is owned by the mounted view, outside the pure reducers. *)
 let test_rich_title_reference_navigation () =
   let target="20000000-0000-4000-a000-000000000099" in
   let nested="20000000-0000-4000-a000-000000000098" in
@@ -1661,8 +1644,6 @@ let test_reference_body_and_summary () =
       "rendering changed persisted source")
 ;;
 
-(* Valid graph input reproduces the discarded image classification and the
-   resulting composition at the narrow mounted production boundary. *)
 module Graph = Logseq_db_types.Graph_types
 
 let graph_node ?file_type ?(order = "a") ~id ~parent title =
@@ -1717,9 +1698,6 @@ let projected_entry nodes =
 ;;
 
 
-(* Projection owns the loss before any state transition: valid typed Graph
-   properties become the production model. Routes then exercise the normal
-   bounded staging owner; native presentation has no pure reducer owner. *)
 let display_property ?(hidden = false) ~ident ~uuid ~title property_type values =
   Graph.{ ident; uuid = Uuid.of_string uuid |> require_ok; title
         ; schema = {property_type; cardinality = Many; hidden; public = false}
@@ -2108,8 +2086,6 @@ let test_top_image_asset_has_no_filename_body () =
          "top image asset was hidden with its title")
 ;;
 
-(* Availability is runtime state, but the frame contract is owned by the public
-   row renderer and graph image metadata, not the download reducer. *)
 let check_stable_image_slots ~entry ~images ~width ~height =
   let current = ref None in
   let slot = Signal.state_slot "stable-image-slot-fixture" in
@@ -2348,9 +2324,6 @@ let test_native_list_payload_binds_nested_contents () =
     | _ -> fail "expected list sections")
 ;;
 
-(* The Store subscription lifetime and the mounted component composition have
-   no pure reducer owner. Exercise their public APIs with valid runtime views;
-   transfer requests and leases remain covered by their state owners. *)
 let mounted_nodes ops property expected =
   let values = Hashtbl.create 64 in
   let track_teardown = track_wire_teardown (Hashtbl.remove values) in
@@ -2450,8 +2423,6 @@ let test_reactive_child_gallery_routes_and_preserves_siblings () =
          ; File "/tmp/reactive-child.png"
          ];
        assert_event (asset_id first) first.token;
-       (* Removing a child descriptor rebinds the slot to an existing parent
-         reference. Restoring it must restore its own event/Store subscription. *)
        Store.update store ~root:(asset_id first) None;
        ignore (Lui_app.flush app);
        assert_event block_id first.token;
@@ -2485,7 +2456,6 @@ let test_reactive_child_gallery_routes_and_preserves_siblings () =
        require
          (mounted_nodes (ops ()) PathValue (StringValue "/tmp/rebound-child.png") = [])
          "rebound item kept an obsolete file path";
-       (* Actual structure removal/addition retains the graph-known gallery slot. *)
        Store.update store ~root:block_id (Some (media_state [ second ]));
        Store.update store ~root:(asset_id first) None;
        ignore (Lui_app.flush app);
@@ -2662,8 +2632,6 @@ let test_reactive_media_subscription_disposal_and_epoch () =
       "new epoch item did not reach the mounted file image")
 ;;
 
-(* Preview composition is owned by the mounted media view, rather than a pure
-   reducer. Drive public Press/extension events and Store updates at that boundary. *)
 let gallery_preview ops =
   let node =
     List.find_map
@@ -2895,9 +2863,6 @@ let test_gallery_disposal_releases_preview_references_once () =
        require (releases () = 2) "disposed preview subscriptions released twice")
 ;;
 
-(* Presentation defects cannot be reproduced by reducer transitions: the reducer
-   already requests the sheet/preview correctly. Exercise the public renderer
-   and native event contract without duplicating Worker or storage coverage. *)
 let test_sheet_has_native_navigation_and_keeps_cancel_delivery () =
   let check label =
     let closed = ref 0 in
@@ -3112,8 +3077,6 @@ let test_detail_uses_shared_capture_control () =
            actions := action :: !actions)
        in
        with_mounted (V.Body.Private.to_widget body) (fun app ops ->
-         (* Pure routes cannot reproduce native positional-slot mounting. The
-            public renderer must retain its body without an empty toolbar slot. *)
          let header =
            List.find_map
              (function
@@ -3218,8 +3181,6 @@ let test_detail_three_tiers_keep_deep_order_and_plain_rows () =
       require (Yojson.Basic.Util.member "text" label <> `Null) "Detail drops long or Chinese text") expected)
 ;;
 
-(* Row typography/layout have no reducer owner. Mount the public row boundary
-   to verify all ten levels without a graph or an Apple host. *)
 let test_detail_lui_shallow_indentation_keeps_content_and_actions () =
   let depths = List.init 10 Fun.id @ [ -1; max_int ] in
   let insets = List.map (fun depth ->
@@ -3297,8 +3258,6 @@ let test_detail_flat_branch_has_no_collapse_action () =
         "Detail menu advertises collapse/expand") rows)
 ;;
 
-(* Composition and native placement have no pure reducer owner. Exercise the
-   public mounted controls, including visibility updates without remounting. *)
 let test_feedback_reuses_lui_inset_and_keeps_control_events () =
   let current = ref None in
   let pressed = ref [] in
@@ -3386,8 +3345,6 @@ let test_detail_initial_blank_preserves_chrome () =
     require (List.length (mounted_nodes (ops ()) AccessibilityLabel (StringValue "Block options")) = 1) "initial grace period drops the existing menu")
 ;;
 
-(* Known graph asset identity must reserve its slot before media descriptors or
-   files arrive. This composition is not reproducible in the route reducer. *)
 let test_detail_known_image_reserves_initial_slot () =
   let root = Journal_model.with_asset_file_type (block ~source:"Image attachment" ()) ~asset_file_type:(Some "jpg") in
   let routes =
@@ -3449,8 +3406,6 @@ let test_status_property_identity_preserved () =
         }
     }
   in
-  (* Projection is the narrow public pure owner: exercise actual legal property
-     values, without injecting an already-failed Worker result into routes. *)
   List.iter
     (fun target ->
        let properties = [ property target ] in
@@ -3509,7 +3464,6 @@ let test_native_sync_entry_is_bound_and_scoped () =
         "unknown native event triggered sync")) [false; true]
 ;;
 
-(* These are renderer-owned controls; pure request reducers cannot express their presence. *)
 let test_local_error_views_have_no_retry () =
   let noop _=() in
   let check label view = with_mounted view (fun _ ops ->

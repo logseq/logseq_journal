@@ -261,7 +261,6 @@ type image_preset = Square | Portrait | Landscape
 
 let image_preset (dimensions : Json.image_dimensions) =
   let ratio = Float.of_int dimensions.width /. Float.of_int dimensions.height in
-  (* Adjacent crops retain the same area at the geometric mean of their ratios. *)
   let squared_ratio = ratio *. ratio in
   if squared_ratio < 0.75 then Portrait
   else if squared_ratio > 4. /. 3. then Landscape
@@ -295,7 +294,6 @@ let asset_dimension_key (item : Journal_media_runtime.item) =
 ;;
 
 let ordered_thumbnail_slots ~known thumbnails =
-  (* Graph identity/type reserves a slot even before its file is available. *)
   let by_id = Hashtbl.create (List.length thumbnails) in
   List.iter (fun item -> Hashtbl.replace by_id (asset_id item) item) thumbnails;
   let known_ids = Hashtbl.create (List.length known) in
@@ -455,9 +453,6 @@ let view_content
           then group
           else selected :: group
         in
-        (* Acquire every new preview reference before releasing previous ones.
-           Each member has a separate runtime slot, so swiping never relinquishes
-           a sibling's only file lease when the source row leaves the viewport. *)
         let previous = !selected_preview in
         !unsubscribe_preview ();
         (unsubscribe_preview := fun () -> ());
@@ -809,7 +804,6 @@ let view_content
         ~on_appear:(fun _ -> emit Root)
         ([ body ] @ gallery @ file_rows @ errors @ more_rows)
     in
-    (* A modal preview is an overlay, not a spacing child of the row body. *)
     let content =
       L.stack
         [ content
@@ -908,8 +902,6 @@ let view
       child)
 ;;
 
-(* Aggregate the known root thumbnail and direct thumbnail assets. Their own descriptors
-   keep their lease/event owner, even when the parent references the same asset. *)
 let row_content
       ~store
       ?title

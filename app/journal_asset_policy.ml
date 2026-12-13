@@ -1337,8 +1337,6 @@ module Make (Cursor : sig type t end) = struct
           match scan.phase with
           | Reading ticket ->
             let complete =
-              (* A fresh opaque continuation comes only from its read owner. The
-                 deterministic cursor traces supply More pages explicitly. *)
               match ticket.query with
               | Recent_roots _ | Favorite_roots _ ->
                 map (fun roots -> Roots_loaded (ticket, roots, None))

@@ -100,9 +100,6 @@ let connect_address ~sw ~network ~clock ~deadline ~tcp_seconds config peer_name 
   Eio.Promise.await result
 ;;
 
-(* Never format exception payloads: transport context can contain addresses,
-   URLs and TLS peer metadata. This finite class is retained only for the final
-   failed address; trying subsequent addresses and their deadlines is unchanged. *)
 let setup_class = function
   | Unix.Unix_error (Unix.ECONNREFUSED, _, _)
   | Eio.Io (Eio.Net.E (Eio.Net.Connection_failure (Eio.Net.Refused _)), _) ->
@@ -194,8 +191,6 @@ let connect ~sw ~authenticator ~network ~clock ~host ~port =
   connect_diagnosed ~on_diagnostic:(fun _ -> ()) ~sw ~authenticator ~network ~clock ~host ~port
 ;;
 
-(* Only finite TLS alert constructors and classified exception identities cross
-   the transport boundary; certificate names, payloads and socket paths do not. *)
 let transport_failure ~operation:operation_name error =
   let alert_name = function
     | Tls.Packet.UNKNOWN _ -> "unknown"

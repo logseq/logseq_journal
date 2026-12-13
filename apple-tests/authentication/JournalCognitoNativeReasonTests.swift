@@ -1,7 +1,5 @@
 import Synchronization
 
-// Native owner fixture: the runner replaces only OS entry points/type names at
-// compile time. No Keychain, window, browser, auth session or credentials exist.
 private enum FixtureSecurity {
   struct State: Sendable {
     var status: OSStatus = errSecSuccess
@@ -67,8 +65,6 @@ private enum FixtureSecurity {
     }
   }
   @MainActor static func main() async throws {
-    // The advisory binding store has its own error policy. Enrich it without
-    // turning a transient storage failure into a rejected/cleared binding.
     FixtureSecurity.state.withLock { $0.status = -25308; $0.updateStatus = -25308 }
     let bindingOperations: [(String, JournalAccountIssue.Kind, () throws -> Void)] = [
       ("bindingLoad.status", .secureStorageUnavailable, { _ = try JournalLocalAccountBindingStore.loadData() }),

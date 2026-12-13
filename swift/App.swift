@@ -33,7 +33,6 @@ import AppKit
       let payload = try JournalNativeServices.startupPayload()
       let extensions = try JournalExtensions.registry()
       var setup = JournalRuntimeSetup(payload: payload, extensions: extensions)
-      // Overlap OCaml boot, local DB open, and initial feed loading with UIKit/AppKit window creation.
       if let runtime = try? JournalRuntime(
         platform: platform,
         startupPayload: payload,

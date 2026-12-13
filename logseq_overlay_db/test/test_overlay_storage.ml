@@ -209,8 +209,6 @@ let snapshot_input_validation_is_fail_closed () =
       "invalid snapshot input allocated staging resources")
 ;;
 
-(* Admission has no reducer boundary: exercise the public preparation operation
-   on a real synthetic framed snapshot rather than injecting a parse error. *)
 let snapshot_rejection_preserves_schema_versions () =
   let module Storage = Logseq_db_storage.Logseq_sqlite_storage in
   let module Session = Logseq_db_storage.Storage_session in
@@ -302,8 +300,6 @@ let snapshot_uuid_metadata_case changes expected_error () =
       Fun.protect ~finally:(fun () -> Database.cancel_snapshot_activation prepared) (fun () ->
         ignore (supply_snapshot_crypto ~behavior prepared 0);
         ignore (Database.commit_snapshot_activation prepared |> T.require_ok ~behavior));
-      (* The fixture helper only exports kvs, so this checkpoint must have been
-         created from the requested target and baseline, not copied from input. *)
       let target_path = Filename.concat support
         ("logseq-db-worker/synced-graphs/" ^ Logseq_db_types.Graph_types.Uuid.to_string T.graph_uuid ^ "/db.sqlite") in
       let checkpoint = Checkpoint.read_path target_path |> T.require_ok ~behavior in
@@ -527,8 +523,6 @@ let canceled_snapshot_activation_removes_temporary_artifacts () =
     | Available _ -> Alcotest.fail "canceled activation installed a mirror")
 ;;
 
-(* The mutable snapshot preparation, not the pure reducer, owns these
-   protocol states. Drive its public calls with a synthetic on-disk snapshot. *)
 let snapshot_state_errors_keep_their_reason () =
   let behavior = "snapshot state failures retain finite reasons" in
   let expect expected = function
@@ -994,8 +988,6 @@ let stale_delete_cannot_remove_replacement () =
       Alcotest.(check bool) "replacement remains present" true (Sys.file_exists database_path)))
 ;;
 
-(* No pure reducer owns the filesystem rename, purge, or stderr capability.
-   Exercise the public deletion operation with a real purge obstruction. *)
 let retired_cleanup_retries_without_touching_a_new_mirror ?(closed_stderr = false) () =
   let behavior = "committed retirement survives cleanup failure" in
   T.with_temp_directory "overlay-retired-cleanup-" (fun support ->
@@ -2308,8 +2300,6 @@ let submit_persistence_failure_restores_queued_state () =
           T.require (current_revision = Option.get revision_before + 1)
             "successful retry must advance metadata exactly once";
           let durable_after_retry = Store.read_database sqlite |> T.require_ok ~behavior in
-          (* A second public storage writer advances only its revision. Database
-             owns executing the CAS and must reject its now stale durable baseline. *)
           Sqlite3.Rc.check (Sqlite3.exec sqlite "BEGIN IMMEDIATE");
           Store.apply_delta sqlite
             { expected_revision = current_revision; revision = current_revision + 1
@@ -2739,9 +2729,6 @@ let storage_address_reuse_survives_commit_or_rollback ~fail_commit () =
            Storage.garbage_stats callbacks |> T.require_ok ~behavior |> ignore)))
 ;;
 
-(* The SQL write set is owned by Database persistence, not a pure reducer.
-   Public Database operations below reproduce the defect; SQLite triggers only
-   observe their committed durable row changes. *)
 let with_outbox_write_fixture behavior f =
   T.with_temp_directory "overlay-incremental-outbox-" (fun support ->
     let path = T.seed_mirror support in
@@ -3099,8 +3086,6 @@ let incremental_outbox_migration_writer_lock () =
       Database.close reopened |> T.require_ok ~behavior)
 ;;
 
-(* Database ownership cannot interpose a writer between its read and migration
-   through a pure event. Exercise the public storage migration at that boundary. *)
 let incremental_outbox_migration_rejects_stale_rows () =
   let behavior = "incremental outbox migration rejects stale rows" in
   with_outbox_write_fixture behavior
@@ -3313,8 +3298,6 @@ let cases =
   ]
 ;;
 
-(* The database owns interval freezing; the reducer only requests this transition.
-   Exercise its public mutation and outbox boundaries without injected results. *)
 let submit_interval_overflow_is_rejected () =
   let behavior = "submit interval overflow is rejected before freezing" in
   T.with_temp_directory "cursor-overflow-" (fun support ->
@@ -3367,8 +3350,6 @@ let submit_interval_overflow_is_rejected () =
         Database.close reopened |> T.require_ok ~behavior)))
 ;;
 
-(* Receipt retention belongs to SQLite-backed Database opening, not a pure reducer.
-   Seed canonical receipts at its public storage boundary and observe peak live heap. *)
 let receipt_history_open_is_bounded () =
   let behavior = "receipt history opening has bounded live heap" in
   T.with_temp_directory "overlay-receipt-history-" (fun support ->
@@ -3608,8 +3589,6 @@ let storage_corruption_after_open operation () =
           "codecMalformedTransit" (D.reason diagnostic)))
 ;;
 
-(* Commit_batch owns the sequence of persistence stages; no reducer executes
-   its callbacks. Keep both the failing stage and the concrete SQLite cause. *)
 let storage_commit_retains_stage stage expected_reason () =
   let module Storage = Logseq_db_storage.Logseq_sqlite_storage in
   let module D = Logseq_db_types.Failure_diagnostic in
@@ -3757,8 +3736,6 @@ let diagnostic_unix_cause error expected () =
   Alcotest.(check bool) "no exception argument" false (String.contains encoded 'S')
 ;;
 
-(* Session owns finalization of both callbacks; reducer events cannot execute
-   checkpoint and close. Inject distinct callback failures at that public owner. *)
 let storage_close_retains_both_causes ~checkpoint_raises () =
   let module Storage = Logseq_db_storage.Logseq_sqlite_storage in
   let module Session = Logseq_db_storage.Storage_session in
@@ -3794,8 +3771,6 @@ let storage_close_retains_both_causes ~checkpoint_raises () =
     | _ -> Alcotest.fail "close errors were lost")
 ;;
 
-(* Corruption is produced by the SQLite/Transit adapter, not a pure reducer.
-   Exercise its public open boundary with real malformed persisted bytes. *)
 let storage_open_preserves_codec_cause content expected_reason () =
   let module Storage = Logseq_db_storage.Logseq_sqlite_storage in
   let module D = Logseq_db_types.Failure_diagnostic in

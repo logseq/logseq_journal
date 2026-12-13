@@ -10,7 +10,6 @@ let reject on_diagnostic reason source =
   let detail = match source with
     | None -> Diagnostic.create ~operation:"assetUpload" ~reason ()
     | Some source -> Diagnostic.of_source ~operation:"assetUpload" ~reason source in
-  (* Secondary reporting cannot change the existing upload failure result. *)
   (try on_diagnostic detail with _ -> ());
   Error U.Invalid_content
 ;;

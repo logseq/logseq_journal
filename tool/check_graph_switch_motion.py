@@ -19,8 +19,6 @@ def check(video, start, end):
     height = metadata["streams"][0]["height"]
     times = [float(frame["pts_time"]) for frame in metadata["frames"]
              if start <= float(frame["pts_time"]) <= end]
-    # Average a broad unchanged body band into a horizontal text signature.
-    # Excludes navigation/status controls and doesn't depend on OCR accuracy.
     band_y, band_h = int(height * .316), int(height * .474)
     raw = subprocess.check_output([
         "ffmpeg", "-v", "fatal", "-fflags", "+igndts", "-i", video, "-vf",

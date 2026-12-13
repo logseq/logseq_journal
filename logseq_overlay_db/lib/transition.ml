@@ -110,7 +110,6 @@ let same_batch = Types.Submission_batch_id.equal
 let member_ids = List.map (fun (member : member) -> member.id)
 let covered checkpoint through = Cursor.compare through checkpoint <= 0
 
-(* Submission ordinals are small local offsets. Never narrow server progress to int. *)
 let advance_cursor cursor count =
   let value = Cursor.to_int64 cursor in
   let count = Int64.of_int count in
@@ -942,7 +941,6 @@ module Test = struct
         :: Persistence_finished (Error "write failed")
         :: commit_events
       | Denied ->
-        (* A denied request has no continuation. *)
         [ Commit_requested { owner_matches = true; database_closed = false } ]
     in
     QCheck.oneof_list ~print:show_input_event events

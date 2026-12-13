@@ -1,6 +1,5 @@
 import Foundation
 
-/// A closed vocabulary; associated exception strings never become user text.
 enum JournalSafeDiagnostic: String, Error, LocalizedError, Sendable {
   case unknown, missingPayload, typeMismatch, keyNotFound, valueNotFound, dataCorrupted, invalidPayload
   case missingHandler, callbackFailed, allocationFailed, invalidInput, missingRoot

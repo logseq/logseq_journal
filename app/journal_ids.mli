@@ -36,7 +36,6 @@ module type String_id = sig
   val equal : t -> t -> bool
 end
 
-(** Text-input session and document revision identities. *)
 module Text_input : sig
   type session_id = private int64
 
@@ -51,14 +50,12 @@ module Text_input : sig
   module Local_revision : Int64_id with type t = local_revision
 end
 
-(** Declarative navigation identities. *)
 module Navigation : sig
   type page_key = private string
 
   module Page_key : String_id with type t = page_key
 end
 
-(** Registered native-widget extension identities. *)
 module Native_widget : sig
   type kind_id = private int
 

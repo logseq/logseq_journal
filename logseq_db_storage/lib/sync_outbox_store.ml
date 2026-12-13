@@ -36,8 +36,6 @@ let schema db =
        | _ -> Error "unsupported sync outbox storage format")
 ;;
 
-(* These decode-only projections extract indexing metadata. The full persisted
-   record is admitted by the closed domain codec at its owner. *)
 type mutation_identity = { mutation_id : string } [@@deriving of_yojson { strict = false }]
 
 type mutation_identity_wire =

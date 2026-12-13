@@ -44,7 +44,6 @@ module Runtime : sig
   module Epoch : Int64_id with type t = epoch
 end
 
-(** Worker Domain and attached worker-session identities. *)
 module Worker : sig
   (** Identity of one session attached to the process-wide Worker Domain. *)
   type generation = private int64
@@ -61,7 +60,6 @@ module Worker : sig
     val to_domain_id : t -> Domain.id
   end
 
-  (** Correlation identity for one worker-session request. *)
   type request_id = private int64
 
   module Request_id : Int64_id with type t = request_id
@@ -77,7 +75,6 @@ module Worker : sig
   module Push_topic : Int_id with type t = push_topic
 end
 
-(** Native application registry identities. *)
 module Application : sig
   (** Stable application identity at the native entrypoint boundary. *)
   type entrypoint_name = private string

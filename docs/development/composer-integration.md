@@ -2,9 +2,9 @@
 
 Journal follows LUI `main` through the project's existing
 `pin-depends` entry in `logseq_journal.opam`.
-[LUI PR #93](https://github.com/logseq/lui/pull/93) is merged into `main`;
-the Journal integration no longer needs a temporary PR commit pin or waits
-for that upstream merge. Resolve the current `main` revision before testing.
+[LUI PR #93](https://github.com/logseq/lui/pull/93) merged into `main`.
+Journal no longer needs a temporary pin to that PR. Resolve the current
+`main` revision before testing.
 For paired local development, use a dedicated development opam switch:
 
 ```sh
@@ -25,20 +25,19 @@ JOURNAL_LUI_PACKAGE_PATH="$PWD/../lui/platform/apple" \
 
 This assembles a link-only stub for Swift/package checks. For runtime UI checks,
 use the verified native-manifest workflow in [journal-build](../../.agents/skills/journal-build/SKILL.md).
-The entry point rejects raw `JOURNAL_OCAML_OBJECT` injection; a stub does not
-establish runtime acceptance.
+The entry point rejects a raw `JOURNAL_OCAML_OBJECT` override. Use the stub
+only for link checks.
 
 LUI owns composer measurement, attachment preview/remove targets and the
 feedback slot above controls. Journal supplies descriptors and public events.
-The native picker/resource adapter remains mounted while the capture is
-collapsed. Collapse changes visibility only; explicit Discard clears an editing
-draft. An admitted save keeps its owner. These changes do not add draft
-persistence across application restarts.
+The native picker and resource adapter stays mounted when the composer
+collapses. Collapse hides the draft. Discard clears it. An admitted save
+keeps its owner. Drafts still do not persist across application restarts.
 
-Explicit Discard also invalidates the picker request generation. A completion
-from that discarded draft is released instead of being attached to a new
-draft. Collapse preserves the generation, so its existing staging completion
-can still update the hidden draft. Both cases are covered by public reducer
+Discard also invalidates the picker request generation. The app releases a
+completion for the discarded draft so it cannot attach to a new draft.
+Collapse preserves the generation, so a pending staging completion can still
+update the hidden draft. Tests exercise both cases through public reducer
 events.
 
 Validation commands: `dune runtest` in LUI, `swift test` in

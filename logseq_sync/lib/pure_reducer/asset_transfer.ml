@@ -378,8 +378,6 @@ let update_descriptor ?(respect_capacity = false) t descriptor =
     (match descriptor.source with
      | External _ -> { t with entries = Assets.remove descriptor.uuid t.entries }, effects
      | Managed _ ->
-       (* A cached entry has no pending slot. Keep its existing demand and the
-          latest descriptor while waiting to admit work for the new version. *)
        let phase =
          if
            respect_capacity && not (pending entry.phase)
@@ -418,8 +416,6 @@ let release t consumer =
 
 let replace t consumer priority descriptors =
   let candidate, effects = release t consumer in
-  (* Reuse existing versions before cleanup so replacing an unchanged demand does
-     not cancel an active operation or release a renderer's retained handle. *)
   let candidate, effects =
     List.fold_left
       (fun (candidate, effects) descriptor ->
@@ -715,8 +711,6 @@ module Test :
   ;;
 
   let check_work before event { next; effects } =
-    (* Every current operation has an owner. Work may disappear only after
-       completion or an explicit cancellation, and every new ticket is emitted. *)
     Assets.for_all
       (fun _ entry ->
          match work entry.phase with

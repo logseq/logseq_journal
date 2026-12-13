@@ -417,7 +417,6 @@ let test_stable_startup_presentation () =
   require (!failures=[]) "Startup regressions: %s" (String.concat ", " (List.rev !failures))
 ;;
 
-(* Startup recovery projection owns action choice, not Core challenge storage. *)
 let test_e2ee_recovery_requires_a_prepared_challenge () =
   List.iter (fun ready ->
     let state = Journal_startup.derive

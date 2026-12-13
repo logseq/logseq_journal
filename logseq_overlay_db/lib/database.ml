@@ -1,4 +1,3 @@
-(* Warning output is secondary to committed operations and resource cleanup. *)
 let report_warning message =
   try output_string stderr message; flush stderr with _ -> ()
 ;;
@@ -1140,8 +1139,6 @@ let dispatch_snapshot_activation preparation event =
   transition.effects
 ;;
 
-(* Effects run synchronously. If one raises before producing its completion,
-   restore the phase from which the caller could retry. *)
 let run_snapshot_effect preparation f =
   match f () with
   | result -> result
@@ -1557,16 +1554,11 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
           validate_retirement_directories location;
                if (not (same_directory data observed)) || read_existing () <> existing
           then failwith "retired mirror changed while acquiring ownership";
-          (* An obsolete transaction can only finish its already-retired namespace;
-             it never receives a new canonical rename capability. Its generation
-             is only the existing coordinator's opaque identity. *)
           if version = 2 && not (Types.Mirror_generation.equal result.previous_generation
             (directory_generation_as ~identity_path:graph_directory data))
           then failwith "retired mirror identity mismatch";
           persist_commit ()))
     | Some (old, false, 1) when not (exists graph_directory) ->
-      (* With neither namespace present there is nothing to commit. Recheck the
-         receipt and destination rather than inferring commit from absence. *)
       validate_deletion_ancestors ancestors;
       if exists data || read_existing () <> existing
       then Error Types.Mirror_delete_stale
@@ -1597,8 +1589,6 @@ let prepare_mirror_deletion ~application_support_directory ~graph_id ~retirement
               in
               match existing with
             | Some (old, false, 1) ->
-              (* A pre-rename V1 preparation can only be canceled after acquiring
-                 the live lease. Never grant it a fresh rename capability. *)
               Ok (preparation ~ownership:owner (Legacy_cancelled Held) old.previous_generation)
             | Some (old, _, _) when not (Types.Mirror_generation.equal old.previous_generation generation) ->
               fail Types.Mirror_delete_stale
@@ -1636,9 +1626,6 @@ let warn_mirror_confirmation_pending () =
   report_warning "journal: phase=retirement operation=confirmMirrorRetirement code=confirmationPending\n"
 ;;
 
-(* Drive one operation to its reply without yielding between the reducer turn
-   and directory rename or checked lease release. The worker serializes calls
-   on each prepared handle. *)
 let rec run_mirror_deletion preparation event =
   let { Mirror_deletion.next; effects } = Mirror_deletion.step preparation.deletion_state event in
   preparation.deletion_state <- next;
@@ -2097,9 +2084,6 @@ let property_summaries_of_datoms_with_class database property_class datoms =
       String.compare left.ident right.ident)
 ;;
 
-(* Authoritative tables belong to one immutable root. logical_pages additionally
-   belongs to one overlay view; every caller creates this cache within its read
-   or serialized computation and uses it with that view only. *)
 type hydration_cache =
   { uuids : (int, Graph.Uuid.t option) Hashtbl.t
   ; page_titles : (int, string) Hashtbl.t
@@ -2747,8 +2731,6 @@ let read_outbox_with_sqlite sqlite =
        | Error _ as error -> ignore (exec "ROLLBACK"); error))
 ;;
 
-(* Global revision belongs to metadata. Frozen encodings are independent of it
-   and of the mutable transport fields on live outbox records. *)
 let durable_outbox_rows ?stored records =
   List.fold_left
     (fun rows (record : outbox_record) ->
@@ -2801,11 +2783,6 @@ let open_authoritative_writer database previous =
          match previous with
          | None -> Ok ()
          | Some _ ->
-           (* The overlay holds exclusive mirror ownership and the database
-              lock across recovery. A confirmed rollback before COMMIT covers
-              graph pages and both receipt ledgers in the same transaction.
-              Check the complete checkpoint and outbox against the pre-write
-              durable state before trusting the existing logical graph. *)
            let* checkpoint, revision, records =
              Storage.read_sync_state connection |> Result.map_error restore_error
            in
@@ -2975,8 +2952,6 @@ let step_subscription_locked (subscription : subscription) event =
   transition.effects
 ;;
 
-(* Stream changes happen outside the lock. Install the waiter and clear the
-   callback here, then return the remaining work to the caller. *)
 let stop_subscription_locked subscription event =
   List.fold_left
     (fun (signal, waiter) -> function
@@ -3034,9 +3009,6 @@ let close database =
   match shutdown with
   | None -> Ok ()
   | Some (stopped_subscriptions, snapshot_waiters) ->
-    (* Once shutdown has been claimed, the first caller owns the drains and
-       cleanup even if cancelled. Reentrant closes return above so callbacks
-       can finish while the first caller is waiting for them. *)
     Eio.Cancel.protect (fun () ->
       List.iter
         (fun (subscription, (signal, _)) ->
@@ -4107,9 +4079,6 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
     value
 ;;
 
-(* A context owns one immutable logical view within the current API call.
-   Construct it under the read lease or mutation lock; never retain it in state
-   or dispatch it. A changed overlay/root must get a separate context. *)
 type read_context =
   { read_snapshot : snapshot
   ; metadata : hydration_cache Lazy.t
@@ -4189,9 +4158,6 @@ let block_is_tombstoned (snapshot : snapshot) uuid =
       , _ ) -> false)
 ;;
 
-(* Keep one bounded lookahead while reading structural fields in EAVT order.
-   Seek over payload fields instead of consuming them. Adjacent siblings can
-   reuse the lookahead; sparse IDs seek directly to the next requested field. *)
 let structural_fields_reader database =
   let cursor = ref Seq.empty in
   let head = ref None in
@@ -4253,8 +4219,6 @@ let authoritative_child_entity_facts ?datoms_by_uuid (snapshot : snapshot) paren
     let fields =
       match datoms_by_uuid with
       | None ->
-        (* Structural eligibility requires UUID and order only. Full payloads
-           are needed only by callers explicitly requesting hydration inputs. *)
         let read = structural_fields_reader database in
         Seq.map
           (fun entity ->
@@ -4517,7 +4481,6 @@ let indexed_journal_candidates (snapshot : snapshot) ~from_day ~upper_day ~local
        | None -> dates rest ())
     | Seq.Cons _ -> Seq.Nil
   in
-  (* Include the complete equal-date group, even across index leaf boundaries. *)
   Datascript.rseek_datoms
     database
     Datascript.Avet
@@ -4759,7 +4722,6 @@ let get_task_statuses snapshot ~limit ~cursor =
       in
       let count = Array.length catalog.catalog_items in
       if offset > count then invalid "status cursor past catalog";
-      (* Bound both item count and encoded bytes. Large titles remain intact. *)
       let budget =
         max 1 (snapshot.owner.dependencies.limits.response_budget_bytes - 8192)
       in
@@ -4867,8 +4829,6 @@ let get_favorites snapshot ~limit ~cursor =
         match favorites_page with
         | None -> []
         | Some page ->
-          (* Count raw membership candidates before structural filtering. Missing
-             UUIDs or orders must not bypass the scan budget. *)
           let raw_count =
             match entity_of_uuid database page with
             | None -> 0
@@ -5038,9 +4998,6 @@ let get_journals snapshot ~from_day ~through_day ~limit ~cursor =
                    Option.bind candidate.entity (page_record_of_entity ~cache database)
                  in
                  let page =
-                   (* A local Append candidate may reuse an authoritative page
-                      or a still-owned submitted shadow. Absent eager data must
-                      retain logical_page_at's existing fallback. *)
                    let value =
                      match initial with
                      | Some page -> logical_page_at ~cache ~initial:(Some page) snapshot candidate.uuid
@@ -5834,9 +5791,6 @@ let get_timeline_roots_through_grandchildren snapshot ~page ~tags ~statuses ~lim
       Ok (List.rev items, Some (position root child grandchild)))
 ;;
 
-(* Writes own invalidation under the owner lock. Dependency cursors are lazy;
-   hydration contexts are discarded after each batch. The visited identity sets
-   contain only this write's affected closure and are released on return. *)
 exception Timeline_proof_limit
 
 let maintain_timeline_scopes database (before : snapshot) (after : snapshot) =
@@ -8100,8 +8054,6 @@ let write_outbox ?(terminal_batches = []) ?intent_commit ~committed database =
 
 let persist_outbox ?terminal_batches ?intent_commit ?(committed = ref false) database =
   try
-    (* Validate a rolled-back writer before any subsequent outbox commit
-       changes the durable baseline. Ordinary outbox writes need no writer. *)
     let recovered =
       match database.storage_session with
       | Some session when Storage_session.can_reopen_after_rollback session ->
@@ -8140,8 +8092,6 @@ let serialize_commit database operation =
 ;;
 
 let capture_account_uuid (intent : local_intent) =
-  (* The worker seals the graph and account in the v1 intent namespace.
-     Recover the original account here even when replaying an offline capture. *)
   let open Yojson.Safe.Util in
   try
     let payload = Yojson.Safe.from_string intent.payload in
@@ -8718,8 +8668,6 @@ let first_submission_dependency_conflict database selected =
     (fun (record : outbox_record) -> Hashtbl.add selected_ids (key record.mutation_id) ())
     selected;
   let owners = Hashtbl.create 16 in
-  (* The outbox is in increasing sequence order. Extend the index only through
-     the prefix earlier than the selected record under consideration. *)
   let rec index_before sequence = function
     | (record : outbox_record) :: rest when record.sequence < sequence ->
       if record.transport_state = Types.Queued
@@ -9641,8 +9589,6 @@ let transaction_matches_record_at_cursor record cursor ~root_before ~root_after 
     else (
       match record.transport_state, record.mutation with
       | Types.Accepted_pending_authoritative _, Delete_blocks { root; _ } ->
-        (* The ACK identifies this singleton submission. Check that its intended
-           effect landed at the expected cursor, allowing server-side cleanup. *)
         not (delete_requirement_satisfied root_before ~root record)
         && delete_requirement_satisfied root_after ~root record
       | _ ->
@@ -9737,8 +9683,6 @@ let validate_active_transaction_origin owner cursor ~root_before ~root_after tra
          ())
 ;;
 
-(* Only schema identifiers in this list may leave the database in evidence.
-   Values, arbitrary attribute names and wire payloads must never be emitted. *)
 let integrity_evidence_attributes =
   [ "block/uuid"; "block/title"; "block/name"; "block/journal-day"
   ; "block/created-at"; "block/updated-at"; "block/tags"; "block/parent"
@@ -9767,7 +9711,6 @@ let integrity_evidence_value_type = function
 ;;
 
 let report_integrity_evidence owner batch record cursor root_before expected actual operations =
-  (* This best-effort observation must not affect validation or publication. *)
   try
     let target, day =
       match record.mutation with
@@ -10331,10 +10274,7 @@ let same_authoritative_decrypted_input left right =
   | None, Some _ | Some _, None -> false
 ;;
 
-(* Structural statistics only; neither reference values nor exception strings leave this layer. *)
 let authoritative_lookup_refs operations =
-  (* A diagnostic must not replace the caught application failure. Bound both
-     traversal work and depth, and omit incomplete statistics. *)
   try
     let remaining = ref 1024 in
     let spend depth =
@@ -10478,8 +10418,6 @@ let prepare_authoritative_candidate preparation ~decrypted =
                 authoritative_decode_context ~stage:Decode ~transaction:index source)
           in
           Result.bind current (fun (report, operations, remaining) ->
-            (* Preserve the existing catch around recursive decoding, but do not
-               attribute an unexpected later decode exception to this with_tx. *)
             try
               decode
                 (index + 1)
@@ -10873,9 +10811,6 @@ let replan_queued_ordinary database authoritative_database records =
       index
       (select (record.effect_footprint : effect_footprint))
   in
-  (* An in-flight operation retains its dependency facts independently of
-     sequence position. Sample those shadow tails once, before earlier queued
-     Appends are replanned; a late ACK cannot make a visible sibling vanish. *)
   let shadow_tails=Hashtbl.create 16 and shadow_presence=Hashtbl.create 16 in
   let shadow_cache=hydration_cache ~index_idents:false authoritative_database in
   let maximum_order lower order=Some(Option.fold ~none:order
@@ -10977,7 +10912,6 @@ let replan_queued_ordinary database authoritative_database records =
            blocked
            rest
        | Types.Queued, mutation ->
-         (* Replanning only performs point reads; structural roots are not captured. *)
          let snapshot =
            { owner = database
            ; version =
@@ -11530,7 +11464,6 @@ let apply_outbox_transition database preparation ~encrypted =
                 | exception exn ->
                   let backtrace = Printexc.get_raw_backtrace () in
                   persistence_exception := Some (exn, backtrace);
-                  (* Finish publishing even if handle cleanup failed after COMMIT. *)
                   if !committed then Ok () else Error (Printexc.to_string exn)
               in
               let completed =
@@ -11751,7 +11684,6 @@ let property_holder_dependents before after transaction_data ~maximum =
       | Seq.Nil -> ()
       | Seq.Cons (_, _) when !remaining = 0 -> overflow := true
       | Seq.Cons ((datom : Datascript.datom), rest) ->
-        (* Bound raw work as well as the emitted UUIDs, including malformed holders. *)
         decr remaining;
         Option.iter
           (fun uuid -> Hashtbl.replace holders (Graph.Uuid.to_string uuid) uuid)
@@ -11836,8 +11768,6 @@ let asset_reference_dependents
     | Seq.Nil -> List.rev reversed
     | Seq.Cons (_, _) when not (spend () && spend ()) -> List.rev reversed
     | Seq.Cons (entity, rest) ->
-      (* Charge both eligibility point reads before touching a candidate. The
-         transaction input is finite; dependent database work shares one budget. *)
       let changed =
         match
           ( uuid_of_entity authoritative_after entity
@@ -12172,9 +12102,6 @@ let commit_authoritative_candidate database prepared =
             in
             let authoritative_after = prepared.authoritative_db_after in
             let authoritative_before = authoritative_database database in
-            (* Origin validation compares complete transaction data at its expected
-               cursor. Earlier local effects were already visible when a queued
-               delete was authored; their echoes are not competing remote edits. *)
             let local_sequences = Hashtbl.create (List.length database.outbox) in
             List.iter (fun (record : outbox_record) ->
               Hashtbl.replace local_sequences (Graph.Uuid.to_string record.mutation_id)

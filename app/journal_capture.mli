@@ -64,7 +64,6 @@ include Stm_spec.S
    and type input_event := input_event
    and type output_instruction := output_instruction
 
-(** Upper bound on attachments a draft capture may hold. *)
 val attachment_limit : int
 
 (** Assets picked for this draft, awaiting attach-on-save. *)

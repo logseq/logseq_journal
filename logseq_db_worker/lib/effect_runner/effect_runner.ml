@@ -1,5 +1,4 @@
 module Read = Worker_pure_read
-(* Secondary warnings must preserve the operation result and finish cleanup. *)
 let report_warning message =
   try output_string stderr message; flush stderr with _ -> ()
 ;;
@@ -771,8 +770,6 @@ let account_input_namespaces t (account : Sync.account_scope) =
     "logseq-db-worker/synced-graphs" in
   let (let*) = Result.bind in
   let* graphs = graph_directories mirrors Authorized_graphs.empty in
-  (* A committed mirror rename can precede source-input cleanup. Its existing
-     retirement directory still supplies the graph identity, including Unknown. *)
   let* graphs = graph_directories (Filename.concat mirrors ".mirror-deletions") graphs in
   let* graphs = graph_directories (local_retirement_account_directory t account) graphs in
   Ok (Authorized_graphs.to_seq graphs |> Rrbvec.of_seq |> Rrbvec.map (fun graph ->
@@ -1089,8 +1086,6 @@ let publish_projection_change t session = function
       {id;predecessor=Overlay.Projection_revision.to_string before_revision;
        successor=Overlay.Projection_revision.to_string after_revision;block_uuids;page_uuids;
        structure_interests=List.map structure_interest_to_data structure_interests} in
-    (* Retention owns the complete physical window and its generation, not an
-       RPC response. Count that artifact directly, before admitting the window. *)
     let encoded_bytes=String.length(Yojson.Safe.to_string(`Assoc
       ["generation",`String generation;"window",Worker_pure_data.change_window_to_yojson window])) in
     let retained,keep=Core.Changefeed_owner.retain_window session.changefeed ~encoded_bytes in
@@ -1338,8 +1333,6 @@ let close_database_by_id ?scope t database_id =
              && snapshot.startup.account_generation=scope.account.account_generation
              && (snapshot.startup.graph_generation=scope.graph_generation
                  || snapshot.selected_graph=None) ->
-           (* Returning to the picker advances graph_generation before its
-              owned detach runs; a newly selected graph fences that close. *)
            let module D=Logseq_db_types.Failure_diagnostic in
            let reason,source=match error with Overlay.Close_failed s->"closeFailed",s | Fatal_close s->"fatalState",s in
            let detail=D.of_source ~operation:"closeDatabase" ~reason source in
@@ -1427,7 +1420,6 @@ let local_mutation ?append_title intent =
   |Mutation.Mutation_intent mutation->match Mutation.mutation_command mutation with
     |Mutation.Save_block{block;title;preconditions}->preconditions,Overlay.Save_block{mutation_id;block;title}
     |Insert_blocks{parent;roots;initial_task_status;preconditions}->
-      (* The sealed intent admits exactly one bounded root. *)
       preconditions,Overlay.Insert_blocks
         {mutation_id;parent;tree=block_tree(List.hd roots);asset=None;initial_task_status}
     |Delete_blocks{root;preconditions}->preconditions,Overlay.Delete_blocks{mutation_id;root}
@@ -1588,8 +1580,6 @@ let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses ~p
   Ok (Rrbvec.singleton (List.rev !unread), next)
 ;;
 
-(* A single pinned snapshot supplies each canonical value, including enrichment
-   and every summary member. Changes retain their separate physical owner. *)
 let read_typed
   : type a. ?snapshot:Database.snapshot -> ?release_snapshot:bool
     -> maximum_bytes:int -> changes:(generation:string -> after:string option -> limit:int -> (Read.change_batch,Read.error)result)
@@ -2236,9 +2226,6 @@ let run_durable_mutation t ~(scope:Sync.graph_scope) ~intent ~current =
          | Error error->ignore(report_commit error); cause
          | Ok _->cause)
       |Ok proof->
-        (* A durable commit (including replay) must wake its own graph even if
-           the caller registration retired while storage was committing. The
-           scoped sync owner rejects retired graph/account generations. *)
         if not t.stopped then t.post(Core.Sync_event(Sync.Local_graph_outbox_changed scope));
         Mutation.Committed(commit_proof(Database.intent_commit_outcome proof))
 ;;
@@ -2248,8 +2235,6 @@ let durable_mutation t ~scope ~intent ~current =
   match reserve_writer t scope with
   |Error _->Wire.Unknown
   |Ok job->
-    (* Reservation precedes any semaphore wait or fork. Once submitted, only the
-       physical protected task releases it, even if its Service waiter cancels. *)
     let submitted=ref false and acquired=ref false in
     let promise,resolve=Eio.Promise.create() in
     Fun.protect
@@ -2327,9 +2312,6 @@ let recover_mutations_unfenced t ~(scope:Sync.graph_scope) ~after ~maximum_items
   | Some session->
     let namespace=Wire.namespace_for_owner ~origin:scope.account.managed_sync_origin
       ~user:scope.account.user_id ~graph:scope.graph_id in
-    (* Fetch one indexed row at a time: the existing cursor belongs to a full
-       database page. This bounds resident payload bytes without guessing a row
-       cursor or skipping a row that does not fit the caller's remaining budget. *)
     let rec loop cursor items =
       if t.stopped || not(current()) then Error "Durable recovery authority retired" else
       match Database.pending_local_intents session.database ~namespace ~after:cursor ~limit:1 with
@@ -2900,8 +2882,6 @@ let handle_sync_worker_effect t = function
           Error "Switch to another graph before deleting."
         | false -> Ok () in
       let* () = with_staging_lock t (fun () -> recover_local_retirements ~on_diagnostic:report t scope) in
-      (* A consumed host receipt supplies this original exclusive handle. Never
-         reacquire its namespace and accidentally compete with our own owner. *)
       let* retirement,prepared,expected,host_owned=match t.host_copy with
         |Some copy when copy.copy_bound=Some request->Ok(copy.copy_retirement,copy.copy_preparation,copy.copy_generation,true)
         |Some _->Error "The local copy belongs to another host handoff."
@@ -2967,8 +2947,6 @@ let handle_sync_worker_effect t = function
               if not t.stopped && current () then t.dependencies.publish (Core.Diagnostic code) in
             if not (Database.mirror_deletion_committed prepared)
             then report_code "worker.confirmMirrorRetirement";
-            (* The mirror receipt is the durable commit authority. Cleanup failure
-               retains this coordinator journal for exact replay, not a broad sweep. *)
             (try
                     if Database.mirror_deletion_committed prepared
                     then (
@@ -3107,8 +3085,6 @@ let handle_sync_worker_effect t = function
          match error with
          | Overlay.Outbox_sync_token_conflict | Outbox_commit_token_conflict
          | Outbox_crypto_error Overlay.Crypto_result_stale ->
-           (* These failures precede persistence. A newer observed revision, not
-              the error text alone, is required before asking policy to replan. *)
            (match Database.inspect_sync session.database with
             | Ok sync when not(Overlay.sync_token_equal request.expected(Overlay.sync_view_token sync))->
               Ok(sync_result ~event:(Sync.Outbox_transition_superseded{request;sync})())
@@ -3602,9 +3578,6 @@ let abandon_asset_file_internal ?cleanup_job t ~scope ~handle =
           let rec retry () =
             if not t.stopped && request_orphan_release t release_after_delay then retry () in
           retry())));
-  (* A second release can queue behind an in-flight release. Its cleanup job
-     ends after its own real first attempt, so a host fence cannot mistake
-     ordinary queued IO for a failed physical release. Failures stay retained. *)
   Option.iter(fun finished->Eio.Fiber.first
     (fun()->Eio.Promise.await finished)
     (fun()->Eio.Promise.await(fst t.asset_cleanup_stopped)))first_release
@@ -3675,8 +3648,6 @@ let quiesce_writers t ~scope =
         if Core.Writer_fence.same_incarnation job.writer_scope scope
         then Rrbvec.push_back jobs job else jobs)t.writer_jobs Rrbvec.empty in
       Rrbvec.iter(fun job->Eio.Promise.await job.writer_finished)jobs;
-      (* A completion can emit a deferred Detach. Cleanup admission remains open
-         behind the data fence; join its physical task and callback too. *)
       asset_callback_barrier t;
       if t.stopped then Error "The Worker stopped before writer settlement."
       else if Core.Writer_fence.drained t.writer_fence fence then Ok()
@@ -3947,8 +3918,6 @@ let submit t = function
     if not t.stopped
     then (
       match
-        (* This is the serial consumer: never await a staging owner whose asset
-           completion must return through this same consumer. *)
         cleanup_account_uploads ~wait:false t account
       with
       | Ok () -> t.dependencies.sync_runner.submit sync_effect

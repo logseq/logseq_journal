@@ -461,8 +461,6 @@ module Test :
 
   let check_lease_accounting before event next file_releases =
     let distinct = List.sort_uniq Stdlib.compare in
-    (* A lease may have multiple holders. On this turn it must remain owned or
-       be released exactly once, including a late acquisition's incoming lease. *)
     distinct (owned before @ offered event)
     = List.sort Stdlib.compare (distinct (owned next) @ file_releases)
   ;;

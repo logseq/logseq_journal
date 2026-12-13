@@ -1,5 +1,3 @@
-(* Extend an isolated warm-start fixture through public storage and Core/Effect_runner APIs only.
-   Arguments: SUPPORT_ROOT PNG_DIRECTORY [JOURNAL_PAGE_UUID]. *)
 module G = Logseq_db_types.Graph_types
 module Storage = Logseq_db_storage.Logseq_sqlite_storage
 module Session = Logseq_db_storage.Storage_session

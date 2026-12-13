@@ -1,4 +1,3 @@
-(* Public native failure codec; these bytes contain no request body. *)
 let () =
   let failure=Bytes.make 24 '\000' in
   Bytes.blit_string "LJF1" 0 failure 0 4;
@@ -25,8 +24,6 @@ let () =
   assert(Journal_bridge.native_diagnostic "SECRET /private/token"=None)
 ;;
 
-(* ABI ownership is in the host adapter, not the pure application reducer.
-   These public hooks observe exactly what crossed the production C boundary. *)
 open Lui_protocol
 
 let pending_platform = ref None

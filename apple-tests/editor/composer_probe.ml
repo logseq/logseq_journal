@@ -1,10 +1,3 @@
-(* Headless composer-input probe built on Lui_app: a text field feeds the
-   reducer, a save button produces the "Saved: ..." observation, replacing
-   the Bonsai computation + Expandable_message_composer fixture (that bonsai
-   native widget has no lui extension counterpart; the probe exercises the
-   same input->state->observed flow through Lui_elements text_field/button).
-   Linked into a probe complete object for the staged LUI host (see
-   tool/test_swiftui_editor.py + .agents/skills/journal-build/scripts/lui_probe_host.py). *)
 
 open Lui_protocol
 open Lui_elements
@@ -40,7 +33,6 @@ let view _context model_source send =
     ]
 ;;
 
-(* --- headless host bridge ------------------------------------------------ *)
 
 let latest_patch = ref ""
 let current_app : (model, action) Lui_app.reducer_app option ref = ref None

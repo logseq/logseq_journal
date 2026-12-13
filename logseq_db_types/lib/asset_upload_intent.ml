@@ -221,7 +221,6 @@ let restore t ~phase ~revision = run t (Restore { phase; revision })
 module Test = struct
   include Machine
 
-  (* Rejected requests are part of the checkpoint contract and can be generated. *)
   let precond _ _ = true
 
   let stages = [ Prepared; Local_committed; Uploading; Remote_stored; Metadata_pending; Complete ]

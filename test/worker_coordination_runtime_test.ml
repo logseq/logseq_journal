@@ -12,8 +12,6 @@ module SR = Logseq_sync_effect_runner.Effect_runner
 let require condition message = if not condition then failwith message
 let uuid value = W.Uuid.of_string value |> Result.get_ok
 
-(* Registration replies and later live pushes can be drained in one batch.
-   Consuming a retained reply must not replace a newer snapshot already seen. *)
 let remember_baseline baseline (value : Service.coordination_baseline) =
   match !baseline with
   | Some current when current.Service.registration = value.registration
@@ -22,8 +20,6 @@ let remember_baseline baseline (value : Service.coordination_baseline) =
 ;;
 module Read=Worker_pure_read
 
-(* This Service-side source uses the real client's incarnation and its atomic
-   baseline. It exercises the backend contract rather than fabricating an ACK. *)
 let observation_read client baseline (owner:Service.timeline_scope) registration ?(maximum_items=1) ?(maximum_bytes=16384) query =
   let module F=Read.For_worker in
   let baseline=Option.get baseline in
@@ -407,11 +403,6 @@ let with_client_output_wait ?epoch_ms ?prepare ?change_max_items f =
          f client ~wait))
 ;;
 
-(* The pure route reducer has no manager push or host handoff input.
-   Drive public mounted hooks over the actual Service, DB and resource owners. *)
-(* These failures originate in mailbox-outcome decoding, outside the pure
-   reducer. Exercise the public runner with a real admitted request, then replace
-   only its transport outcome; the reducer never receives a fabricated error. *)
 let test_cleanup_transport_causes () =
   let failures=ref [] in
   let check condition message=if not condition then failures:=message::!failures in
@@ -673,8 +664,6 @@ let test_application_current_close ~scenario () =
       wait "current graph opens a real Capture editor after retirement" (fun()->Option.is_some(find "accessibility-identifier" "field.composer")))))
 ;;
 
-(* Actual Service/DB/Sync ownership is not expressible by injecting Core
-   completions. Exercise the real retained listener, close, consume and reopen. *)
 let test_real_host_close_keeps_other_resident_and_reopens () =
   with_client(fun client->
     let events=Queue.create() and state=ref(C.initial ~client_id) in
@@ -868,8 +857,6 @@ let test_client_to_typed_read () =
          (W.Uuid.equal info.graph_uuid Test_support.graph_uuid)
          "typed graph identity mismatch"
      | _ -> failwith "graph info failed");
-    (* Actual client -> interpreter -> pure registration -> sampled read and ACK.
-       The source values below come from Service, never a synthetic projection. *)
     let observed_ticket,observed_reply=request(W.Observe(budget,W.Graph_info)) in
     let observed=match observed_reply with
       | W.Answered(Ok value)->value
@@ -901,7 +888,6 @@ let test_client_to_typed_read () =
     apply_event(C.Machine.step !state(C.Forget failed_ticket));
     let cancel_ticket,cancel_plan=C.request !state session(W.Observe(budget,W.Graph_info)) |> Result.get_ok in
     apply cancel_plan;
-    (* Admission is queued by the real interpreter, but has not yet been reduced. *)
     apply_event(C.Machine.step !state(C.Cancel cancel_ticket));
     wait(fun ()->C.reply(C.view !state) cancel_ticket<>None);
     wait(fun ()->List.exists(function
@@ -1032,9 +1018,6 @@ let test_client_to_typed_read () =
             "actual App projection lost typed DTO source"
         | _ -> failwith "atomic summary missing canonical block")
      | _ -> failwith "atomic summary failed");
-    (* Drive the production summary planner through real Service pages. The
-       smaller test budget exercises continuation; production uses the protocol
-       default budget. No write UI is switched by this read-path test. *)
     let module Confirmation = Journal_graph_mutation_confirmation in
     let owner = ref (Confirmation.initial () |> Result.get_ok) in
     let step event =
@@ -1177,8 +1160,6 @@ let test_client_to_typed_read () =
       | _ -> failwith "catalog business page bypassed coordinator"
     in
     read_catalog 0 catalog;
-    (* Exercise production date/root/preview planning with actual Service reads.
-       Root replies carry the exact pure coordinator origin through the adapter. *)
     let calendar =
       Journal_calendar.Sampler.create
         ~clock:(fun () -> 1_788_307_200.)
@@ -1441,8 +1422,6 @@ let test_client_to_typed_read () =
                  | Ok packet ->
                    require (Rrbvec.length packet.items <= read.maximum_items)
                      "real Timeline root packet exceeded its unchanged admitted budget";
-                   (* These declared fixtures contain only ordinary roots and
-                      blank roots; the latter consume no visible quota. *)
                    remaining := !remaining - Rrbvec.fold_left
                      (fun count (member:Worker_pure_data.tree_member) ->
                        count + if member.value.block.title = "" then 0 else 1) 0 packet.items
@@ -2137,8 +2116,6 @@ let test_read_completion_rechecks_graph_owner ?(change=`Graph) () =
          wait "registration" (fun () -> Hashtbl.mem responses id);
          ignore
            (send (Service.Client_command (Restore_local_account { user_id = "user-1" })));
-         (* The worker can publish Open before this test consumes the retained
-            registration result. Exercise that real delivery order explicitly. *)
          wait "live graph open before retained registration" (fun () ->
            Option.exists (fun value ->
              List.exists (fun (_, state) ->
@@ -2179,9 +2156,6 @@ let test_read_completion_rechecks_graph_owner ?(change=`Graph) () =
          wait "writer entered DB gate" (fun () -> Atomic.get entered);
          let read=send(query_request client !baseline owner registration
            (uuid "99000000-0000-4000-8000-000000000004") Read.Graph_info)in
-         (* Cancelling the outer writer releases its Service lane, not its
-            accepted durable DB operation. Keep that operation held while the
-            second lane is waiting on the real snapshot mutex. *)
          Mailbox.cancel client ~request_id:writer;
 
          wait "read request fiber started" (fun () ->
@@ -2375,9 +2349,6 @@ let test_host_durable_recovery_confirmation_ack () =
     require(C.intent_progress(Host.view host)(W.Append_intent rejected_append)=None
       && Rrbvec.is_empty(recover()).items)
       "Rejected Append without a receipt could not settle its original proof";
-    (* Child business ordering against the actual Service and persisted intents.
-       UI application here uses the production pure block projection; mounted
-       application tests separately verify the rendered composer barrier. *)
     let module Child=Journal_graph_mutation_confirmation.Pure_insertion in
     let parent_summary=value(call(W.Query(budget,W.Block_summary
       {block=Test_support.authoritative_block_uuid;after=None}))) in
@@ -2802,8 +2773,6 @@ let test_dependency_point_reads_use_typed_owner () =
     wait (fun () -> C.shutdown_state (Host.view host) = C.Stopped))
 ;;
 
-(* The pure Sync reducer already retains same-user generations. Registration
-   invalidation and coalesced SDK controls belong to the real Service boundary. *)
 let test_restored_authentication_session mode () =
   with_service_fixture (fun dependencies config ->
     let client, startup = Mailbox.Private.prepare
@@ -2845,8 +2814,6 @@ let test_restored_authentication_session mode () =
         let call request = result(send request) in
         let auth user_id = Service.Client_command(Reconcile_authenticated_user{user_id}) in
         wait "ready" (fun () -> Atomic.get ready);
-        (* Register before restoration to require tracking the live baseline,
-           rather than only its original empty registration snapshot. *)
         let registration = 9200L in
         (match call(Service.Register_coordination registration) with
          | Completed(Service.Coordination_registered value) -> remember_baseline baseline value
@@ -2898,7 +2865,6 @@ let test_restored_authentication_session mode () =
         Atomic.set pause false;
         let outcome=result pending in
         List.iter(fun id -> ignore(result id)) confirmations;
-        (* Data completion is after the pending Latest control even on Full. *)
         let preserves=List.mem mode ["same";"same-online";"duplicate";"full-same"] in
         if preserves then (
           require(successful outcome) "same-user confirmation revoked an outstanding read";
@@ -2913,7 +2879,6 @@ let test_restored_authentication_session mode () =
           require(successful(call(query 3))) "original session cannot read after confirmation";
           require(match call observe with Completed(Service.Coordination_observed{epoch=0L;_})->true|_->false)
             "same-user confirmation retired the original observation";
-          (* A genuine new graph lifetime still rejects the old capability. *)
           ignore(call(Service.Client_command Return_to_graph_picker));
           wait "graph closed" (fun () -> Option.exists(fun value->value.Service.baseline.state.sync.selected=None)!baseline);
           require(not(successful(call(query 4)))) "same-user exemption revived a closed graph";
@@ -3277,8 +3242,6 @@ let test_changefeed_business_waits_for_ui_application () =
     require
       (C.change_application_error (Host.view host) (Option.get !batch) = None)
       "real applied consumers retained a failure";
-    (* Original Capture/reconcile/status and stale-delete combinations, using
-       the production business reducer and the actual typed Service throughout. *)
     let operation : type a. a W.request -> a = fun request->
       let ticket=Host.request host session request |> Result.get_ok in
       let result=ref None in Host.watch host ticket ~f:(fun reply->result:=Some reply);
@@ -3625,9 +3588,6 @@ let test_canonical_target_summary_query ()=
         "old canonical continuation admitted a mixed projection")
 ;;
 
-(* Pure registry retirement already passes; the defect is the absent production
-   Db -> runner -> registry call after the actual unregister joins. Exercise that
-   public Service boundary without injecting cleanup ACKs or registry state. *)
 let test_service_binding_retirement_reclaims_observation_history () =
   with_observation_service(fun client ~call ~send:_ ~wait:_ ~replies ~notices:_ ~baseline ~owner ~registration ->
     for round=0 to 8199 do
@@ -3736,11 +3696,6 @@ let test_service_import_rejects_retired_registration () =
         "retired coordination registration still prepared a queued typed Import"))
 ;;
 
-(* This crosses actual Service/Db/runner lifetimes and reopens the source store.
-   A pure reducer cannot establish that source bytes or the Prepared checkpoint
-   survived closing their physical owners. No unprepared recovery is claimed. *)
-(* The facade's unregister implementation owns actual cache/DB/IO joins; Core
-   has no physical lease result from which to reproduce an optimistic ACK. *)
 let test_revoked_hidden_lease_blocks_unregister_ack () =
   with_client(fun client->
     let replies=Hashtbl.create 16 and baseline=ref None and manager=ref None in
@@ -4545,7 +4500,6 @@ let test_service_changefeed_has_one_owner () =
       let after_reset=pull replacement 3265 None in
       require(List.length after_reset.windows=1) "retention reset swallowed or mixed the later publication";
       acknowledged replacement 3266 after_reset;
-      (* The original oversized-publication case, through the actual Service. *)
       for n=3300 to 3363 do write n(Printf.sprintf "Before explicit reset %d" n)done;
       let old=pull replacement 3364 None in
       let parent=Test_support.page_uuid in
@@ -4577,8 +4531,6 @@ let test_service_changefeed_has_one_owner () =
       ignore(call(Service.Release_coordination replacement)))
 ;;
 
-(* Only the real Mailbox allocates the interleaved physical IDs. Core's public
-   reducer cannot reproduce a runner lifetime-history admission limit. *)
 let test_mixed_mailbox_requests_do_not_exhaust_history () =
   with_client_output_wait(fun client ~wait:wait_output->
     let events=Queue.create() and state=ref(C.initial ~client_id) in
@@ -4691,8 +4643,6 @@ let test_host_recovers_only_pending_import_sources () =
       ignore(Host.shutdown current);wait "source provider registration did not release" (fun()->C.shutdown_state(Host.view current)=C.Stopped)))
 ;;
 
-(* The real Service owns the authority proof. Core-only events cannot establish
-   that response-first Mailbox delivery carries a checked revocation. *)
 let test_retired_query_has_correlated_response () =
   with_client(fun client->
     let send request =

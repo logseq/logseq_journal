@@ -364,8 +364,6 @@ let () =
     "failed local lease acquisition cannot be retried by the user"
 ;;
 
-(* Generate actual preview actions and exactly-once asynchronous completions.
-   Shrinking removes actions and regenerates their legal prerequisites. *)
 let test_preview_pin_traces () =
   let run ~generated actions =
     let state=ref empty and jobs=ref [] and pins=Hashtbl.create 2

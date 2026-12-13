@@ -1,5 +1,4 @@
 #!/usr/bin/env ruby
-# Scope the existing Journal signing identity and profile to one command.
 require 'base64'
 require 'securerandom'
 require 'shellwords'
@@ -120,7 +119,6 @@ module JournalTestFlightSigning
     rescue JournalRelease::Failure => error
       raise unless error.message.downcase.include?('unable to build chain') && File.file?(LOGIN_KEYCHAIN)
       unless security!('find-certificate', '-a', '-Z', LOGIN_KEYCHAIN).include?(intermediate_sha1)
-        # Set ownership before import so an interruption still checks for cleanup.
         login_intermediate_was_missing = true
         security!('import', intermediate, '-k', LOGIN_KEYCHAIN)
       end

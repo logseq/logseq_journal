@@ -147,8 +147,6 @@ module Worker_producer = struct
     |> Result.get_ok
   ;;
 
-  (* Actual outgoing Service boundary. Business output remains its original
-     logical ID; this fixture inspects the transport only to serve sealed cursors. *)
   let transport runtime id = match Production_runtime.worker_read runtime id with
     |Some(Production_runtime.Read read)->I.request session ~request_id:(W.request_id id)
         (W.Query(budget read.maximum_items,read.query))
@@ -294,8 +292,6 @@ let load_feed runtime =
   |> fun output -> only "initial journal request" output.requests
 ;;
 
-(* Drive the actual child requests of a declared synthetic source. This is
-   explicit fixture I/O; deliver_sample never splits or answers a packet. *)
 let rec finish_previews runtime ~children (output:Runtime.output) : Runtime.output =
   List.fold_left (fun (kept:Runtime.output) id ->
     match Worker_producer.transport runtime id with
@@ -721,8 +717,6 @@ let test_resync_and_dependent_reads_share_hydration_bound () =
          kind
          expected
          (Option.value ~default:0 (Hashtbl.find_opt counts kind)))
-    (* The unchanged Timeline window is checked once; Detail retains its own
-       independent child reads. No roots or previews need to be read again. *)
     [ "graph", 1; "check", 1; "journal", 1; "tree", 0; "children", 48; "block", 48; "page", 1 ]
 ;;
 
@@ -1431,7 +1425,6 @@ module Target_fixture = struct
           Production_runtime.receive_worker_read runtime ~request_id:original (Production_runtime.Read_failed{code;message})
         |_->Production_runtime.fail_request runtime original ~message:"Typed target query did not complete")}
     |Some(Production_runtime.Confirm_readback read)->
-      (* A fresh snapshot retry is still a Confirm of the original intent. *)
       let presentation,receipt=Option.get proof in
       Alcotest.(check bool) "snapshot retry retains original typed intent" true
         (W.encode_durable_intent(W.receipt_intent receipt)=W.encode_durable_intent read.intent
@@ -1493,8 +1486,6 @@ module Target_fixture = struct
 
   let next runtime (Pending previous) label output=query ?proof:previous.proof runtime (only label output.Production_runtime.requests)
   let original(Pending pending)=pending.original
-  (* Inspect the actual UI projection while leaving the durable settlement and
-     its original proof intact in the output consumed by the application. *)
   let payload (response:Production_runtime.response)=match response.payload with
     |Mutation_settled(_,_,payload)->payload
     |payload->payload
@@ -1593,9 +1584,6 @@ let test_paged_mutation_refresh kind result =
 ;;
 
 
-(* The pure SDK cannot reproduce business ownership's journal-only page map.
-   Exercise the public Runtime boundary with a real ordinary Detail and sealed
-   canonical DTOs issued by the same typed Worker test issuer. *)
 let test_ordinary_delete_readback committed paged () =
   let module W=Worker_producer.W in
   let module I=Worker_producer.I in
@@ -1664,9 +1652,6 @@ let test_conflict_missing_after_empty_more changed_version () =
     | _ -> Alcotest.fail "same-version present prefix became successful absence")
 ;;
 
-(* F3 is owned by the public Runtime request/completion boundary. The original
-   RED phase used wire representations before the new command existed,
-   so baseline tests fail on the emitted read rather than missing OCaml types. *)
 let target_refresh = function
   | `Status->prepare_paged_refresh Task_change
   | `Status_conflict->prepare_paged_refresh Task_conflict
@@ -3339,8 +3324,6 @@ let test_copy_result_fits_serialized_clipboard () =
       Alcotest.(check bool) "unencodable outline never produces Copied" true
         (match effects with [ Copy.Failed message ] -> message <> "" | _ -> false)
   in
-  (* Each result stays inside the real read budget. The large clipboard value
-     comes from an outline gathered across pages, as it does in production. *)
   let complete length character =
     let count=40 in
     let width=if character='\n' then 5 else 1 in
@@ -4215,8 +4198,6 @@ let test_timeline_read_failed_preserves_worker_error () =
 let test_changefeed_fences_inflight_assembly_check () =
   let runtime = Runtime.create () in
   let old = pending_feed_check runtime ~empty:false in
-  (* A parallel retained-root reconciliation owns the current page epoch even
-     before the first feed assembly has become visible. *)
   let changed_output = changed runtime
       (window ~scopes:[Worker_pure_data.V2_page_tree_interest page_uuid] ()) in
   Alcotest.(check bool) "changefeed owns a replacement root read" true
@@ -4501,8 +4482,6 @@ let test_feed_window_bounds_and_singleton_failure () =
 ;;
 
 
-(* Timeline preview ownership is exposed by Runtime's public requests and
-   completions. Raw member reads/counts and Detail/Copy have separate owners. *)
 let check_preview count (entry : Journal_graph_projection.timeline_entry) =
   Alcotest.(check int)
     "actual child count retained"
@@ -4780,8 +4759,6 @@ let test_preview_preserves_full_detail_and_copy () =
        ])
 ;;
 
-(* Runtime owns Timeline projection; canonical hidden roots remain available
-   to mutation completion, Detail and Copy through the same existing reads. *)
 let parent_visibility_fixture (page : Graph.page) =
   let property ident property_type values =
     { asset_type_property with
@@ -5058,8 +5035,6 @@ let test_parent_visibility_confirmations () =
 ;;
 
 
-(* The public runtime owner must discover properties only on Detail demand,
-   sharing the existing deduplicated reference cache with ordinary text. *)
 let test_detail_property_reference_reads_are_deduplicated () =
   let runtime=Runtime.create () in
   seed_feed runtime;
@@ -5148,8 +5123,6 @@ let test_materialized_detail_leaf_discovers_property_reference () =
        (sample
           children
           ((children_sample ~parent:(block_uuid) ~scope_revision:("children-1") ~items:([ { value = leaf; revision = "leaf-1" } ]) ~next:(None)))));
-  (* This node is displayed, but no own children page is requested: exactly
-     the runtime ownership state of a depth/budget boundary Detail leaf. *)
   let property : Graph.property_summary =
     { ident = "user.property/repro"
     ; uuid = uuid "a1000000-0000-4000-8000-000000000012"
@@ -5492,8 +5465,6 @@ let test_changed_tree_all_property_slice_continues () =
        output.responses)
 ;;
 
-(* The runtime owns reference discovery and its private cache; exercise its
-   public requests/completions instead of injecting an application cache result. *)
 let expect_reference_page runtime output id =
   let request = only "one deduplicated page-first request" (hydration_requests runtime output) in
   Alcotest.(check bool) "page lookup precedes outline lookup" true
@@ -5800,8 +5771,6 @@ let test_dirty_abandon_keeps_reference_retryable () =
     ignore (reference_feed runtime reference |> fun output->expect_reference_page runtime output target_uuid)) [false;true]
 ;;
 
-(* Root dispatch and mutation confirmation are owned by Runtime; no public pure
-   reducer emits these protocol reads. Test only its public submit/receive boundary. *)
 let page_detail_seed runtime children =
   set_calendar runtime;
   let out = Runtime.submit runtime (Journal_graph_request.Load_detail
@@ -5995,8 +5964,6 @@ let test_favorites_outline_and_missing_reference () =
       (List.assoc_opt target_id (reference_updates out) |> Option.join)) [false;true]
 ;;
 
-(* The scheduler is owned by Runtime, so use only its public demands and
-   completions. Every Present value below describes the requested entity. *)
 let scheduling_uuid family n =
   uuid (Printf.sprintf "a8000000-0000-4000-%04d-%012d" family n)
 ;;
@@ -6135,10 +6102,6 @@ let test_favorite_epoch_preserves_new_queue () =
   drain_scheduling runtime resumed
 ;;
 
-(* Worker admission belongs to transport. Test only that missing boundary,
-   with a real Runtime output; do not duplicate DB/effect-runner coverage. *)
-(* Transport owns admission refusal, and Runtime owns preservation of the
-   correctly typed DB completion. Neither is produced by Root_navigation. *)
 let test_timeline_admission_keeps_refusal_cause () =
   let module E=Logseq_db_worker.Error in
   List.iter (fun (refusal,expected) ->
@@ -6439,7 +6402,6 @@ let test_catalog_and_lookup_cross_fences () =
     (List.length stale.responses)
 ;;
 
-(* Core cannot reproduce the business Runtime's old sub-operation allocator. *)
 let child_identity_insert ?(revision=0L) runtime =
   let child=uuid "a1000000-0000-4000-9000-000000000081" in
   let mutation_id=uuid "a1000000-0000-4000-a000-000000000081" in
@@ -6453,8 +6415,6 @@ let child_identity_insert ?(revision=0L) runtime =
   Runtime.submit runtime(Create_child command)
   |> fun output -> only "child insertion" output.Runtime.requests
 ;;
-(* SDK progress alone cannot exercise the business dispatcher's delivery state.
-   Use its public transition, with the same typed intent as a real bound write. *)
 let test_unknown_mutation_recovery_issues_original () =
   let module W=Worker_producer.W in
     let runtime,_,request=prepare_unbound_mutation ~ordinary:true Delete_conflict in
@@ -6556,8 +6516,6 @@ let test_child_unknown_wire_survives_reset ?(status=false) () =
     (Bytes.to_string(W.encode_durable_intent(W.Mutation_intent original)))(Bytes.to_string(W.encode_durable_intent(W.Mutation_intent retried)))
 ;;
 
-(* Pure_insertion already reports its construction error; only the public
-   Runtime dispatcher owns the lossy translation during business binding. *)
 let test_binding_preserves_construction_and_status_errors () =
   let presentation = Option.get (W.selected Worker_producer.projection) in
   let bind runtime request =
@@ -6614,8 +6572,6 @@ let test_child_typed_insert_admission () =
   Alcotest.(check bool) "mutation cannot be dispatched through read interface" true
     (Runtime.worker_read runtime insert=None)
 ;;
-(* The public business reducer has no graph transport lifecycle. Exercise the
-   narrow pure dispatcher boundary that owns synchronous admission refusal. *)
 let test_typed_child_planning_refusal_retains_transport () =
   let module W=Journal_worker_coordination.Worker_api in
   List.iter(fun refusal->
@@ -6835,8 +6791,6 @@ let test_task_catalog_generation_and_deltas () =
   Alcotest.(check int) "old graph catalog ignored" 0 (List.length late.responses)
 ;;
 
-(* Exercise the production Runtime with valid bounded Worker pages. The fixture
-   is ordered input, not a second implementation of Timeline projection. *)
 type root_fixture =
   { owner : Graph.page
   ; roots : Worker_pure_data.block_record list
@@ -7362,8 +7316,6 @@ let test_today_priority_continuations () =
       days);
   if !failures <> [] then Alcotest.fail (String.concat "\n" (List.rev !failures))
 ;;
-(* A normal remote structure edit can retire the Worker cursor. Exercise both
-   public owners: Timeline restarts the day, Runtime must retain later dates. *)
 let test_today_date_traversal_survives_recovery () =
   let module T = Journal_timeline_state in
   let failures = ref [] in
@@ -7928,8 +7880,6 @@ let test_resync_retires_changed_points () =
                |_->Alcotest.fail "actual typed Changes resync was not decoded")
             |_->Alcotest.fail "resync boundary did not retain its typed query")
        in
-       (* Hold unrelated graph-info work; complete the real Feed and retained
-          page requests before the previously issued point/context response. *)
        let start =
          { start with
            requests =
@@ -8106,7 +8056,6 @@ let test_later_thirty_crosses_dates () =
 ;;
 
 let test_date_cursor_recovery_is_bounded_and_owned () =
-  (* Worker failures exercise recovery, not storage cursor invalidation. *)
   List.iter
     (fun ending ->
        let runtime = Runtime.create ~localtime:Unix.gmtime () in
@@ -8174,7 +8123,6 @@ let test_date_cursor_recovery_is_bounded_and_owned () =
        let stale request =
          deliver_sample runtime (sample request ((failed_sample (Read.Stale_read ("The read continuation is no longer current.")))))
        in
-       (* Recovery rereads the oldest observed date inclusively. *)
        let recover request =
          let retry = listing (stale request) None 20260901 in
          let duplicate = stale request in
@@ -8527,8 +8475,6 @@ let fixture_root_tree runtime fixture (request : Graph.Uuid.t) =
   | _ -> Alcotest.fail "expected a retained root read"
 ;;
 
-(* Both refresh owners are created by the public invalidation event. Hold the
-   reconciliation at each asynchronous boundary while the prefix finishes. *)
 let test_prefix_preserves_reconciliation ~resync stage () =
   let runtime = Runtime.create ~localtime:Unix.gmtime () in
   let fixture = root_fixture 0 90 0 in
@@ -8783,8 +8729,6 @@ let pending_retained_assembly_check runtime fixture =
   |> fun output -> only "retained assembly check" output.requests
 ;;
 
-(* Runtime owns Timeline interests and serialized read eligibility. These pure
-   calls use its public planner/completion boundary, without an effect runner. *)
 let retirement_probe runtime =
   Runtime.reconcile_signal runtime ~request_generation:990L
     (Worker_pure_data.Resync_required {generation="generation-1";reason="retirement probe"})
@@ -9146,8 +9090,6 @@ let test_newer_reconciliation_fences_old_results () =
   Alcotest.(check int) "retired graph cannot continue" 0 (List.length retired.requests)
 ;;
 
-(* The epoch belongs to the public business read planner, not the pure SDK.
-   A real page reconciliation can finish while the first prefix is still held. *)
 let test_initial_reconciliation_restarts_prefix () =
   let runtime=Runtime.create ~localtime:Unix.gmtime () in
   set_calendar runtime;
@@ -9339,8 +9281,6 @@ let test_root_sealed_budget_preserves_visible_quota_and_tail () =
 ;;
 
 let test_root_quota_generated_traces () =
-  (* Every fixture has <=180 roots. Omitted source slots can produce an empty packet with More;
-     cursor production still passes through the real Worker issuer decoder. *)
   let run (flags, initial, quotas, mode, split) =
     let module C = Journal_worker_coordination.Worker_pure_coordinator in
     let core = ref Worker_producer.state in
@@ -9531,7 +9471,6 @@ let test_root_quota_generated_traces () =
         split
         (try run (flags,initial,quotas,mode,split); "passed" with exn -> Printexc.to_string exn))
   done;
-  (* Force the final-page buffered-tail case for every authority revocation. *)
   List.iter
     (fun mode ->
        run (List.init 60 (fun n -> if n < 20 then 1 else 0), 30, [ 30 ], mode, false))

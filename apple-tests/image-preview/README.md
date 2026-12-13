@@ -30,12 +30,13 @@ for screenshot assertions. No binary image files belong in Git.
 
 Reuse the warm-start fixture's binary PPX compilation pipeline for
 `apple-tests/image-preview/generate_assets.ml`, then replace the final `#load`
-with the generated `.cmo` file. Avoid pretty-printing a generated AST back into
-source: compiler-only identifiers may not survive that conversion. Pass the copied support directory,
-PNG directory and, for an older fixture, its existing journal-page UUID. The
-generator uses public storage sessions and `Core.step` → `Effect_runner.submit`
-asset requests. It starts a disposable Python HTTPS server on an ephemeral
-loopback port, generates a temporary certificate with OpenSSL, and fetches the
+with the generated `.cmo` file. Do not pretty-print the generated abstract
+syntax tree back into source because compiler-only identifiers may be lost.
+Pass the copied support directory and PNG directory. For an older fixture, also
+pass its existing journal-page UUID. The generator uses public storage sessions
+and passes asset requests from `Core.step` to `Effect_runner.submit`. It starts
+a disposable Python HTTPS server on an ephemeral loopback port, generates a
+temporary certificate with OpenSSL, and fetches the
 three PNGs through the production asset runner. Its network provider routes
 asset connections to that server while retaining the fixture's
 `https://api.logseq.io` account identity; the production resolver may resolve

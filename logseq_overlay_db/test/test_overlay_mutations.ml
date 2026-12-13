@@ -758,7 +758,6 @@ let check_child_orders database parent expected =
 
 let append_orders_follow_existing_tail database =
   let behavior = "append follows authoritative and local tails" in
-  (* Update two existing children through the public authoritative boundary. *)
   let module Transit = Transit_core.Json in
   let module Codec = Transit_native.Transit.Json in
   let wire =
@@ -1193,8 +1192,6 @@ let atomic_append_reuses_day_and_full_tree ?(remote=false) database =
       (Types.Submit_group [original.mutation_id]) with
     | Error(Types.Outbox_dependency_ineligible id) when id=original.mutation_id->()
     | _->Alcotest.fail "append submitted before the unresolved local day owner");
-  (* The public immutable-snapshot query owns journal candidate hydration;
-     checking mutation receipts alone misses the ordinary Timeline read. *)
   current_snapshot database behavior(fun snapshot->
     let journals=Database.get_journals snapshot ~from_day:day ~through_day:day ~limit:1 ~cursor:None
       |> T.require_ok ~behavior in

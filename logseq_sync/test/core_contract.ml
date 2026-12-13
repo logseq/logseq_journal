@@ -205,8 +205,6 @@ let encrypted_snapshot_metadata_precedes_key_access () =
          | _ -> false)
        ready.effects)
 ;;
-(* Invalid/stale submission scenarios still carry a genuine challenge, obtained
-   through production events rather than a test constructor. *)
 let fixture_challenge = lazy (
   let selected, scope = selected_graph encrypted_graph in
   let absent = Core.step selected.next (Core.Mirror_inspected (Core.Mirror_absent scope)) |> snapshot_metadata_ready in
@@ -1612,7 +1610,6 @@ let local_outbox_change_requests_sync_inspection () =
 
 let accepted_submission_pulls_its_authoritative_transaction () =
   let core, connection = submitted_core () in
-  (* Complete the opening pull before verifying a fresh accepted-submission pull. *)
   let core =
     (Core.step
        core
@@ -2979,7 +2976,6 @@ let defer_recovered_delete core connection batch_id =
     "pull reaches the authoritative worker boundary"
     true
     (batch.scope = connection);
-  (* The overlay's deferred outcome is an input at this pure policy boundary. *)
   let event =
     Core.Authoritative_batch_deferred
       { request = batch; defer = Overlay.Await_submission_outcome batch_id }
@@ -3686,8 +3682,6 @@ let pull_demand_survives_authoritative_apply () =
     "partial catchup cannot drop the maximum requested target"
     true
     (pull_sends committed.effects = [ connection, Some (server_cursor_of_int 2) ]);
-  (* This pure policy test uses a sparse page to acknowledge the newest target.
-     The overlay separately enforces contiguous durable application. *)
   let received =
     pull_message
       committed.next
@@ -3729,7 +3723,6 @@ let pull_demand_survives_authoritative_apply () =
 
 let pull_no_progress_is_delayed_and_bounded () =
   let opened, connection, _ = pull_fixture () in
-  (* The opening response alone can report demand, without Hello/Changed. *)
   let state = ref opened.next in
   let previous_delay = ref 0. in
   for round = 1 to 12 do
@@ -3896,7 +3889,6 @@ let pull_terminal_barrier_already_applied_is_current ~reject () =
            ~checkpoint:(recovery_cursor 1)
            ~submissions:[]
        in
-       (* This is a public durable completion fact, not a SQLite/checksum test. *)
        let applied = recovery_apply received.next (authoritative_request received.effects) sync in
        let response =
          if reject
@@ -3954,7 +3946,6 @@ let pull_shutdown_and_graph_retirement_cancel_demand () =
     [ Core.Shutdown; Core.Graph_picker_requested ]
 ;;
 
-(* The existing explicit-online event is the shared manual-sync entry. *)
 let manual_sync core =
   Core.step core (Core.Online_recovery_requested (timeline_scope core))
 ;;
@@ -4015,7 +4006,6 @@ let manual_sync_offline_uses_existing_admission_and_socket_owner () =
     (Core.Websocket_closed (connection, Core.Recoverable_close { message = Some "synthetic offline"; attention = Requires_attention })) in
   let requested = manual_sync closed.next in
   check_pull_count "offline never sends through old socket" 0 requested.effects;
-  (* Application's existing online request re-verifies the native identity. *)
   let admitted = Core.step requested.next
     (Core.Account_authenticated {user_id=Some "user"}) in
   Alcotest.(check bool) "replacement waits for physical retirement" false
@@ -4513,7 +4503,6 @@ let scenarios =
   ]
 ;;
 
-(* Core owns admission and acceptance; filesystem execution is tested by the runner. *)
 let asset_version =
   Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"bin"
   |> Result.get_ok
@@ -5073,8 +5062,6 @@ let asset_scenarios =
   ]
 ;;
 
-(* Reconnect policy belongs to Core. Physical retirement and socket peaks are
-   checked separately at the public Runner boundary, which executes resources. *)
 let websocket_starts effects =
   List.filter_map
     (function
@@ -5666,8 +5653,6 @@ let scenarios =
     ]
 ;;
 
-(* Core owns challenge validity/recovery. Only its public events and opaque
-   effect tickets reproduce these state defects; no runner/UI duplication. *)
 let e2ee_preparation_fixture () =
   let selected, scope = selected_graph encrypted_graph in
   let absent = Core.step selected.next (Core.Mirror_inspected (Mirror_absent scope)) |> snapshot_metadata_ready in
@@ -5798,8 +5783,6 @@ let scenarios =
 ;;
 
 
-(* A missing wrapped-key cache is a valid local-access failure. Core owns whether
-   to fetch the challenge or advertise a terminal failure; no runner/UI replica. *)
 let e2ee_auto_preparation () =
   let selected, scope = selected_graph encrypted_graph in
   let absent = Core.step selected.next (Core.Mirror_inspected (Mirror_absent scope)) |> snapshot_metadata_ready in
@@ -5907,8 +5890,6 @@ let scenarios = scenarios @
         [true; false]) [true; false]) [0;1;2]
 ;;
 
-(* Startup policy is owned by Sync; these use the raw cold-start state rather
-   than the explicit-online fixture used by the older synchronization tests. *)
 let cold_start () =
   Core.config ~managed_sync_origin:(Uri.of_string "https://api.logseq.io") ~limits:(limits ())
   |> Result.get_ok |> Core.initial |> Result.get_ok
@@ -6100,8 +6081,6 @@ let online_cancellation_preserves_local_restore () =
   Alcotest.(check bool) "pending local key completion still attaches graph" true
     (List.exists (function Core.Delegate (Core.Attach_graph _) -> true | _ -> false) loaded.effects)
 ;;
-(* The pure owner can reproduce authenticated Local_only by public timeline,
-   identity and graph-selection events; no native-result forgery is required. *)
 let authenticated_local_catalog_refresh_waits_for_permission () =
   let attached=local_attached () in
   let shown=Core.step attached.next (Core.Timeline_presented (timeline_ticket attached.next)) in
@@ -6316,8 +6295,6 @@ let scenarios = scenarios @
   ; Alcotest.test_case "native appearance and explicit online permissions are scoped" `Quick appearance_is_scoped_and_authentication_is_required ]
 ;;
 
-(* User graph selection owns the decision to download an absent mirror. A cold
-   restore and unrelated storage/key failures still require explicit recovery. *)
 let user_selected_missing_mirror () =
   let selected, _ = local_selected () in
   let chosen = Core.step selected.next (Core.Graph_selected graph_id) in
@@ -6831,8 +6808,6 @@ let scenarios = scenarios @ [ Alcotest.test_case
   diagnostics_rejection_observes_remote_cursor ]
 ;;
 
-(* Catalog advisory diagnostics are owned by this public reducer. A valid
-   producer error is not an injected incorrect external result. *)
 let catalog_save_keeps_the_safe_producer_cause () =
   let module D = Logseq_db_types.Failure_diagnostic in
   let selected, _ = selected_graph graph in
@@ -6862,7 +6837,6 @@ let scenarios = scenarios @ [Alcotest.test_case "catalog save retains safe produ
   catalog_save_keeps_the_safe_producer_cause]
 ;;
 
-(* Resident membership is independent of graph lifetime and presentation. *)
 let third_graph = { other_graph with graph_id =
   Logseq_db_types.Graph_types.Uuid.of_string "33333333-3333-4333-8333-333333333333" |> Result.get_ok }
 let fourth_graph = { other_graph with graph_id =
@@ -7032,7 +7006,6 @@ let resident_online_cancel_retires_and_resumes_hidden () =
 let scenarios=scenarios @ [Alcotest.test_case "resident online cancellation resumes every graph" `Quick resident_online_cancel_retires_and_resumes_hidden]
 ;;
 
-(* PR142 recovery must preserve resident lifetime and account presentation rules. *)
 let resident_recovery_allocates_above_all_live_generations () =
   let configured=Core.step (resident_catalog ()) (Core.Resident_graphs_changed resident_ids) in
   let owners=List.map(resident_scope configured.next) resident_ids in
@@ -7236,8 +7209,6 @@ let scenarios = scenarios @
   [Alcotest.test_case "first resident preserves catalog refresh" `Quick first_resident_preserves_catalog_refresh]
 ;;
 
-(* The reducer owns deletion failure projection; valid producer diagnostics must
-   survive its public completion boundary without exposing arbitrary source text. *)
 let local_deletion_preserves_cause () =
   let module D = Logseq_db_types.Failure_diagnostic in
   List.iter (fun source ->
@@ -7379,8 +7350,6 @@ let scenarios = scenarios @ [
   Alcotest.test_case "snapshot metadata keeps safe field cause" `Quick snapshot_metadata_keeps_safe_field_cause]
 ;;
 
-(* The sync reducer owns batching: descriptors arrive through its public inspected
-   view, rather than injecting a rejected storage transition. *)
 let submission_operation_batches operations expected_lengths () =
   let descriptors =
     List.mapi (fun index operation ->

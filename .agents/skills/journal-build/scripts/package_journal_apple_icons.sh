@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Compile the shared C4 catalog into an assembled app before code signing.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
@@ -24,7 +23,6 @@ case "$platform" in
   *) echo "unsupported icon platform: $platform" >&2; exit 2 ;;
 esac
 
-# Journal assembly starts from an icon-free plist and installs only C4.
 for key in CFBundleIcons 'CFBundleIcons~ipad' CFBundleIconFile CFBundleIconFiles CFBundleIconName; do
   if plutil -extract "$key" xml1 -o /dev/null "$info_plist" 2>/dev/null; then
     echo "Journal C4 packaging requires an Info.plist without existing icon declarations ($key)." >&2

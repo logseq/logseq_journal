@@ -1,7 +1,6 @@
 import Foundation
 import Synchronization
 
-// Only Security I/O is replaced. Files outlive each separate test process.
 enum JournalLocalAccountBindingStore {
   static let gate = Mutex<DispatchSemaphore?>(nil)
   static var directory: URL {
@@ -98,7 +97,6 @@ enum JournalLocalAccountBindingStore {
   }
 }
 
-// The existing storage/undo scenarios exercise user-authorized online recovery.
 @MainActor private extension JournalPlatformServices {
   func explicitOnlineResponse(for request:JournalPlatformWire.Request) async throws -> JournalPlatformWire.Response {
     _ = try await response(for:.onlineRequested)

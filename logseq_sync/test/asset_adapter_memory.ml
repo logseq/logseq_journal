@@ -1,4 +1,3 @@
-(* Exercise the public runner with its production Apple adapter and synthetic keys. *)
 module R = Logseq_sync_effect_runner.Effect_runner
 module C = Logseq_sync_pure_reducer.Core
 module A = Logseq_db_types.Asset_descriptor

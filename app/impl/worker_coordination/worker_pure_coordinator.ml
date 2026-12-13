@@ -404,8 +404,6 @@ let import_source_unsettled facts id saved=not saved.source_adopted && match sav
     |Operation(Worker.Import intent)->Worker.Uuid.equal(Worker.asset_import_intent_id intent)id
     |_->false)facts.entries
 let pending_import_source_intents facts=
-  (* An admitted Import is initially Unknown too. Its original handler must
-     exit before an absent Prepared proof is a stable read, including cancel. *)
   let creating=Slots.fold(fun _ (Entry slot) creating->match slot.result,slot.ticket.query with
     |None,Operation(Worker.Import intent)->Graphs.add(Worker.asset_import_intent_id intent)()creating
     |_->creating)facts.entries Graphs.empty in
@@ -470,7 +468,6 @@ let same_ticket : type a b. a ticket -> b ticket -> (a, b) Worker.equality optio
   | _ -> None
 ;;
 
-(* Business handles stay stable; asynchronous envelopes belong to one send. *)
 let same_attempt : type a b. a ticket -> b ticket -> (a,b) Worker.equality option =
   fun a b -> if a.attempt=b.attempt then same_ticket a b else None
 ;;
@@ -913,9 +910,6 @@ let cancel_entries ?(waiting = true) predicate facts =
   { facts with entries }, List.rev !instructions
 ;;
 
-(* Expected-owner reads may follow a replacement binding, but embedded
-   continuations still belong to the execution that issued their budget.
-   Let the business owner restart its traversal rather than reusing that seal. *)
 let validate_continuation_session : type a. Worker.session -> a Worker.query -> (unit,Worker.error) result =
   fun session query ->
   let original = match query with
@@ -1349,9 +1343,6 @@ let restart_read (slot : 'a slot) =
 
 let retire ?(retry_reads=false) state lifecycle =
   let facts, instructions = cancel_entries (fun _ -> true) state.facts in
-  (* A binding handover retires an execution, not an otherwise-current business
-     read. Keep its logical owner; resample only after old physical settlement.
-     Sealed/session operations and effectful requests never enter this queue. *)
   let facts=if not retry_reads then facts else
     let entries=Slots.fold(fun serial (Entry slot) entries->
       let eligible=not slot.forgotten && not slot.cancelled && slot.ticket.attempt<max_int
@@ -1818,7 +1809,6 @@ let retain_observation_result
   | Operation (Worker.Observe _), Worker.Answered (Ok value) ->
     retain_observed_value state value ~admitted ~cancelled
   | Operation (Worker.Refresh _), Worker.Answered (Ok value) ->
-    (* A canceled sampled read does not unregister its long-lived interest. *)
     if cancelled
     then state
     else retain_observed_value state value ~admitted ~cancelled:false
@@ -2735,9 +2725,6 @@ let step_base state event =
            state.facts.observations
            facts
        in
-       (* Unregister's checked ACK covers every demand allocated by this
-          binding. Independent release responses can still be in the mailbox;
-          they retain their ticket fence but cannot revive these obligations. *)
        let facts=Observation_ids.fold(fun _ cleanup facts->match cleanup.resource with
          |Demand_resource _->complete_asset_waiters facts cleanup.waiters(Worker.Answered(Ok()))
          |Lease_resource _->facts)facts.asset_cleanup facts in
@@ -3565,8 +3552,6 @@ let plan_mutation
     || ((not (Intents.mem key state.facts.intents))
         && (Intents.cardinal state.facts.intents >= 256
             || bytes + String.length key > 4194304
-            (* Reserve a full bounded readback before accepting each distinct
-               intent. Known commits must never be dropped for a later budget. *)
             || bytes
                + String.length key
                + ((Intents.cardinal state.facts.intents + 1)
@@ -3990,8 +3975,6 @@ let request_plan
               then Error(Worker.Invalid_input "Release the previous import recovery ticket before paging")
               else plan_intent_lifecycle state session operation Import_inputs(Direct session)None
             | Worker.Confirm_import_source intent->
-              (* Only a read planned after an actual terminal handler failure
-                 can establish that its original input never became Prepared. *)
               let failed=Option.bind(Graphs.find_opt(import_key intent)state.facts.imports)(fun saved->
                 if Worker.encode_asset_import_intent intent=Worker.encode_asset_import_intent saved.import_intent
                 then Option.map fst saved.failed_attempt else None) in
@@ -4224,9 +4207,6 @@ let prepare_host_change_plan ?(legacy_pending=false) state change =
     Ok(id,plan_host_confirmation state receipt)
   |Some _->Error Worker.Host_change_in_progress
   |None->
-  (* No active round remains: the next user attempt retires determined outcomes
-     of earlier attempts. Unknown consumption/readback keeps active_handoff and
-     cannot enter here. Resource and execution retirement facts are independent. *)
   let state={state with facts={state.facts with handoffs=[];restartable_handoffs=[]}} in
   if state.binding = None || state.lifecycle <> Running
   then Error Worker.Revoked_session
@@ -4336,8 +4316,6 @@ module Test : Stm_spec.TEST
    and type init_error = Machine.init_error = struct
   include Machine
 
-  (* Use ordinary sealed reads to exercise callback ordering without manufacturing
-     typed values or depending on the special rules for recovered reads. *)
   let is_graph_read : type a. a ticket -> bool =
     fun ticket ->
     match ticket.query, ticket.target with

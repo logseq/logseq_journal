@@ -4,9 +4,6 @@ let server_cursor_of_int value =
 
 open Pure_reducer_bad_case_support
 
-(* Scenario: Graph attachment is replayed after the WebSocket is already live.
-   The reducer must not request another token and the current connection must
-   still accept its next server message. *)
 let run () =
   let fixture = connected_fixture () in
   let event = Core.Graph_attached fixture.attachment in

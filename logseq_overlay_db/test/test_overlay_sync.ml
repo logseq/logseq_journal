@@ -43,8 +43,6 @@ let commit_plain_authoritative database ~cursor wire behavior =
   | Authoritative_deferred _ -> Alcotest.fail "ordinary authoritative batch was deferred"
 ;;
 
-(* The pure sync reducer carries opaque wire text. The public Database boundary
-   executes the actual codec, candidate, durability and replay for this defect. *)
 let empty_authoritative_batch wires =
   let transactions =
     List.mapi
@@ -1739,8 +1737,6 @@ let atomic_append_tail_includes_later_submitted_shadow database =
     | Local_committed value->value|_->Alcotest.fail "save already existed" in
   let submitted=submit_one database saved behavior in
   append 1;
-  (* A genuine own echo at the reserved cursor followed by a remote deletion;
-     the Save's transport ACK has not arrived, so its dependency remains owned. *)
   let own=server_transaction ~mutation_id:saved.mutation_id ~operation:"save-block" submitted in
   let deletion=Codec.to_string ~mode:Codec.Verbose(J.Array[
     J.Array[J.Keyword "db/retractEntity";T.status_lookup T.authoritative_block_uuid]]) in
@@ -5098,8 +5094,6 @@ let rejected_status_rename_restores_catalog database =
     (title ())
 ;;
 
-(* The sync reducer carries opaque wires; the public Database boundary owns
-   decryption, transaction preview, origin validation and durable replay. *)
 let accepted_journal_protected_retractions
       ~attribute
       ~retract_after_add
@@ -5170,7 +5164,6 @@ let accepted_journal_protected_retractions
   let old_value =
     if protected
     then
-      (* A different synthetic ciphertext envelope decrypts to the same string. *)
       J.String ("encrypted: " ^ Codec.to_string (J.String title))
     else initial_value
   in
@@ -5642,8 +5635,6 @@ let database_cases =
     ]
 ;;
 
-(* Sync's pure reducer carries opaque transactions and cannot execute this
-   retirement/rebase decision. Exercise its owning public Database boundary. *)
 let queued_delete_survives_own_append_echo ?(existing_block=false) ?(remote_later=false) ~remote_change db =
  let behavior="queued delete follows own append echo" in
  let root=if existing_block then T.authoritative_block_uuid else T.mutation_uuid 9001 in

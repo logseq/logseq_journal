@@ -68,7 +68,6 @@ let session t = t.session
 let take_outcome t = Queue.take_opt t.outcomes
 let monotonic_now () = Int64.to_float (Mtime_clock.elapsed_ns ()) *. 1e-9
 
-(* Include local startup in the run budget and reserve time for retirement. *)
 let run_budget_seconds = 20.
 let normal_wake = After_seconds 600
 
@@ -240,8 +239,6 @@ let reconcile_for_grant t delivery user_id (snapshot : Service.snapshot) =
     match snapshot.unlock with
     | Service.Unlock.(Unlock_challenge _ | Unlock_running _ | Unlock_bootstrapping _
                      | Unlock_failed (Retry_password _)) -> true
-    (* Retry_preparation also represents ordinary local restore failures.
-       Use the startup facts to distinguish them from E2EE preparation. *)
     | _ -> false
   in
   if unlocking || s.awaiting_e2ee_password || s.failure = Some During_e2ee
@@ -261,9 +258,6 @@ let reconcile_for_grant t delivery user_id (snapshot : Service.snapshot) =
     match task_scope t user_id snapshot with
     | None -> ()
     | Some graph ->
-      (* Reconciliation stages the account for the production token provider.
-         Local-only startup intentionally keeps interactive authentication and
-         all Timeline admission closed. *)
       (match post t (Reconcile_authenticated_user { user_id = Some user_id }) with
        | Stopping -> finish t delivery Worker_unavailable
        | Full | Not_ready -> ()
@@ -340,7 +334,6 @@ let pump t =
     flush_expiration t;
     (match t.credential_owner with
      | Some generation when generation <> current_authority t ->
-       (* A mounted foreground owner already reconciles browser changes. *)
        if Session.foreground t.session then t.credential_owner <- None
        else
          (match post t (Reconcile_authenticated_user { user_id = None }) with

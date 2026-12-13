@@ -121,7 +121,6 @@ CAMLprim value logseq_transport_dns_close(value handle) {
   CAMLreturn(Val_unit);
 }
 #else
-/* The application targets Apple platforms; unsupported platforms fail explicitly. */
 CAMLprim value logseq_transport_dns_start(value host, value ipv6) {
   (void)host; (void)ipv6; caml_failwith("Apple DNS-SD is required");
 }

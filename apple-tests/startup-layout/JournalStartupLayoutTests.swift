@@ -1,9 +1,6 @@
 import XCTest
 import UIKit
 
-/// Exercises the production loading surface and extension factory through a
-/// disposable native fixture. The defect is SwiftUI layout, not OCaml state:
-/// the fixture uses accepted public patches and never starts a graph/runtime.
 final class JournalStartupLayoutTests: XCTestCase {
   let bundle = "org.logseq.journal.startup-layout-20261012"
 

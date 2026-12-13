@@ -5,8 +5,6 @@ import LUIAppleBackend
 @_silgen_name("fixture_stop_count") private func stopCount() -> Int32
 @_silgen_name("fixture_platform_count") private func platformCount() -> Int32
 
-// The UI reducer cannot execute native startup admission or renderer callbacks.
-// Replace only those capabilities; exercise production JournalRuntime.swift.
 @MainActor final class JournalApplicationPlatform {
   var connected = false
   func connect(to runtime: JournalRuntime) { connected = true }

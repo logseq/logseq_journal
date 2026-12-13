@@ -67,7 +67,6 @@ let test_paged_delta_fences () =
      require "point reads deduplicate and batch in UUID order" ([first; second; third] = [a; b; c])
    | _ -> Alcotest.fail "unexpected point read batching");
   let state = change.next in
-  (* A newer batch supersedes only the matching ID in the previous batch. *)
   let state = (step state (Changes { first_epoch = 6L; ids = [b] })).next in
   let newest_b = definition b "m" "new-b" and newest_c = definition c "m" "new-c" in
   let state =

@@ -763,7 +763,6 @@ let normalize_retired_capture json dto =
             ~tag_by_block:(fun uuid -> Block_ids.find_opt uuid tags) dto.mutation
     then Error "invalid overlay append fingerprint"
     else
-      (* A submitted transaction has its own frozen payload for matching the server echo. *)
       let* normalized_transaction =
         match dto.protected_transaction with
         | Some _ -> Ok dto.normalized_transaction

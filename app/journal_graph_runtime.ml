@@ -567,8 +567,6 @@ let step_favorites ?(observe = ignore) t event =
   { requests = List.rev requests; responses = List.rev responses }
 ;;
 
-(* Only a public output boundary issues a demand. Internal completions never
-   reserve a hydration slot or return an already dispatched request. *)
 let issue_request t (request : Graph.Uuid.t) =
   let key = Graph.Uuid.to_string request in
   let pending = Hashtbl.find t.pending key in
@@ -597,8 +595,6 @@ let dispatch_task_catalog t event =
            in
            request :: requests, responses
          | Read_definitions definitions ->
-           (* Allocate and register from the tail first, as the original
-              change application did, then return requests in UUID order. *)
            let ordered =
              List.fold_left
                (fun requests ({ Task_catalog.epoch; ids } as definitions) ->
@@ -693,8 +689,6 @@ let journal_uuid day =
 
 let reject message = responses [ response (Rejected (Projection_failure message)) ]
 
-(* Admission identity follows only direct continuations of this operation.
-   Reference reconciliation and queued background hydration are merged later. *)
 let scope_output t owner output =
   match owner with
   | None -> output
@@ -721,8 +715,6 @@ let scope_output t owner output =
     { output with responses }
 ;;
 
-(* A page is a detail root, never an outline mutation target. Its identity
-   (uuid = page) survives the existing model projection and child ownership. *)
 let page_root_member (page : Graph.page) revision : Projection.block_member =
   { revision
   ; block =
@@ -959,9 +951,6 @@ let project_capture_summary t (summary:Worker.block_summary) =
           Hashtbl.replace t.tag_titles (Graph.Uuid.to_string value.block.uuid) value.tag_titles;
           Hashtbl.replace t.page_tree_interests journal.id {page=journal;limit=Worker_pure_data.maximum_page_size};
           remember_block_page t journal (Graph.Uuid.to_string value.block.uuid);
-          (* The summary is a bounded slice. Keep the same lower bound on
-             both projections; Timeline owns a preview and opens a fresh Detail
-             read rather than treating this slice as a complete child set. *)
           Ok(Block_captured{block;timeline_entry_update=Option.map(fun (entry:Projection.timeline_entry)->
             {entry with block})entry}))
      | Error message,_->Error message
@@ -1298,8 +1287,6 @@ let request_target_summary_without_interest t refresh =
   | _ -> assert false
 ;;
 let request_target_summary t page refresh =
-  (* Journal interests are optional business subscriptions. The target summary
-     itself supplies its real owning page, including ordinary pages. *)
   Hashtbl.replace t.page_tree_interests page.Projection.id {page;limit=Worker_pure_data.maximum_page_size};
   request_target_summary_without_interest t refresh
 ;;
@@ -1343,7 +1330,6 @@ let registered_children t uuid =
   Hashtbl.find_opt t.children_interests (Graph.Uuid.to_string uuid)
 ;;
 
-(* Keep reconciliation bursts below the worker budget without delaying foreground reads. *)
 let maximum_active_hydration = 4
 
 let favorite_request_current t pending =
@@ -1381,8 +1367,6 @@ let background_demands t output =
   output
 ;;
 
-(* One dispatch per public transition. Delivery state makes queued/active
-   ownership exclusive and suppresses repeated demand identities. *)
 let dispatch_output t output =
   let foreground = List.filter_map (fun (request : Graph.Uuid.t) ->
     match Hashtbl.find_opt t.pending (Graph.Uuid.to_string request) with
@@ -1479,8 +1463,6 @@ let submit ?capture_chain:retained ?child_chain:retained_child t request =
   (match request,retained with
    | Journal_graph_request.Capture{command;_},Some chain
      when Child.matches_capture chain command && capture_chain t ~command=None ->
-     (* A retained pure business owner survives Runtime reset. This root is a
-        routing handle only; retry emits the exact existing stage wire. *)
      ignore(mutate t (Capture_chain{command;chain;projection=None})
        Stage : Graph.Uuid.t)
    | _->());
@@ -1536,8 +1518,6 @@ let reference_step ?(creator = false) t event =
     List.fold_left
       (fun output -> function
          | Reference.Track_target id ->
-           (* Keep the hash traversal used by resync. The reducer owns depth
-              and eligibility, while this index preserves registration order. *)
            Hashtbl.replace runner.targets id ();
            output
          | Reference.Read { source_epoch; uuid; read = intent } ->
@@ -1564,7 +1544,6 @@ let reference_change ?(creator = false) t change =
 let hydration_for_changes t ~request_generation windows =
   let blocks, pages, structures = changed_interests windows in
   let favorites = step_favorites t (Favorites.Changes { blocks; pages; structures }) in
-  (* Fence old fragments before issuing the shared or dedicated point reads. *)
   let fence uuid =
     ignore (reference_step t (Fence { id = Graph.Uuid.to_string uuid; source_epoch = t.next_request }))
   in
@@ -1617,7 +1596,6 @@ let hydration_for_changes t ~request_generation windows =
   in
   let creator_reads =
     let seen = Hashtbl.create 16 in
-    (* Creator labels have a separate cache from the retained content. *)
     Seq.append (List.to_seq blocks) (List.to_seq pages)
     |> Seq.flat_map (fun creator ->
       if Hashtbl.mem seen creator then Seq.empty
@@ -1843,7 +1821,6 @@ let detail_projection t ~page ~time_context ~root children =
            ~tag_titles:(Option.value
              (Hashtbl.find_opt t.tag_titles (Journal_model.id block)) ~default:[])
        in
-       (* This is the already returned, bounded child page; metadata needs no reads. *)
        { Projection.root = tagged detail.root
        ; children = { detail.children with blocks = List.map tagged detail.children.blocks }
        })
@@ -1887,8 +1864,6 @@ let finish_child_parent t ~root ~round ~(summary:Worker.block_summary) parent =
        remember_block_revision t value.block.uuid revision;
        Hashtbl.replace t.tag_titles (Graph.Uuid.to_string value.block.uuid) value.tag_titles;
        let child=Projection.{block=value.block;revision} in
-       (* These counts are lower bounds from the actual child snapshot, never a
-          fabricated parent total or an increment of an old projection. *)
        let output=complete_child ~parent_child_count:1
          ~child_child_count:(List.length summary.items + if summary.next=None then 0 else 1)
          t (Child.command chain) (Child.page chain) child parent in
@@ -2689,8 +2664,6 @@ let receive_delivery_body t ~origin ~request_id result =
   let root_current = match pending with
     | Some {operation=Feed_read value;_}->Feed.is_current t.feed value
     | Some {operation=Target_summary summary;_}->
-      (* Check acceptance before the step. Publication below checks the stamp
-         after the step, when a terminal decision may have finished the read. *)
       Confirmation.awaiting t.confirmations summary
     | Some {operation;source_epoch;_}->changed_point_current t operation source_epoch
     | None->true in
@@ -2769,9 +2742,6 @@ let receive_delivery_body t ~origin ~request_id result =
             | _ -> changes)
           Rrbvec.empty output.responses
       in
-      (* Property references are demanded by Detail only. Timeline continues
-         reading its bounded tree fragment without property hydration. All
-         child titles enter the cache before discovery, avoiding duplicate reads. *)
       let property_blocks =
         match operation, result with
         | ( (Detail_children { root; _ } | Changed_children { root; _ })
@@ -2889,8 +2859,6 @@ let retry_failed_change_application t ~view ~request_generation =
   | _ -> empty
 ;;
 
-(* This table is a business request-to-cause relation, not transport ownership.
-   The pure coordinator owns membership, failures, retirement and ACK eligibility. *)
 let register_external_read t ~request_id =
   match t.application_context with
   | None -> ()
@@ -2906,8 +2874,6 @@ let retire_external_read t ~request_id =
   | None -> ()
   | Some token ->
     Hashtbl.remove t.external_reads request_id;
-    (* A synchronously pruned queued read must not be introduced later by the
-       enclosing expansion. Already registered consumers are explicitly retired. *)
     (match t.application_context with
      | Some (active, _, children) when active = token ->
        children
@@ -3213,8 +3179,6 @@ let receive_mutation t (request:Graph.Uuid.t) progress =
         | Confirmed_page _->mutation_waiting t request "The canonical mutation target is not a block.")
      | Rejected error ->
        let durable={durable with confirm_readback=false} in
-       (* The known rejection is terminal evidence; only this branch may report
-          that the choice did not apply. *)
        Hashtbl.replace t.pending key {pending with durable=None};
        let failure=match error with
          | Worker.Db_error error->Read_error error
@@ -3352,8 +3316,6 @@ let plan_observed_block t ~root =
     (Worker.Outline_block {uuid=root;revision=None}) |> issue_request t
 ;;
 let plan_observed_detail t ~generation ~limit ~root =
-  (* Ordinary initial reads are superseded; Changes consumers retain their own
-     causal obligation until an actual dependent projection settles. *)
   Hashtbl.filter_map_inplace(fun _ pending->match pending.operation,pending.change_application with
     | Detail_children{root=old;_},None when old.block.uuid=root->None
     | _->Some pending)t.pending;

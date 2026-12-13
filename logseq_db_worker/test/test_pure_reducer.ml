@@ -1067,8 +1067,6 @@ let test_upload_recovery_failure () =
     (Core.upload_recovery_current stale.next fresh)
 ;;
 
-(* The worker owns translating its runner's terminal result into Sync state.
-   Drive a complete cold bootstrap using only public events and issued tickets. *)
 let snapshot_activation () =
   let graph : Sync.graph =
     { graph_id = uuid "71111111-1111-4111-8111-111111111111"
@@ -1208,8 +1206,6 @@ let test_local_restore_worker_failures_are_terminal () =
   ) [false;true]
 ;;
 
-(* This tests downstream propagation only: the runner owns producer classification.
-   Closed/version preparation races have no deterministic public runner hook. *)
 let test_authoritative_failure_categories_reach_diagnostics () =
   let module Error = Logseq_db_worker.Error in
   List.iter (fun (code, category, message) ->
@@ -1559,7 +1555,6 @@ let test_observation_registry_traces () =
     transition.next
   in
   let initial = T.initial () |> Result.get_ok in
-  (* Enumerate by length so any deterministic failure reports a shortest trace. *)
   for length = 0 to 5 do
     let rec walk trace state remaining =
       if remaining > 0
@@ -1572,8 +1567,6 @@ let test_observation_registry_traces () =
     in
     walk [] initial length
   done;
-  (* Use real typed read evidence to seed two bindings. Generation can then
-     select exact owners, foreign owners and ACKs from the current ledger. *)
   let first = reserve_event key scope in
   let second = reserve_event (72L, id) other in
   let seeded = step [ first ] (step [] initial first) second in
@@ -1922,8 +1915,6 @@ let test_demand_registry_retirement_requires_physical_settlement () =
     ((step_demand cancelled.next (Reserve (unknown, (Foreground, [])))).effects = [R.Reservation Retired])
 ;;
 
-(* Legal creator/release completion orders through the real public registries.
-   The terminal publication boundary is tested separately in Journal_worker. *)
 let test_resource_registry_finalization () =
   let module O=Core.Observation_registry in let module D=Core.Demand_registry in
   let _,scope=worker_open_graph() in
@@ -1950,7 +1941,6 @@ let test_resource_registry_finalization () =
      |0->creator();release();physical()
      |1->release();creator();physical()
      |_->release();physical();creator());
-    (* A real cancelled release can be retried before the caller sees its ACK. *)
     release();physical();
     let next,result=O.finalize !observation ~registration:92L ~id ~owner:timeline in
     Alcotest.(check bool) "observation finalization joins both facts" true(result=Ok());observation:=next;
@@ -1964,8 +1954,6 @@ let test_resource_registry_finalization () =
     Alcotest.(check bool) "demand finalization retry is a no-op" true
       (repeated.effects = [D.Finalized (Ok ())] && repeated.next = !demand)
   done;
-  (* Accepted cancellation before allocation still has a unique actual creator
-     completion; cleanup can precede or follow it, but cannot forget it early. *)
   List.iter(fun creator_first->
     let id=uuid "10000000-0000-4000-a000-000000009999" in
     let obs=ref O.empty in
@@ -2308,8 +2296,6 @@ let test_host_handoff_single_use_and_reopen () =
   let invalid=(settle pending facts attempt None).next in
   Alcotest.(check bool) "remove needs actual exclusive local-copy witness" true
     (match H.phase invalid remove.id with Some(H.Failed _)->true|_->false);
-  (* This is only a pure external physical-ACK input; storage tests establish
-     actual release. Removing a consumed permission must never rerun its action. *)
   let generation=Logseq_overlay_db.Types.Mirror_generation.of_string "mirror-generation:v1:pure-held-copy" |> Result.get_ok in
   let safe=(settle pending facts attempt (Some generation)).next in
   let receipt=match H.phase safe remove.id with Some(H.Safe value)->value|_->assert false in

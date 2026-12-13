@@ -186,8 +186,6 @@ let descriptor_validation () =
     ]
 ;;
 
-(* The typed read validator owns slot identity and byte accounting; these are
-   pure boundary checks, not injected reducer completions. *)
 let exact_asset_lookup () =
   let module F = Read.For_worker in
   let missing = Logseq_db_types.Graph_types.Uuid.of_string

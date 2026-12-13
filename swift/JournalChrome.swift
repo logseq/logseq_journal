@@ -19,8 +19,6 @@ private extension EnvironmentValues {
 
 #endif
 
-/// One initial native layout handoff for this GraphPages lifetime, not per graph.
-/// Later routes may have no Timeline list; downloads never participate.
 struct JournalGraphInitialPresentation {
   let nonce = UUID()
   private var finished = false
@@ -37,8 +35,6 @@ struct JournalGraphInitialPresentation {
 }
 
 #if os(iOS)
-/// Fences one gesture and a committed focus request by its original owners.
-/// The target page stays mounted while Save may defer the focus publication.
 @MainActor final class JournalGraphHandoff: ObservableObject {
   struct Request { let id: UUID; let source: String; let target: String }
   @Published private(set) var request: Request?
@@ -63,8 +59,6 @@ struct JournalGraphInitialPresentation {
   func cancel(){gestureID=nil;request=nil}
 }
 
-/// Cold pages are constructed under a real native transition. Warm pages never
-/// allocate a snapshot or wait for this layout handshake.
 @MainActor final class JournalGraphColdMotion:ObservableObject {
   struct Ticket {let id:UUID;let source:String;let target:String}
   @Published private(set) var ticket:Ticket?
@@ -135,8 +129,6 @@ struct JournalGraphInitialPresentation {
       self.moved=true;self.laidOut=false;self.layoutNonce=UUID()
       complete();self.revealIfReady()
     }
-    // Commit the source-only native motion before constructing the cold page.
-    // This is not evidence that preparation itself stopped blocking the CPU.
     CATransaction.flush()
     DispatchQueue.main.async{[weak self] in
       guard self?.ticket?.id==ticket.id else{return};prepare()
@@ -161,7 +153,6 @@ struct JournalGraphInitialPresentation {
     fallback=Task{@MainActor [weak self] in
       try? await Task.sleep(for:.seconds(1))
       guard !Task.isCancelled,self?.ticket?.id==ticket.id else{return}
-      // Reveal the real focused Loading/error content if it has no List.
       self?.laidOut=true;self?.revealIfReady()
     }
   }
@@ -186,8 +177,6 @@ struct JournalGraphInitialPresentation {
     moved=false;laidOut=false;revealing=false;layoutNonce=nil;ticket=nil
   }
 }
-/// The target's own Loading/error body has no List readiness callback.
-/// Report only a fresh post-slide native layout, never mere view creation.
 private struct JournalGraphLoadingLayout:UIViewRepresentable {
   let nonce:UUID
   let ready:()->Void
@@ -222,7 +211,6 @@ private struct JournalGraphColdSurface:UIViewRepresentable {
 
 #endif
 
-/// The form sheet's native card transform still leaves at least a 44pt target.
 struct JournalSheetDismissButton: SwiftUI.View {
   var label: LocalizedStringKey = "Close"
   let action: () -> Void
@@ -239,7 +227,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
   }
 }
 
-/// Native chrome layout only. List sections own all date scrolling and pinning.
 @MainActor enum JournalChrome {
   private enum Mode: String, Decodable {
     case page, header, detail, unlock, startup
@@ -368,8 +355,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
       let width = proposal.width ?? subviews[0].sizeThatFits(.unspecified).width
       let widths = widths(for: width)
-      // Both presentations use the same row size, including rows with wrapping
-      // text or attachments. Switching changes only the native placement.
       let compact = subviews[0].sizeThatFits(.init(width: width, height: nil))
       let detail = subviews[0].sizeThatFits(.init(width: widths.body, height: nil))
       let metadata = subviews[1].sizeThatFits(.init(width: widths.metadata, height: nil))
@@ -920,7 +905,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
   }
 
-  /// Syntax and reference resolution belong to OCaml; this maps presentation data.
   #if os(iOS)
   private struct TimelineLeftPan: UIGestureRecognizerRepresentable {
     let enabled: Bool
@@ -931,8 +915,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
         var view = touch.view
         while let current = view {
           if let scrollView = current as? UIScrollView {
-            // The Timeline List may share its pan. A nested asset strip owns
-            // touches that start inside it, even when its content fits.
             return scrollView is UICollectionView || scrollView is UITableView
           }
           view = current.superview
@@ -950,7 +932,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
         _ recognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
       ) -> Bool {
-        // Keep the native list pan available for vertical scrolling.
         guard let scrollView = other.view as? UIScrollView else { return false }
         return other === scrollView.panGestureRecognizer
       }
@@ -980,7 +961,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
     }
   }
 
-  /// Native direction admission fails before vertical List scrolling is claimed.
   private struct RightGraphPan: UIGestureRecognizerRepresentable {
     let enabled: Bool
     let changed: (UIPanGestureRecognizer) -> Void
@@ -1010,7 +990,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
     }
     func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
       context.coordinator.enabled = enabled
-      // Do not cancel a gesture merely because its preview is being populated.
       if recognizer.state == .possible { recognizer.isEnabled = enabled }
     }
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
@@ -1037,8 +1016,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
     @Environment(\.journalGraphScrollOffsets) private var graphScrollOffsets
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// A native containment boundary keeps each retained NavigationStack's
-    /// UIKit accessibility tree and hit testing isolated without disabled tint.
     private struct Pane:UIViewControllerRepresentable {
       let context:LUIAppleExtensionViewContext
       let owner:String
@@ -1271,8 +1248,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
         if commit,let source,let target { graphName.commit(source:source,target:target) }
         let destination: CGFloat = commit ? width : 0
         if coldMotion.ticket != nil {
-          // The opaque cold surface animates the snapshot, while translation
-          // keeps the title in step with that motion.
           withAnimation(reduceMotion ? .linear(duration:0.01) : .easeOut(duration:0.24)) {
             translation=destination
           }
@@ -1344,7 +1319,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
           }
         }
         .overlay(alignment:.top) {
-          // Reserve the 44pt menu, progress, and spacing on either side.
           let nameWidth = min(240,max(0,bounds.size.width-192))
           if nameWidth > 0, let name = graphName.presentation {
             let progress = name.phase == .confirmed || name.sourceName == nil
@@ -1361,8 +1335,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
     }
     private var residentCanvas: some SwiftUI.View {
       graphCanvas
-      // Each native hosting root owns the same window-sized canvas as the
-      // original app root; its own UIKit safe area is applied exactly once.
       .ignoresSafeArea(.container)
       .onAppear {graphScrollOffsets?.retain(properties.residentPageIDs ?? []);acknowledge()}
       .onChange(of:initialCover) { _,covered in if !covered {acknowledge()} }
@@ -1375,8 +1347,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
         if let source,let target,!(ids ?? []).contains(source) || !(ids ?? []).contains(target) {reset(notify:false)}
       }
       .onChange(of:properties.pageID) { previous,page in
-        // Initial nil -> owner is admission. Replacing that owner interrupts
-        // startup; a retained Favorites/Detail route need not own a List handshake.
         if previous != nil {startupClock?.invalidateLayout()}
         graphName.focusChanged(page)
         let keepName = graphName.presentation?.phase == .confirmed
@@ -1441,8 +1411,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
     }
 
     private func fittedName(_ name:String) -> some SwiftUI.View {
-      // This transient HUD shares the fixed gap above the date. Native fitting
-      // preserves that slot at accessibility sizes; VoiceOver retains the full name.
       ViewThatFits(in:.vertical) {
         nameLabel(name,font:.subheadline.weight(.semibold))
         nameLabel(name,font:.system(size:17,weight:.semibold))
@@ -1592,7 +1560,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
         scrollingContent.frame(width: bounds.size.width, height: bounds.size.height)
           .scrollContentBackground(.hidden)
           #if os(iOS)
-          // Journals has no section title; named sections retain native indicators.
           .scrollIndicators(properties.title == nil ? .hidden : .automatic)
           .scrollEdgeEffectHidden(true, for: .bottom)
           .scrollEdgeEffectStyle(.soft, for: .top)
@@ -1627,8 +1594,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
               }
               .frame(minHeight: 44)
               .padding(.horizontal, 16)
-              // The native bar participates in the soft scroll edge, keeping
-              // content visible beneath the title without another material.
             } else if properties.message != nil ||
                         (usesSeparateControlsRow && (properties.controls == true || properties.connecting == true)) {
               HStack {
@@ -1824,8 +1789,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
             .animation(.easeOut(duration: 0.15), value: scrollVisible)
             .padding(.trailing, 20)
           Spacer(minLength: 0)
-          // Read-only detail pages (code reader) have no capture target; a
-          // permanently disabled capture button would be dead weight there.
           if captureAvailable {
             circularButton(systemName: "square.and.pencil", label: "Capture",
               identifier: "journal-capture-open", enabled: captureEnabled, action: "capture")
@@ -1842,7 +1805,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
     private var paddedControls: some SwiftUI.View {
       controls
         .padding(.horizontal, 16)
-        // Preserve the original LUI row's trailing spacing.
         .padding(.trailing, 16)
     }
 
@@ -1851,7 +1813,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
       content
         .safeAreaInset(edge: .bottom, spacing: 0) {
           if composerOpen {
-            // Keep the controls at the native inset below the inline composer.
             paddedControls
               .padding(.vertical, verticalPadding)
               .offset(y: offset)
@@ -1862,8 +1823,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
           }
         }
         .overlay {
-          // Lay out the original floating bar inside the overlay's bounds,
-          // including the space between the content and the home indicator.
           if !composerOpen {
             ZStack(alignment: .bottom) {
               Color.clear.allowsHitTesting(false)
@@ -2058,7 +2017,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
           TimelineRowLayout(detailProgress: detailed ? 1 : 0) {
             timelineRowContent(enabled: properties?.enabled)
             TimelineMetadata(time: time, creator: properties?.creator, tags: properties?.tags ?? [])
-              // Reveal the portion of the rail that the body has made room for.
               .mask {
                 Rectangle().scaleEffect(x: detailed ? 1 : 0, y: 1, anchor: .trailing)
               }
@@ -2190,8 +2148,6 @@ struct JournalSheetDismissButton: SwiftUI.View {
             JournalStartupLoadingSurface(loading: properties.loading == true,
               initial: properties.initial == true, active: properties.active != false,
               value: properties.value, message: properties.message ?? "", action: child(0))
-              // Ancestor columns have already consumed the navigation inset.
-              // Keep the same safe-area canvas as native preparation instead.
               .frame(width: bounds.size.width,
                 height: startupContainerFrame?.height ?? bounds.size.height)
               .offset(y: startupContainerFrame.map {

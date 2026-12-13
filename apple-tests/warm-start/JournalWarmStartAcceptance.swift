@@ -107,17 +107,10 @@ private struct WarmFixture: Decodable {
     }
   }
 
-  /// Mirrors the old bridge callbacks through the platform's observation
-  /// hooks: `request` runs inside JournalApplicationPlatform, and connect /
-  /// disconnect transitions come from the runtime's attach/detach.
   func observePlatform() {
     platform.requestObserver = { [self] request in
       if request == .timelinePresented {
         presented = true
-        // Startup allows network overlap, but blocked authentication must not
-        // prevent the local timeline from being presented.
-        // The request observer runs before the service handles this request.
-        // Native content is checked separately by the acceptance UI tests.
         let passed = !missing || recoveryObserved
         status = passed ? "PASS encrypted local timeline with authentication blocked" : "FAIL warm-start presentation"
         record("timeline-presented")
@@ -143,8 +136,6 @@ private struct WarmFixture: Decodable {
     record("recovery-observation")
   }
 
-  /// Inspects the public runtime surface (JournalRuntime + the journal pump)
-  /// directly — the counterpart of the old NativeRuntime.open pump loop.
   func inspectFirstFrame() async {
     do {
       let headless = JournalApplicationPlatform(services: services)
@@ -165,8 +156,6 @@ private struct WarmFixture: Decodable {
   func shutdown() async {
     guard let exchange = platform.beginShutdown() else { return }
     let outcome = await exchange.result
-    // Completion acknowledges the real termination-ready exchange. The
-    // mounted RuntimeHost keeps its connection until it is detached.
     status = outcome == .completed
       ? "PASS real Journal cooperative shutdown" : "FAIL shutdown: \(outcome)"
     record("shutdown-\(outcome)")
@@ -311,8 +300,6 @@ private struct WarmFixture: Decodable {
             .font(.body)
             .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--dark-appearance") ? .dark :
               ProcessInfo.processInfo.arguments.contains("--light-appearance") ? .light : nil)
-            // The previous integration harness explicitly supplied the resumed phase.
-            // This fixture controls that input; production activation is tested separately.
             #if os(macOS)
             .environment(\.scenePhase, activeScene ? .active : .inactive)
             #endif

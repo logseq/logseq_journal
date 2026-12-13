@@ -6,8 +6,6 @@ import UIKit
 #endif
 @testable import LUIAppleBackend
 
-// Native payload parsing/lifecycle ownership is not reachable through an OCaml
-// reducer. This executable drives the real backend and native prepared owner.
 @MainActor @main struct JournalListSnapshotTests {
   static var failures = 0
   static func check(_ value: @autoclosure () -> Bool, _ message: String) {
@@ -38,7 +36,6 @@ import UIKit
   }
   static func settle() async { for _ in 0..<10 { await Task.yield() } }
   static func main() async throws {
-    // Initial presentation owner: native rendering, not an OCaml reducer boundary.
     var initialPresentation = JournalGraphInitialPresentation()
     let nonce = initialPresentation.nonce
     check(initialPresentation.covers(page: "A", visible: true, loading: false, cold: false), "final-data first mount remains covered until layout")
@@ -68,8 +65,6 @@ import UIKit
     let changedFocusGesture = handoff.startGesture()
     handoff.focusChanged("B")
     check(!handoff.acceptsGesture(changedFocusGesture), "external focus change before cover rejects old animation completion")
-    // Retained pages no longer have snapshot/layout deadlines. Preserve the
-    // existing owner/nonce/cancel checks against the new focus-only handoff.
     let firstHandoff = handoff.begin(source: "A", target: "B")
     check(!handoff.finish(firstHandoff, page: "A", current: "B"), "source cannot finish target focus")
     check(!handoff.finish(firstHandoff, page: "B", current: "A"), "target cannot finish while Save still queues focus")
@@ -163,7 +158,6 @@ import UIKit
     try backend.apply(json: String(decoding: JSONSerialization.data(withJSONObject: childOnly), as: UTF8.self))
     await settle()
     check(owner.snapshot === first, "child-only content revision must not decode payload")
-    // Command-only commits never publish the content owner or decode its rows.
     var publications = 0
     let publication = owner.objectWillChange.sink { publications += 1 }
     var commands: [Int64?] = []
@@ -236,7 +230,6 @@ import UIKit
     try patch(backend, payload(["a", "b"]))
     await settle()
     let current = owner.lease(for: "a")!
-    // Callback queued during a payload commit is remapped after refresh.
     try patch(backend, payload(["z", "a", "b"]))
     _ = owner.receive(current, appeared: true)
     await settle()

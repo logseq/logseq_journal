@@ -80,7 +80,6 @@ let registry =
        children
        [ payload_property ]
        [ event_schema ]);
-  (* Video tiles are leaves mounted inside standard media layout nodes. *)
   register_component
     registry
     (component video_thumbnail_identifier apple_profiles false [] [ payload_property ] [ event_schema ]);

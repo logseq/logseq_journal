@@ -43,7 +43,6 @@ def check_video(path):
         def dark(y, height):
             return sum(value < 100 for row in range(y, y + height)
                        for value in pixels[row * 390 + 28:row * 390 + 273])
-        # The normal-area child 11 glyphs fingerprint the fully visible root.
         middle = dark(155, 22)
         body_pattern = bytes(value < 100 for row in range(155, 177)
                              for value in pixels[row * 390 + 28:row * 390 + 273])
@@ -52,8 +51,6 @@ def check_video(path):
                            'topDark': dark(45, 14), 'middleDark': middle, '_bodyPattern': body_pattern})
     assert process.wait() == 0, 'Video decoding failed'
     assert body_pattern is not None and 655 <= sum(body_pattern) <= 659, 'Recording must end on the scrolled fixture root'
-    # Counts alone can coincide during native snapshot scaling. Require the
-    # same normal-area glyph positions, allowing a few compression edge pixels.
     stable = [frame for frame in stable
               if sum(a != b for a, b in zip(frame.pop('_bodyPattern'), body_pattern)) <= 12]
     assert len(stable) >= 50, 'Insufficient fully-visible scrolled root frames'

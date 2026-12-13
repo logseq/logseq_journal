@@ -1,8 +1,5 @@
 open Pure_reducer_bad_case_support
 
-(* Scenario: Snapshot progress arrives when no snapshot download owns the event.
-   The reducer must ignore it without effects, then still accept authentication
-   and start catalog discovery. *)
 let run () =
   let origin = initial () in
   let event =

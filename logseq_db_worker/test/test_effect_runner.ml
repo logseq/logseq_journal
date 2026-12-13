@@ -518,7 +518,6 @@ let asset_sync_config () =
   let limits=Sync.limits ~maximum_response_bytes:1024 ~maximum_artifact_bytes:1024 ~submission_batch_size:1 |> Result.get_ok in
   Sync.config ~managed_sync_origin:(Uri.of_string "https://api.logseq.io") ~limits |> Result.get_ok
 ;;
-(* Scheduling failures belong to the effect runner, not the pure reducer. *)
 let test_worker_schedule_failure_completes
     ?(failure=Unix.Unix_error (Unix.EACCES, "fork", "PRIVATE_SYNTHETIC_PAYLOAD"))
     ?(expected_source="io-permission") ?(expected_reason="resourceFailed") () =
@@ -828,8 +827,6 @@ let picker_import support ordinal : Logseq_db_types.Asset_import.t =
   }
 ;;
 
-(* Local staging publication and lease ownership live in the runner, not the
-   transfer reducer. Exercise real cache pressure and filesystem failures. *)
 let test_wrapped_local_asset_fallback mode () =
   with_asset_bridge ~asynchronous:true ~pending_budget_bytes:32L (fun fixture ->
     let module Transfer=Logseq_sync_pure_reducer.Asset_transfer in
@@ -973,8 +970,6 @@ let cancelled_stage_output deliver_first () =
       (durable = None))
 ;;
 
-(* Only this actual interpreter can establish that source recovery opens an
-   existing SQLite file read-only and never stages, acquires, or replays work. *)
 let test_import_input_readonly_recovery_and_proof_ack () =
   with_asset_bridge(fun fixture->
     let module P=Logseq_db_types.Asset_import.Pure_intent in
@@ -1094,8 +1089,6 @@ let test_scope_close_keeps_live_staged_lease () =
     Alcotest.(check bool) "close retries after physical lease release" true(retried=Ok Sync.Asset_unit))
 ;;
 
-(* Physical cache/lease ownership is outside Core.step; exercise the real Sync
-   storage owner through the Worker interpreter, not an injected successful ACK. *)
 let test_host_scope_settlement_preserves_live_lease () =
   with_asset_bridge ~asynchronous:true ~asynchronous_io:true(fun fixture->
     let source=picker_import fixture.support 961 in
@@ -1112,11 +1105,6 @@ let test_host_scope_settlement_preserves_live_lease () =
     Alcotest.(check bool) "settled retired file is removed" false(Sys.file_exists path))
 ;;
 
-(* The bounded actor queue is outside Core.step. Fill it inside the registered
-   snapshot callback before automatic host follow-up; the consumer must not wait
-   for itself to make room. All data and account identities are isolated. *)
-(* Migrated existing physical after-listen initial-snapshot race. The public Db
-   owner executes the real read/cleanup; only unrelated Sync transport is absent. *)
 let test_observation_release_waits_for_initial_snapshot () =
   let module Db=Logseq_db_worker in
   let module Fixture=Test_support in
@@ -1174,8 +1162,6 @@ let test_observation_release_waits_for_initial_snapshot () =
           dispatcher_capacity=256;wire_batch_max_bytes=262144}in
         let session=F.session ~binding ~graph:scope.graph_id ~account:scope.account.account_generation
           ~lifecycle:scope.account.lifecycle_generation ~generation:scope.graph_generation ~scope:owner ~asset_scope:scope ~limits in
-        (* Timeline receipts and positions belong to the physical snapshot owner,
-           which cannot be exercised through Core.step alone. *)
         let module Timeline = Read.Timeline in
         let budget = Read.read_budget session ~maximum_items:1 ~maximum_bytes:16384 |> Result.get_ok in
         let run : type a. a Read.query -> a = fun query ->
@@ -1303,8 +1289,6 @@ let test_observation_release_waits_for_initial_snapshot () =
         require (Option.is_none (Timeline.coverage preview.receipt) &&
           Rrbvec.to_list preview.items = Rrbvec.to_list (read_roots preview_query).items)
           "direct preview still has the same items and no coverage receipt";
-        (* Slot reconstruction is performed by the physical snapshot reader,
-           not Core.step, so exercise it through the existing public Db fixture. *)
         let missing=Fixture.mutation_uuid 29001 in
         let lookup=Read.Asset_descriptors [missing; missing] in
         let lookup_read=F.pack_query
@@ -1466,7 +1450,7 @@ let test_asset_io_barrier_does_not_block_serial_submit () =
       let _,later=issue barrier_state "later-unrelated-stage"
         (Sync.Stage_asset_file{operation=later_source.operation;file_type=later_source.file_type;source_file=later_source.source_file}) in
       Sync_runner.submit runner later;
-      (Queue.take tasks)(); (* actual first source finishes; later source stays queued *)
+      (Queue.take tasks)();
       let barrier_finished=ref false in
       if not(Queue.is_empty tasks) then (
         let task=Queue.take tasks in
@@ -1614,8 +1598,6 @@ let test_discarded_retain_retries_real_storage_cleanup () =
     Alcotest.(check bool) "actual retry removes the retired staging bytes" false(Sys.file_exists path))
 ;;
 
-(* The public pure cleanup owner correctly queues both releases. Its state cannot
-   reproduce the interpreter's job finishing before queued physical IO starts. *)
 let test_asset_cleanup_snapshot_joins_queued_release () =
   with_asset_bridge ~asynchronous:true ~asynchronous_io:true(fun fixture->
     let source=picker_import fixture.support 87 in
@@ -1923,8 +1905,6 @@ let test_db_shutdown_accepts_late_staging_completion () =
              Eio.Fiber.yield ()))))
 ;;
 
-(* Pure reducers cannot execute filesystem cleanup or warning-output failures.
-   Reuse real public Runner staging cleanup with an unwritable stderr capability. *)
 let test_upload_checkpoint_io ?(closed_stderr = false) () =
   let module U = Logseq_db_worker_pure_reducer.Asset_upload in
   let module I = Logseq_db_types.Asset_upload_intent in
@@ -2173,8 +2153,6 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
           "import is durable before success"
           true
           (durable = Some prepared && prepared.phase = I.Prepared);
-        (* Worker import owns publishing the staged original. This exercises its
-           public prepare operation and the sealed Core/runner bridge. *)
         let normal_handle =
           match fixture_asset (Sync.Check_asset_cache (prepared.asset, prepared.version)) with
           | Sync.Asset_cached (Some handle) -> handle
@@ -2251,8 +2229,6 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
           "duplicate import never recopies picker source"
           1
           !stage_calls;
-        (* A real changed staged file fails in the sync interpreter before PUT;
-           the Worker must keep that reason while retaining Invalid_content. *)
         let uploading = I.advance prepared Local_committed |> Result.get_ok
           |> fun i -> I.advance i Uploading |> Result.get_ok in
         let { U.next = upload_state; effects = observe } =
@@ -2304,8 +2280,6 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
         Alcotest.(check bool) "exact active request keeps safe token source class" true
           (List.exists (fun detail -> Logseq_db_types.Failure_diagnostic.operation detail="assetUpload"
             && Logseq_db_types.Failure_diagnostic.source_class detail="io-permission") (failure_details !published));
-        (* Real transfer policy fans a terminal failure out to every consumer.
-           Every notice must be followed by the same current safe cause. *)
         let remote_asset = uuid 71 in
         let remote_version = Logseq_db_types.Asset_descriptor.version
           ~checksum:(String.make 64 'b') ~file_type:"png" |> Result.get_ok in
@@ -2484,8 +2458,6 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
           !bridge_requests
           !bridge_outputs;
         Alcotest.(check bool) "asset bridge exercised" true (!bridge_requests > 0);
-        (* Real malformed private checkpoint schema: optional preview stays None
-           while the current graph receives only a safe storage class. *)
         let db = Sqlite3.db_open checkpoint_path in
         Sqlite3.Rc.check (Sqlite3.exec db
           "DROP TABLE asset_upload_intents; CREATE TABLE asset_upload_intents (PRIVATE_COLUMN TEXT)");
@@ -2589,9 +2561,6 @@ let deletion_runtime_fixture ?deletion_case ?(journal_failure = false)
           incr destructive_requests;
           let deletion = Sync.asset_deletion_reference ~scope:context.scope ~retirement in
           if confirmation_failure then (
-            (* Preparation has already written the uncommitted receipt. Keep
-               it readable so the canonical rename can commit, but prevent
-               the receipt rewrite that confirms durability afterwards. *)
             let states = Filename.concat mirrors
                 (Filename.concat ".mirror-deletions"
                    (Filename.concat (G.Uuid.to_string first) "states")) in
@@ -2726,8 +2695,6 @@ let test_deletion_journal_failure_preserves_worker () = deletion_runtime_fixture
 let test_deletion_confirmation_failure_reports () =
   deletion_runtime_fixture ~confirmation_failure:true ~busy:false ()
 
-(* Producer mapping lives in the runner. Real cursor/format failures reach it
-   through the public reducer and database; no failed external result is injected. *)
 let authoritative_detail_cases =
   [ "empty", "[]", [ "stage=prepare"; "reason=empty-transaction"; "transaction=1" ]
   ; "top-level", "{}", [ "stage=prepare"; "reason=transaction-shape"; "type=map" ]
@@ -3499,9 +3466,6 @@ let test_authoritative_rejection_diagnostics ?tamper kind () =
                   @ if String.length payload > 30 then [ payload ] else []))))))
 ;;
 
-(* The pure reducer can consume an outbox notice, but cannot reproduce a missing
-   notice from the physical commit owner. Exercise that public runner boundary
-   against isolated synthetic mirrors, then drain its real events. *)
 let test_durable_commit_notifies_own_graph ~resident () =
   let module Mutation=Logseq_db_worker_contract.Worker_pure_mutation in
   let require condition message=Alcotest.(check bool) message true condition in
@@ -3732,8 +3696,6 @@ let test_durable_commit_during_protection ?(resident=false) mode () =
         require((Core.view !state).graph.phase=Core.Graph_open) "concurrent durable commit preserves attached graph"))))
 ;;
 
-(* The peer below models the conditional write and tx log at the socket
-   boundary. The Worker interprets every storage instruction against SQLite. *)
 let test_background_interruption interruption () =
   let module Protocol = Logseq_sync_pure_reducer.Sync_protocol in
   let module Mutation = Logseq_db_worker_contract.Worker_pure_mutation in
@@ -3796,8 +3758,6 @@ let test_background_interruption interruption () =
       let hold_submit = ref false and hold_failure = ref false in
       let plaintexts = Hashtbl.create 4 in
       let encrypt plaintext =
-        (* Encode a three-byte fixture token whose Base64 is four identical
-           digits, so the peer can echo the production Transit envelope. *)
         let index = Hashtbl.length plaintexts in
         let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" in
         Hashtbl.add plaintexts ("~b" ^ String.make 4 digits.[index]) plaintext;
@@ -4034,8 +3994,6 @@ let test_background_interruption interruption () =
           | `Ack_lost, Some (original_message, _) ->
             let retry, _, _ = submission foreground in
             check "uncertain retry retains the complete frozen batch" (retry = original_message);
-            (* The peer already advanced to one. The retry at zero only
-               receives Stale, leaving its authoritative log unchanged. *)
             from_peer foreground (Protocol.Server.Tx_reject
               { reason = Stale; t = Some one; checksum = None; success_tx_ids = []
               ; failed_tx_id = None; missing_block_uuids = []; error_detail = None; data = None })

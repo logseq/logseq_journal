@@ -307,8 +307,6 @@ let with_control f =
 
 let phase () = Lifecycle.phase control.lifecycle
 
-(* The caller holds the control mutex and publishes any dependent resources
-   before waking waiters. *)
 let advance event =
   let { Lifecycle.next; effects } = Lifecycle.step control.lifecycle event in
   control.lifecycle <- next;
@@ -440,8 +438,6 @@ let worker_loop environment =
         then (
           control.crash_requested <- false;
           failwith "Injected uncaught Worker Domain loop failure");
-        (* A shutdown can stop a client before this loop claims it. The session
-           still needs to settle startup and acknowledge that stop. *)
         let attachment = control.pending_attachment in
         control.pending_attachment <- None;
         attachment)
@@ -466,8 +462,6 @@ let worker_loop environment =
 ;;
 
 let worker_entrypoint () =
-  (* Wait for the spawner to publish the Domain handle before reporting any
-     backend activity or loop failure. *)
   with_control (fun () ->
     while phase () = Not_started do
       Condition.wait control.condition control.mutex

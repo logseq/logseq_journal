@@ -1,5 +1,3 @@
-(* JSON syntax validation shared by generated domain decoders. This traversal
-   knows no domain fields or variant tags. *)
 let validate json =
   let rec loop = function
     | [] -> Ok ()
@@ -40,8 +38,6 @@ let decode ?maximum_bytes parser json =
     Error "invalid JSON value"
 ;;
 
-(* Only exact producer-owned decoder identities are projected. Parser messages
-   may contain input values, so an unknown message is never copied to callers. *)
 let error_context ~fields message =
   match List.assoc_opt message fields with
   | Some context -> context

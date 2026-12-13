@@ -55,8 +55,6 @@ type recovery =
   ; next_cursor : Journal_graph_projection.block_cursor option
   }
 
-(* Loaded rows remain addressable for native List navigation.
-   Hidden placeholders remain available for updates without visible rows. *)
 type day_knowledge =
   { page : Journal_graph_projection.page
   ; block_count : int
@@ -267,8 +265,6 @@ let preserve_anchor (before : t) (state : t) =
 ;;
 
 let normalize_days (state : t) =
-  (* Apply parent visibility to point updates as well as projected pages.
-     Child count and status are deliberately not qualifying content. *)
   let removed = Hashtbl.create 8 in
   let candidates = Hashtbl.create 8 in
   let slots =
@@ -873,8 +869,6 @@ let refresh_chronological_feed (state : t) ~generation ~complete (feed : Journal
   | _ -> state
 ;;
 
-(* Today and the chronological prefix cover separate ranges. Refresh each
-   against its retained rows, then restore date order and the original UUID anchor. *)
 let refresh_feed (state : t) ~generation ~complete (feed : Journal_graph_projection.feed) =
   match state.pending, feed.prioritized_day with
   | Some (expected, Feed { cursor = None }), Some today when expected = generation ->
@@ -1523,9 +1517,6 @@ let apply_timeline_entry_page
         "The journal recovery returned a duplicate, oversized or nonadvancing page."
     else
     let entries = Rrbvec.append recovery.entries (Rrbvec.of_list page.entries) in
-    (* Each completion consumes one bounded packet. Staging is limited to the
-       already loaded prefix plus the requested next page and one final packet;
-       a deleted anchor cannot force a scan of the entire journal. *)
     let complete = Option.is_none page.continuation
       || Rrbvec.length entries >= recovery.target_count in
     if not complete
@@ -1987,8 +1978,6 @@ let observe_visible_range (state : t) ~first_index ~last_exclusive =
   }
 ;;
 
-(* Content rendering consumes slots/date/errors. Scroll commands have an
-   independent mounted subscription; demand and recovery do not rebuild rows. *)
 let equal_presentation (left : t) (right : t) =
   left == right
   || (left.slots == right.slots
@@ -2007,9 +1996,6 @@ let retired ~before ~after =
   if before.slots == after.slots && before.days == after.days then
     Rrbvec.empty, Rrbvec.empty
   else (
-    (* Same-position point updates share every unchanged slot. Only changed
-       entries need identity tables; structural insertions/removals use a
-       linear transient index instead of rebuilding persistent maps. *)
     let old_entries = Hashtbl.create 8 and new_entries = Hashtbl.create 8 in
     let add entries (entry:Journal_graph_projection.timeline_entry) =
       Hashtbl.replace entries (Journal_model.id entry.block) entry in

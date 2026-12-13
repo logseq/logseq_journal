@@ -56,13 +56,9 @@ static _Atomic(journal_background_wakeup_callback) background_wakeup = NULL;
 static journal_background_outcome_callback background_outcome = NULL;
 
 static void report_ocaml_exception(const char *where, int reason) {
-  /* Exception text may contain credentials, paths or graph content. The return
-     code reaches the native host, which can report failure without a patch. */
   fprintf(stderr, "journal_lui_bridge: operation=%s code=ocamlCallbackFailed reason=%d\n", where, reason);
 }
 
-/* Only the OCaml owner's exact allowlist is queried. Never format an exception
-   or copy its body into the diagnostic channel. Classification itself may fail. */
 static int classify_exception(value result) {
   const value *classify = caml_named_value("journal_ocaml_classify_exception");
   if (classify == NULL) return 2;
@@ -599,7 +595,6 @@ LUI_EXPORT int64_t lui_ocaml_root_node(void) {
   return node;
 }
 
-/* ---- Journal-specific entries ---- */
 
 /* Forwards a journal extension event: node id, extension event name, and a
    JSON object of wire values decoded by the OCaml side. */
@@ -637,7 +632,6 @@ LUI_EXPORT int32_t journal_ocaml_pump(void) {
   return release_and_deliver(response);
 }
 
-/* Host -> OCaml LJP2/LJF1 envelopes (binary safe). */
 static int32_t deliver_platform(const char *name, const char *data,
                                 int32_t length) {
   if (length < 0 || (length > 0 && data == NULL)) { completed(operation_for(name),4); return 0; }
@@ -676,7 +670,6 @@ LUI_EXPORT int32_t journal_ocaml_platform_failure(const char *data,
   return deliver_platform("journal_ocaml_platform_failure", data, length);
 }
 
-/* Host-installed callbacks for OCaml -> host delivery. */
 LUI_EXPORT void journal_ocaml_set_wakeup_callback(
     journal_wakeup_callback callback) {
   wakeup_callback = callback;

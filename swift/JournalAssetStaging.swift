@@ -6,7 +6,7 @@ actor JournalAssetStaging {
 
   nonisolated static func discard(_ file: URL) {
     do { try FileManager.default.removeItem(at: file) }
-    catch let error as CocoaError where error.code == .fileNoSuchFile { } // Idempotent cleanup.
+    catch let error as CocoaError where error.code == .fileNoSuchFile { }
     catch {
       let reason = JournalAssetDiagnostic.classify(error, stage: .cleanup)
       Logger(subsystem: "com.logseq.journal", category: "cleanup")

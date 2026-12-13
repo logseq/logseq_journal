@@ -16,7 +16,6 @@ enum JournalCognitoError: String, Error, Equatable, Sendable, Codable, Localized
   }
 }
 
-/// Producer-owned tags and numbers only; never retains external error strings.
 struct JournalAccountDiagnostic: Equatable, Sendable {
   enum Source: String, Codable {
     case keychainLoad, keychainSave, keychainAdd, keychainClear, legacyClear, browser
@@ -61,7 +60,6 @@ struct JournalAccountDiagnostic: Equatable, Sendable {
       }
       var result: [Self] = []
       var current: NSError? = error as NSError
-      // The limit also bounds malformed/cyclic NSUnderlyingErrorKey chains.
       while let native = current, result.count < 4 {
         let kind: Kind
         switch native.domain {
@@ -105,7 +103,6 @@ struct JournalCognitoFailure: Error, Equatable, Sendable, LocalizedError {
   }
 }
 
-/// Only bounded diagnostic metadata crosses the native account boundary.
 struct JournalAccountIssue: Error, Equatable, Sendable, LocalizedError {
   enum Kind: String, Codable { case unsupportedFormat, corruptBinding, secureStorageUnavailable, network, signInRequired, accountChangeBlocked, unavailable }
   enum Stage: String { case bindingRead, bindingWrite, identityLookup }
@@ -206,7 +203,6 @@ struct JournalLocalAccount: Equatable, Sendable {
   }
 }
 
-/// Serializes complete proposals, including their admission/undo, without parking UI.
 @MainActor final class JournalAccountStoreAccess {
   @MainActor private final class Lease {
     var released = false
@@ -227,7 +223,6 @@ struct JournalLocalAccount: Equatable, Sendable {
   }
 }
 
-/// Native capabilities behind the existing OCaml application protocol.
 @MainActor final class JournalPlatformServices {
   enum Failure: Error { case authenticationRequired, unavailable, invalidBinding }
   let auth: any JournalAuthCapability
@@ -283,8 +278,6 @@ struct JournalLocalAccount: Equatable, Sendable {
       catch { bindingFailure = error }
       try validateCompletion(generation)
       if let failure = bindingFailure { accountIssue = .classify(failure, stage: .bindingRead) }
-      // A rejected advisory record is never an identity authority. OAuth still
-      // verifies the current account; inaccessible storage is never overwritten.
       let user: String?
       do { user = try await auth.currentUserID() }
       catch {
@@ -311,8 +304,6 @@ struct JournalLocalAccount: Equatable, Sendable {
         } catch {
           try validateCompletion(generation)
           accountIssue = .classify(error, stage: .bindingWrite)
-          // A rebuild must commit before recovery is reported complete. Existing
-          // valid bindings remain advisory and preserve normal online behavior.
           if bindingFailure != nil { throw error }
           proposal = nil
         }
@@ -320,8 +311,6 @@ struct JournalLocalAccount: Equatable, Sendable {
           try validateCompletion(generation)
           try validateGraphAccount(user)
         } catch {
-          // Keep the proposal isolated until its exact previous bytes are restored.
-          // Never publish this identity or clear an error from a newer generation.
           do { try await proposal?.reject() }
           catch {
             try validateCompletion(generation)
@@ -335,7 +324,6 @@ struct JournalLocalAccount: Equatable, Sendable {
         preparedUserID = user
         return response
       }
-      // Absence of a new SDK session is not an explicit account sign-out.
       if binding != nil || bindingFailure != nil || preparedUserID != nil || timelinePresented {
         if bindingFailure == nil { accountIssue = JournalAccountIssue(kind: .signInRequired, stage: .identityLookup) }
         throw Failure.authenticationRequired
@@ -353,8 +341,6 @@ struct JournalLocalAccount: Equatable, Sendable {
       }
       let token = try await auth.freshIDToken()
       try validateCompletion(generation)
-      // Startup can present its retained graph while token retrieval suspends.
-      // Admit the latest graph account before releasing this token to the worker.
       if timelinePresented {
         let user = try await auth.currentUserID()
         try validateCompletion(generation)
@@ -370,8 +356,6 @@ struct JournalLocalAccount: Equatable, Sendable {
       signingOut = true
       defer { signingOut = false }
       try await auth.signOut()
-      // Once native sign-out succeeds, finish its local cleanup even if the
-      // requesting runtime has gone away. The bridge fences the eventual reply.
       try await account.clear()
       timelinePresented = false
       onlineAllowed = false
@@ -381,8 +365,6 @@ struct JournalLocalAccount: Equatable, Sendable {
     case .terminationReady:
       return .terminationReady
     case .copyText:
-      // Clipboard requests are intercepted by JournalApplicationPlatform before
-      // reaching services.
       throw Failure.unavailable
     }
   }
@@ -420,7 +402,6 @@ struct JournalLocalAccount: Equatable, Sendable {
     try Task.checkCancellation()
     guard !signingOut else { throw Failure.unavailable }
     guard onlineAllowed else { throw Failure.unavailable }
-    // Account binding is advisory; native credentials remain independently usable.
     try validateCompletion(generation)
   }
 

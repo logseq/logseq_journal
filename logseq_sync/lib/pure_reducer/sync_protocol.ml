@@ -279,7 +279,6 @@ module Wire = struct
   [@@deriving yojson]
 end
 
-(* External input has readers only; owned output keeps the closed Wire codecs. *)
 module External_input = struct
   type header = { kind : string [@key "type"] } [@@deriving of_yojson { strict = false }]
 
@@ -347,8 +346,6 @@ module External_input = struct
   type baseline = { t : int64 } [@@deriving of_yojson { strict = false }]
 end
 
-(* Structural checks preserve the public safe diagnostics. They never construct
-   protocol values: every record is decoded by its generated Wire codec. *)
 type shape =
   | Text of int
   | Nullable_text of int
@@ -865,7 +862,6 @@ let encode_client_message message =
   encode decode_client_message (client_message_json message)
 ;;
 
-(* The external reader is never used as the field-set validator for output. *)
 let validate_server_output json =
   let context = { direction = Server; message_type = None } in
   let check decoder =

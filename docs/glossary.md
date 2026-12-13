@@ -1,8 +1,7 @@
-# Repository Glossary
+# Repository glossary
 
-This glossary defines the terms used most often in this repository. It describes
-the current architecture and public vocabulary; the `.mli` files under each
-package's `spec/` or `lib/` directory remain the authoritative API definitions.
+The `.mli` files under each package's `spec/` or `lib/` directory define its
+public API.
 
 ## Repository map
 
@@ -47,9 +46,8 @@ form trees through their parent relationships.
 ### Bonsai
 
 The incremental OCaml framework used to model application state and derive the
-widget tree. `bonsai_flutter` connects Bonsai computations to Flutter widgets and
-Worker services; it is a framework dependency, not a package owned by this
-repository.
+widget tree. The external `bonsai_flutter` dependency connects Bonsai
+computations to Flutter widgets and Worker services.
 
 ### Bootstrap
 
@@ -101,8 +99,8 @@ boundaries identify graph objects by UUID.
 ### Day feed
 
 The App's bounded presentation of one journal page and its top-level timeline
-entries. Multiple day feeds form the journal timeline; continuation cursors load
-more entries or days without retaining an unbounded widget list.
+entries. Multiple day feeds form the journal timeline. The App uses continuation
+cursors to load more entries or days without retaining an unbounded widget list.
 
 ### E2EE
 
@@ -116,8 +114,8 @@ A **wrapped graph key** is encrypted key material persisted by the platform; a
 
 An operation requested by a pure reducer but executed outside it, such as network
 I/O, storage access, cryptography, a timer, or a Worker database operation.
-Request effects carry tickets, and effects carry lifecycle scopes so stale
-completions can be rejected.
+Request effects carry tickets. Effects carry lifecycle scopes so the reducer can
+reject stale completions.
 
 ### Effect runner
 
@@ -135,21 +133,20 @@ cryptography. Most product behavior and state policy remains in OCaml.
 
 A token for a lifecycle identity, such as an account, graph, connection, logical
 database, presentation, or mirror incarnation. Reopening or replacing the owned
-resource changes its generation, allowing work from the previous incarnation to
-be fenced off. A generation is not a change counter within the same incarnation;
-that role belongs to a revision.
+resource changes its generation. The new generation excludes work tied to the
+previous one. A revision tracks changes within a generation.
 
 ### Graph
 
 A Logseq knowledge base containing pages, blocks, properties, references, and
-schema metadata. A **managed graph** is the Sync catalog description of a graph:
-its UUID, display name, schema, and encryption flag.
+schema metadata. The Sync catalog describes a **managed graph** by its UUID,
+display name, schema, and encryption flag.
 
 ### Journal day
 
-The integer date key stored on a journal page. Application code converts it to
-and from display dates using `Journal_time` and `Journal_calendar`; it is not a
-Unix timestamp.
+The integer date key stored on a journal page. The App uses `Journal_time` and
+`Journal_calendar` to convert between this key and the date it shows. The key
+does not encode a Unix timestamp.
 
 ### Journal page
 
@@ -208,8 +205,8 @@ history, and blocked.
 
 The graph operations that preserve Logseq's hierarchical block invariants,
 including block insertion, editing, subtree deletion, child lookup, ordering,
-references, and task-status changes. Public local writes expose a deliberately
-small set of semantic outliner operations.
+references, and task-status changes. Public local writes expose a small set of
+semantic outliner operations.
 
 ### Page
 
@@ -226,23 +223,23 @@ state:
 Projection(A, O) = apply active normalized effects from O over A
 ```
 
-The projection is a meaning, not a second retained DataScript database. A
-**projection revision** advances exactly when a committed operation changes a
-public logical read result. `Journal_graph_projection` uses the same general word
-for the separate App-layer conversion from graph records to journal presentation
-models; it does not own the Overlay DB projection.
+Overlay DB exposes the combined result through logical reads without retaining a
+second DataScript database. A **projection revision** advances exactly when a
+committed operation changes a public logical read result.
+`Journal_graph_projection` converts graph records to journal presentation
+models in the App. Overlay DB owns the logical projection.
 
 ### Pure reducer
 
 A deterministic state machine whose `step` function maps current state plus an
-event to next state plus instructions. Reducers own lifecycle and Sync policy but
-perform no I/O directly, which makes transition behavior independently testable.
+event to next state plus instructions. Reducers own lifecycle and Sync policy.
+They perform no I/O, so tests can exercise transitions without running effects.
 
 ### Rebase
 
 Re-evaluation of pending local intent after new authoritative history is applied.
-Queued mutations may be deterministically replanned; incompatible mutations are
-blocked rather than silently changing their meaning.
+Rebase may deterministically replan queued mutations. Incompatible mutations
+remain blocked, which preserves their original meaning.
 
 ### Revision
 
@@ -261,7 +258,7 @@ a block, page, or scope revision.
 
 ### Snapshot
 
-This word has three deliberate uses:
+Journal uses the term in three ways:
 
 - A **logical snapshot** is a short-lived read lease pinning one coherent pair of
   authoritative and outbox roots at a snapshot version.
@@ -270,8 +267,8 @@ This word has three deliberate uses:
 - A **Sync presentation snapshot** is the pure Sync reducer's UI-readable summary
   of phase, catalog, selected graph, startup state, and last error.
 
-Logical snapshots must be released. Snapshot artifacts are parsed and validated
-in staging before atomic activation.
+Release logical snapshots after use. Bootstrap parses and validates snapshot
+artifacts in staging before atomic activation.
 
 ### Structure interest
 
@@ -284,8 +281,8 @@ bounded structures to read again.
 
 An ordered, bounded group of protected local transactions sent to the Sync
 server. The batch has an opaque ID and a `t_before` server cursor. The server may
-apply it only against the expected cursor, preventing an uncertain retry from
-silently executing against different history.
+apply it only against the expected cursor. A retry after an uncertain result
+cannot apply against different history.
 
 ### Sync token
 

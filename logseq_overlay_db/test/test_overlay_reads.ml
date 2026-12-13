@@ -1074,7 +1074,6 @@ let page_tree_preserves_valid_windows_and_snapshots database =
        Fun.protect
          ~finally:(fun () -> Database.release_snapshot current)
          (fun () ->
-            (* The remote page patch conflicts with the frozen delete footprint. *)
             verify current 64 [ 0, 0; 2, 1; 3, 2; 1, 0; 4, 0 ];
             (match
                Database.get_structure
