@@ -28,13 +28,7 @@ From the repository root:
 python3 .agents/skills/journal-background-wake-verification/scripts/check.py
 ```
 
-The command runs three checks:
-
-- TLC over `tla/JournalBackgroundWake.tla`, exhaustively checking one foreground exit and one background delivery through every ordering of the modeled ownership handoff. The model has 18 distinct states at the current abstraction.
-- `test/journal_background_test.exe`, proving the OCaml controller preserves a queued outcome's wake decision for expiration without consuming the outcome.
-- `tool/test_swiftui_services.py`, compiling the real Swift adapter/runtime against the isolated native fixture. Its `stale` and `consumed-stale` scenarios cover the queued/callback/consumed outcome races, and `outcomes` covers foreground-exit wake requests.
-
-Requirements: macOS with Xcode command line tools, Java 11 or newer, opam/dune dependencies already prepared for this repository, and network access only for the first pinned `tla2tools` download. The script uses a SHA-256-pinned copy of the TLA+ tools v1.7.4 distribution. In a linked worktree it tries the main checkout's `_opam` switch automatically; set `JOURNAL_OPAM_SWITCH` when using a differently prepared switch, or `TLA2TOOLS`/`JAVA` to use existing tool binaries.
+Requirements: macOS with Xcode command line tools, Java 11 or newer, opam/dune dependencies already prepared for this repository, and network access for the first `tla2tools` download. Set `JOURNAL_OPAM_SWITCH` when using a differently prepared switch, or `TLA2TOOLS`/`JAVA` to use existing tool binaries.
 
 ## Reading a failure
 
@@ -57,4 +51,4 @@ Covered implementation and harness files:
 - `test/journal_background_test.ml` — OCaml outcome/expiration harness.
 - `tool/test_swiftui_services.py` — executable harness entry point.
 
-When any covered file changes, run this skill. Move the synchronization commit forward only after confirming that the TLA+ states and actions still describe the implementation at the new commit. If they do not, update the model, this record, and the verification in the same PR. For maintenance after an unrechecked change, use `/maintain-formal-verification-skill`.
+Move the synchronization commit forward only after confirming that the TLA+ states and actions still describe the implementation at the new commit. If they do not, update the model, this record, and the verification in the same PR. For maintenance after an unrechecked change, use `/maintain-formal-verification-skill`.

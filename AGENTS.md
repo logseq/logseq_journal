@@ -12,7 +12,7 @@
 
 | Task | Read |
 | --- | --- |
-| Apple build, dependency cache or native provenance | [journal-build](.agents/skills/journal-build/SKILL.md); entry: `bash .agents/skills/journal-build/scripts/build_journal_apple.sh --help` |
+| Apple build, dependency cache or native provenance | [journal-build](.agents/skills/journal-build/SKILL.md) |
 | Requested or independent review | [journal-code-review](.agents/skills/journal-code-review/SKILL.md) |
 | Simulator interaction, screenshots or GUI acceptance | [testing-ios-simulator](.agents/skills/testing-ios-simulator/SKILL.md) |
 | Choose final checks for any change | [validation scope](.agents/skills/journal-code-review/references/validation.md#final-validation) |
