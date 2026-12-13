@@ -133,8 +133,9 @@ let test_headless_and_ui () =
       check "unknown task has no expiration wake" (Background.expire background ~task_id:2L = None);
       let wake = Background.expire background ~task_id:1L in
       check "live task returns a retry" (wake = Some (After_seconds 300));
+      check "queued outcome retains its expiration wake" (Background.expire background ~task_id:1L = wake);
       outcome ?next_wake:wake 1L System_expired;
-      check "retired task has no expiration wake" (Background.expire background ~task_id:1L = None);
+      check "consumed outcome has no expiration wake" (Background.expire background ~task_id:1L = None);
       check "reject duplicate task" (not (deliver 1L));
       check "no duplicate outcome" (Background.take_outcome background = None);
       Atomic.set hold_binding false;

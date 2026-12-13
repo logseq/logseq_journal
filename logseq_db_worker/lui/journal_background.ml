@@ -338,6 +338,16 @@ let deliver t ~task_id =
     true)
 ;;
 
+let queued_wake t task_id =
+  Queue.fold
+    (fun found (outcome : outcome) ->
+      match found with
+      | Some _ -> found
+      | None when outcome.task_id = task_id -> Some outcome.next_wake
+      | None -> None)
+    None t.outcomes
+;;
+
 let expire t ~task_id =
   if t.stopped then None
   else (
@@ -349,7 +359,7 @@ let expire t ~task_id =
       in
       interrupt t delivery reason;
       Some (snd (decision reason))
-    | _ -> None)
+    | _ -> queued_wake t task_id)
 ;;
 
 let stop t =

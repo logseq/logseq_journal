@@ -48,7 +48,9 @@ val recommended_next_wake : t -> next_wake
 val deliver : t -> task_id:int64 -> bool
 
 (** Interrupts the live delivery with this ID and returns the same wake decision
-    as its queued outcome. [None] means the ID has no live delivery. *)
+    as its queued outcome. If the delivery has already finished but its outcome
+    is still queued, returns that outcome's wake decision without consuming it.
+    [None] means the ID has neither a live delivery nor a queued outcome. *)
 val expire : t -> task_id:int64 -> next_wake option
 
 val pump : t -> unit

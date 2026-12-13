@@ -50,9 +50,10 @@ enum journal_background_expiration_result {
 };
 
 /* Synchronously returns the retry delay (seconds) or CANCEL_WAKE for the live
-   delivery. IGNORED means there is no matching live delivery. iOS expiration
-   cannot await the outcome queue before acknowledging the system task. An
-   accepted delivery still queues one outcome for executor retirement and audit. */
+   delivery or its still-queued outcome. IGNORED means there is neither a
+   matching live delivery nor a queued outcome. iOS expiration cannot await the
+   outcome queue before acknowledging the system task. An accepted delivery
+   still queues one outcome for executor retirement and audit. */
 int32_t journal_ocaml_background_expire(int64_t task_id);
 void journal_ocaml_background_pump(void);
 
