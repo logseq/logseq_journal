@@ -583,7 +583,15 @@ let test_initial_feed_refresh_supersedes_pending_pagination () =
   in
   require
     (Timeline.pending_request refreshing = Some (3L, Timeline.Feed { cursor = None }))
-    "a foreground refresh did not supersede obsolete pagination"
+    "a foreground refresh did not supersede obsolete pagination";
+  let replacement = feed ~more:true [ day_feed 20260809 "Today" [ first ] ] in
+  let check_paging state =
+    require
+      (Timeline.next_request state = Some (Timeline.Feed { cursor = replacement.continuation }))
+      "visible older days stalled after feed replacement"
+  in
+  check_paging (Timeline.refresh_feed refreshing ~generation:3L ~complete:true replacement);
+  check_paging (Timeline.apply_feed refreshing ~generation:3L replacement)
 ;;
 
 let test_prepend_first_today_entry_before_older_days () =

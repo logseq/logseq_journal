@@ -711,14 +711,13 @@ let apply_feed_dates (state : t) ~generation feed =
          slots = Rrbvec.of_list projected
        ; visible_first = 0
        ; visible_last_exclusive = min initial_visible_count (List.length projected)
-       ; visible_demand = None
        ; pending = None
        }
        |> normalize_days
        |> prune_days
      | None ->
        let slots = Rrbvec.of_list projected in
-       { state with slots; visible_demand = None; pending = None } |> finish_change before
+       { state with slots; pending = None } |> finish_change before
      | Some expected_cursor ->
        let request = Feed { cursor = Some expected_cursor } in
        let state =
@@ -869,7 +868,6 @@ let refresh_chronological_feed (state : t) ~generation ~complete (feed : Journal
             slots = Rrbvec.append prefix suffix
           ; days
           ; pending = None
-          ; visible_demand = None
           }
           |> finish_change state))
   | _ -> state
@@ -2091,6 +2089,15 @@ let complete_scroll state ~token ~outcome =
 ;;
 
 let step state event =
+  let refresh_visible_demand updated =
+    match state.pending, updated.pending, state.visible_demand with
+    | Some (_, Feed { cursor = None }), None, Some _ ->
+      observe_visible_range
+        updated
+        ~first_index:updated.visible_first
+        ~last_exclusive:updated.visible_last_exclusive
+    | _ -> updated
+  in
   let resume_after_completion updated =
     match state.pending, updated.pending with
     | Some _, None -> continue_jump updated
@@ -2102,9 +2109,9 @@ let step state event =
     | Set_today { today } -> set_today state ~today
     | Begin_request { generation; request } -> begin_request state ~generation request
     | Apply_feed { generation; feed } ->
-      resume_after_completion (apply_feed state ~generation feed)
+      apply_feed state ~generation feed |> refresh_visible_demand |> resume_after_completion
     | Refresh_feed { generation; complete; feed } ->
-      refresh_feed state ~generation ~complete feed
+      refresh_feed state ~generation ~complete feed |> refresh_visible_demand
     | Apply_timeline_entry_page { generation; value } ->
       resume_after_completion (apply_timeline_entry_page state ~generation value)
     | Fail_feed_request { generation } -> fail_feed_request state ~generation
