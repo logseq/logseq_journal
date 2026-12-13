@@ -5488,13 +5488,64 @@ let timeline_member_offset scope version = function
      | _ -> Error (Types.Invalid_read_request "timeline member position belongs to another query"))
 ;;
 
+let timeline_tree_cache database =
+  { hydration = hydration_cache ~index_idents:false database
+  ; entities = Hashtbl.create 64
+  ; fields = Hashtbl.create 64
+  ; authoritative_candidates = Hashtbl.create 64
+  ; logical_candidates = Hashtbl.create 64
+  }
+;;
+
+let compare_timeline_candidates left right =
+  match String.compare left.tree_order right.tree_order with
+  | 0 -> Graph.Uuid.compare left.tree_uuid right.tree_uuid
+  | c -> c
+;;
+
+let timeline_root_prefix snapshot parent ~count =
+  let database = Option.get snapshot.authoritative_database in
+  if count > maximum_read_page_size
+     || not (Datascript.Schema.schema_attr_is_avet_accessible database.schema "block/order")
+  then None
+  else
+    Option.bind (entity_of_uuid database parent) (fun entity ->
+      let members = Hashtbl.create 64 in
+      let examined =
+        Datascript.datoms database Datascript.Avet ~a:"block/parent" ~v:(Datascript.Ref entity) ()
+        |> Seq.take (maximum_cursor_offset + 1)
+        |> Seq.fold_left (fun n (d : Datascript.datom) ->
+          Hashtbl.replace members d.e ();
+          n + 1) 0
+      in
+      if examined <= maximum_read_page_size || examined > maximum_cursor_offset then None
+      else
+        let cache = timeline_tree_cache database in
+        let candidate (d : Datascript.datom) =
+          if not (Hashtbl.mem members d.e) then None
+          else
+            Option.bind (cached_uuid_of_entity database cache.hydration d.e) (fun uuid ->
+              Hashtbl.replace cache.entities (Graph.Uuid.to_string uuid) (Some d.e);
+              match authoritative_tree_candidate snapshot cache uuid with
+              | Some candidate when Graph.Uuid.equal candidate.tree_parent parent -> Some candidate
+              | _ -> None)
+        in
+        let prefix =
+          Datascript.datoms database Datascript.Avet ~a:"block/order" ()
+          |> Seq.take examined
+          |> Seq.filter_map candidate
+          |> Seq.take (count + 1)
+          |> List.of_seq
+        in
+        match List.rev prefix with
+        | next :: last :: _ when List.length prefix = count + 1 && next.tree_order <> last.tree_order ->
+          Some (Rrbvec.of_list prefix |> Rrbvec.sort compare_timeline_candidates)
+        | _ -> None)
+;;
+
 let timeline_direct_candidates ?(charge = fun _ -> ()) ~truncate snapshot parent =
         let database = Option.get snapshot.authoritative_database in
-        let cache =
-          { hydration = hydration_cache ~index_idents:false database
-          ; entities = Hashtbl.create 64; fields = Hashtbl.create 64
-          ; authoritative_candidates = Hashtbl.create 64; logical_candidates = Hashtbl.create 64 }
-        in
+        let cache = timeline_tree_cache database in
         let identities = Hashtbl.create 64 in
         let examined = ref 0 in
         let remember uuid = Hashtbl.replace identities (Graph.Uuid.to_string uuid) uuid in
@@ -5535,10 +5586,7 @@ let timeline_direct_candidates ?(charge = fun _ -> ()) ~truncate snapshot parent
             |> Rrbvec.filter_map (fun uuid -> match logical_tree_candidate snapshot cache uuid with
               | Some candidate when Graph.Uuid.equal candidate.tree_parent parent -> Some candidate
               | _ -> None)
-            |> Rrbvec.sort (fun left right ->
-              match String.compare left.tree_order right.tree_order with
-              | 0 -> Graph.Uuid.compare left.tree_uuid right.tree_uuid
-              | c -> c))
+            |> Rrbvec.sort compare_timeline_candidates)
 ;;
 
 let timeline_direct_members ?(preview_fallback=false) snapshot scope ~parent ~limit ~after =
@@ -5552,9 +5600,19 @@ let timeline_direct_members ?(preview_fallback=false) snapshot scope ~parent ~li
         else Ok parent_version) in
       Result.bind version (fun version ->
       Result.bind (timeline_member_offset scope version after) (fun offset ->
-        let candidates = match timeline_direct_candidates ~truncate:false snapshot parent with
-          | None when preview_fallback -> timeline_direct_candidates ~truncate:true snapshot parent
-          | result -> result in
+        let prefix =
+          match scope, snapshot.outbox with
+          | Page_roots _, Some [] -> timeline_root_prefix snapshot parent ~count:(offset + limit)
+          | _ -> None
+        in
+        let candidates =
+          match prefix with
+          | Some _ -> prefix
+          | None ->
+            match timeline_direct_candidates ~truncate:false snapshot parent with
+            | None when preview_fallback -> timeline_direct_candidates ~truncate:true snapshot parent
+            | result -> result
+        in
         match candidates with
         | None -> Error Types.Read_limit_exceeded
         | Some candidates ->
