@@ -1,8 +1,8 @@
 # Journal iOS release
 
-Journal is a native iPhone target: `TARGETED_DEVICE_FAMILY=1`, final
-`UIDeviceFamily=[1]`. Keep the existing iPhone orientations. This does not prohibit
-iPad compatibility-mode installation.
+Journal targets iPhone with `TARGETED_DEVICE_FAMILY=1` and a final
+`UIDeviceFamily=[1]`. Keep the existing iPhone orientations. Users can still
+install Journal on iPad in compatibility mode.
 
 ## Supported path and limits
 
@@ -34,18 +34,18 @@ The release driver keeps a UTF-8 locale if one is configured and sets
 Set `LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8` before running lanes directly if
 Fastlane reports `invalid byte sequence in US-ASCII` while reading Xcode output.
 
-The following variables denote **operator-selected external paths**, not defaults:
-`RELEASE_DIR` for a new release, `RELEASE_CACHE` for an exclusively owned reusable
-cache, `RELEASE_STATE` for durable attempt history, `DEVICE_RECEIPT` and
-`LUI_PACKAGE` for existing verified inputs. All generated outputs stay outside
-the repository. Preserve old packages and attempt records. Use an unused release
-directory; serialize access to each cache.
+Choose external paths for the release variables. Use `RELEASE_DIR` for a new
+release, `RELEASE_CACHE` for an exclusively owned reusable cache, and
+`RELEASE_STATE` for durable attempt history. Set `DEVICE_RECEIPT` and
+`LUI_PACKAGE` to existing verified inputs. Keep generated outputs outside the
+repository. Preserve old packages and attempt records. Use an unused release
+directory and serialize access to each cache.
 
-TestFlight build numbers use `yyyymmddXXXX`: the UTC date followed by a
-zero-padded four-digit global sequence. The sequence is not date-scoped and does
-not reset; each release adds one to the latest sequence visible in App Store
-Connect, including legacy dotted build numbers such as `1.5877.91`. Generate it
-immediately before preparation and use the same value for every later lane:
+TestFlight build numbers use `yyyymmddXXXX`, the UTC date followed by a
+zero-padded four-digit sequence that continues across dates. Each release adds
+one to the latest sequence visible in App Store Connect, including legacy
+dotted build numbers such as `1.5877.91`. Generate the build number immediately
+before preparation and use the same value for every later lane:
 
 ```sh
 BUILD="$(bundle exec ruby fastlane/next_testflight_build_number.rb)"
@@ -57,14 +57,12 @@ suffix is exhausted.
 
 ### One-command TestFlight release
 
-`fastlane/release_testflight.sh` is the preferred operator entry when the intent
-is to publish the current `origin/main`. It requires a clean main checkout,
-verifies that checkout is still the remote main tip, generates the build number,
-runs prepare/archive/export, validates the exported IPA, re-checks the build
-sequence, source revision and IPA hash immediately before upload, then runs the
-automated publish lane. It intentionally refuses an existing `RELEASE_DIR` and a
-stale or dirty main checkout. It does not provision signing material or repair a
-keychain.
+To publish the current `origin/main`, run `fastlane/release_testflight.sh`. It
+requires a clean checkout at the remote main tip and an unused `RELEASE_DIR`.
+It generates the build number, runs the prepare, archive and export lanes, and
+validates the exported IPA. Before it runs the automated publish lane, it checks
+the build sequence, source revision and IPA hash again. It does not provision
+signing material or repair a keychain.
 
 ```sh
 MAIN_WORKTREE="$MAIN_WORKTREE" \
@@ -166,20 +164,21 @@ with Pilot, waits for processing, assigns only the internal **Logseq Team** grou
 and re-queries that assignment. It never selects all groups, invites testers,
 enables external testing or publishes to the App Store.
 
-Apple ID passwords are not sufficient for unattended group management: ASC web
-login requires interactive 2FA, and an app-specific password only authenticates
-the binary transporter. Provide a team App Store Connect API key with enough
-TestFlight/administration privilege through process environment variables, never
-lane arguments or files in Git:
+App Store Connect web login requires interactive two-factor authentication. An
+app-specific password only authenticates the binary transporter. For unattended
+group management, provide a team App Store Connect API key with enough
+TestFlight administration privileges. Supply it through these environment
+variables:
 
 - `JOURNAL_ASC_KEY_ID`
 - `JOURNAL_ASC_ISSUER_ID`
 - `JOURNAL_ASC_PRIVATE_KEY` (PEM content) or `JOURNAL_ASC_PRIVATE_KEY_BASE64`
 
-The key can be created in ASC under Users and Access → Integrations → App Store
-Connect API. Keep the downloaded `.p8` outside Git. The lane reads key material
-into the release process, uses fastlane's API-key transporter support and does
-not store it in a credential manager.
+Never pass the key in lane arguments or store it in Git. In App Store Connect,
+open Users and Access, select Integrations, then choose App Store Connect API to
+create the key. Keep the downloaded `.p8` outside Git. The lane reads the key
+into the release process and uses Fastlane's API-key transporter support without
+saving the key to a credential manager.
 
 ```sh
 bundle exec fastlane ios publish ipa:"$RELEASE_DIR/export/Journal.ipa" \
@@ -271,12 +270,13 @@ state directories merely to escape an uncertain result.
 
 ## Completion and distribution
 
-Track these separately: tool upload result; Apple's delivery UUID/receipt;
-processing Complete/Invalid; Missing Compliance or cleared compliance; and the
-specific group's Ready to Test/Testing state. Exit 0 alone is not success:
-Altool can print `ERROR:` with exit 0. Full sanitized multiline/structured errors
-are retained alongside the exit code. Never infer a password or ABI cause from
-a generic failure. Preserve the report, inspect Apple, then decide the next step.
+Record the upload result and Apple's delivery UUID or receipt. Track processing
+as Complete or Invalid, export compliance as Missing Compliance or cleared, and
+the group's testing state as Ready to Test or Testing. Check the tool result and
+its output because Altool can print `ERROR:` with exit 0. The uploader retains
+sanitized multiline and structured errors alongside the exit code. Preserve the
+report and check App Store Connect before taking another step. Never infer a
+password or ABI cause from a generic failure.
 
 `ios publish` waits for processing, assigns only the existing internal
 **Logseq Team** group (`3fcd1cd3-cafa-44e4-987d-47a752174c32`) and verifies the
