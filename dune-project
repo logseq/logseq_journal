@@ -120,6 +120,7 @@
  (name logseq_db_worker)
  (allow_empty)
  (depends
+  (base64 (= 3.5.2))
   (qcheck-core (>= 0.91))
   (stm_spec (= dev))
   (rrbvec (= dev))

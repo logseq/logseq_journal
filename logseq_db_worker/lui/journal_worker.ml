@@ -1698,6 +1698,7 @@ module Private = struct
   let metrics = metrics
   let request_stop = request_stop
   let request_stop_packed = request_stop_packed
+  let is_stopping = is_stopping
   let await_stopped = await_stopped
   let await_stopped_packed = await_stopped_packed
   let fail_unrecoverable = fail_unrecoverable

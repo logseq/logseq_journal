@@ -3624,7 +3624,9 @@ let storage_commit_retains_stage stage expected_reason () =
         | `Metadata -> { base with upsert_sync_metadata = fail }
         | `Outbox -> { base with replace_sync_outbox = fail }
         | `Mutation -> { base with upsert_mutation_receipts = fail }
-        | `Terminal -> { base with upsert_terminal_batch_receipts = fail } in
+        | `Terminal -> { base with upsert_terminal_batch_receipts = fail }
+        | `Commit ->
+          { base with commit = (fun () -> Result.bind (base.commit ()) fail) } in
       let metadata = Logseq_db_types.Sync_checkpoint.create
           ~graph_id:T.graph_uuid ~schema:Logseq_db_types.Graph_types.{ major=1; minor=0 }
           ~applied_server_t:(server_cursor_of_int 0) ~checksum:"0000000000000000"
@@ -3634,13 +3636,59 @@ let storage_commit_retains_stage stage expected_reason () =
         sync_outbox=(if stage=`Outbox then Some [] else None);
         mutation_receipts=(if stage=`Mutation then Some [] else None);
         terminal_batch_receipts=(if stage=`Terminal then Some [] else None) } in
-      match Storage.commit_batch callbacks batch with
+      match Storage.commit_batch_with_outcome callbacks batch with
       | Ok () -> Alcotest.fail "failed persistence stage was ignored"
-      | Error error ->
+      | Error (error, outcome) ->
+        let expected_outcome =
+          if stage = `Commit then Storage.No_rollback_proof else Before_commit_rolled_back
+        in
+        T.require (outcome = expected_outcome) "incorrect rollback proof";
         let diagnostic = Storage.diagnostic_error ~operation:"commitLocal" error
           |> D.decode |> Option.get in
         Alcotest.(check string) "failing commit stage" expected_reason (D.reason diagnostic);
         Alcotest.(check string) "underlying SQLite cause" "sqlite-full" (D.source_class diagnostic)))
+;;
+
+let rolled_back_writer_retries_physical_release () =
+  let module Storage = Logseq_db_storage.Logseq_sqlite_storage in
+  let module Session = Logseq_db_storage.Storage_session in
+  let module D = Logseq_db_types.Failure_diagnostic in
+  T.with_temp_directory "storage-retire-writer-" (fun directory ->
+    let path = Filename.concat directory "mirror.sqlite" in
+    T.copy_storage_fixture path;
+    let connection = Storage.open_database path |> Result.get_ok in
+    let base = Storage.connection_callbacks connection in
+    let release_blocked = ref true in
+    let released = ref false in
+    let callbacks =
+      { base with
+        upsert = (fun _ -> Error "SQLITE_FULL")
+      ; checkpoint = (fun () -> Error "SQLITE_IOERR")
+      ; close = (fun () ->
+          if !release_blocked then Error "SQLITE_BUSY"
+          else Result.map (fun () -> released := true) (base.close ()))
+      }
+    in
+    Fun.protect ~finally:(fun () -> if not !released then ignore (Storage.close base))
+      (fun () ->
+         let before = Storage.restore_database connection |> Result.get_ok in
+         let writer = Session.create ~tail:[] ~callbacks in
+         let staged = Session.stage_transact writer ~authoritative_before:before []
+           |> Result.get_ok in
+         T.require (Result.is_error (Session.commit_staged writer staged)) "expected a failed write";
+         T.require (Session.can_reopen_after_rollback writer) "expected rollback proof";
+         (match Session.retire_after_rollback writer with
+          | Error (Session.Persistence_failed encoded) ->
+            let diagnostic = D.decode encoded |> Option.get in
+            Alcotest.(check string) "release failure" "storageCloseFailed" (D.reason diagnostic)
+          | _ -> Alcotest.fail "blocked release must fail");
+         T.require (Session.can_reopen_after_rollback writer) "failed release lost rollback proof";
+         release_blocked := false;
+         Session.retire_after_rollback writer |> T.require_ok ~behavior:"retire rolled-back writer";
+         T.require !released "old SQLite handle was not released";
+         match Session.stage_transact writer ~authoritative_before:before [] with
+         | Error Session.Closed -> ()
+         | _ -> Alcotest.fail "retired writer was not closed"))
 ;;
 
 let codec_preserves_structural_cause () =
@@ -3667,8 +3715,8 @@ let storage_rollback_retains_primary () =
         rollback = (fun () -> base.rollback (); failwith "SQLITE_BUSY") } in
       let batch = Storage.{ writes=[{address="0";payload="";addresses=[]}];
         sync_metadata=None;sync_outbox=None;mutation_receipts=None;terminal_batch_receipts=None } in
-      match Storage.commit_batch callbacks batch with
-      | Error (Storage.Write_failed _ as error) ->
+      match Storage.commit_batch_with_outcome callbacks batch with
+      | Error ((Storage.Write_failed _ as error), Storage.No_rollback_proof) ->
         let diagnostic = Storage.diagnostic_error ~operation:"commitLocal" error |> D.decode |> Option.get in
         Alcotest.(check string) "primary write cause" "sqlite-full" (D.source_class diagnostic);
         let secondary = D.related diagnostic |> Option.get in
@@ -3796,11 +3844,15 @@ let () =
             (storage_commit_retains_stage `Mutation "storageMutationReceiptFailed")
         ; Alcotest.test_case "terminal receipt commit stage" `Quick
             (storage_commit_retains_stage `Terminal "storageTerminalReceiptFailed")
+        ; Alcotest.test_case "reported failure after COMMIT carries no rollback proof" `Quick
+            (storage_commit_retains_stage `Commit "storageCommitFailed")
         ; Alcotest.test_case "Unix I/O failure" `Quick (diagnostic_unix_cause Unix.EIO "io-error")
         ; Alcotest.test_case "Unix connection reset" `Quick (diagnostic_unix_cause Unix.ECONNRESET "network-reset")
         ; Alcotest.test_case "close retains both failures" `Quick (storage_close_retains_both_causes ~checkpoint_raises:false)
         ; Alcotest.test_case "throwing checkpoint still closes" `Quick
             (storage_close_retains_both_causes ~checkpoint_raises:true)
+        ; Alcotest.test_case "rolled-back writer retries physical release" `Quick
+            rolled_back_writer_retries_physical_release
         ; Alcotest.test_case "malformed Transit survives open" `Quick
             (storage_open_preserves_codec_cause "{SECRET-synthetic-invalid" "codecMalformedTransit")
         ; Alcotest.test_case "unsupported tag survives open" `Quick

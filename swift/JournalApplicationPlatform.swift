@@ -125,6 +125,7 @@ import AppKit
   private(set) var accountIssue: JournalAccountIssue?
   @ObservationIgnored private var accountAuthenticationPresented = false
   @ObservationIgnored private let services: JournalPlatformServices
+  @ObservationIgnored private let revokeBackgroundRefresh: () -> Void
   @ObservationIgnored private weak var runtime: JournalRuntime?
   @ObservationIgnored private var connection = UUID()
   @ObservationIgnored private var refresh: Task<Void, Never>?
@@ -141,7 +142,10 @@ import AppKit
   @ObservationIgnored var requestObserver: ((JournalPlatformWire.Request) -> Void)?
   @ObservationIgnored var connectionObserver: ((Bool) -> Void)?
 
-  init(services: JournalPlatformServices) { self.services = services }
+  init(services: JournalPlatformServices, revokeBackgroundRefresh: @escaping () -> Void = {}) {
+    self.services = services
+    self.revokeBackgroundRefresh = revokeBackgroundRefresh
+  }
 
   /// Attaches the platform to a started runtime; mirrors the old bridge's
   /// `connected` closure.
@@ -227,6 +231,7 @@ import AppKit
     failureScope = requestScope
     requestObserver?(request)
     if request == .signOut {
+      revokeBackgroundRefresh()
       refresh?.cancel()
       pending.clearAuthentication()
     }

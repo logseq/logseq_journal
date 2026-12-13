@@ -87,6 +87,17 @@ val collect_garbage : t -> (unit, error) result
     repeated close, returns [Closed]. *)
 
 val is_fatal : t -> bool
+
+(** A staged write left this session fatal but failed before COMMIT and
+    explicitly rolled back. A caller with exclusive mirror ownership may close
+    it and validate a replacement against its pre-write durable state. *)
+val can_reopen_after_rollback : t -> bool
+
+(** Release the handle without checkpointing the WAL. Requires
+    [can_reopen_after_rollback t]. A failed release leaves the session fatal
+    so its owner can retry releasing it. *)
+val retire_after_rollback : t -> (unit, error) result
+
 val current_tail : t -> Datascript.datom list list
 val staged_tx_data : staged -> Datascript.datom list
 val garbage_collection_unreachable_address_threshold : int

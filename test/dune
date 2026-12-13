@@ -40,6 +40,11 @@
   journal_app_business))
 
 (test
+ (name journal_background_test)
+ (modules journal_background_test)
+ (libraries app alcotest logseq_db_worker logseq_db_worker.identity logseq_db_worker.lui threads unix))
+
+(test
  (name source_boundary_test)
  (modules source_boundary_test)
  (deps

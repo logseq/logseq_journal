@@ -99,7 +99,7 @@ let credentials_accept_bounded_environment () =
 
 let cognito_response_yields_token_and_subject () =
   let response =
-    {|{"AuthenticationResult":{"IdToken":"header.eyJzdWIiOiJkZWRpY2F0ZWQtdXNlciJ9.signature"}}|}
+    {|{"AuthenticationResult":{"IdToken":"header.eyJzdWIiOiJkZWRpY2F0ZWQtdXNlciJ9.signature","AccessToken":"access","RefreshToken":"refresh","ExpiresIn":3600}}|}
   in
   match S.cognito_session_of_response response with
   | Ok session ->

@@ -106,6 +106,7 @@ let reasons =
   ; "storageCommitFailed", "SQLite transaction could not commit"
   ; "storageCheckpointFailed", "SQLite checkpoint failed"
   ; "storageRollbackFailed", "SQLite rollback failed"
+  ; "storageRecoveryStateMismatch", "SQLite recovery found a changed durable sync state"
   ; "storageCloseFailed", "SQLite storage could not close"
   ; "storageMetadataFailed", "SQLite sync metadata update failed"
   ; "storageOutboxFailed", "SQLite outbox update failed"

@@ -459,6 +459,27 @@ let test_snapshot_topics_still_replace () =
     "Ordinary snapshot topics should retain their latest value"
 ;;
 
+let test_background_completions_survive_coalescing () =
+  let module Sync = Logseq_sync_pure_reducer.Core in
+  let first : Sync.background_task =
+    { task_id = 1L; graph = asset_scope 1; lifecycle_generation = 2L }
+  in
+  let second = { first with task_id = 2L } in
+  let completed = first, Sync.Completed in
+  let expired = second, Sync.System_expired in
+  let mailbox = Mailbox.create ~capacity:1 in
+  List.iter (fun completion ->
+    ignore (Mailbox.push mailbox ~topic:0
+      ~merge:(Service.coalesce_push ~topic:Service.background_topic)
+      (Service.Background_finished (Rrbvec.singleton completion))))
+    [completed; expired];
+  match Mailbox.drain mailbox ~max_items:1 with
+  | [_, Service.Background_finished results] ->
+    T.require (Rrbvec.to_list results = [completed; expired])
+      "Both background completions must retain their task identity and result"
+  | _ -> T.fail "expected pending background completions"
+;;
+
 (* No pure DB/Core reducer owns Worker admission, tickets or handler permits.
    These public Service/client tests exercise only that scheduling boundary. *)
 let control_wait label predicate =
@@ -2033,6 +2054,7 @@ let () =
     ; T.case "uploads and downloads are independent" test_uploads_do_not_erase_downloads
     ; T.case "pending asset facts are bounded" test_pending_asset_facts_have_hard_bound
     ; T.case "snapshot topics still replace" test_snapshot_topics_still_replace
+    ; T.case "background completions survive coalescing" test_background_completions_survive_coalescing
     ; T.case
         "managed worker starts without query authority"
         test_managed_worker_starts_without_query_authority

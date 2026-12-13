@@ -157,6 +157,9 @@ val on_event
 
 val shutdown : t -> Runner.shutdown_state
 
+(** Drop the UI callback outlets before draining the coordinator's shutdown. *)
+val detach_ui : t -> unit
+
 (** Queued business outlets only. Exact plan/admission/cleanup/one-use decisions
     remain in Core; the host supplies real legacy retirement facts through post. *)
 val prepare_host_change : ?legacy_pending:bool -> t -> Worker.host_change -> (Worker.handoff_id,Worker.error)result

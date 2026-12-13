@@ -13,6 +13,14 @@ val perform
   -> Http.request
   -> (response, string) result
 
+val perform_oauth
+  :  sw:Eio.Switch.t
+  -> authenticator:X509.Authenticator.t
+  -> network:_ Eio.Net.t
+  -> clock:_ Eio.Time.clock
+  -> Http.request
+  -> (response, [ `Response_too_large | `Transport ]) result
+
 val download
   :  sw:Eio.Switch.t
   -> authenticator:X509.Authenticator.t
