@@ -606,8 +606,8 @@ let checked_query : type a. session -> read_budget -> a query -> (Graph.Cursor.t
   if not(equal_session session budget.owner) then Error Revoked_session
   else if count>budget.maximum_items then Error(Invalid_input "Lookup exceeds item budget") else
   let valid=match query with
-    | Timeline_read { query = Timeline.Unread {from_day; through_day; tags; statuses; _}; after } ->
-      Option.is_none after && Timeline.Day.value from_day <= Timeline.Day.value through_day
+    | Timeline_read { query = Timeline.Unread {from_day; through_day; tags; statuses; _}; _ } ->
+      Timeline.Day.value from_day <= Timeline.Day.value through_day
       && List.compare_length_with tags 200 <= 0
       && List.compare_length_with statuses 200 <= 0
     |Tag_search{prefix;_}->String.length prefix <= 1024 && budget.maximum_items <= 200

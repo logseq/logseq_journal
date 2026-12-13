@@ -493,7 +493,7 @@ type response =
   | Client_command_completed
   | Asset_file of (string * string) option
   | Graph_state of Db.graph_state
-  | Timeline_unread of graph_id list
+  | Timeline_unread of graph_id Rrbvec.t
 
 type asset_fact =
   | Availability_fact of string * Logseq_db_types.Graph_types.Uuid.t
@@ -1072,15 +1072,22 @@ let read_timeline_unread context worker ~limits ~(scope : asset_scope)
     ~scope:timeline ~asset_scope:scope ~limits in
   let budget = F.read_budget ~owner ~maximum_items:1 ~maximum_bytes:limits.response_budget_bytes in
   let query = Timeline.unread ~from_day ~through_day ~since_ms ~tags ~statuses in
-  let read = F.pack_query budget (Read.Timeline_read {query; after=None}) in
-  match Db.read_for_scope worker ~scope read with
-  | Read.Query_answer (_, _, Error error) -> Error (Timeline.error_message (Read_failed error))
-  | Read.Query_answer (_, Read.Timeline_read _, Ok (Error error)) -> Error (Timeline.error_message error)
-  | Read.Query_answer (_, Read.Timeline_read {query=Timeline.Unread _; _}, Ok (Ok packet)) ->
-    (match Rrbvec.to_list packet.items, packet.next with
-     | [roots], Timeline.End -> Ok (Timeline_unread roots)
-     | _ -> Error "Incomplete unread timeline result.")
-  | _ -> Error "Unexpected unread timeline response."
+  let rec pages after collected =
+    let read = F.pack_query budget (Read.Timeline_read {query; after}) in
+    match Db.read_for_scope worker ~scope read with
+    | Read.Query_answer (_, _, Error error) -> Error (Timeline.error_message (Read_failed error))
+    | Read.Query_answer (_, Read.Timeline_read _, Ok (Error error)) -> Error (Timeline.error_message error)
+    | Read.Query_answer (_, Read.Timeline_read {query=Timeline.Unread _; _}, Ok (Ok packet)) ->
+      (match Rrbvec.to_list packet.items with
+       | [roots] ->
+         let collected = Rrbvec.append collected (Rrbvec.of_list roots) in
+         (match packet.next with
+          | Timeline.End -> Ok (Timeline_unread collected)
+          | More cursor -> pages (Some cursor) collected)
+       | _ -> Error "Incomplete unread timeline result.")
+    | _ -> Error "Unexpected unread timeline response."
+  in
+  pages None Rrbvec.empty
 ;;
 
 let build_service ?cognito ~(dependencies : dependencies) () =

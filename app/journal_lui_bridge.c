@@ -696,6 +696,29 @@ CAMLprim value journal_ml_wakeup(value unit) {
 }
 
 typedef int32_t (*journal_filter_commit_callback)(const char *, int32_t);
+typedef int64_t (*journal_unread_cutoff_callback)(void);
+typedef void (*journal_unread_update_callback)(const char *, int32_t);
+static journal_unread_cutoff_callback unread_cutoff = NULL;
+static journal_unread_update_callback unread_update = NULL;
+
+LUI_EXPORT void journal_ocaml_set_unread_callbacks(
+    journal_unread_cutoff_callback cutoff, journal_unread_update_callback update) {
+  unread_cutoff = cutoff;
+  unread_update = update;
+}
+
+CAMLprim value journal_ml_unread_cutoff(value unit) {
+  (void)unit;
+  return caml_copy_int64(unread_cutoff == NULL ? 0 : unread_cutoff());
+}
+
+CAMLprim value journal_ml_unread_update(value payload) {
+  if (unread_update != NULL) {
+    unread_update(String_val(payload), (int32_t)caml_string_length(payload));
+  }
+  return Val_unit;
+}
+
 static journal_filter_commit_callback filter_commit_callback = NULL;
 
 LUI_EXPORT void journal_ocaml_set_filter_commit_callback(journal_filter_commit_callback callback) {

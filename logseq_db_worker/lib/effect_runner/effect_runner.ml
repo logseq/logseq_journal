@@ -1505,7 +1505,7 @@ let visible_timeline_root (block : Graph.block) =
       | _ -> false) property.values) block.properties
 ;;
 
-let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses =
+let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses ~position =
   let ( let* ) = Result.bind in
   let limit = Worker_pure_data.maximum_page_size in
   let filtered = tags <> [] || statuses <> [] in
@@ -1516,16 +1516,25 @@ let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses =
     | item :: rest ->
       let* () = visit item in
       iter visit rest in
-  let rec pages read visit after =
-    Eio.Fiber.yield ();
-    let* items, next = read ~limit ~after in
-    let* () = iter visit items in
-    match next with
-    | None -> Ok ()
-    | Some _ -> pages read visit next in
+  let encode_position journal member =
+    let encode f = function None -> `Null | Some value -> `String (f value) in
+    Yojson.Safe.to_string (`List [encode Database.journal_position_to_string journal;
+      encode Database.member_position_to_string member]) in
+  let invalid = Error (Overlay.Invalid_read_request "Invalid unread timeline cursor") in
+  let decode f = function
+    | `Null -> Ok None
+    | `String value -> Result.map Option.some (f value)
+    | _ -> invalid in
+  let* journal, member = match position with
+    | None -> Ok (None, None)
+    | Some value ->
+      (match Yojson.Safe.from_string value with
+       | `List [date; root] ->
+         let* journal = decode Database.journal_position_of_string date in
+         let* member = decode Database.member_position_of_string root in
+         Ok (journal, member)
+       | _ | exception Yojson.Json_error _ -> invalid) in
   let updated (block : Graph.block) = Int64.compare block.updated_at_ms since_ms > 0 in
-  (* Filters select roots. Check their entire ordinary subtree, even when the
-     preview would truncate the sibling list or stop at a shallower depth. *)
   let descendant_updated page root =
     let seen = Hashtbl.create 16 in
     Hashtbl.add seen root ();
@@ -1533,7 +1542,7 @@ let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses =
       | [] -> Ok false
       | (parent, after) :: rest ->
         Eio.Fiber.yield ();
-        let* items, next = Database.get_timeline_children snapshot ~parent ~limit ~after in
+        let* items, next = Database.get_timeline_filtered_preview_children snapshot ~parent ~limit ~after in
         let rec inspect pending = function
           | [] ->
             (match next with
@@ -1559,14 +1568,24 @@ let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses =
       let* changed = if updated block then Ok true else descendant_updated page block.uuid in
       if changed then unread := block.uuid :: !unread;
       Ok ()) in
-  let visit_journal (item : Overlay.journal_item) =
-    let page = item.page.page in
-    match page.kind with
-    | Graph.Journal_page _ when not page.recycled ->
-      pages (roots ~page:page.uuid) (visit_root page.uuid) None
-    | _ -> Ok () in
-  let* () = pages (Database.get_timeline_journals snapshot ~from_day ~through_day) visit_journal None in
-  Ok (List.rev !unread)
+  Eio.Fiber.yield ();
+  let* dates, next_date =
+    Database.get_timeline_journals snapshot ~from_day ~through_day ~limit:1 ~after:journal in
+  let* next_root = match dates with
+    | [item] ->
+      let page = item.page.page in
+      (match page.kind with
+       | Graph.Journal_page _ when not page.recycled ->
+         let* items, next = roots ~page:page.uuid ~limit ~after:member in
+         let* () = iter (visit_root page.uuid) items in
+         Ok next
+       | _ -> Ok None)
+    | _ -> Ok None in
+  let next = match next_root, next_date with
+    | Some _, _ -> Some (encode_position journal next_root)
+    | None, Some _ -> Some (encode_position next_date None)
+    | None, None -> None in
+  Ok (Rrbvec.singleton (List.rev !unread), next)
 ;;
 
 (* A single pinned snapshot supplies each canonical value, including enrichment
@@ -1662,9 +1681,8 @@ let read_typed
             fun query limit->match query with
             | Unread {from_day; through_day; since_ms; tags; statuses} ->
               timeline_unread snapshot ~from_day:(F.journal_day_value from_day)
-                ~through_day:(F.journal_day_value through_day) ~since_ms ~tags ~statuses
+                ~through_day:(F.journal_day_value through_day) ~since_ms ~tags ~statuses ~position
               |> Result.map_error source_error
-              |> Result.map (fun roots -> Rrbvec.singleton roots, None)
             |Dates {from_day;through_day;_}->
               Result.bind(decode_position Database.journal_position_of_string)(fun after->
                 Database.get_timeline_journals snapshot ~from_day:(F.journal_day_value from_day)
@@ -3968,10 +3986,13 @@ let await_reply t ~id ~read ~post =
   let key = Core.request_id_to_int64 id in
   Eio.Mutex.use_rw ~protect:true t.waiter_lock (fun () ->
     Hashtbl.replace t.waiters key { read; resolve });
-  post ();
-  let response = Eio.Promise.await promise in
-  Eio.Mutex.use_rw ~protect:true t.waiter_lock (fun () -> Hashtbl.remove t.waiters key);
-  response
+  Fun.protect
+    ~finally:(fun () ->
+      Eio.Cancel.protect (fun () ->
+        Eio.Mutex.use_rw ~protect:true t.waiter_lock (fun () -> Hashtbl.remove t.waiters key)))
+    (fun () ->
+      post ();
+      Eio.Promise.await promise)
 ;;
 
 let submit t instruction =
@@ -3981,7 +4002,9 @@ let submit t instruction =
     Eio.Mutex.use_rw ~protect:true t.waiter_lock (fun () ->
       match Hashtbl.find_opt t.waiters key with
       | None -> ()
-      | Some waiter -> Eio.Promise.resolve waiter.resolve response)
+      | Some waiter ->
+        Hashtbl.remove t.waiters key;
+        Eio.Promise.resolve waiter.resolve response)
   | instruction -> submit t instruction
 ;;
 

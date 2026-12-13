@@ -241,8 +241,10 @@ module Timeline : sig
   val unread
     : from_day:Day.t -> through_day:Day.t -> since_ms:int64
     -> tags:Uuid.t list -> statuses:Uuid.t list -> Uuid.t list query
-  (** One aggregate item holds distinct visible root UUIDs in timeline order.
-      Any ordinary descendant updated strictly after [since_ms] counts.
+  (** Each packet holds one list of unread UUIDs from a bounded page of visible roots.
+      Empty lists can have a continuation. Publish only after reaching [End].
+      Ordinary descendants updated strictly after [since_ms] count at any depth,
+      subject to the Timeline candidate bound of 10,000 entries per parent.
       The receipt covers the snapshot projection because edits can occur at any depth. *)
 
   (**

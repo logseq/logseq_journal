@@ -411,7 +411,7 @@ type response =
   | Client_command_completed
   | Asset_file of (string * string) option
   | Graph_state of Logseq_db_worker.graph_state
-  | Timeline_unread of graph_id list
+  | Timeline_unread of graph_id Rrbvec.t
 
 type asset_notice_batch
 

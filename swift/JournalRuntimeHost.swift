@@ -331,6 +331,11 @@ struct JournalHost: View {
     #endif
   }
   private func lifecycle(backgrounded: Bool) {
+    if backgrounded {
+      JournalTimelineUnread.shared.leave()
+    } else {
+      JournalTimelineUnread.shared.activate()
+    }
     do { try platform.setBackgrounded(backgrounded) }
     catch {
       let diagnostic = JournalRuntime.safeDescription(error, operation: "lifecycle.enqueue")

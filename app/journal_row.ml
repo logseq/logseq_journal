@@ -137,7 +137,7 @@ let view
     |> Option.map Logseq_db_types.Graph_types.Uuid.to_string
   in
   let fields =
-    [ "mode", `String "timeline-row"; "text", `String time
+    [ "mode", `String "timeline-row"; "id", `String id; "text", `String time
     ; "tags", `List (List.map (fun tag -> `String tag) (Journal_model.tag_titles block)) ]
     @ (match code, on_open with
        | Some _, Some _ -> [ "enabled", `Bool actions_enabled ]

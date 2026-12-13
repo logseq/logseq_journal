@@ -1,14 +1,72 @@
 module Background = Logseq_db_worker_lui.Journal_background
 module Cognito = Logseq_db_worker_lui.Journal_cognito_session
 module Service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
+module Filter = Journal_timeline_filter.Timeline_filter
+module Uuid = Logseq_db_types.Graph_types.Uuid
 
 external wakeup : unit -> unit = "journal_ml_background_wakeup"
+external cutoff : unit -> int64 = "journal_ml_unread_cutoff"
+external update : string -> unit = "journal_ml_unread_update"
+
+let publish owner since roots =
+  let roots = Rrbvec.map (fun id -> `String (Uuid.to_string id)) roots |> Rrbvec.to_list in
+  update (Yojson.Safe.to_string (`Assoc
+    ["owner", owner; "since", `Intlit (Int64.to_string since); "roots", `List roots]))
+;;
+
+let graph_page_key (scope : Service.asset_scope) =
+  Journal_ids.graph_page_key ~account:scope.account.account_generation
+    ~graph:scope.graph_id ~generation:scope.graph_generation
+;;
+
+let unsaved_or_selected_filter = ref None
+
+let set_unread_filter context =
+  unsaved_or_selected_filter := Option.map (fun (scope, _, criteria) ->
+    graph_page_key scope, criteria) context;
+  publish `Null (cutoff ()) Rrbvec.empty
+;;
+
+let unread_request (scope : Service.asset_scope) ~today ~criteria =
+  let owner = `String (graph_page_key scope) in
+  let since_ms = cutoff () in
+  if since_ms = 0L then (publish owner since_ms Rrbvec.empty; None)
+  else
+    let start time = match Journal_filter_date.resolve_days time ~today with
+      | Some (day, _) -> day
+      | None -> 0 in
+    let from_day = max (start (Filter.preset Past_14_days)) (start (Filter.time criteria)) in
+    Some (Service.Get_timeline_unread
+      { scope; from_day; through_day = today; since_ms
+      ; tags = Filter.tags criteria; statuses = Filter.statuses criteria },
+      publish owner since_ms)
+;;
+
+let background_unread preferences (scope : Service.asset_scope) =
+  let saved () =
+    let key = String.lowercase_ascii (Uuid.to_string scope.graph_id) in
+    match List.assoc_opt key preferences with
+    | Some (`String text) ->
+      (match Timeline_filter_preferences.decode text with
+       | Ok preferences -> Filter.applied (Result.get_ok (Filter.initial preferences))
+       | Error _ -> Filter.all)
+    | _ -> Filter.all in
+  let criteria = match !unsaved_or_selected_filter with
+    | Some (key, criteria) when key = graph_page_key scope -> criteria
+    | _ -> saved () in
+  match Journal_calendar.Sampler.sample (Journal_calendar.Sampler.create ()) with
+  | Error _ -> None
+  | Ok calendar ->
+    let today = Journal_calendar.local_day calendar in
+    try unread_request scope ~today ~criteria
+    with Invalid_argument _ -> unread_request scope ~today ~criteria:Filter.all
+;;
 
 let controller = ref None
 
 let start payload =
   let _, payload = Journal_asset_settings.unwrap_startup payload in
-  let _, payload = Timeline_filter_preferences.unwrap_startup payload in
+  let preferences, payload = Timeline_filter_preferences.unwrap_startup payload in
   let _, payload = Journal_platform.Share_inbox.unwrap_startup payload in
   match Journal_startup.decode (Bytes.of_string payload) with
   | Error _ -> -1
@@ -16,7 +74,8 @@ let start payload =
     match !controller with
     | Some (previous, _) -> if previous = config then 1 else -2
     | None ->
-      match Background.start ~service:Service.service ~config ~cognito:Cognito.production
+      match Background.start ~unread:(background_unread preferences)
+          ~service:Service.service ~config ~cognito:Cognito.production
           ~load_binding:Cognito.load_background_binding ~wakeup () with
       | Ok background -> controller := Some (config, background); 1
       | Error "worker.session.incompatibleConfiguration" -> -2

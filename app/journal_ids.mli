@@ -1,6 +1,9 @@
 (** Application-layer identity types, replacing [Journal_ids] for
     the journal UI. *)
 
+val graph_page_key
+  : account:int -> graph:Logseq_db_types.Graph_types.Uuid.t -> generation:int -> string
+
 module type Int64_id = sig
   type t = private int64
 

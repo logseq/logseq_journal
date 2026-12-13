@@ -1,5 +1,7 @@
 (** Headless application controller. All operations except [wakeup] run on
     the same serialized host thread as foreground application calls. *)
+module Service = Logseq_db_worker_lui_service
+
 type reason =
   | Completed
   | Foreground_active
@@ -22,6 +24,7 @@ type t
     returns seconds and may be sampled from the deadline thread. *)
 val start
   :  ?monotonic_now:(unit -> float)
+  -> ?unread:(Service.asset_scope -> (Service.request * (Service.graph_id Rrbvec.t -> unit)) option)
   -> service:
        ( Logseq_db_worker.Config.t
        , Journal_worker_session.Service.request

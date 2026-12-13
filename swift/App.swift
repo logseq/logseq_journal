@@ -15,10 +15,14 @@ import AppKit
   #endif
 
   init() {
+    JournalTimelineUnread.shared.install()
     let services = JournalNativeServices.makePlatformServices()
     #if os(iOS)
     let platform = JournalApplicationPlatform(services: services,
-      revokeBackgroundRefresh: { JournalIOSApplicationDelegate.backgroundRefresh.revoke() })
+      revokeBackgroundRefresh: {
+        JournalTimelineUnread.shared.clear()
+        JournalIOSApplicationDelegate.backgroundRefresh.revoke()
+      })
     platform.startupClock.begin()
     #else
     let platform = JournalApplicationPlatform(services: services)
@@ -81,6 +85,7 @@ import AppKit
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     guard !terminating else { return .terminateLater }
+    JournalTimelineUnread.shared.leave()
     guard let shutdown = platform?.beginShutdown() else { return .terminateNow }
     terminating = true
     Task {
