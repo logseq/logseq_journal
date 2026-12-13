@@ -210,6 +210,7 @@ type t =
   ; mutable statuses : Graph.Uuid.t list
   ; mutable days : (int * int) option
   ; mutable initial_feed_spec : (int * int) option
+  ; mutable first_preview_batch : bool
   ; mutable feed_session : int64
   ; mutable session : Worker.session option
   ; mutable owner : int64
@@ -233,6 +234,7 @@ let day_failure ~day request_generation message = responses [Failed { scope = Da
 let reject message = responses [Failed { scope = Reconciliation; stale_cursor = false; message; cause=None }]
 let create () =
   { tags = []; statuses = []; days = None; initial_feed_spec = None
+  ; first_preview_batch = true
   ; feed_session = 0L
   ; session = None
   ; owner = 0L
@@ -914,8 +916,6 @@ let read_root_preview t ~ports preview =
    | Changed_roots _ -> ()
 ;;
 
-let max_concurrent_root_previews = 8
-
 let start_root_previews t ~ports batch todo =
   if not (root_batch_current t batch)
   then empty
@@ -934,7 +934,13 @@ let start_root_previews t ~ports batch todo =
         | [] -> List.rev acc, []
         | head :: tail -> split (n - 1) (head :: acc) tail
       in
-      let initial, queued = split max_concurrent_root_previews [] indexed in
+      let preview_window =
+        match batch.root_owner with
+        | Feed_roots { root_publish_partial = true; _ } when t.first_preview_batch -> 30
+        | Feed_roots _ | Changed_roots _ -> 8
+      in
+      t.first_preview_batch <- false;
+      let initial, queued = split preview_window [] indexed in
       batch.root_preview_queue <- queued;
       List.iter
         (fun (index, root) ->

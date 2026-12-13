@@ -1584,6 +1584,42 @@ let timeline_remote_scopes_cover_metadata_moves_and_aba database =
   changed "ancestor recycling retained preview receipt" preview (Database.Parent_children (id 4))
 ;;
 
+let timeline_root_order_across_snapshots database =
+  let behavior = "wide timeline roots follow their snapshot after reorder" in
+  let module J = Transit_core.Json in
+  let page = T.status_lookup T.page_uuid in
+  let root index =
+    let add = T.status_add (J.Int (90000 + index)) in
+    [ add "block/uuid" (J.Uuid (Graph.Uuid.to_string (T.status_uuid index)))
+    ; add "block/title" (J.String "Journal entry")
+    ; add "block/order" (J.String (Printf.sprintf "b%04d" index))
+    ; add "block/parent" page
+    ; add "block/page" page
+    ]
+  in
+  T.apply_test_transaction database ~cursor:1 (List.concat (List.init 201 root));
+  let with_snapshot f =
+    let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+    Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () -> f snapshot)
+  in
+  let read snapshot after =
+    match Database.get_timeline_roots snapshot ~page:T.page_uuid ~limit:1 ~after
+          |> T.require_ok ~behavior with
+    | [item], Some cursor -> item.block.block.uuid, Some cursor
+    | _ -> Alcotest.fail "expected a root and continuation"
+  in
+  with_snapshot (fun before ->
+    let original, _ = read before None in
+    let moved = T.status_uuid 200 in
+    T.apply_test_transaction database ~cursor:2
+      [T.status_add (T.status_lookup moved) "block/order" (J.String "a00000000")];
+    with_snapshot (fun after ->
+      let first, next = read after None in
+      T.require (Graph.Uuid.equal first moved) "reordered root missing from first page";
+      T.require (Graph.Uuid.equal (fst (read after next)) original) "lost previous first root";
+      T.require (Graph.Uuid.equal (fst (read before None)) original) "reorder changed pinned first page"))
+;;
+
 let timeline_filter_depth database =
   let behavior = "filter roots through grandchildren" in
   let module J = Transit_core.Json in
@@ -1961,6 +1997,7 @@ let timeline_history_retirement_recovers database =
 let cases =
   [ T.database_case "timeline property class identity invalidates scopes" timeline_scopes_follow_property_class_identity
   ; T.database_case "timeline history retirement recovers" timeline_history_retirement_recovers
+  ; T.database_case "wide timeline first page after reorder" timeline_root_order_across_snapshots
   ; T.database_case "timeline large dependency fanout keeps authority" timeline_large_dependency_fanout_keeps_authority
   ; T.database_case "timeline overlay roots follow remote page metadata" timeline_overlay_roots_follow_remote_page_metadata
   ; T.database_case "timeline filter depth and moves" timeline_filter_depth
