@@ -1480,34 +1480,9 @@ let typed_read_error ?code error =
       "Fatal_read_state" "The read storage requires recovery."
 ;;
 
-let ordinary_timeline_block ~page (block : Graph.block) =
-  Graph.Uuid.equal block.page page
-  && not (List.exists (fun (property : Graph.property_summary) ->
-    property.ident = "logseq.property/created-from-property" && property.values <> [])
-    block.properties)
-;;
-
-let visible_timeline_root (block : Graph.block) =
-  String.trim block.title <> "" || block.tags <> []
-  || List.exists (fun (property : Graph.property_summary) ->
-    List.exists (function
-      | Graph.Asset_value _ -> true
-      | Node_value _ | Entity_value _ -> property.ident = "logseq.property/asset"
-      | String_value value -> property.ident = "logseq.property.asset/type" && String.trim value <> ""
-      | _ -> false) property.values) block.properties
-;;
-
 let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses ~position =
   let ( let* ) = Result.bind in
   let limit = Worker_pure_data.maximum_page_size in
-  let filtered = tags <> [] || statuses <> [] in
-  let roots = if filtered then Database.get_timeline_roots_through_grandchildren snapshot ~tags ~statuses
-    else Database.get_timeline_roots snapshot in
-  let rec iter visit = function
-    | [] -> Ok ()
-    | item :: rest ->
-      let* () = visit item in
-      iter visit rest in
   let encode_position journal member =
     let encode f = function None -> `Null | Some value -> `String (f value) in
     Yojson.Safe.to_string (`List [encode Database.journal_position_to_string journal;
@@ -1526,58 +1501,22 @@ let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses ~p
          let* member = decode Database.member_position_of_string root in
          Ok (journal, member)
        | _ | exception Yojson.Json_error _ -> invalid) in
-  let updated (block : Graph.block) = Int64.compare block.updated_at_ms since_ms > 0 in
-  let descendant_updated page root =
-    let seen = Hashtbl.create 16 in
-    Hashtbl.add seen root ();
-    let rec scan = function
-      | [] -> Ok false
-      | (parent, after) :: rest ->
-        Eio.Fiber.yield ();
-        let* items, next = Database.get_timeline_filtered_preview_children snapshot ~parent ~limit ~after in
-        let rec inspect pending = function
-          | [] ->
-            (match next with
-             | None -> scan pending
-             | Some _ -> scan ((parent, next) :: pending))
-          | (item : Overlay.child_member) :: siblings ->
-            let block = item.block.block in
-            if not (ordinary_timeline_block ~page block) || Hashtbl.mem seen block.uuid
-            then inspect pending siblings
-            else if updated block then Ok true
-            else (
-              Hashtbl.add seen block.uuid ();
-              inspect ((block.uuid, None) :: pending) siblings) in
-        inspect rest items in
-    scan [root, None] in
-  let unread = ref [] and seen = Hashtbl.create 64 in
-  let visit_root page (item : Overlay.tree_member) =
-    let block = item.block.block in
-    if Hashtbl.mem seen block.uuid || not (ordinary_timeline_block ~page block && visible_timeline_root block)
-    then Ok ()
-    else (
-      Hashtbl.add seen block.uuid ();
-      let* changed = if updated block then Ok true else descendant_updated page block.uuid in
-      if changed then unread := block.uuid :: !unread;
-      Ok ()) in
   Eio.Fiber.yield ();
   let* dates, next_date =
     Database.get_timeline_journals snapshot ~from_day ~through_day ~limit:1 ~after:journal in
-  let* next_root = match dates with
+  let* unread, next_root = match dates with
     | [item] ->
       let page = item.page.page in
       (match page.kind with
        | Graph.Journal_page _ when not page.recycled ->
-         let* items, next = roots ~page:page.uuid ~limit ~after:member in
-         let* () = iter (visit_root page.uuid) items in
-         Ok next
-       | _ -> Ok None)
-    | _ -> Ok None in
+         Database.get_timeline_unread_roots snapshot ~page:page.uuid ~since_ms ~tags ~statuses ~limit ~after:member
+       | _ -> Ok ([], None))
+    | _ -> Ok ([], None) in
   let next = match next_root, next_date with
     | Some _, _ -> Some (encode_position journal next_root)
     | None, Some _ -> Some (encode_position next_date None)
     | None, None -> None in
-  Ok (Rrbvec.singleton (List.rev !unread), next)
+  Ok (Rrbvec.singleton unread, next)
 ;;
 
 let read_typed

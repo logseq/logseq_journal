@@ -436,6 +436,16 @@ val get_timeline_roots_through_grandchildren
   -> limit:int -> after:member_position option
   -> (Types.tree_member list * member_position option, Types.read_error) result
 
+(** A bounded page of distinct visible roots with an ordinary block updated
+    strictly after [since_ms], including descendants at any depth. The order
+    is internal to the query. Use continuations only on the same projection
+    and with the same page, cutoff and Timeline filters. *)
+val get_timeline_unread_roots
+  : snapshot -> page:Graph.page_uuid -> since_ms:int64
+  -> tags:Graph.Uuid.t list -> statuses:Graph.Uuid.t list
+  -> limit:int -> after:member_position option
+  -> (Graph.block_uuid list * member_position option, Types.read_error) result
+
 val get_timeline_children
   : snapshot -> parent:Graph.block_uuid -> limit:int -> after:member_position option
   -> (Types.child_member list * member_position option, Types.read_error) result
