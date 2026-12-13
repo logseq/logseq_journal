@@ -496,8 +496,6 @@ let release_coordination t ~registration =
   if plan.join_account then Option.iter(fun owner->
     let scope={(Sync.effect_scope_of_account owner)with presentation_generation=None;lifecycle_generation=None} in
     record(Effect_runner.await_sync_io t.runner ~scope))plan.owner;
-  (* Joining IO yields. Recheck the original pure owner before touching its
-     logical namespace; a later live incarnation cannot be purged by this ACK. *)
   let current = plan_retirement () in
   if current.blocked then record(Error "The account reopened during physical retirement.")
   else if plan.join_account && !error=None then Option.iter(fun owner->

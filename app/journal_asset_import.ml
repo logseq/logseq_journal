@@ -28,8 +28,6 @@ let staged_request ?max_selections ~id ~source () =
   { id; source; staged = true; max_selections }
 ;;
 
-(* A picked asset held for a later import: the wire pick fields plus [token],
-   which identifies the pending item for the extension's remove event. *)
 type staged =
   { token : string
   ; operation : Uuid.t

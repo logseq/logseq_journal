@@ -9,8 +9,6 @@
    and test_id so [For_testing] can recover them like the old widget
    identity did. *)
 
-(* Dynamically bound by the owning Application only while it dispatches a
-   mounted event. Restoring the previous handler also handles nested dispatch. *)
 let event_error_handler = ref (fun (_ : string) -> ())
 
 let with_event_error_handler handler f =
@@ -79,19 +77,12 @@ let journal_icon_name name =
   "app:" ^ String.map (fun c -> if c = '.' then '-' else c) name
 ;;
 
-(* [Lui_elements] icon parameters are typed: Journal icons travel as
-   [`app]-registered icons, which [icon_value] writes back as the same
-   app:slug [journal_icon_name] produces. *)
 let journal_icon name : Lui_elements.icon =
   `app (String.map (fun c -> if c = '.' then '-' else c) name)
 ;;
 
-(* Navigation-bar controls keep their icon-only system-chrome presentation. *)
 let icon_only = ref false
 
-(* [set_leaf_label] records each bar-mounted control that actually collapsed
-   its label to an icon; only those get the uniform 40pt control cell — a
-   text button like "Close" keeps its natural width. *)
 let icon_only_collapsed_nodes : int list ref = ref []
 
 (* Leaf controls carry their label/icon as properties; each kind only accepts
@@ -510,9 +501,6 @@ end
 
 let invoke handler payload = Event.Handler.Private.invoke handler payload
 
-(* The enclosing navigation stack publishes its pop affordance here so a
-   toolbar mounted inside the current page can render the model-level back
-   button, title and actions in the bar it emulates. *)
 type nav_bar =
   { nav_on_change : Event.Handler.t
   ; nav_remaining : Journal_ids.Navigation.Page_key.t list
@@ -537,8 +525,6 @@ module View = struct
       | Destructive
       | Cancel
 
-    (* Element variants are typed; [Normal] writes nothing, matching the
-       mount sites that only override the variant for a non-Normal role. *)
     let lui_variant : t -> Lui_elements.variant option = function
       | Destructive -> Some `destructive
       | Cancel -> Some `secondary
@@ -851,11 +837,6 @@ module View = struct
            })
   ;;
 
-  (* The shared composer composite owns the content-sized capsule, bounded
-     [composer-input] textarea, attachments, feedback and action row. Journal
-     keeps its revision-aware edit payloads by
-     translating the composer's text input through per-mount local-revision
-     bookkeeping. *)
   let composer
         ?key
         ?accessibility_identifier
@@ -1008,7 +989,6 @@ module View = struct
     element
       ?key
       (match label.label_content, value.label_content with
-       (* Two plain texts mount the shared labeled settings row. *)
        | ( Some { title = label_text; icon = None }
          , Some { title = value_text; icon = None } ) ->
          Lui_element_combine.labeled_row ~label:label_text ~value:value_text ()
@@ -1016,8 +996,6 @@ module View = struct
   ;;
 
   let content_unavailable ?key ~label ?description ?actions () =
-    (* An all-text label/description maps onto the shared empty-state
-       composite; richer content keeps the hand-rolled centered column. *)
     let description_text =
       match description with
       | None -> Some None
@@ -1035,15 +1013,10 @@ module View = struct
          ?actions:(Option.map (fun actions -> [ actions.mount ]) actions)
          ()
      | _ ->
-       (* Grow so the column fills the page: without it the column shrinks to
-          its content and the centered children end up leading-aligned. *)
        Lui_elements.column
          ~grow:1.0
          ((Lui_elements.spacer []
-           :: (* The label is already a full-width row: center its own content
-                 rather than nesting it (a wrapper would split the free space
-                 with the label's own trailing spacer and leave the text
-                 off-center). *)
+           ::
               (modify (fun context node -> Lui_ui.main context node "center") label).mount
            :: Option.fold
                 ~none:[]
@@ -1059,13 +1032,6 @@ module View = struct
                       .mount
                   ])
                 description)
-          (* Center content via per-child mechanics. A cross=center column
-               keeps its natural width and lands leading under the stretch
-               parent's topLeading frame, so horizontal centering instead
-               goes through a main=center row: the row expands to the
-               offered width and packs its child between leading/trailing
-               spacers. Text needs no wrapper — a set text-alignment already
-               stretches it to full width. *)
           @ Option.fold
               ~none:[]
               ~some:(fun actions ->
@@ -1079,11 +1045,6 @@ module View = struct
     element ?key:t.key (Lui_elements.stack [ t.mount; overlay.mount ])
   ;;
 
-  (* A transparent, full-area press target: PressEnabled gives the column a
-     contentShape + tap gesture covering its whole bounds (the backend's
-     LUIColumnPressModifier). The spacer child expands the column to fill the
-     overlay stack — grow/container_relative_frame alone leave it a
-     zero-height strip. *)
   let tap_area ?key ~on_press () =
     custom_element ?key (fun context parent ->
       let node =
@@ -1145,10 +1106,6 @@ module View = struct
 
     let item ~key ?placement content = { item_key = key; placement; content }
 
-    (* System-chrome emulation: on iOS the previous renderer put toolbar items
-       into real navigation bars — leading back affordance, centered
-       principal title, and trailing icon-only actions grouped in a capsule.
-       lui has no chrome node, so the shim reproduces that layout inline. *)
     let mount_icon_only (item : item) : Lui_elements.t =
       Lui_elements.custom (fun context parent ->
       let previous = !icon_only
@@ -1164,8 +1121,6 @@ module View = struct
            if mounted <> 0
            then (
              Lui_ui.key context mounted item.item_key;
-             (* Uniform 40pt control cell so capsule widths are predictable —
-                 applied to each leaf control that collapsed to its icon. *)
              List.iter
                (fun node ->
                   if node_is_standard context node then Lui_ui.width context node 40)
@@ -1173,8 +1128,6 @@ module View = struct
            mounted))
     ;;
 
-    (* Cancellation glyphs retain the original accessible label and action.
-       Give the native button a full 44pt target before entering the bar. *)
     let mount_cancellation (item : item) : Lui_elements.t =
       let child context parent =
         let previous = !icon_only
@@ -1436,8 +1389,6 @@ module View = struct
           in
           let dialog_mount =
             match cancels, confirms with
-            (* The cancel + single-confirm request is exactly the shared
-               confirm-dialog composite. *)
             | [ cancel ], [ confirm ] when cancel.enabled && confirm.enabled ->
               Lui_element_combine.confirm_dialog
                 ~title:request.title
@@ -1686,7 +1637,6 @@ module View = struct
           ; symbol = a.symbol; title = a.title }) actions }
     ;;
 
-    (* Content indexes retain the native child ownership order. *)
     let build sections ~style ~track_visible ~track_scroll ~track_bottom ~sync_enabled ~retention_key =
       let contents = ref Rrbvec.empty in
       let next_content_index = ref 0 in
@@ -1788,9 +1738,6 @@ module View = struct
           []
           sections
       in
-      (* Actions belong to the current mounted snapshot, including only the
-         visible children of expanded rows. Disabled/removed actions have no
-         callback entry, so a late host event cannot resurrect them. *)
       let row_actions = Hashtbl.create 16 in
       let rec register (row : row) =
         Option.iter
@@ -1882,7 +1829,6 @@ module View = struct
              (if enabled || Option.is_some enabled_signal
               then Some (fun _ -> invoke on_activate Event.Payload.Unit)
               else None)
-             (* Callers choose whether the native list item carries a disclosure icon. *)
            ?icon:(if disclosure then Some (journal_icon "chevron.right") else None)
            ~icon_placement:`trailing
            (* A list-item must carry text or children; mount the label as the
@@ -1903,11 +1849,6 @@ module View = struct
       { page_key; title; can_pop; content }
     ;;
 
-    (* The lui widget set has no navigation-stack node.  The router stays in the
-       model: the topmost destination renders, and the pop affordance
-       [Toolbar.mount_items] renders from [nav_bar].  [title] maps to the
-       system navigation title, which the chrome hides — an empty title
-       renders no bar content. *)
     let create ?key ~title ~on_path_change ~path root =
       custom_element ?key (fun context parent ->
         let top =
@@ -1939,8 +1880,6 @@ module View = struct
         Fun.protect
           ~finally:(fun () -> nav_bar := previous)
           (fun () ->
-             (* Fill the hosting column so the emulated bar rows pin to the top
-             instead of the whole page centering vertically. *)
              mount_element (Lui_elements.column
                ~grow:1.0
                [ Lui_elements.custom (fun context parent ->
@@ -2103,7 +2042,6 @@ module View = struct
     ;;
   end
 
-  (* Account's flat menu entries use the shared buttons capsule trigger. *)
   let buttons_menu_action ~label ~icon ?text ~on_select ?on_dismiss entries =
     Menu
       { buttons_action_label = label

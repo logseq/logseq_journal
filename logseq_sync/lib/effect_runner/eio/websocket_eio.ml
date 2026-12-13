@@ -447,7 +447,6 @@ let deliver_loop t activation on_message =
     then Eio.Condition.await_no_mutex t.input_changed
     else (
       let message = Queue.take t.input in
-      (* Retain its budget while the callback is in flight. *)
       (try on_message message with
        | Eio.Cancel.Cancelled _ as cancelled -> raise cancelled
        | _ -> protocol_error "WebSocket message callback failed");
@@ -623,8 +622,6 @@ let connect
                        Protocol_failed "WebSocket protocol failed"
                    in
                    ignore (Eio.Promise.try_resolve resolve_opened (Error failure) : bool);
-                   (* Preserve typed authentication failure before the stop signal
-                    races the establishment waiter. The caller still awaits retirement. *)
                    ignore (Eio.Promise.try_resolve resolve_ready (Error failure) : bool);
                    stop t (Core.Protocol_failure "WebSocket protocol failed")
                  in
@@ -672,8 +669,6 @@ let connect
                 Eio.Promise.await close_requested;
                 Eio.Time.sleep clock close_timeout;
                 stop t (Core.Recoverable_close { message = Some "WebSocket close deadline expired"; attention = Transient_connection })));
-           (* Setup and both pumps share this owner from before DNS through final
-              retirement, including a failure before a handle can be returned. *)
            let setup_result =
              Eio.Fiber.first setup (fun () ->
                Eio.Promise.await stopped;
@@ -719,8 +714,6 @@ let connect
           on_close reason
         with
         | _ -> ());
-      (* Retirement includes the terminal callback, which may itself wait on the
-         caller's bounded event sink. Await this only from a separate fiber. *)
       ignore (Eio.Promise.try_resolve resolve_finished () : bool));
     try
       match Eio.Promise.await ready with

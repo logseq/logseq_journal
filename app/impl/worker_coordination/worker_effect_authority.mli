@@ -668,7 +668,6 @@ type _ request =
   | Acquire_imported_file : imported -> file_lease option request
   | Release_file : file_lease -> unit request
 
-(* Pure request shape, ownership and budget validation. *)
 
 (** No implicit-current fallback. Every request checks live session plus all
     nested resource/intent/continuation owners. Cleanup of a previously tracked

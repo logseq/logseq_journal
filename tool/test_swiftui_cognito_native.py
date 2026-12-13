@@ -34,7 +34,6 @@ with tempfile.TemporaryDirectory(prefix='journal-cognito-native-') as directory:
     command = ['xcrun','swiftc','-swift-version','6','-Xfrontend','-disable-sandbox',
         '-module-cache-path',str(destination/'modules'),*[str(root/'swift'/s) for s in sources]]
     subprocess.run([*command,str(fixture),'-o',str(destination/'tests')],check=True)
-    # OpenSSL creates a disposable test key. Production imports only its public components.
     private_key = destination/'issuer.pem'
     message = destination/'message.bin'
     message.write_bytes(b'synthetic-header.synthetic-payload')
@@ -46,5 +45,4 @@ with tempfile.TemporaryDirectory(prefix='journal-cognito-native-') as directory:
     subprocess.run(['openssl', 'dgst', '-sha256', '-sign', str(private_key),
                     '-out', str(destination/'signature.bin'), str(message)], check=True)
     subprocess.run([str(destination/'tests'), str(destination)],check=True,timeout=30)
-    # The actual native framework types must still compile, without launching.
     subprocess.run([*command,str(root/'swift/JournalCognitoNative.swift'),'-typecheck'],check=True)

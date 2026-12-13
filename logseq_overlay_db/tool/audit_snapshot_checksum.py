@@ -99,7 +99,6 @@ let graph_e2ee db =''')
     import_snapshot_rows ~snapshot_path ~expected_rows database_path)
 ;;
 let inspect_database database_path graph_id =''')
-    # Wrap disk persistence separately from final checksum and plaintext application.
     content = mirror.read_text()
     anchor = next(line for line in content.splitlines() if line.startswith('let activate '))
     inject(mirror, anchor, '''let persist staged database metadata =

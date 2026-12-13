@@ -70,8 +70,6 @@ import Foundation
     await failed.submit()
     precondition(failed.canSubmit && failed.message != nil && !failed.message!.contains("SECRET"),
       "Authentication errors must be sanitized and retryable")
-    // The native presentation owner owns this failure mapping. These public
-    // submit/cancel paths cannot be reproduced by the OCaml graph reducer.
     let known: [JournalCognitoError] = [.configuration, .callback, .expired,
       .invalidToken, .storage, .unavailable, .request, .invalidGrant]
     for reason in known {

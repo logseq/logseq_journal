@@ -49,7 +49,6 @@ with tempfile.TemporaryDirectory(prefix="journal-lui-events-") as directory:
          str(ROOT / "apple-tests/native-events/JournalLUIEventsTests.swift"),
          str(binary_directory / "libLUIAppleBackendStatic.a"),
          str(temporary / "fixture.o"), str(temporary / "bridge.o"), "-o", str(executable)])
-    # A bridge lock regression must fail instead of parking the test runner.
     result = subprocess.run([str(executable)], cwd=temporary, capture_output=True, text=True, timeout=20)
     print(result.stdout, end="")
     print(result.stderr, end="")

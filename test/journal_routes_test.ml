@@ -1,5 +1,3 @@
-(* These existing cases assert state transitions; cleanup cases below use the
-   complete public result and assert its plan separately. *)
 module Root_state = struct
   include Application.Root_navigation
   let create ~graph_generation = Result.get_ok (Test.initial (Graph_generation graph_generation))
@@ -2549,8 +2547,6 @@ let test_typed_covered_failure_missing_and_branch () =
   let ready =
     (Journal_routes.Test.step retry (Detail_loaded (830L, (detail ~root:a ())))).next
   in
-  (* This regression concerns a later branch read on an already published
-     owner. Reconcile the newly observed child through the public outline API. *)
   let ready = (Journal_routes.Test.step ready (Update_detail { entry_id = Some a_id; detail = (Journal_detail.reconcile_children (entry_detail ready a_id)
          { Journal_graph_projection.root = a
          ; children = { blocks = [ child ]; continuation = None }
@@ -3013,8 +3009,6 @@ let test_retained_detail_picker_owner_and_terminal_delete () =
          "committed deletion revived its retired draft")
 ;;
 
-(* Detail owns traversal and paging; all regressions exercise its public state,
-   admitted reads and completions, without injecting incorrect state. *)
 let test_projected_unknown_children_are_read_once () =
   let module G = Logseq_db_types.Graph_types in
   let module P = Journal_graph_projection in
@@ -3560,8 +3554,6 @@ let test_detail_retry_uses_128_item_first_page () =
   | _ -> fail "Detail retry lost its first-page owner"
 ;;
 
-(* Capture owns admission, source preservation and attachment-only naming;
-   reproduce Unicode blank input through its public reducer boundary. *)
 let test_unicode_blank_capture_admission () =
   let whitespace = List.init 5 (fun i -> Uchar.of_int (i + 9))
     @ List.map Uchar.of_int [0x20;0x85;0xa0;0x1680]
@@ -3599,8 +3591,6 @@ let test_unicode_blank_capture_admission () =
     ["　中文\n　second line　";" 🌱 ";"​";"﻿"]
 ;;
 
-(* These regressions reproduce the review findings through Detail's public
-   owner, including native visibility observations and admitted completions. *)
 let followup_block number parent =
   block
     ~id:(Printf.sprintf "79000000-0000-4000-a000-%012d" number)
@@ -3962,8 +3952,6 @@ let test_followup_review_regressions () =
 ;;
 
 
-(* Initial Detail publication owns the complete bounded page, while the delayed
-   indicator belongs to its route/request identity rather than asset work. *)
 let test_detail_initial_loading_delay_and_ownership () =
   let module R = Journal_routes in
   let cases =
@@ -4094,8 +4082,6 @@ let test_detail_initial_loading_delay_and_ownership () =
 ;;
 
 
-(* The route owns unpublished initial text. Only public queries, admitted
-   requests and matching completions are used to verify publication. *)
 let test_detail_initial_nested_body_staging () =
   let module R = Journal_routes in
   let module D = Detail_machine in
@@ -4888,9 +4874,6 @@ let test_uncertain_plain_child_keeps_identity () =
         |> Journal_detail.interrupt_retained_composer)]
 ;;
 
-(* Public pure business owner: generated traces start with a legally admitted,
-   uncertain insertion, then interleave edits, retries and retained composers.
-   Choice history is independent of the implementation's revision counter. *)
 let test_child_choice_traces () =
   let choices = [| child_status_a; child_status_b; Journal_model.No_status |] in
   let run initial_choice actions =
@@ -5069,8 +5052,6 @@ let test_detail_observation_failure_recovers_same_handle () =
     "read recovery retired its live registration"
 ;;
 
-(* This business projection owner exposes a synchronous Runtime facade rather
-   than a pure reducer. Exercise that facade; do not duplicate database IO. *)
 let test_observed_absence_does_not_commit_user_deletion () =
   let module F=Detail_observation_fixture in
   let runtime=Journal_graph_runtime.create() in
@@ -5110,8 +5091,6 @@ let test_detail_observation_generated_lifetimes () =
       and cleanup_count=ref 0 and last_epoch=ref None and latest_view=ref 0 in
     List.iter(fun action->
       let before= !current in let snapshot=Marshal.to_string before [] in
-      (* Core views are authoritative snapshots. Packet reordering is reduced by
-         Core before this boundary; a caller never republishes an older view. *)
       let event =
         if action mod 7 <= 2 then (
           latest_view := max !latest_view (action mod 7);
@@ -5297,7 +5276,6 @@ module Child_chain_fixture = struct
         | _ -> failwith "Production mutation receipt was rejected") in
       let block:G.block={uuid=child;title=command.source;parent;page=page.uuid;order="a";
         created_at_ms=1L;updated_at_ms=1L;refs=[];tags=[];properties=[]; reactions = []; bot_authored = false } in
-      (* Equal visible status is deliberately insufficient to prove a status sub-operation. *)
       let value:Worker_pure_data.block_record={block;task_status=resolved_status;rendered_page_title=page.title;tag_titles=[]} in
       let confirmation=Coordination_test_fixture.confirmed_summary issuer session presentation receipt (W.request_id id)
         ~lookup:(Worker_pure_data.V2_present_block{value;revision=Printf.sprintf "child-state:v1:%d" index})
@@ -5346,8 +5324,6 @@ module Child_chain_fixture = struct
       fail "unexpected instruction while settling the insertion prefix"
 end
 
-(* Transport owns admission of Runtime's canonical follow-up; the pure insertion
-   reducer cannot turn an auxiliary diagnostic into a fatal transport outcome. *)
 let test_child_canonical_admission_keeps_recovery () =
   let module F=Child_chain_fixture in
   let module R=Journal_graph_runtime in
@@ -5673,8 +5649,6 @@ let test_child_chain_ack_failure_keeps_proofs () =
   require(same==completed && action=C.Ignore) "completed child was replayed"
 ;;
 
-(* Capacity belongs to the public SDK coordinator, so this regression composes
-   the two pure owners rather than injecting a synthetic refusal into business. *)
 let test_child_chain_sdk_capacity_progress () =
   let module F=Child_chain_fixture in let module B=F.C in
   let module K=Journal_worker_coordination.Worker_pure_coordinator in
@@ -6042,9 +6016,6 @@ let () =
     tests
 ;;
 
-(* The pure insertion reducer receives an already resolved choice. A catalog
-   update between Runtime planning and binding is owned by this public Runtime
-   boundary, and cannot be reproduced by giving the pure reducer bad input. *)
 let () =
   let module R=Journal_graph_runtime in let module F=Child_chain_fixture in
   let fixture=F.make ~append:true () in
@@ -6126,7 +6097,6 @@ let () =
 ;;
 
 
-(* The insertion reducer owns bounded recovery; UI callbacks do not decide retries. *)
 let test_insertion_recovers_without_user_retry () =
   let module F=Child_chain_fixture in let module C=F.C in
   List.iter(fun interrupted ->
@@ -6313,8 +6283,6 @@ let () =
   Source_recovery_cases.generated_lifetimes ()
 ;;
 
-(* Root owns the editable buffer; its admitted submission remains immutable
-   until the real settled completion supplied by Runtime. *)
 let test_pending_capture_edits_keep_original_submission () =
   let module R=Root_state in
   let original="Original submission" in

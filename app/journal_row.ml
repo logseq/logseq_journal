@@ -72,7 +72,6 @@ let view
     List.partition
       (fun (summary : Journal_graph_projection.child_summary) ->
          is_thumbnail_asset summary.asset_file_type)
-      (* Guard the public renderer before any partition/source/media work. *)
       (List.take 3 entry.child_summaries)
   in
   let thumbnail_children =
@@ -180,7 +179,6 @@ let view
   | None, Some on_open ->
     Journal_native_collection.open_link ~enabled:actions_enabled ~on_open ~id label
   | Some _, Some _ ->
-    (* Use the same row insets as the navigation link while leaving taps to the code card. *)
     V.of_lui (L.list_item [ Ui.mount label ])
   | _ -> label
 ;;

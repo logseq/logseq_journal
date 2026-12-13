@@ -380,8 +380,6 @@ let cancellation_effect ?(network_only = false) scope =
   |> Option.get
 ;;
 
-(* Keep the fixture's real reducer owner across sequential commands. Each accepted
-   completion consumes a ticket; starting from its old snapshot would replay it. *)
 let asset_fixture_owners = ref []
 
 let asset_owner t =
@@ -1443,9 +1441,6 @@ let test_setup_cancel ~websocket ~dns () =
       Fun.protect ~finally:(fun()->Runner.shutdown t)(fun()->
         let op=if websocket then websocket_start origin else operation ~download:false origin in
         Runner.submit t op;
-        (* The peer has consumed a complete TLS record carrying ClientHello and
-           sends no handshake response. No process startup or polling guess is
-           part of the cancellation interval. *)
         wait (Eio.Stdenv.clock environment)(fun()->
           Sys.file_exists(Filename.concat support "client-hello-0"));
         Alcotest.(check bool) "TLS setup is still pending when cancellation starts" true
@@ -1946,8 +1941,6 @@ let test_close_with_pending_pong ~reply () =
       let scope = Core.{ graph; connection_generation = 1 } in
       let clock = Eio.Stdenv.clock environment in
       Runner.submit t (websocket_start origin);
-      (* The peer records a Ping only after receiving the complete frame, and
-         deliberately never answers it. Close starts with a Pong outstanding. *)
       wait clock (fun () -> Sys.file_exists (Filename.concat support "frame-count"));
       let started = Eio.Time.now clock in
       Runner.submit t (websocket_close scope);
@@ -2696,7 +2689,6 @@ let scenarios =
     ]
 ;;
 
-(* Provider refresh contracts execute through reducer-created HTTP operations. *)
 let submitted_authentication_policy
       statuses
       expected_result
@@ -2795,8 +2787,6 @@ let scenarios =
     ]
 ;;
 
-(* Semaphore ownership belongs to runner I/O: cancellation while a reservation is
-   incomplete must release the units already acquired, before the first request ends. *)
 let cancelled_asset_byte_wait_releases_partial_reservation () =
   with_support (fun support ->
     Eio_main.run (fun environment ->
@@ -2866,7 +2856,6 @@ let scenarios =
     ]
 ;;
 
-(* Two legal 40 MiB reservations must not divide the 64 MiB pool and deadlock. *)
 let weighted_asset_reservations_make_progress () =
   let bytes = "file" in
   let version =
@@ -2940,7 +2929,6 @@ let scenarios =
     ]
 ;;
 
-(* Migrated downloaded cache scenarios. *)
 module Cache_asset = Logseq_db_types.Asset_descriptor
 module Cache_codec = Logseq_sync_effect_runner.Asset_codec
 
@@ -3305,9 +3293,6 @@ let scenarios =
       ]
 ;;
 
-(* These failures execute transport framing/deadlines, not Core policy. There is
-   no pure reducer boundary that can parse coalesced TLS bytes or own DNS/socket
-   cancellation. All fixtures enter through public Runner.transport/submit. *)
 let test_early_frame_backpressure () =
   let message = {|{"type":"changed","t":42}|} in
   let wire = String.concat "" (List.init 129 (fun _ -> frame 1 message)) in
@@ -4270,8 +4255,6 @@ let scenarios =
 ;;
 
 
-(* Failure provenance belongs to actual Runner IO. Pure Core is used only to
-   issue opaque production tickets; a TLS peer originates HTTP/decode failures. *)
 let unlock_classification_effect origin =
   let initial = Core.config ~managed_sync_origin:origin ~limits:(Core_contract.limits ())
     |> Result.get_ok |> Core.initial |> Result.get_ok
@@ -4460,8 +4443,6 @@ let scenarios=scenarios @
   ]
 ;;
 
-(* The private PPX decoder cannot originate its defect in Core. The public
-   Runner API is the narrowest accessible boundary; strictness is retained. *)
 let scenarios = scenarios @
   [ Alcotest.test_case "E2EE DTO declares base64 string" `Quick
       (test_unlock_response_structure ~success:true
@@ -4667,9 +4648,6 @@ let scenarios =
 ;;
 
 
-(* Core sees opaque transport completion text; its public reducer cannot execute
-   DNS validation, socket setup, TLS authentication, or Upgrade parsing. These
-   regressions enter through the real public Runner, with no fabricated result. *)
 let transport_failure_message ~websocket posted =
   if websocket
   then
@@ -4897,9 +4875,6 @@ let scenarios =
     ]
 ;;
 
-(* A real transport table can collide even when pure Core emits correctly scoped
-   instructions. This peer exercises simultaneous TLS channels and their traffic;
-   it does not stand in for an authoritative DB transaction or GUI acceptance. *)
 module Resident_network_fixture = struct
 module C = Core
 module R = Runner
@@ -5110,8 +5085,6 @@ let scenarios=scenarios @ [Alcotest.test_case
   `Quick Resident_network_fixture.run]
 ;;
 
-(* The peer close status is owned by frame transport; a reducer receives only
-   the already-decoded termination and cannot reproduce loss of this status. *)
 let test_websocket_close_retains_status () =
   List.iter (fun code ->
     let payload = String.init 2 (function
@@ -5138,8 +5111,6 @@ let scenarios = scenarios @ [Alcotest.test_case
   "WebSocket peer close retains status" `Quick test_websocket_close_retains_status]
 ;;
 
-(* The fault occurs after TLS setup in the real transport owner. A reducer only
-   receives its completed error and cannot reproduce loss of errno/TLS status. *)
 let test_transport_runtime_cause ~websocket error expected () =
   let armed = ref false and injected = ref false in
   let peaks = {sockets=0;socket_peak=0;dials=0;dial_peak=0;owner_peak=0;attempts=0} in

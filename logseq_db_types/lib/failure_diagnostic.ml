@@ -119,7 +119,6 @@ let reasons =
   ]
 ;;
 
-(* These are exact producer-owned literals, never substrings of graph values. *)
 let producer_sources =
   [ "catalog-cache-field-cache-user-id", "catalog cache: field cache_user_id is missing or has an invalid type"
   ; "catalog-cache-field-cache-graphs", "catalog cache: field cache_graphs is missing or has an invalid type"

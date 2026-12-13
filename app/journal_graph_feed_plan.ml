@@ -3,9 +3,6 @@ module Projection = Journal_graph_projection
 module Worker = Journal_worker_coordination.Worker_api
 module Paging = Journal_timeline_cursor.Timeline_cursor
 
-(* These tables are updated only by the turn that owns their wrapper. The
-   persistent backing map lets later turns copy a wrapper without copying the
-   retained window. *)
 module Table (Key : Map.OrderedType) = struct
   module Map = Map.Make (Key)
   type 'a t = 'a Map.t ref
@@ -191,8 +188,6 @@ type facts =
   }
 type input_event = { command : command; facts : facts }
 
-(* These operations are created inside [step] from captured facts and the
-   turn-local instruction buffer. No runtime callback enters the reducer. *)
 type turn =
   { now : unit -> int64
   ; validate_session : Worker.session -> (unit, Worker.error) result
@@ -278,9 +273,6 @@ let forget t operation =
   Option.iter (fun group -> put_group t operation.work (Ids.remove operation.id group))
     (Work.find_opt operation.work t.pending)
 
-(* A feed scan or reconciliation shares its accumulators across the in-flight
-   preview reads. Fork that work group once per turn, preserving the aliases
-   among its remaining reads. No writable accumulator escapes in a handle. *)
 let copy_group group =
   let shared copy =
     let copies = ref [] in
@@ -542,8 +534,6 @@ let retire t ~ports ~pages ~entries =
 ;;
 
 let read_changed_roots t ~ports page limit =
-  (* One invalidation owns both the retained suffix and its concurrent feed
-     prefix. Only a newer invalidation fences their shared page observation. *)
   Strings.replace t.root_page_epochs page.Projection.id (ports.now ());
   drop_page t page.id;
   let target =
@@ -613,8 +603,6 @@ let root_date_continuation scan =
       Projection.
         { before_day = scan.root_date_boundary; skipped_day = scan.root_skipped_day }
 ;;
-(* The first metadata packet usually covers Today. Probe its exact range only
-   when every discovered date is future and the catalog has more packets. *)
 let read_priority_today t ~ports scan =
   match scan.root_skipped_day with
   | None -> scan_failure scan "The priority date is unavailable."
@@ -650,7 +638,6 @@ let root_feed_response ~ports scan complete =
     { days = Rrbvec.to_list (Rrbvec.map (fun (d:day_feed)->Projection.
         {page=d.page;entries=Rrbvec.to_list d.entries;has_more_entries=d.has_more_entries;continuation=d.continuation}) days)
     ; slot_count
-    (* Date traversal survives a day cursor removed by authoritative reconciliation. *)
     ; continuation = root_date_continuation scan
     ; prioritized_day = scan.root_skipped_day
     } in
@@ -750,8 +737,6 @@ let complete_verified_batch t ~ports batch =
           | Feed_roots scan ->
             if Some batch.root_page.day <> scan.root_skipped_day then
               scan.root_date_boundary <- Some batch.root_page.day;
-            (* Date traversal belongs to the retained page, not the disposable
-               Worker structure cursor used by recovery and reconciliation. *)
             Strings.replace t.root_page_following_days batch.root_page.id
               (root_date_continuation scan));
          ports.remember_fragment { page = batch.root_page
@@ -984,8 +969,6 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
   else (
     t.feed_session <- Int64.succ t.feed_session;
     t.window_epoch <- Int64.succ t.window_epoch;
-    (* A replacement catalog traversal owns its own date scopes. Root and
-       preview receipts still belong to every retained page. *)
     let appended_coverage =
       if Option.is_some cursor || Option.exists (fun (_, cursor) -> Option.is_some cursor) after
       then Scopes.find_opt t.retained Coverage_scope else None in
@@ -1056,9 +1039,6 @@ let superseded_root_batch t ~ports batch =
     batch.root_batch_aborted <- true;
     (match scan.root_start_day with
      | None ->
-       (* A canonical local completion can invalidate a page while startup is
-          still reading it. Retire that whole prefix, preserve its demand, and
-          let the current owner read a fresh prefix without a new UI state. *)
        start_feed_scan t ~ports ~cursor:scan.root_source_cursor
          ~root_limit:scan.root_requested_root_limit
          ~day_limit:scan.root_requested_day_limit
@@ -1468,7 +1448,6 @@ let receive : type a. ?session:Worker.session -> t -> ports:turn
           scan.root_journal_boundary = Some i.journal_day
           && Strings.mem scan.root_journal_boundary_pages (Graph.Uuid.to_string i.page.uuid)
         in
-        (* Stale recovery rereads the oldest catalog date inclusively. *)
         let items = Rrbvec.filter (fun i -> not (boundary_page i)) items in
         if next_cursor <> None && next_cursor = scan.root_journal_cursor
         then scan_failure scan "The date cursor did not advance."
@@ -1488,7 +1467,6 @@ let receive : type a. ?session:Worker.session -> t -> ports:turn
                 pages
           in
           scan.root_queued <- pages;
-          (* Catalog progress includes Today, even when the feed continuation skips it. *)
           Rrbvec.iter
             (fun (i : Worker_pure_data.journal_item) ->
                if Option.fold ~none:true ~some:(fun day -> i.journal_day < day)
@@ -1581,8 +1559,6 @@ let failed t ~ports operation ~code =
          read_root_dates t ~ports scan)
      | Root_dates (scan, _), Logseq_db_worker.Error.Response_too_large when scan.root_list_size>1 ->
        scan.root_list_size <- max 1 (scan.root_list_size/2);
-       (* Resize from the inclusive catalog boundary and deduplicate only
-          identities already observed at that boundary. *)
        Option.iter (fun day -> scan.root_journal_through <- day) scan.root_journal_boundary;
        scan.root_journal_cursor <- None;
        read_root_dates t ~ports scan
@@ -1667,7 +1643,6 @@ let sample_check t (host : host_facts) context facts validation (checked : Pagin
           if member.depth = 0 then Some member.block else None) in
       let titles = Seq.fold_left (fun titles (block : Graph.block) ->
         let sampled = host.tag_titles block.uuid in
-        (* Reassembly uses the first sample for each UUID in root order. *)
         Block_titles.update block.uuid (function None -> Some sampled | previous -> previous)
           titles) Block_titles.empty blocks in
       capture_times context {facts with titles} blocks
@@ -1790,8 +1765,6 @@ let step state {command; facts} =
         match output with
         | Some output -> publish output
         | None ->
-          (* The graph runtime publishes the original worker error. Keep
-             already-issued previews but stop refilling their queue. *)
           (match plan with
            | Root_preview {preview_batch;_} -> preview_batch.root_preview_queue <- []
            | _ -> ());

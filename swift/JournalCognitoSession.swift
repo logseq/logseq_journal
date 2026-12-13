@@ -84,8 +84,6 @@ struct JournalCognitoOwner {
   }
 
   func cancelNetworkOperations() {
-    // UI cancellation only retires interactive work. A background lease can
-    // still use the shared noninteractive refresh.
     cancelSignIn()
   }
 

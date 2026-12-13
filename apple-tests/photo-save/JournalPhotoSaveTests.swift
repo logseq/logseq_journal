@@ -92,7 +92,6 @@ import UniformTypeIdentifiers
     refusal.save(a)
     permission!(.denied)
     precondition(!refusal.busy && released == 5 && feedback.last == .denied)
-    // The owner must preserve a bounded staging cause, never NSError text.
     for (code, reason) in [(CocoaError.Code.fileReadNoSuchFile, "source-unavailable"),
                            (.fileReadNoPermission, "permission-denied"),
                            (.fileWriteOutOfSpace, "no-space")] {
@@ -130,7 +129,7 @@ import UniformTypeIdentifiers
     }
     precondition(try! Data(contentsOf: copied) == Data("synthetic bytes".utf8))
     JournalAssetStaging.discard(copied)
-    JournalAssetStaging.discard(copied) // Missing temporary file remains idempotent.
+    JournalAssetStaging.discard(copied)
     JournalAssetStaging.discard(temporary)
     guard case .failure(let absent) = await JournalAssetStaging.shared.copy(temporary) else {
       preconditionFailure("missing source accepted")

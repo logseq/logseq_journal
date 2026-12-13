@@ -1,5 +1,4 @@
 #!/bin/sh
-# Verify the OS entropy source independently of UUID transitions and UI behavior.
 set -eu
 
 platform=${1:?Usage: test_block_entropy_apple.sh macos|ios-simulator [device-id]}

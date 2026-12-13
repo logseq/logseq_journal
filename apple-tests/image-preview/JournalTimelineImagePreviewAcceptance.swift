@@ -149,7 +149,6 @@ final class JournalTimelineImagePreviewAcceptance: XCTestCase {
     record("Scrolled Timeline before repeated entry", app)
     for iteration in 0..<3 {
       _ = openBlue(app)
-      // Close immediately after the native gallery becomes available.
       close(app, baseline: baseline)
       record("Rapid close \(iteration)", app)
     }

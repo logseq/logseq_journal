@@ -4,9 +4,6 @@ let server_cursor_of_int value =
 
 open Pure_reducer_bad_case_support
 
-(* Scenario: An authoritative apply completion arrives without a pending apply.
-   The reducer must ignore it, then accept the same completion after a pull has
-   created the matching authoritative owner. *)
 let run () =
   let fixture = connected_fixture () in
   let cursor1 = token Overlay.Server_cursor.of_int64 1L in

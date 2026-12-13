@@ -12,8 +12,6 @@ module Authorized_graphs = Set.Make (String)
 let await_cognito_token get_token =
   Eio.Fiber.check ();
   let result, completed = Eio.Promise.create ~label:"Cognito token" () in
-  (* A cancelled lease can release its wait while the process-wide owner
-     completes the flight for other callers. *)
   ignore (Thread.create (fun () ->
     let outcome = try Ok (get_token ()) with exn -> Error exn in
     Eio.Promise.resolve completed outcome) () : Thread.t);
@@ -623,7 +621,6 @@ let coalesce_push ~topic previous next =
     in
     let newer = List.map key next in
     let pending = List.filter (fun sample -> not (List.mem (key sample) newer)) previous in
-    (* Each producer emits one sample. A suspended UI only needs recent values. *)
     Asset_transfer_progress
       (next @ List.take (max 0 (256 - List.length next)) pending)
   | Coordination_observations previous,Coordination_observations next ->
@@ -691,8 +688,6 @@ let production_dependencies () =
   { overlay; tls_authenticator; secrets; crypto }
 ;;
 
-(* Diagnostic strings are internal signals, never display text. Unknown values
-   receive a fixed fallback so exception/path/content strings cannot escape. *)
 let diagnostic_report = function
   | code when String.starts_with ~prefix:Logseq_db_types.Failure_diagnostic.signal_prefix code ->
     let module D=Logseq_db_types.Failure_diagnostic in
@@ -816,7 +811,6 @@ let diagnostic_code signal operation =
   else operation ^ ".failed"
 ;;
 
-(* The service owns this projection; callers retain the original typed notice. *)
 let diagnostic_asset_notice notice =
   let module D=Logseq_db_types.Failure_diagnostic in
   let signal operation reason source =
@@ -1097,9 +1091,6 @@ let build_service ?cognito ~(dependencies : dependencies) () =
          Option.iter (fun cache -> Worker_runner.reject_id_token cache request.request "host rejected request")
            session.Session.token_cache
        | Client_command (Reconcile_authenticated_user { user_id }) ->
-         (* Confirming the restored account does not change graph authority.
-            Only the first admitted identity can make this transition: a first
-            executed A may hide a coalesced B -> A or signed-out -> A. *)
          let confirms_restored_account =
            not !(session.Session.auth_seen) && session.first_authentication ()
            && match user_id, session.coordination_registration, session.coordination_account with
@@ -1115,9 +1106,6 @@ let build_service ?cognito ~(dependencies : dependencies) () =
            session.coordination_account<-None;
            Db.revoke_coordination session.worker);
          session.Session.authenticated_user := user_id;
-         (* Every admitted changed key revoked the old reply ticket, including
-           A -> B -> A coalescing. Preserve that invalidation even when only
-           final A reaches the cache. Identical keys never reach this handler. *)
          Option.iter (fun cache ->
            Worker_runner.reconcile_authenticated_user cache ~user_id:None;
            Worker_runner.reconcile_authenticated_user cache ~user_id)
@@ -1236,8 +1224,6 @@ let build_service ?cognito ~(dependencies : dependencies) () =
                | Error (Db.Invalid_create message) -> Error message
                | Ok worker ->
                  event_sink := Db.post worker;
-                 (* Include the selected graph even for catalogs saved before
-                    multi-graph residency. Sample on the worker domain. *)
                  graph_scopes := (fun () -> Db.graph_scopes worker);
                  asset_diagnostic_sink := Db.report_asset_diagnostic worker;
                  let auth_seen = ref false in
@@ -1250,9 +1236,6 @@ let build_service ?cognito ~(dependencies : dependencies) () =
                    auth_pending := Some (!auth_sequence, user_id);
                    Eio.Condition.broadcast auth_wake
                  in
-                 (* One in-flight Core event and one coalesced pending state.
-                    Db.post may wait for Core capacity, so it belongs to this
-                    registered daemon, never the short token coordinator. *)
                  Journal_worker.Session_context.fork_daemon
                    context
                    ~name:"authentication-state"
@@ -1629,10 +1612,6 @@ let build_service ?cognito ~(dependencies : dependencies) () =
           session.token_cache;
         Ok Client_command_completed
       | Client_command (Reconcile_authenticated_user _) ->
-        (* Latest controls may coalesce an identical user even after local startup
-           closed the network gate. An admitted fresh verification must still
-           reach Core. Reassert the latest observed SDK identity, never the
-           possibly superseded value carried by an old admitted request. *)
         if !(session.auth_seen) then session.queue_auth !(session.authenticated_user);
         Eio.Condition.loop_no_mutex session.auth_wake (fun () ->
           if !(session.auth_enqueued_sequence) >= !(session.auth_sequence)
@@ -1641,8 +1620,6 @@ let build_service ?cognito ~(dependencies : dependencies) () =
         Ok Client_command_completed
       | Client_command (Restore_local_account { user_id }) ->
         Db.post session.worker (client_event (Restore_local_account { user_id }));
-        (* Local restoration may arrive after the SDK authentication event.
-           Reassert the observed SDK state after restoration's ordered post. *)
         if !(session.auth_seen) then session.queue_auth !(session.authenticated_user);
         Ok Client_command_completed
       | Client_command (Delete_local_cache _) ->
@@ -1658,7 +1635,6 @@ let build_service ?cognito ~(dependencies : dependencies) () =
     ()
 ;;
 
-(* Injected services without an owner support existing host challenge fixtures. *)
 let create ~dependencies = build_service ~dependencies ()
 let create_with_cognito ~dependencies owner = build_service ~dependencies ~cognito:owner ()
 let service_with_cognito owner = create_with_cognito ~dependencies:(production_dependencies ()) owner

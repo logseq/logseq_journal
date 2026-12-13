@@ -87,7 +87,6 @@ final class JournalResidentGraphAcceptance: XCTestCase {
       withVelocity: .slow, thenHoldForDuration: 0.2)
     record("Image preview landed while focus is queued", app)
     let preview = imagePixel(XCUIScreen.main.screenshot().image.cgImage!)
-    // Same already-loaded PNG must keep its normal color while input is fenced.
     XCTAssertEqual(Double(preview[0]), 50, accuracy: 18)
     XCTAssertEqual(Double(preview[1]), 102, accuracy: 18)
     XCTAssertEqual(Double(preview[2]), 199, accuracy: 18)

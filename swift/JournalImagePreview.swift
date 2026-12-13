@@ -92,7 +92,6 @@ import UIKit
     button.heightAnchor.constraint(equalToConstant: 44).isActive = true
     button.addAction(UIAction { _ in onClose() }, for: .touchUpInside)
     let item = UIBarButtonItem(customView: button)
-    // The shared glass capsule otherwise clips a custom button to 36pt tall.
     item.hidesSharedBackground = true
     return item
   }
@@ -143,8 +142,6 @@ import UIKit
     }
 
     func updateUIViewController(_ navigation: UINavigationController, context: Context) {
-      // The presentation is a snapshot. SwiftUI updates must not reset the
-      // native controller's current page while the user is paging.
     }
 
     static func dismantleUIViewController(_ navigation: UINavigationController, coordinator: ()) {
@@ -245,8 +242,6 @@ import UIKit
 
     private func fitRotatedImage() {
       scroll.setZoomScale(scroll.minimumZoomScale, animated: false)
-      // Swap the image's fitting box for a sideways turn. The scroll view
-      // always zooms an unrotated container with the viewport's dimensions.
       NSLayoutConstraint.deactivate(uprightSize + sidewaysSize)
       NSLayoutConstraint.activate(quarterTurns.isMultiple(of: 2) ? uprightSize : sidewaysSize)
       image.transform = CGAffineTransform(rotationAngle: CGFloat(quarterTurns) * .pi / 2)
@@ -270,8 +265,6 @@ import UIKit
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { zoomContent }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
-      // At fit size the outer page controller owns horizontal input. Once
-      // zoomed, UIKit's image scroll view owns panning within the current page.
       scrollView.panGestureRecognizer.isEnabled = isZoomed
     }
   }
@@ -372,7 +365,6 @@ import UIKit
     }
   }
 
-  /// Standard navigation keeps the page indicator and actions above the pager.
   final class Screen: UIViewController, UIGestureRecognizerDelegate {
     let preview: Gallery
     var onClose: (() -> Void)?

@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import Synchronization
 
 private final class JournalUnlockLogState: @unchecked Sendable {
   let lock = NSLock()
@@ -8,7 +9,6 @@ private final class JournalUnlockLogState: @unchecked Sendable {
   var operation = 0
 }
 
-// Only fixed vocabulary and numeric IDs/status codes reach this opt-in channel.
 private final class JournalUnlockTrace: NSObject {
   private static let state = JournalUnlockLogState()
   private static let threadKey = "com.logseq.journal.unlock-diagnostic"
@@ -191,15 +191,15 @@ enum JournalE2EECrypto {
   }
 
 #if DEBUG
-  private static let testMemorySecretsLock = NSLock()
-  // All accesses are protected by testMemorySecretsLock, including resets.
-  nonisolated(unsafe) private static var testMemoryPrivateKeys: [String: Data] = [:]
-  nonisolated(unsafe) private static var testMemoryWrappedGraphKeys: [String: Data] = [:]
+  private struct TestMemorySecrets {
+    var privateKeys: [String: Data] = [:]
+    var wrappedGraphKeys: [String: Data] = [:]
+  }
+
+  private static let testMemorySecrets = Mutex(TestMemorySecrets())
 #endif
 #if DEBUG && os(macOS)
-  private static let testFileKeychainsLock = NSLock()
-  // The test-only cache is accessed under testFileKeychainsLock.
-  nonisolated(unsafe) private static var testFileKeychains: [String: SecKeychain] = [:]
+  private static let testFileKeychains = Mutex<[String: SecKeychain]>([:])
 #endif
 
   private struct SecretIdentity: Equatable {
@@ -543,29 +543,29 @@ enum JournalE2EECrypto {
       !path.isEmpty,
       path.utf8.count <= 4_096
     else { throw JournalE2EECryptoError.invalidRequest }
-    testFileKeychainsLock.lock()
-    defer { testFileKeychainsLock.unlock() }
-    if let keychain = testFileKeychains[path] { return keychain }
-    guard !FileManager.default.fileExists(atPath: path) else {
-      throw JournalE2EECryptoError.invalidRequest
+    return try testFileKeychains.withLock { keychains in
+      if let keychain = keychains[path] { return keychain }
+      guard !FileManager.default.fileExists(atPath: path) else {
+        throw JournalE2EECryptoError.invalidRequest
+      }
+      let password = UUID().uuidString
+      var keychain: SecKeychain?
+      let status = password.withCString { passwordPointer in
+        JournalSecKeychainCreate(
+          path,
+          UInt32(strlen(passwordPointer)),
+          passwordPointer,
+          false,
+          nil,
+          &keychain
+        )
+      }
+      guard status == errSecSuccess, let keychain else {
+        throw JournalE2EECryptoError.keyStoreFailure(status)
+      }
+      keychains[path] = keychain
+      return keychain
     }
-    let password = UUID().uuidString
-    var keychain: SecKeychain?
-    let status = password.withCString { passwordPointer in
-      JournalSecKeychainCreate(
-        path,
-        UInt32(strlen(passwordPointer)),
-        passwordPointer,
-        false,
-        nil,
-        &keychain
-      )
-    }
-    guard status == errSecSuccess, let keychain else {
-      throw JournalE2EECryptoError.keyStoreFailure(status)
-    }
-    testFileKeychains[path] = keychain
-    return keychain
   }
 #endif
 
@@ -624,9 +624,7 @@ enum JournalE2EECrypto {
     switch storage {
 #if DEBUG
     case .testMemory:
-      testMemorySecretsLock.lock()
-      defer { testMemorySecretsLock.unlock() }
-      testMemoryPrivateKeys[identity.accountDigestHex] = key
+      testMemorySecrets.withLock { $0.privateKeys[identity.accountDigestHex] = key }
       return
 #endif
 #if DEBUG && os(macOS)
@@ -655,7 +653,6 @@ enum JournalE2EECrypto {
     }
   }
 
-  // Keychain query result decoding owns no storage operation and never logs its value.
   static func decodeKeyStoreData(status: OSStatus, result: CFTypeRef?) throws -> Data? {
     if status == errSecItemNotFound { return nil }
     guard status == errSecSuccess else {
@@ -683,9 +680,7 @@ enum JournalE2EECrypto {
     switch storage {
 #if DEBUG
     case .testMemory:
-      testMemorySecretsLock.lock()
-      defer { testMemorySecretsLock.unlock() }
-      return testMemoryPrivateKeys[identity.accountDigestHex]
+      return testMemorySecrets.withLock { $0.privateKeys[identity.accountDigestHex] }
 #endif
 #if DEBUG && os(macOS)
     case .testFileKeychain:
@@ -720,9 +715,7 @@ enum JournalE2EECrypto {
     switch storage {
 #if DEBUG
     case .testMemory:
-      testMemorySecretsLock.lock()
-      defer { testMemorySecretsLock.unlock() }
-      testMemoryWrappedGraphKeys[identity.graphDigestHex] = encoded
+      testMemorySecrets.withLock { $0.wrappedGraphKeys[identity.graphDigestHex] = encoded }
       return
 #endif
 #if DEBUG && os(macOS)
@@ -771,9 +764,9 @@ enum JournalE2EECrypto {
     switch storage {
 #if DEBUG
     case .testMemory:
-      testMemorySecretsLock.lock()
-      defer { testMemorySecretsLock.unlock() }
-      testMemoryWrappedGraphKeys.removeValue(forKey: identity.graphDigestHex)
+      testMemorySecrets.withLock { secrets in
+        _ = secrets.wrappedGraphKeys.removeValue(forKey: identity.graphDigestHex)
+      }
       return
 #endif
 #if DEBUG && os(macOS)
@@ -825,9 +818,7 @@ enum JournalE2EECrypto {
     switch storage {
 #if DEBUG
     case .testMemory:
-      testMemorySecretsLock.lock()
-      encoded = testMemoryWrappedGraphKeys[identity.graphDigestHex]
-      testMemorySecretsLock.unlock()
+      encoded = testMemorySecrets.withLock { $0.wrappedGraphKeys[identity.graphDigestHex] }
 #endif
 #if DEBUG && os(macOS)
     case .testFileKeychain:
@@ -876,12 +867,12 @@ enum JournalE2EECrypto {
     switch wrappedStorage {
 #if DEBUG
     case .testMemory:
-      testMemorySecretsLock.lock()
-      testMemoryWrappedGraphKeys = testMemoryWrappedGraphKeys.filter { _, value in
-        guard let decoded = try? decodeWrappedGraphKey(value) else { return false }
-        return decoded.identity.accountDigest != identity.accountDigest
+      testMemorySecrets.withLock { secrets in
+        secrets.wrappedGraphKeys = secrets.wrappedGraphKeys.filter { _, value in
+          guard let decoded = try? decodeWrappedGraphKey(value) else { return false }
+          return decoded.identity.accountDigest != identity.accountDigest
+        }
       }
-      testMemorySecretsLock.unlock()
 #endif
 #if DEBUG && os(macOS)
     case .testFileKeychain:
@@ -905,9 +896,9 @@ enum JournalE2EECrypto {
     switch privateStorage {
 #if DEBUG
     case .testMemory:
-      testMemorySecretsLock.lock()
-      testMemoryPrivateKeys.removeValue(forKey: identity.accountDigestHex)
-      testMemorySecretsLock.unlock()
+      testMemorySecrets.withLock { secrets in
+        _ = secrets.privateKeys.removeValue(forKey: identity.accountDigestHex)
+      }
 #endif
 #if DEBUG && os(macOS)
     case .testFileKeychain:
@@ -925,10 +916,7 @@ enum JournalE2EECrypto {
   }
 
   static func resetTestMemoryPrivateKeys() {
-    testMemorySecretsLock.lock()
-    defer { testMemorySecretsLock.unlock() }
-    testMemoryPrivateKeys.removeAll(keepingCapacity: false)
-    testMemoryWrappedGraphKeys.removeAll(keepingCapacity: false)
+    testMemorySecrets.withLock { $0 = TestMemorySecrets() }
   }
 
   static func removeTestMemoryPrivateKey(origin: String, userID: String) throws {
@@ -936,9 +924,9 @@ enum JournalE2EECrypto {
       JournalCryptoRequest(operation: "", origin: origin, userId: userID),
       includeGraph: false
     )
-    testMemorySecretsLock.lock()
-    defer { testMemorySecretsLock.unlock() }
-    testMemoryPrivateKeys.removeValue(forKey: identity.accountDigestHex)
+    testMemorySecrets.withLock { secrets in
+      _ = secrets.privateKeys.removeValue(forKey: identity.accountDigestHex)
+    }
   }
 
 #endif
@@ -1085,7 +1073,8 @@ enum JournalE2EECrypto {
         }
         throw JournalE2EECryptoError.localPrivateKeyUnavailable
       } catch {
-        JournalUnlockTrace.current?.failureReason = "wrapped-key-verification-failed:" + journalCryptoFailureCode(error)
+        JournalUnlockTrace.current?.failureReason =
+          "wrapped-key-verification-failed:" + journalCryptoFailureCode(error).rawValue
         do {
           try deleteWrappedGraphKey(identity: identity, environment: ProcessInfo.processInfo.environment)
         } catch {
@@ -1134,29 +1123,45 @@ enum JournalE2EECrypto {
   }
 }
 
-// Never serialize descriptions/userInfo: crypto errors can contain key material.
-func journalCryptoFailureCode(_ error: any Error) -> String {
-  if error is DecodingError { return "cryptoInvalidRequest" }
+private enum JournalCryptoFailureCode: String {
+  case cryptoInvalidRequest
+  case cryptoAuthenticationFailed
+  case cryptoInvalidPrivateKey
+  case cryptoRSADecryptionFailed
+  case cryptoInvalidGraphKeyLength
+  case cryptoInvalidAESInput
+  case cryptoEnginePrivateKeyUnavailable
+  case cryptoKeyStoreInvalidType
+  case cryptoKeyStoreLocked
+  case cryptoKeyStorePermissionDenied
+  case cryptoKeyStoreUnavailable
+  case cryptoKeyStoreDecodeFailed
+  case cryptoKeyStoreFailed
+  case cryptoOperationFailed
+}
+
+private func journalCryptoFailureCode(_ error: any Error) -> JournalCryptoFailureCode {
+  if error is DecodingError { return .cryptoInvalidRequest }
   if let crypto = error as? CryptoKitError, case .authenticationFailure = crypto {
-    return "cryptoAuthenticationFailed"
+    return .cryptoAuthenticationFailed
   }
   switch error as? JournalE2EECryptoError {
-  case .invalidRequest: return "cryptoInvalidRequest"
-  case .invalidPrivateKey: return "cryptoInvalidPrivateKey"
-  case .rsaDecryptionFailed: return "cryptoRSADecryptionFailed"
-  case .invalidGraphKeyLength: return "cryptoInvalidGraphKeyLength"
-  case .invalidAESInput: return "cryptoInvalidAESInput"
-  case .enginePrivateKeyUnavailable: return "cryptoEnginePrivateKeyUnavailable"
-  case .keyStoreInvalidType: return "cryptoKeyStoreInvalidType"
+  case .invalidRequest: return .cryptoInvalidRequest
+  case .invalidPrivateKey: return .cryptoInvalidPrivateKey
+  case .rsaDecryptionFailed: return .cryptoRSADecryptionFailed
+  case .invalidGraphKeyLength: return .cryptoInvalidGraphKeyLength
+  case .invalidAESInput: return .cryptoInvalidAESInput
+  case .enginePrivateKeyUnavailable: return .cryptoEnginePrivateKeyUnavailable
+  case .keyStoreInvalidType: return .cryptoKeyStoreInvalidType
   case .keyStoreFailure(let status):
     switch status {
-    case errSecInteractionNotAllowed: return "cryptoKeyStoreLocked"
-    case errSecAuthFailed, errSecMissingEntitlement: return "cryptoKeyStorePermissionDenied"
-    case errSecNotAvailable: return "cryptoKeyStoreUnavailable"
-    case errSecDecode: return "cryptoKeyStoreDecodeFailed"
-    default: return "cryptoKeyStoreFailed"
+    case errSecInteractionNotAllowed: return .cryptoKeyStoreLocked
+    case errSecAuthFailed, errSecMissingEntitlement: return .cryptoKeyStorePermissionDenied
+    case errSecNotAvailable: return .cryptoKeyStoreUnavailable
+    case errSecDecode: return .cryptoKeyStoreDecodeFailed
+    default: return .cryptoKeyStoreFailed
     }
-  default: return "cryptoOperationFailed"
+  default: return .cryptoOperationFailed
   }
 }
 
@@ -1186,7 +1191,7 @@ public func logseqJournalCryptoJSON(
       diagnosticResult = "wrapped-key-unavailable"
       response = JournalCryptoResponse(ok: false, error: "wrappedGraphKeyUnavailable", reason: trace?.failureReason, cleanupPending: trace?.cleanupPending == true ? true : nil)
     } catch {
-      let reason = journalCryptoFailureCode(error)
+      let reason = journalCryptoFailureCode(error).rawValue
       diagnosticResult = reason
       response = JournalCryptoResponse(ok: false, error: reason, reason: trace?.failureReason, cleanupPending: trace?.cleanupPending == true ? true : nil)
     }

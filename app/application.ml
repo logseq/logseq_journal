@@ -41,8 +41,6 @@ let unlock_failure = function
 ;;
 
 
-(* Shim replacing [Bonsai.Effect]: an effect is just a thunk scheduled by
-   the reducer plumbing. Effects run inline on the app thread. *)
 module Effect = struct
   type 'a t = unit -> 'a
 
@@ -198,8 +196,6 @@ type graph_drafts =
   ; append_drafts : Journal_routes.retained_drafts
   }
 
-(* Attachments drained into the graph once a capture completes: set by
-   Block_captured, consumed by the edge drain. *)
 type capture_import_batch =
   { batch_generation : int
   ; batch_target : string
@@ -224,7 +220,6 @@ type detail_copy_feedback =
   ; copy_phase : detail_copy_phase
   }
 
-(* The graph owns this catalog; the status sheet owns its independent page. *)
 module Task_catalog = struct
   type t =
     { items : Logseq_db_types.Graph_types.task_status_definition Rrbvec.t
@@ -370,8 +365,6 @@ let favorites_event state event =
     }
 ;;
 
-(* This collector is synchronous and state-specific: its callback must not
-   escape into an effect, queue, subscription, thread, or returned closure. *)
 let with_cleanup (transition : discard:(Journal_asset_import.staged -> unit) -> state)
   : state * cleanup_plan
   =
@@ -1979,7 +1972,6 @@ module Root_navigation_machine = struct
   let initial : config -> (t, init_error) result = function
     | Startup -> Ok root_startup_state
     | Graph_generation generation ->
-      (* The startup state owns no staged files. *)
       Ok (replace_graph ~discard:(fun _ -> assert false) root_startup_state generation None)
   ;;
 
@@ -2703,8 +2695,6 @@ let secondary_text value =
   V.text ~style:(Ui.Style.Text_style.create ~foreground:Secondary ()) value
 ;;
 
-(* Interpret instructions only after [process_transition] accepts and installs
-   the next state. Check staging ownership when the cleanup effect runs. *)
 let run_root_instruction ~allow_discard = function
   | Root_navigation.Cleanup cleanup ->
     run_cleanup_instruction ~allow_discard cleanup
@@ -3123,7 +3113,6 @@ let favorites_view
       ~on_copy_reference
   =
   let module F = Journal_routes.Favorites in
-  (* The native list widget consumes wire lists; paginated business state is Rrbvec. *)
   let rows = F.items state |> Rrbvec.to_list in
   let busy = V.loading ~message:"Loading favorites" () in
   let content =
@@ -3199,9 +3188,6 @@ let favorites_view
   content
 ;;
 
-(* Composer asset attachments: arms the shared journal-asset-import picker
-   (source-selecting request) and renders the pending strip natively around
-   the composer. *)
 type composer_assets =
   { request : Journal_asset_import.request
   ; camera : bool
@@ -3446,8 +3432,6 @@ let timeline_page
         ~on_choose_graph:None
       |> V.Body.static
     | None when loading ->
-      (* An unfocused resident preview has no loading deadline. The selected
-         graph presents its wait through the root manager, not this page. *)
       V.empty ()
       |> V.with_test_id (Ui.Test_id.string "journal-timeline")
       |> V.Body.static
@@ -4015,7 +3999,6 @@ let fresh_identity () =
     (String.sub entropy 20 12)
 ;;
 
-(* One serialized generator lifetime spans every component and graph switch. *)
 let block_identity_state = ref Logseq_db_types.Squuid.empty
 let block_identity_mutex = Mutex.create ()
 
@@ -4168,8 +4151,6 @@ let decode_extension_values payload =
   with Yojson.Json_error _->Error "Native event JSON syntax is invalid"
 ;;
 
-(* Platform request tags map to the tag carried by their response envelope;
-   continuations are registered under the response tag. *)
 let startup_scope state : Graph_service.startup_scope =
   match state.manager with
   | Some m -> {account_generation=m.startup.account_generation;presentation_generation=m.startup.presentation_generation}
@@ -4330,8 +4311,6 @@ let start
   let active_runtime = ref None in
   let owner_key (owner:Graph_service.timeline_scope) =
     string_of_int owner.startup.account_generation ^ ":" ^ Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id ^ ":" ^ string_of_int owner.graph_generation in
-  (* Keep one original graph owner fenced while a fresh binding retries its
-     close intent; no old business callback can revive it between attempts. *)
   let graph_handoff_owner=ref None in
   let coordination_owner_allowed=ref(fun (_:Graph_service.timeline_scope)->true) in
   let runtime_owner_is_live state owner=
@@ -4405,8 +4384,6 @@ let start
   let copy_cancel : (unit -> unit) option ref = ref None in
   let coordination_host = ref None in
   let coordination_host_id = ref None in
-  (* Auth/catalog remain host-owned. This records verified native authority only;
-     the registered Worker baseline still supplies every execution session. *)
   let coordination_account : string option option ref = ref None in
   let coordination_sdk_seen = ref false in
   let retired_coordination_hosts = ref Rrbvec.empty in
@@ -4464,9 +4441,6 @@ let start
         (Coordination.pending_import_source_intents(Coordination_host.view recipient)))hosts;
     Rrbvec.iter(fun provider->
       Rrbvec.iter(fun proof->
-        (* Every reconciliation above is queued on this same serial pump. This
-           barrier observes actual recipient states after their pure steps, not
-           enqueue acceptance or the stale view captured by a Publish callback. *)
         Journal_pump.enqueue pump(fun()->
           let recipients=Rrbvec.map Coordination_host.view(all_coordination_hosts()) in
           if Coordination.import_source_proof_consumed proof recipients then Coordination_host.post provider(Coordination.Import_source_proof_returned proof)))
@@ -4562,8 +4536,6 @@ let start
       let hosts = all_coordination_hosts () in
       Rrbvec.iter Coordination_host.detach_ui hosts;
       shutdown_coordination ();
-      (* Apply shutdown before abandoning the UI event subscription. A full
-         mailbox retries on a later response via the retirement subscription. *)
       Journal_pump.drain pump;
       let unfinished = Rrbvec.filter (fun host ->
         Coordination.shutdown_state (Coordination_host.view host) <> Coordination.Stopped) in
@@ -4581,7 +4553,6 @@ let start
           | Worker.Push _ -> ())))
   in
   let report_worker_refusal (request : Graph_service.request) (refused : Worker.send_result) =
-    (* Full keeps the staged latest-authentication control intent. *)
     match request, refused with
     | Graph_service.Client_command (Reconcile_authenticated_user _), Full -> ()
     | _ ->
@@ -4627,8 +4598,6 @@ let start
       in
       Effect.run (set_state (fun state -> report_ui_error state ~operation ~phase:"admission"))
   in
-  (* Application owns host commands and manager state. Typed graph/resource
-     responses belong exclusively to the coordinator's existing client router. *)
   let worker_admission =
     Journal_worker_admission.create
       ~runtime_epoch:(Worker.runtime_epoch client)
@@ -4864,9 +4833,6 @@ let start
         Option.iter(fun event->Coordination_host.post host event)returned;Some()
       |Error Wc.Revoked_session->None
       |Error _->retry:=true;None)(all_coordination_hosts()) in
-    (* Retired hosts remain registered until their real resource fence completes.
-       A private capability absent from every owner is already settled; an actual
-       capacity/error refusal keeps the presentation's queued cleanup intact. *)
     admitted<>None || not !retry in
   let release_coordinated_file lease=release_coordinated_resource ~returned:(Coordination.File_lease_returned lease)(Wc.file_lease_session lease)(Wc.Release_file lease) in
   let release_coordinated_consumer (ticket,demand) = match demand with
@@ -4921,7 +4887,6 @@ let start
             changes;
           state))
   in
-  (* operation token -> staged pick whose temp copy is removed on completion *)
   let capture_staged_items_cell = graph_ref (fun () ->
     Hashtbl.create 2) in
   let capture_import_queue_cell = graph_ref (fun () ->
@@ -5059,8 +5024,6 @@ let start
   coordinated_media_read := (fun ((Journal_media_runtime.Read request) as original)->
     match current_owner(),ensure_coordination() with
     | Some _,Ok host when Coordination.bootstrap(Coordination_host.view host)=Wc.Awaiting_baseline->
-      (* The runtime keeps this read queued. A binding/baseline event pumps it;
-         temporary admission closure is not a failed media load. *)
       false
     | Some owner,Ok host->
       (match Coordination_host.plan_query_when_available host ~owner
@@ -5077,7 +5040,6 @@ let start
                | _,(Wc.Not_admitted _ | Wc.Interrupted _) ->
                  Error(Option.get(Coordination_host.reply_error reply))
                | _->Error(Wc.Service_failed "The media listing belongs to a retired session") in
-             (* The business ID is carried by its private request ticket. *)
              let request_id=Journal_media_runtime.read_request_id original in
              apply_media_read ~request_id ~result:(Result.map(fun _->())value) ~f:(fun()->
                let owned=Journal_media_runtime.owns_read (!media_runtime_cell) request_id in
@@ -5166,8 +5128,6 @@ let start
           (Unlock_presentation.step state.unlock (Submission_rejected (owner, challenge))).next in
         if unlock == state.unlock then state else { state with unlock }) ()) owner in
   let pending_startup_commands = ref [] in
-  (* Keep only the latest navigation intent; residency is recomputed after the
-     coordinator's actual close ACK, so an old slot list cannot reopen peers. *)
   let manager_residency_handoff = ref None in
   let pending_resident_selection = ref None in
   let resume_resident_selection = ref(fun()->Effect.ignore) in
@@ -5221,7 +5181,6 @@ let start
       let current=startup_scope !state_ref in
       let live=owner=current || (owner.account_generation=current.account_generation &&
         match command with Graph_service.Configure_resident_graphs _ | Focus_resident_graph _ -> true | _->false) in
-      (* An account match cannot keep a closed graph's old ACK/recovery alive. *)
       let live=live && (match command with
         |Graph_service.Acknowledge_timeline_presented scope|Begin_online_recovery scope->runtime_owner_is_live !state_ref scope
         |_->true) in
@@ -5350,7 +5309,6 @@ let start
       let routes=route_state state.routes (Retain_child_chain (command, chain)) in
       if routes==state.routes then state else {state with routes} in
   let retain_business_chains output =
-    (* Capture immutable values now; queued updates never reread a reset Runtime. *)
     let snapshots=Rrbvec.map(fun(command,chain)->`Child(command,chain))
       (Journal_graph_runtime.changed_child_chains (!graph_runtime_cell) output) in
     let snapshots=match capture_chain_snapshot () with
@@ -5511,8 +5469,6 @@ let start
             (match snapshot with
              | None->dispatch ()
              | Some snapshot->
-               (* The owner-scoped state transition commits the full bound wire
-                  before this effect can send it, including queued updates. *)
                Effect.run(set_state_and_effect(fun state->
                  if not(owns_business_snapshot state snapshot) then state,Effect.ignore else
                  apply_business_snapshot state snapshot,Effect.of_thunk(fun()->
@@ -5579,8 +5535,6 @@ let start
       output in
     Rrbvec.iter(fun(root,recovery)-> !schedule_insertion_recovery root recovery)
       (Journal_graph_runtime.take_insertion_recoveries (!graph_runtime_cell));
-    (* Creator responses belong to the completing graph runtime's row store.
-       Publish only to subscribed payloads, without changing the app model. *)
     let responses = List.filter (fun response ->
       match response.Journal_graph_runtime.payload with
       | Creator_names_changed updates ->
@@ -5862,8 +5816,6 @@ let start
   coordinated_read_finished := (fun owner request application origin result ->
     if runtime_owner_is_live !state_ref owner then run_owned (Some owner) (fun () ->
       if not(Journal_graph_runtime.owns_read (!graph_runtime_cell) request) then Effect.ignore else
-      (* Check again at the serialized application point, before any shared DTO
-         observer sees the response. An earlier callback check is not a lease. *)
       let result=match result,origin,!coordination_host with
         | Ok _,Some(session,_),Some(_,host)
           when Coordination_host.validate_session ~owner host session<>Ok ()->
@@ -6091,9 +6043,6 @@ let start
           ~some:(fun (owner:Graph_service.timeline_scope)->
             Some owner.graph_id=graph_state.graph_id && owner.graph_generation=graph_state.generation)
           (current_owner())) -> Effect.ignore
-      (* Prepare each resident's first feed once, without mounting its UI.
-         A first swipe can then display its own data even while another graph
-         has a pending save. Later hidden invalidations remain deferred. *)
       | Graph_open ->
         let graph_key =
           Option.map Logseq_db_types.Graph_types.Uuid.to_string graph_state.graph_id
@@ -6209,8 +6158,6 @@ let start
         || not(Journal_media_runtime.idle (!media_runtime_cell))
         || not(Journal_asset_runtime.idle (!asset_runtime_cell)) in
       if io_pending then retired_runtime_io:=Rrbvec.push_back !retired_runtime_io owner;
-      (* Unknown input keeps its cells/source pin, but a source pin alone is not
-         physical I/O. The backend still joins actual staging/writes/callbacks. *)
       if not io_pending && not(import_sources_pending owner) then (
         release_runtime_staging ();Hashtbl.remove retired_runtimes key));
     List.iter(fun restore->restore ()) current;active_runtime:=active;processing_owner:=previous
@@ -6267,8 +6214,6 @@ let start
       Journal_asset_runtime.retire_coordinated_resources (!asset_runtime_cell);
       Effect.run(flush_media set_state));
     Coordination_host.post host Coordination.Retry_bootstrap in
-  (* Only real legacy handle ownership is tracked here. The pure coordinator
-     decides admission, snapshot validity, one-use consumption and failure. *)
   let legacy_host_joins=ref Rrbvec.empty in
   let progress_legacy_host_joins () =
     retire_absent_runtimes !state_ref;
@@ -6424,8 +6369,6 @@ let start
         | Some (Wc.Handoff_failed (_, error)) -> finish (Error error)
         | None -> finish (Error Wc.Revoked_session)
         | Some (Wc.Quiescing _ | Wc.Safe_to_proceed _ | Wc.Applying_host_change _) ->
-          (* A transport failure can revoke the binding while an admitted
-             close still has an unknown outcome. It cannot authorize removal. *)
           (match Coordination.bootstrap view with
            | Wc.Binding_revoked error | Wc.Bootstrap_failed error -> finish (Error error)
            | _ -> ())
@@ -6448,8 +6391,6 @@ let start
       let submit ?after_close = function
         | Error error -> f (Error error)
         | Ok () ->
-          (* Termination waits for this confirmation to settle. Finish it on
-             its existing host, which remains owned until deletion completes. *)
           begin_host_change ?host:after_close ~admit:(admit after_close)
             (Wc.Graph_will_remove (request.graph_id, Wc.Ordinary)) ~f
       in
@@ -6457,8 +6398,6 @@ let start
         pending_copy_removal := Some (request, host, id, submit ~after_close:host);
         progress_copy_removal ()
       in
-      (* Sync removes the fenced resident before the close is acknowledged.
-         Keep the explicit confirmation tied to that close while it settles. *)
       match !manager_residency_handoff with
       | Some (account, host, id) when account = request.account_generation
           && Option.exists (fun (_, active) -> active == host) !coordination_host ->
@@ -6519,8 +6458,6 @@ let start
       !state_ref.graph_state.generation = manager.startup.graph_generation
       && !state_ref.graph_state.graph_id = manager.selected_graph
     in
-    (* Graph_state and manager pushes may arrive in either order. A manager
-       update must not cancel work already started for its new graph scope. *)
     if (manager.startup.local_access=Graph_service.Local_pending && not manager.startup.restoring_local && not manager.startup.authenticated) || (owner_changed && not graph_already_current)
     then (if manager.resident_graphs=[] then (retire_graph_scope (); started_graph_generation := None));
     if not manager.startup.authenticated then cancel_copy ();
@@ -6555,8 +6492,7 @@ let start
     Effect.bind update ~f:(fun () ->
       let snapshot = !state_ref in
       Effect.many
-        [ (* Open can precede membership and be fenced. Refresh every newly
-             admitted owner once, including hidden graphs, without mounting UI. *)
+        [
           Effect.of_thunk (fun () ->
             List.iter (fun scope -> try_focus_refresh (timeline_owner_of_scope scope)) admitted_scopes;
             if owner_changed && not graph_already_current then
@@ -6806,9 +6742,6 @@ let start
     | Worker.Push { payload = Graph_state_changed graph_state; _ } ->
       observe_graph_state set_state set_state_and_effect graph_state
     | Worker.Push { payload = Client_state_changed manager_state; _ } ->
-      (* Global membership/auth facts must reach the shared model even when the
-         previously focused execution is already retired. Session_states still
-         enter under their explicit business owner. *)
       (match !processing_owner with
        |None->apply_manager_transition set_root_state set_root_state_and_effect manager_state
        |Some _->apply_manager_transition set_state set_state_and_effect manager_state)
@@ -7551,8 +7484,6 @@ let start
       && Option.map owner_key !visible_owner = detail_owner
     in
     let detail_event event =
-      (* A queued native action may run after navigation. Read the owner and
-         compute both the transition and its requests in the same update. *)
       set_state_and_effect (fun state ->
         match Journal_routes.active_entry_id state.routes, Journal_routes.detail state.routes with
         | Some entry_id, Some previous when is_current_detail state ->
@@ -7821,9 +7752,6 @@ let start
         | _, Some { startup = { failure = Some During_e2ee; _ }; _ }
           when not (Unlock_presentation.pending state.unlock) ->
           let e2ee_password = (Journal_capture.step state.e2ee_password (Native_edit edit)).next in
-          (* A mount-time echo produces an identical capture; rebuilding the
-             record would republish the model and remount the field, which
-             echoes again — an unbounded render loop. *)
           if e2ee_password == state.e2ee_password
           then state
           else { state with e2ee_password }
@@ -7893,8 +7821,6 @@ let start
         let last_exclusive = bounded range.last_exclusive in
         advance_timeline timeline (Observe_visible_range { first_index; last_exclusive })
       in
-      (* Redelivery does not change the pure timeline. Avoid scheduling a
-             no-op model update, which would recreate native menu bindings. *)
       Effect.bind (flush_media set_state) ~f:(fun () ->
         if
           Journal_routes.route snapshot.routes <> Timeline
@@ -8709,13 +8635,8 @@ let start
           send (Native_payload payload))
     }
   in
-  (* Every [Edge.on_change] of the bonsai version becomes a post-update key
-     comparison: the key is recomputed from the new model and the callback
-     fires when it differs from the previous post-update value. *)
   let prev_detail_observation_routes=graph_ref(fun()->None) in
   let run_edge_callbacks ~visible model =
-    (* A root manager push can still describe the graph being closed. Its
-       physical retirement resets these cells; do not restart business work. *)
     if Option.exists(fun owner->not(runtime_owner_is_live model owner))(timeline_scope model)
     then model else (
     (if not(Option.fold ~none:false ~some:(fun previous->previous==model.routes)!prev_detail_observation_routes) then (
@@ -9101,7 +9022,6 @@ let start
               | Some (id, _) -> id = Inbox.id item
               | None -> false) state.direct_capture in
             if resumed then (
-              (* A restart may have happened after the snapshot commit and before acknowledgment. *)
               (match flush_drafts () with
                | Ok () -> acknowledge item
                | Error _ -> report_error "Journal couldn’t recover the prepared share.");
@@ -9153,8 +9073,6 @@ let start
   let update state action =
     let next=update_without_checkpoint state action |> checkpoint_drafts |> reconcile_shares in
     state_ref:=next;
-    (* A stationary native list may have reported its range while offline.
-       Keep the bounds, then resolve them against the latest permitted catalog. *)
     (match !visible_copy_range, visible_copy_owner next with
      | None, _ -> ()
      | Some (generation, _, _), Some manager when generation = manager.startup.account_generation ->
@@ -9171,8 +9089,6 @@ let start
        clear_visible_copy_range ();
        cancel_automatic_copy_checks ());
     next in
-  (* These subscriptions use complete presentation dependencies. They compare
-     persistent owners rather than walking retained rows on every input event. *)
   let same_actions left right =
     left.write_enabled = right.write_enabled
     && Option.is_some left.pending_delete = Option.is_some right.pending_delete
@@ -9458,11 +9374,6 @@ let start
         state.direct_capture
     in
     let floating_capture state =
-      (* On iOS the capture composer expands directly into the bottom bar
-           instead of presenting a sheet. It is mounted through the body
-           overlay (see the toolbar view above) whose column already ends at
-           the bottom safe-area boundary, so the capsule needs no extra
-           inset. *)
       match state.modal with
       | Capture_sheet when state.environment.platform = "ios" ->
         Option.map
@@ -9645,9 +9556,6 @@ let start
           && left.share_error = right.share_error
           && left.failed_capture_imports == right.failed_capture_imports)
         (fun current ->
-           (* Keep the same inset/body owner while its visibility changes.
-              Wrapping retained root content lets native safe-area layout
-              reserve room for Capture and navigation above the feedback. *)
            let root =
              match current.share_error, current.pending_shares with
              | None, 0 -> root
@@ -9682,8 +9590,6 @@ let start
                    then current
                    else { current with routes; modal = No_modal }))))
           ~root:
-            (* Keep feedback in the root native page so a pushed destination
-               covers it together with the retained Timeline/Favorites. *)
             (Lui_elements.column ~grow:1.0 [ Journal_view.mount feedback ])
           ~destination:(fun entry ->
             let initial =
@@ -9971,8 +9877,6 @@ let start
     let owners=Signal.state context.Lui_ui.ui_scheduler [] in
     let payload=Signal.state context.ui_scheduler "{}" in
     let refreshers=Hashtbl.create 3 in
-    (* Resolve the at-most-three resident names only when the catalog or resident
-       set changes; typing and worker refreshes must not scan the full catalog. *)
     let name_catalog = ref None and name_residents = ref [] in
     let resident_names = Hashtbl.create 3 in
     let refresh_resident_names state =
@@ -10062,7 +9966,6 @@ let start
           let frozen=Signal.sample source in
           if frozen.modal<>No_modal || frozen.asset_settings_open || frozen.capture_picker_armed then
             Signal.set presentation_state (hide_presenters frozen)) in
-      (* A host owns every callback even while another graph is focused. *)
       let latest_owner () =
         let state=root () in
         if model_key state=Some key then timeline_scope state
@@ -10219,7 +10122,6 @@ let start
         else Journal_worker_admission.receive worker_admission event) with
       | Dropped_envelope -> ()
       | Unowned_response ->
-        (* A response owned elsewhere can still free shared queue capacity. *)
         progress_legacy_host_joins ();
         Journal_asset_runtime.pump (!asset_runtime_cell);
         sync_media !state_ref;
@@ -10237,11 +10139,6 @@ let start
         Hashtbl.remove worker_owners request_id;
         (match owner with
          | Some owner when not(runtime_owner_is_live !state_ref owner) ->
-           (* Only legacy graph-state/Timeline commands enter worker_owners.
-              Their terminal releases the I/O ledger above, but their old data
-              must not reconfigure a retired runtime. The shared retirement
-              pump below still joins and releases its real resources. Shared
-              queue capacity must still wake the current owner's deferred work. *)
            Effect.run(Effect.bind (drain_startup_commands()) ~f:(fun()->
              Effect.bind (drain_focus_refresh()) ~f:finish_termination))
          | _ -> run_owned owner (fun () -> deliver event))
@@ -10268,14 +10165,10 @@ let start
     if !running
     then
       Journal_pump.enqueue_coordination pump (fun () ->
-        (* Already delivered responses still belong to coordination retirement
-           after disposal. Only the live UI may apply their presentation effects. *)
         let coordination_consumed = route_coordination_event event in
         if !running
         then (
           process_event coordination_consumed ();
-          (* The last response can clear the final worker owner. Recheck the
-             handoff after processing it, even if no further event arrives. *)
           progress_legacy_host_joins ();
           !account_lifecycle_changed ()))
   in

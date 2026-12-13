@@ -4,8 +4,6 @@ module C = struct
 
   let step = Test.step
 
-  (* Scenario assertions observe both event results and typed plans through the
-     same record shape. The production admission plan remains private. *)
   let observe_plan (plan : transition) : Test.transition =
     { next = plan.next; effects = plan.instructions }
   ;;
@@ -77,8 +75,6 @@ let ready binding projection =
   (C.step state (C.Bootstrap_received (binding, W.Ready projection))).next
 ;;
 
-(* Only a deterministic codec fixture. Real physical settlement is separately
-   exercised through Service/DB/Sync; this helper cannot supply that evidence. *)
 let settled_host_receipt ~lifetime facts request =
   let module H=Logseq_db_worker_pure_reducer.Core.Host_handoff in
   let initial=H.Test.initial (uuid lifetime) |> Result.get_ok in
@@ -357,8 +353,6 @@ let test_asset_cleanup_round_properties () =
       List.iter(function C.Finalize_asset_demand(ticket,registration)->
         let which=if W.equal_request_id registration.round (C.ticket_id first) then 2 else 3 in
         tickets.(which)<-Some ticket |_->())tr.effects in
-    (* Four genuine flights: two old/current physical releases, then their
-       metadata finalizers. Callbacks may arrive before admission, once each. *)
     List.iter(fun action->
       let which=(action/2)mod 4 in
       (match tickets.(which) with
@@ -896,10 +890,6 @@ let test_import_proof_consumption_properties () =
   done
 ;;
 
-(* The issuer may observe a later baseline before Core handles its queued
-   event. The pure plan pins the original owner/version; no closure may retarget
-   the host action at whatever happens to be latest. Physical settlement is
-   proved by the real Service tests, not by this validation fixture. *)
 let test_host_prepare_waits_for_exact_legacy_owner () =
   let issuer,raw,projection,session=fixture 9881L in
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
@@ -1011,8 +1001,6 @@ let test_host_consumption_keeps_old_execution_retired () =
   check(Result.is_error(C.authorize_host_change resumed receipt))"old safe receipt consumed against a reopened execution"
 ;;
 
-(* Repeated user close/reopen uses new authoritative graph generations. The
-   public pure boundary owns the admission history, so no I/O duplicate test. *)
 let test_repeated_graph_close_reopen_does_not_exhaust_handoff_history () =
   let issuer,raw,projection,session=fixture 9875L in
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
@@ -1475,8 +1463,6 @@ let test_pure_properties () =
     with
     | _ -> true
   in
-  (* Prefixes exercise valid admission, reversed delivery and cancellation races.
-     The suffix generator also injects duplicate/foreign/obsolete orderings. *)
   let prefixes =
     [ [ Plan; Foreign_callback; Admit 0; Answer 0 ]
     ; [ Plan; Answer 0; Admit 0 ]
@@ -1614,8 +1600,6 @@ let test_reads_wait_for_verified_baseline () =
   check (sends opened.effects = 1) "verified Open did not dispatch queued query";
   let duplicate = C.step opened.next (C.Projection_received projection) in
   check (sends duplicate.effects = 0) "duplicate baseline dispatched query twice";
-  (* Host messages may run while a newer baseline is only queued. Absence
-     from the old snapshot is not evidence that the new generation retired. *)
   let future_owner = { owner with graph_generation = owner.graph_generation + 1 } in
   let future, future_waiting =
     C.plan_query
@@ -3236,8 +3220,6 @@ let test_observation_retirement_capacity_resets_only_after_binding_ack () =
     "old handle claimed cleanup authority in the replacement binding"
 ;;
 
-(* Generate admitted histories plus adversarial delivery orders through the public
-   pure boundary. No implementation tables or private handle constructors. *)
 let test_observation_properties () =
   let issuer, raw, projection, session = fixture 726L in
   let module I = (val issuer : Worker_effect_authority.ISSUER) in
@@ -4698,8 +4680,6 @@ let test_host_handoff_properties () =
   done
 ;;
 
-(* The public pure boundary owns admission, actual completion and UI return.
-   Backend Service tests separately prove the resource/finalization acknowledgements. *)
 let test_returned_observations_reuse_capacity () =
   let issuer,raw,projection,session=fixture 731L in
   let module I=(val issuer:Worker_effect_authority.ISSUER) in
@@ -4848,8 +4828,6 @@ let test_returned_files_reuse_capacity () =
   done
 ;;
 
-(* Expected-owner reads survive a live authority handover, but their old
-   execution attempts do not. All transitions here are public Core events. *)
 let test_live_binding_replans_ordinary_reads () =
   let run mode =
     let old_issuer,raw,projection,session=fixture (Int64.add 9300L (Int64.of_int mode)) in

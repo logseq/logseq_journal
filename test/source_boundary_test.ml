@@ -88,10 +88,6 @@ let rec files_with_suffixes root relative suffixes =
 
 let ocaml_product_files root = files_with_suffixes root "app" [ ".ml"; ".mli" ]
 
-(* Only the named execution guide may explain cross-layer modules. Require one
-   complete odoc comment: no source declaration can hide before or after it.
-   This deliberately rejects nested/multiple comments rather than implementing
-   a permissive OCaml lexer for an otherwise documentation-only exception. *)
 let is_single_documentation_comment contents =
   let contents = String.trim contents in
   String.starts_with ~prefix:"(**" contents
@@ -258,8 +254,6 @@ let test_public_api_only_test_boundaries root =
   in
   List.iter
     (fun relative ->
-       (* The external negative compiler test intentionally names inaccessible
-          paths in rejected source strings, using only public spec CMIs. *)
        if relative = "logseq_sync/test/test_asset_cache.ml"
        then
          forbid_text
@@ -1640,8 +1634,6 @@ let () =
     root
     "swift/JournalApplicationPlatform.swift"
     [ "JournalPlatformEvents"; "beginShutdown"; "terminationReady" ];
-  (* The app scene delegates native startup/account presentation to the host,
-     which still owns the RuntimeHost and native progress component. *)
   require_text
     root
     "swift/JournalRuntimeHost.swift"

@@ -1,4 +1,3 @@
-(** Stable, storage-independent graph values exposed by [logseq_db_worker]. *)
 
 module Uuid : sig
   type t

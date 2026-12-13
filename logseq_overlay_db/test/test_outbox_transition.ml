@@ -257,8 +257,6 @@ let outbox_transport_contract () =
   (match stale.effects with
    | [ Deny Outbox_commit_token_conflict ] -> ()
    | _ -> Alcotest.fail "expected a stale commit denial");
-  (* A stale database revision cannot become current again. Reprepare with the
-     current revision before retrying the same durable batch. *)
   let config = { config with revision = revision + 1 } in
   let start_write prepared =
     let validating = (commit_request prepared).next in

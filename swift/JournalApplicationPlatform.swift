@@ -117,7 +117,6 @@ import AppKit
   }
 }
 
-/// Connects native services to one OCaml runtime without owning graph state.
 @Observable @MainActor final class JournalApplicationPlatform {
   let startupClock = JournalStartupClock()
   private(set) var authenticationRequired = false
@@ -147,8 +146,6 @@ import AppKit
     self.revokeBackgroundRefresh = revokeBackgroundRefresh
   }
 
-  /// Attaches the platform to a started runtime; mirrors the old bridge's
-  /// `connected` closure.
   func connect(to runtime: JournalRuntime) {
     disconnect()
     self.runtime = runtime
@@ -156,7 +153,6 @@ import AppKit
     pending.connect()
     connectionObserver?(true)
     observeAuthentication()
-    // Re-deliver the latest environment sample after a reconnect.
     let environment = lastEnvironment
     lastEnvironment = nil
     if let environment { pushEnvironment(environment) }
@@ -302,7 +298,6 @@ import AppKit
     }
   }
 
-  /// Called after the first local timeline frame or successful native sign-in.
   func refreshAuthentication() {
     guard !pending.terminating, !accountAuthenticationPresented, services.onlineAllowed else { return }
     refresh?.cancel()
@@ -323,7 +318,6 @@ import AppKit
           accountIssue = services.accountIssue
         }
       } catch {
-        // A failed online lookup does not invalidate the restored offline graph.
         if connection == identity, !(error is CancellationError) {
           accountIssue = services.accountIssue ?? .classify(error, stage: .identityLookup)
         }
@@ -334,11 +328,8 @@ import AppKit
   func setAccountAuthenticationPresented(_ presented: Bool) {
     accountAuthenticationPresented = presented
     if presented {
-      // Keep the entry available after a canceled/failed explicit recovery.
       authenticationRequired = true
       refresh?.cancel()
-      // Fence requests from the preceding credential identity before the
-      // browser can replace it, without dropping the graph-session protection.
       services.cancelAuthenticationPreparation()
     }
   }
@@ -386,7 +377,6 @@ import AppKit
     }
   }
 
-  /// Browser success is not UI success until the verified binding is ready.
   func prepareAccount() async throws {
     let identity = connection, scope=startupScope
     do {

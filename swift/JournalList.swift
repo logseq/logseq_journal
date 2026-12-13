@@ -33,8 +33,6 @@ extension EnvironmentValues {
   }
 }
 
-/// Native offsets survive graph view remounts, bounded by live runtime scopes.
-/// Retired views cannot repopulate an account or graph after its removal.
 @MainActor final class JournalGraphScrollOffsets {
   private var live: Set<String> = []
   private var offsets: [String: [String: CGFloat]] = [:]
@@ -151,8 +149,6 @@ extension EnvironmentValues {
     let retention_key: String?
   }
 
-  /// One payload observation belongs to one mounted native list. Child-model
-  /// changes do not decode it, and cell lifecycle reads only prepared indices.
   @MainActor final class Snapshot {
     let properties: Properties
     let positions: [String: Int]
@@ -192,8 +188,6 @@ extension EnvironmentValues {
   @MainActor final class PreparedState: ObservableObject {
     @Published private(set) var snapshot: Snapshot?
     private(set) var scrollRequest: ScrollRequest?
-    // Commands never publish this content owner. The mounted view subscribes
-    // directly; row content is decoded only by its separate payload observer.
     var onScrollRequest: ((ScrollRequest?) -> Void)? {
       didSet {
         if onScrollRequest != nil { commandNeedsDelivery = true }
@@ -276,8 +270,6 @@ extension EnvironmentValues {
       commandNeedsDelivery = false
       emitTask?.cancel()
       emitTask = nil
-      // Keep List content while a retained navigation destination is offscreen.
-      // Binding again refreshes it before delivering any lifecycle work.
       payload = nil
       scrollRequest = nil
       rowIncarnations.removeAll()
@@ -902,8 +894,6 @@ extension EnvironmentValues {
       let retainedOffset = topScroll.resumeScrollPosition()
       if let retainedOffset, let scope = graphScrollScope, let key = properties?.retention_key,
         boundScrollIdentity == scrollIdentity {
-        // The retained List can adjust its pixel offset to keep the same rows
-        // visible when content changes under a pushed destination.
         restoringPosition = false
         topScroll.geometryChanged(retainedOffset <= 1)
         if scope.records {
@@ -1071,8 +1061,6 @@ extension EnvironmentValues {
       default: .top
       }
       pendingScroll = (request, row.key, anchor)
-      // Capture can insert its target in this same content commit. Wait for
-      // SwiftUI to render the pending request with those rows before scrolling.
     }
 
     private func withoutAnimation(_ change: () -> Void) {
@@ -1311,7 +1299,6 @@ extension EnvironmentValues {
         cancelPull()
         if trigger { emit(Event(type: "sync")) }
       }
-      // The existing top-scroll owner retains interaction cancellation.
       topScroll.interactionChanged(tracking)
     }
 
@@ -1408,7 +1395,6 @@ extension EnvironmentValues {
             graphScrollOffsets?.write(page: scope.pageID, list: key, y: offset)
           }
           if pullEligible {
-            // Only the three semantic hint states invalidate the view.
             let hint = offset <= -72 ? 2 : offset <= -20 ? 1 : 0
             if pullHint != hint { pullHint = hint }
           }
@@ -1512,7 +1498,6 @@ extension EnvironmentValues {
       .onChange(of: presentationNonce) { _, _ in
         presentedScrollIdentity = nil
         bindPresentationLayout()
-        // Wait for the real native post-layout callback for this payload.
       }
       .onChange(of: pendingScroll?.request.token) { _, _ in performPendingScroll() }
     }

@@ -156,8 +156,6 @@ module Store = struct
             listener.pending<-false;listener.callback ())) pending))
   ;;
 
-  (* Only a changed timeline presentation reaches this traversal. Media,
-     navigation, draft and visible-demand writes do not scan retained rows. *)
   let synchronize t state =
     publish_scroll t (Timeline.scroll_target state);
     let same =
@@ -375,8 +373,6 @@ let view
   let scroll_target target =
     Option.bind target (fun (token, section, row, anchor, animated) ->
       if String.equal row ("day:" ^ section) then
-        (* Empty Today can be synthesized before future slots. Resolve the
-           top intent from the actual presentation, preserving Capture rows. *)
         (match rows with
          | [] -> None
          | (first : Journal_native_collection.row) :: _ ->

@@ -1,8 +1,5 @@
 open Pure_reducer_bad_case_support
 
-(* Scenario: Sync inspection data arrives without a pending Inspect_sync. The
-   reducer must ignore it, then accept the same data after a local outbox change
-   creates the exact inspection owner and reserve the eligible submission. *)
 let run () =
   let fixture, current = current_connected_fixture () in
   let scope = fixture.connection.graph in

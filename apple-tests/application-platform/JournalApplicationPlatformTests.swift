@@ -1,7 +1,5 @@
 import Foundation
 
-// This boundary owns the continuation. The public events queue alone cannot
-// reproduce it; replace only the runtime delivery port, keeping native owners real.
 @MainActor final class JournalRuntime {
   var events: [Data] = []
   func sendPlatformEvent(_ data: Data) { events.append(data) }
@@ -66,7 +64,6 @@ struct JournalEnvironmentSample: Equatable, Codable {}
     precondition(runtime.events.count == count, "Revoked retry replaced the cancellation barrier")
     retry.cancel()
     await retry.value
-    // A new presentation acknowledges cancellation and permits a fresh attempt.
     let next = JournalPlatformWire.StartupScope(accountGeneration: 0, presentationGeneration: 1)
     var acknowledgement = JournalPlatformWire.onlineCancelled(next)
     acknowledgement[6] = 32
@@ -92,8 +89,6 @@ struct JournalEnvironmentSample: Equatable, Codable {}
     precondition(nextFinished && services.onlineAllowed)
     platform.disconnect()
     precondition(rejectedPromptly, "Same-scope retry hung on an event that was rejected")
-    // Native continuation/scope ownership is outside the OCaml pure reducer.
-    // Drive the existing public owner, using only the isolated runtime port.
     func makePlatform() -> (JournalApplicationPlatform, JournalRuntime) {
       let services = JournalPlatformServices(auth: PlatformTestAuth(), account: JournalAccountStore(
         load: { nil }, save: { _ in JournalAccountSave(commit: {}, rollback: {}) }, clear: {}),

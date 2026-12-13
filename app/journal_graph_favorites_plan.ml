@@ -5,8 +5,6 @@ module Data = Worker_pure_data
 module Keys = Set.Make (String)
 module By_key = Map.Make (String)
 
-(* Both checks on owned targets and admission of pending reads are bounded.
-   Keep sizes with the persistent maps so admitting each item remains logarithmic. *)
 module Index = struct
   type 'a t = { entries : 'a By_key.t; size : int }
 
@@ -151,7 +149,6 @@ let membership_key uuid = "memberships:" ^ key uuid
 
 let pending_read t id = By_key.find_opt id t.pending.entries
 
-(* Retries can have identical query parameters within one epoch. *)
 let same_slot_read left right =
   match left, right with
   | Favorite_dependency left, Favorite_dependency right ->
@@ -282,7 +279,6 @@ let abandon_slot t id read =
 let recheck_dirty t ~uuid ~seen ~page =
   let id = key uuid in
   let t = release_slot t id in
-  (* Retire the slot holding the old snapshot before reserving its replacement. *)
   match dependency_read ~refresh:true t ~page ~seen uuid with
   | Ok (t, instruction) -> transition t (Option.to_list instruction)
   | Error (t, message) -> complete t id [ reject message ]
@@ -358,7 +354,6 @@ let receive_list t (request : Journal_graph_request.favorites_request) (result :
     | Ok t -> Ok t
     | Error message -> Error (t, message)
   in
-  (* Admit all dependency keys before reserving any read for the page. *)
   let rec register_items t = function
     | [] -> Ok t
     | (item : Data.favorite_item) :: rest ->

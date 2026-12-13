@@ -114,7 +114,6 @@ let bottom_controls ~key ~controls body =
   |> V.Body.static
 ;;
 
-(* The same wire representation drives bounded previews and unbounded Detail. *)
 let title_text ~mode ?id ~level ?max_lines ?(quoted = false) ?on_reference title =
   let fields = ["mode", `String mode; "text", `String (Journal_model.Title.plain title);
     "runs", Journal_model.Title.to_yojson title; "level", `Int level]
@@ -177,8 +176,6 @@ let code_block ?on_open block =
 
 let detail_row ~depth body =
   let depth = max 0 (min 9 depth) in
-  (* Keep real depth visible, reducing each step so deep text retains width.
-     Typography is independently capped by detail_text. *)
   let inset =
     if depth <= 2 then depth * 16
     else 32 + (min 4 depth - 2) * 8 + max 0 (depth - 4) * 5
@@ -407,8 +404,6 @@ let view_impl
              ())
         on_error_info
     in
-    (* The error and account chrome controls fuse into one capsule: error leads
-     so the account menu stays the trailing glyph. *)
     let cluster =
       match Option.to_list error_action @ Option.to_list account_action with
       | [] -> None

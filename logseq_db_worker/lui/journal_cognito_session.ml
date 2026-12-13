@@ -260,8 +260,6 @@ let restore_record (config : configuration) (tokens : tokens) =
   else Ok ()
 ;;
 
-(* Hold the lock through Keychain operations so a late write cannot follow a
-   sign-out clear. Network requests and signature validation run outside it. *)
 let restore t =
   if t.loaded then Ok ()
   else (
@@ -420,8 +418,6 @@ let acquire t ~user_id =
              | Some flight ->
                while flight.outcome = None do Condition.wait t.changed t.lock done;
                let outcome = Option.get flight.outcome in
-               (* A sign-out or replacement can win the lock after refresh
-                  publishes and before this waiter resumes. *)
                let current =
                  match outcome with
                  | Ok (Some updated) ->
@@ -493,8 +489,6 @@ let finish_sign_in t ~ticket ~code ~verifier ~nonce =
       publish t (Some tokens);
       Ok ())
     else (
-      (* The browser was cancelled during the Keychain write. Restore the old
-         record while still holding the credential authority. *)
       publish t None;
       let* () =
         match previous with Some tokens -> save_record t tokens | None -> t.backend.clear ()

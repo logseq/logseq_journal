@@ -355,17 +355,9 @@ type key_entry =
   ; bytes : bytes
   }
 
-(* Transfer lanes bound request counts; this shared semaphore bounds the
-   in-flight byte footprint of those lanes. Each admitted download or upload
-   reserves its worst-case wire plus plaintext footprint before buffers are
-   held, in 64 KiB units. A larger transfer takes the entire budget so it
-   cannot overlap another transfer. *)
 let asset_byte_unit = 65536
 let asset_byte_budget_units = 1024
 
-(* The private effect cannot be reconstructed by callers. Its identity must
-   stay replay-protected for as long as a caller can retain and resubmit it,
-   without retaining historical effects (or their scope strings) ourselves. *)
 module Submitted_effects = Weak.Make (struct
     type t = Core.runner_effect
 
@@ -604,9 +596,6 @@ let perform_authenticated_http t account make_request =
     let request = make_request token in
     match t.dependencies.transport.perform_http ~sw:t.sw request with
     | Error message ->
-      (* Http_eio validates Content-Type before returning a response. Its two
-         producer-owned codes retain the decode boundary without logging the
-         arbitrary media type suffix. Numeric status is no longer available. *)
       observe_unlock_failure
         (if message = "sync HTTP response is missing Content-Type"
             || String.starts_with ~prefix:"sync HTTP response has unsupported Content-Type " message
@@ -685,9 +674,6 @@ let unlock_log format =
       with _ -> ())) format
 ;;
 
-(* Opt-in structural metadata only. Counts are top-level field occurrences;
-   no arbitrary names or values can reach the logger. The independent64KiB
-   observation cap avoids copying/parsing large responses for diagnostics. *)
 let observe_graph_key_response_shape body =
   if Sys.getenv_opt "JOURNAL_UNLOCK_DIAGNOSTICS" = Some "1"
      && Atomic.get unlock_log_count <= 256
@@ -1023,8 +1009,6 @@ let retire_websocket_owner ?(abort = false) t (scope:Core.connection_scope) =
        | None ->
          owner.operation.cancelled <- true;
          owner.operation.cancel ());
-      (* submit runs on the event consumer. Joining here would deadlock a callback
-         waiting to publish into its full sink. The waiter is never a callback. *)
       fork_general t ~scope:({(Core.effect_scope_of_graph scope.graph) with connection_generation=Some scope.connection_generation}) (fun () ->
         (try Eio.Promise.await owner.finished with
          | Eio.Cancel.Cancelled _ ->
@@ -1498,7 +1482,6 @@ let with_asset_diagnostics t (request : Core.asset_io_request) ~current work =
      let reason_name, source = fallback in
      let detail = Option.value !captured ~default:(
        Failure_diagnostic.of_source ~operation ~reason:reason_name source) in
-     (* Diagnostics must never change an operation's completion or cleanup. *)
      if not t.closed && current () then
        (try t.on_asset_diagnostic ~scope:request.context.scope ~operation
          ~request_operation:request.operation detail with _ -> ());
@@ -1588,7 +1571,6 @@ let asset_progress t ~current ~scope ~asset ~version direction =
          let sample : Asset_transfer_progress.t =
            { asset; version; direction; transferred_bytes; total_bytes }
          in
-         (* An observational callback must not fail the transport. *)
          try report ~scope sample with
          | Eio.Cancel.Cancelled _ as cancelled -> raise cancelled
          | _ -> ()))
@@ -1732,10 +1714,6 @@ let fetch_asset
     else fetch_asset_admitted t ~cache ~encryption ~maximum_plaintext_bytes ~estimated_wire_bytes
       ~current ~scope ~asset ~version
   in
-  (* A small hint buys a concurrent, bounded buffer, not an exact-size check.
-     If that buffer is exceeded, fail without refetching. Without a hint, use
-     the single large permit for the full bound but keep the ordinary deadline.
-     Callers with a lower hard limit can reserve that amount directly. *)
   let small_bound = 8 * 1024 * 1024 in
   let small_limit =
     match estimated_wire_bytes with
@@ -1853,8 +1831,6 @@ let prepare_graph_asset_deletion ?except_id t (scope : Core.graph_scope) retirem
     Result.bind closed(fun()->Asset_cache.prepare_graph_deletion ~root:(asset_root t) ~scope ~retirement
       |> Result.map_error asset_cache_failure
       |> Result.map(fun()->Core.Asset_deletion_prepared(Core.asset_deletion_reference ~scope ~retirement)))) in
-  (* A failed preparation may already own a durable rename. Its coordinating
-     journal will cancel it; keep the barrier until that exact terminal action. *)
   result
 ;;
 
@@ -2254,8 +2230,6 @@ let execute_asset ?except_id t (request : Core.asset_io_request) ~current =
                  { encrypt = t.dependencies.crypto.encrypt_aes_gcm
                  ; decrypt = t.dependencies.crypto.decrypt_aes_gcm }
                in
-               (* This source is the retained local plaintext staging file, not
-                  HTTP wire data. It still crosses bounded checksum verification. *)
                let* verified = Asset_codec.decode
                  ~maximum_plaintext_bytes:t.dependencies.local_store.asset_maximum_file_bytes
                  ~crypto ~key:None ~expected:version plaintext
@@ -2407,8 +2381,6 @@ let submit_asset_task t instruction (request : Core.asset_io_request) ~execute ~
              | Eio.Cancel.Cancelled _ as error -> raise error
           | error -> Error (asset_exception request error))
       in
-      (* A completed resource must reach the reducer even after cancellation.
-         The reducer owns acceptance and issues cleanup for stale resources. *)
       post result)))
 ;;
 
@@ -2545,8 +2517,6 @@ let cleanup_asset_action = function
 ;;
 
 let submit_io_fence t id scope =
-  (* Capture before yielding/forking. Later unrelated work is not part of this
-     round; waiting must never occupy the serial callback consumer. *)
   let jobs=Hashtbl.fold(fun _ (owner,finished) jobs->
     if scope_matches scope owner then Rrbvec.push_back jobs finished else jobs)
     t.general_jobs Rrbvec.empty in
@@ -2565,8 +2535,6 @@ let submit t instruction =
   |Core.Await_io(id,scope)->submit_io_fence t id scope
   | Core.Asset_cleanup_io ticket -> submit_asset_cleanup t instruction ticket
   | Core.Asset_io (ticket, ({ action = Core.Prepare_graph_asset_deletion _; _ } as request)) ->
-    (* Waiting must leave the serial event consumer free to deliver the I/O
-       callbacks or native lease releases being joined. *)
     if t.closed
     then t.post (Core.Runner_completed (Core.Asset_completion (ticket, Error Core.Asset_cancelled)))
     else submit_asset_io t instruction ticket request

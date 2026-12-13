@@ -26,7 +26,6 @@ Dir.mktmpdir('journal-testflight-recovery-') do |directory|
   upload_id = '811c447a-7f71-4342-901c-17039462a013'
   build_id = '22036b4f-5318-44a4-bc82-3098e23c25f6'
 
-  # Completed records from the previous driver are still protected from retries.
   previous = package.merge('build'=>'202611270093')
   old_ledger = JournalRelease::Ledger.new(directory, previous)
   old_ledger.attempt!(receipt_proof(previous)) { {'status'=>'published_to_logseq_team'} }
@@ -44,7 +43,6 @@ Dir.mktmpdir('journal-testflight-recovery-') do |directory|
     JournalRelease.publish!(package: package, ipa: ipa, state_dir: directory)
     raise 'Expected interruption after transport acceptance'
   rescue Interrupt
-    # Interrupt as the publish entry starts checking processing.
   end
   key = Digest::SHA256.hexdigest(package.values_at('app_id', 'version', 'build').join('/'))
   record = JSON.parse(File.read(File.join(directory, "#{key}-0001.json")))

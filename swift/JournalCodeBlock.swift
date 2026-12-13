@@ -22,8 +22,6 @@ enum JournalCodeBlock {
     }
   }
 
-  // Shared copy behavior for the preview button: clipboard write, transient
-  // checkmark feedback, accessibility announcement and failure alert state.
   @MainActor @Observable
   final class Copier {
     private(set) var copiedAt: ContinuousClock.Instant?
@@ -129,8 +127,6 @@ enum JournalCodeBlock {
     }
   }
 
-  // Content only: the detail chrome owns the navigation title, options menu
-  // and copy feedback, exactly like every other detail page.
   struct Reader: View {
     let source: Source
 

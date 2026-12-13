@@ -106,7 +106,6 @@ let invoke_response request =
     Result.bind decoded (fun json ->
       match Logseq_db_types.Json_codec.decode response_of_yojson json with
       | Ok { ok = true; _ } as result -> result
-      (* This exact error selects the existing local-key recovery branch. *)
       | Ok ({ ok = false; error = Some "localPrivateKeyUnavailable"; _ } as fields) ->
         failure ~recovery_code:"localPrivateKeyUnavailable"
           ("local private key is unavailable" ^ response_context fields)
@@ -267,8 +266,6 @@ let delete_account_secrets ~managed_sync_origin ~user_id =
   (match result with
    | Ok () -> ()
    | Error diagnostic ->
-     (* [invoke] has already reduced native data to a bounded safe message.
-        Secondary account cleanup retains its original completion strategy. *)
      (try Printf.eprintf
        "journal: phase=cleanup operation=deleteAccountSecrets code=cleanupPending detail=%s\n%!"
        diagnostic with _ -> ()));

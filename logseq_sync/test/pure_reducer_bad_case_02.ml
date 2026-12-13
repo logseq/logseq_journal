@@ -1,8 +1,5 @@
 open Pure_reducer_bad_case_support
 
-(* Scenario: A completed mirror inspection is replayed after graph attachment.
-   The reducer must not attach the graph again and must retain the current
-   WebSocket scope for its legitimate completion. *)
 let run () =
   let fixture = connected_fixture () in
   let event = Core.Mirror_inspected (Core.Mirror_available fixture.mirror_request) in

@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// This stays visible after browser cancellation or a failed account attempt.
 struct JournalAccountRecoveryView: View {
   let issue: JournalAccountIssue?
   let signInAvailable: Bool

@@ -5,8 +5,6 @@ import Synchronization
 private typealias WakeupCallback = @convention(c) () -> Void
 private typealias OutcomeCallback = @convention(c) (Int64, Int32, Int32, Int32) -> Void
 
-/* Expiration can win after the outcome callback but before the executor consumes
-   the outcome. Retain only outcomes newer than the latest delivery; each task has one. */
 private let nativeOutcomeWakeSeconds = Mutex<[Int64: Int32]>([:])
 
 @_silgen_name("journal_ocaml_background_start")
@@ -39,7 +37,6 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
   seconds < 0 ? .cancel : .at(Date(timeIntervalSinceNow: TimeInterval(seconds)))
 }
 
-/// Shares the foreground runtime's serialized host thread and worker configuration.
 @MainActor enum JournalBackgroundRuntime {
   private static let logger = Logger(subsystem: "com.logseq.journal", category: "background-refresh")
   private static var started: Bool?
@@ -84,8 +81,6 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
         }
       }
     } onCancel: {
-      // The adapter forwards expiration before cancelling this task. The
-      // queued native outcome still retires that delivery.
       if context.cancellationReason != .systemExpiration {
         Task { @MainActor in receive(taskID, outcome: unavailable) }
       }
@@ -93,13 +88,10 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
   }
 
   static func expire(_ context: JournalBackgroundRefresh.TaskContext) -> JournalBackgroundRefresh.WakeDecision? {
-    // The adapter's completion gate calls this once. The outcome can already
-    // have consumed its waiter without reaching the adapter's completion path.
     guard context.cancellationReason == .systemExpiration,
       let taskID = Int64(exactly: context.taskID), acceptedTasks.contains(taskID)
     else { return nil }
     let seconds = journalOCamlBackgroundExpire(taskID)
-    // JOURNAL_BACKGROUND_EXPIRATION_IGNORED in journal_background_bridge.h
     if seconds != -2 { return backgroundWakeDecision(seconds: seconds) }
     guard let outcomeSeconds = nativeOutcomeWakeSeconds.withLock({ $0[taskID] }) else { return nil }
     return backgroundWakeDecision(seconds: outcomeSeconds)

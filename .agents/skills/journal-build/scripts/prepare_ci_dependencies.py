@@ -65,8 +65,6 @@ def cache_identity(root, lookup_path=None):
         system_libraries[name] = {"version": capture("pkg-config", "--modversion", name),
             "flags": capture("pkg-config", "--cflags", "--libs", name),
             "files": {str(p): sha(p) for p in sorted(inputs)}}
-    # Deliberate schema changes govern the bootstrap contract. Comments and
-    # reporting-only helper edits do not change an installed compiler's ABI.
     setup = re.findall(r"uses: ocaml/setup-ocaml@([0-9a-f]{40})", (root / ".github/workflows/ci.yml").read_text())
     if len(setup) != 1:
         raise ValueError("one pinned setup-ocaml action is required")
@@ -207,8 +205,6 @@ def check_native(report, opam, repair=False):
     sqlite = None
     if (prefix / "lib/sqlite3/sqlite3.cmxa").exists():
         try:
-            # Fixture runs must demonstrate the selected different provider was
-            # actually loaded. Normal runs validate the real install-name provider.
             expected = report["observed"]["system_libraries"]["sqlite3"]["version"] if os.environ.get("CI_SQLITE_PROFILE", "brew") != "brew" else None
             sqlite = probe_sqlite_binding(prefix, expected)
         except RuntimeError as error:
@@ -293,8 +289,6 @@ def main():
             Path(".ci-reports/native-compatibility.json").write_text(json.dumps(safe_log(result), indent=2) + "\n")
         else:
             final = cache_identity(Path.cwd())
-            # PATH prefixes introduced by setup are audit-only; selected tools,
-            # flags, native providers and all compatibility inputs are reobserved.
             if final["key"] != report["key"] or final["native_key"] != report["native_key"]:
                 print(json.dumps(cache_diagnostics(final, report, "rejected", "inputs changed during build"), indent=2))
                 raise ValueError("CI inputs changed after lookup; refusing to save switch")
@@ -358,8 +352,6 @@ def main():
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(json.dumps(records, indent=2) + "\n")
     print(report.read_text(), flush=True)
-    # --pin uses these exact checkouts after cache restoration; it never
-    # re-fetches refs or follows nested pin-depends to a second revision.
 
 if __name__ == "__main__":
     main()

@@ -1,6 +1,5 @@
 import Foundation
 
-/// Only finite operation-owned vocabulary crosses attachment feedback boundaries.
 struct JournalAssetDiagnostic: Error, Equatable, Sendable, CustomStringConvertible {
   enum Stage: String, Sendable {
     case fileSelection = "file-selection", fileCopy = "file-copy", photoLoad = "photo-load"
@@ -42,7 +41,6 @@ struct JournalAssetDiagnostic: Error, Equatable, Sendable, CustomStringConvertib
       default: category = .failed
       }
     } else if native.domain == "PHPhotosErrorDomain" {
-      // Finite SDK PHPhotosError codes only; no Photos identifiers/userInfo escape.
       switch native.code {
       case -1: category = .internalFailure
       case 3072: category = .cancelled

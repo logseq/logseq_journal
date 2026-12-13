@@ -1,4 +1,3 @@
-(** Bounded synchronization primitives for the singleton Worker Domain. *)
 
 module Fifo : sig
   type 'a t

@@ -10,8 +10,6 @@ struct JournalEnvironmentSample: Equatable, Codable {
   var highContrast = false
 }
 
-/// Observes product preferences at the application boundary. The platform
-/// deduplicates samples and pushes them through `journal_ocaml_platform_event`.
 struct JournalEnvironmentObserver: View {
   let onSample: (JournalEnvironmentSample) -> Void
   @Environment(\.colorScheme) private var colorScheme

@@ -449,8 +449,6 @@ let handoff_imports t g =
          (not
             (Hashtbl.to_seq_values t.previews
              |> Seq.exists (fun (_, root, asset) -> root = g.root && asset = token)))
-         (* Hidden controllers already released their File. Without a view
-            owner, the durable intent/cache owns the bytes, not this UI lease. *)
          && ((not g.visible)
              || List.exists
                   (fun c ->
@@ -1015,8 +1013,6 @@ let observe_query_result
     | _ -> ())
 ;;
 
-(* Observation registers facts only. The changes owner determines which
-       membership reads are invalid; dependency lookups complete that decision. *)
 
 let chain_complete t g =
   let rec walk depth seen node =
@@ -1090,8 +1086,6 @@ let changes t windows =
                notify t g))
           t.groups
   in
-  (* Non-recursive membership does not depend on siblings or page-tree growth.
-     The changed block identities carry holder/ancestor moves and deletion. *)
   List.iter
     (fun (window : Worker_pure_data.change_window) -> List.iter mark window.block_uuids)
     windows;
@@ -1145,8 +1139,6 @@ let changes t windows =
        if Hashtbl.find_opt t.barriers node = Some at
        then Hashtbl.replace t.facts node { fact with edges_changed = false })
     t.facts;
-  (* A user-initiated retry may already be queued/in flight before this batch is
-     re-delivered. It remains a read obligation until the real listing succeeds. *)
   Hashtbl.iter
     (fun _ g ->
        if g.visible && g.listing_failed && affected_by_changes t g windows
@@ -1189,7 +1181,6 @@ let retry ?(owner = "default") t ~root ~asset =
      | Some c when c.shown -> dispatch t g c Retry_requested
      | Some _ -> asset_visible ~owner t ~root ~asset true
      | None when asset = "" ->
-       (* Explicit retry may reclaim facts no retained root depends on. *)
        Hashtbl.filter_map_inplace
          (fun node fact ->
             if
@@ -1406,8 +1397,6 @@ let demand_backpressured ?ticket t consumer =
     (Hashtbl.find_opt t.consumers consumer)
 ;;
 
-(* A ticket is pending authority only. Checked ACKs/notices establish the exact
-   demand round; late results cannot replace a newer consumer registration. *)
 let retain_demand t consumer demand =
   match Hashtbl.find_opt t.bound_consumers consumer with
   | Some(ticket,previous) when Worker.equal_request_id (Coordination.ticket_id ticket)(Worker.asset_demand_round demand) ->
@@ -1598,9 +1587,6 @@ let retire_coordinated_resources t =
     t.queued<-List.filter(fun outgoing->match outgoing.request with
       |Release_preview _|Release_consumer _|Perform_read _->true
       |Demand _|Acquire _|Retry_asset _->retire_outgoing t outgoing;false)t.queued;
-    (* Binding retirement invalidates resource capabilities, not the graph's
-       logical read owners. The coordinator retains and replans those reads;
-       clearing their slots here would strand shared dependency consumers. *)
     retire_coordinated_previews t;
     Hashtbl.iter(fun _ g->
       g.cursor<-None;
@@ -1608,7 +1594,6 @@ let retire_coordinated_resources t =
       g.dependency_failed<-false;g.listing_failed<-false;g.error<-None;
       List.iter(fun c->dispatch t g c P.Hide)g.controllers;
       notify t g)t.groups;
-    (* Cleanup must not wait for read admission or a successful fresh baseline. *)
     let cleanup,waiting=List.partition(fun outgoing->match outgoing.request with
       |Release_preview _|Release_consumer _->true|_->false)t.queued in
     t.queued<-cleanup @ waiting;

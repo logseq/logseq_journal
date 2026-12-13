@@ -654,9 +654,6 @@ type timer_request =
   }
 
 type runner_effect =
-  (* Snapshot actual I/O owners before fork; wait off the serial consumer and
-      report after their physical task and callback posting finish. No host,
-      filesystem or data-admission permission is granted. *)
   | Await_io of int64 * effect_scope
   | Asset_io of asset_ticket * asset_io_request
   | Asset_cleanup_io : 'a asset_cleanup_ticket -> runner_effect
@@ -737,8 +734,6 @@ let snapshot_activation_cursor request = request.applied_server_t
 let snapshot_activation_artifact request = request.artifact
 let snapshot_activation_key request = request.key
 
-(* Each phase owns all evidence needed by the next phase. Effect ids identify
-   attempts at runtime; sharing an OCaml type never establishes identity. *)
 type bootstrap =
   | No_bootstrap
   | Preparing_snapshot of graph_scope
@@ -1037,7 +1032,6 @@ type graph_session =
 type lease =
   { task : background_task
   ; deadline_timer : timer_id
-  (* A reconnect must settle its own opening pull. *)
   ; caught_up_on : connection_scope option
   }
 type execution = Foreground | Suspended | Background of lease
@@ -1377,7 +1371,6 @@ let issue_request : type a. t -> a runner_request -> t * runner_effect =
     ; scope =
         (match request, (bootstrap_scope core.bootstrap) with
          | (Fetch_e2ee_user_keys _ | Unlock_private_key _), Some graph ->
-           (* Shared account material is requested for this graph's challenge. *)
            effect_scope_of_graph graph
          | _ -> scope_of_request request)
     ; kind = request_kind request
@@ -1544,8 +1537,6 @@ let save_cache core =
     next, [ Run request ]
 ;;
 
-(* Only operation state shared by graph/account replacement paths. Scope,
-   pending-effect and teardown policies remain with each transition. *)
 let reset_graph_operations core =
   { core with
     graph_key = None
@@ -1638,8 +1629,6 @@ let request_catalog_reconciliation ?(coalesce = false) core =
     else
       let snapshot = clear_reconciliation_failure core.public_state.snapshot in
       let startup = { snapshot.startup with catalog_loading = true } in
-      (* An explicit refresh supersedes earlier catalog scopes. Authentication
-         reconciliation may share a token flight with an earlier request. *)
       let core = if coalesce then { core with pending_effects = other_pending } else core in
       let core = set_snapshot core { snapshot with startup } in
       let next, request = issue_request core (Fetch_catalog scope) in
@@ -1852,8 +1841,6 @@ let mirror_inspected core = function
     let core = { core with pending_mirror_inspection = None } in
     if not (network_allowed core) then
       if core.pending_selected_download = Some scope then
-        (* Only the user's current selection may request online admission. Native
-           permission and verified identity still precede any remote effect. *)
         let core = network_phase core Online_by_user in
         let snapshot = core.public_state.snapshot in
         let startup = { snapshot.startup with authenticated = false;
@@ -2119,7 +2106,6 @@ let plan_submission core =
   | _ -> unchanged core
 ;;
 
-(* Retained observation only; synchronization still uses its existing owners and targets. *)
 let note_remote_cursor core graph through =
   let diagnostic_remote_cursor =
     match core.diagnostic_remote_cursor, through with
@@ -2147,8 +2133,6 @@ let note_pull_target core graph through =
   { core with pull_wanted = Option.map (fun target -> graph, target) target }
 ;;
 
-(* The owner spans send, response, and authoritative COMMIT completion. Timers
-   are policy facts: the runner never waits or retries a pull on its own. *)
 let request_pull ?through ?(force = false) core =
   match core.current_graph_scope, core.public_state.snapshot.applied_server_t with
   | Some graph, Some cursor when core.websocket_live && websocket_allowed core ->
@@ -2363,8 +2347,6 @@ let outbox_transition_applied core (result : outbox_transition_result) =
           in
           (match result.commit.transition with
            | Reject_group { resolution = Stale _; _ } when not (pull_in_progress next) ->
-             (* The checkpoint already covers the rejection. No pull completion
-                will arrive to replan the requeued writes. *)
              let planned = plan_submission next in
              if planned.effects = []
              then { planned with effects = [ publish planned.next ] }
@@ -3142,8 +3124,6 @@ let consume_completion core = function
             | None -> message in
           (match ticket.kind with
            | Save_catalog_kind ->
-             (* Keep the existing advisory/deletion outcome. Only the safe
-                diagnostics projection retains the producer's specific cause. *)
              let diagnostic = Logseq_db_types.Failure_diagnostic.of_source
                ~operation:"saveCatalog" ~reason:"persistenceFailed" source in
              let group =
@@ -3186,8 +3166,6 @@ let consume_completion core = function
              (match core.public_state.snapshot.unlock with
               | Unlock_running submission ->
                 let failed = fail core During_e2ee message in
-                (* Reuse the key material with a fresh challenge identity.
-                   The manager can coalesce running and failure snapshots. *)
                 let challenge = { submission.challenge with challenge_id = submission.operation_id } in
                 let next = set_snapshot { failed.next with bootstrap = core.bootstrap }
                   { failed.next.public_state.snapshot with
@@ -3308,7 +3286,6 @@ let begin_local_deletion core graph_id =
       && core.pending_attachment = None
       && not (bootstrap_downloading core.bootstrap) ->
     let account = account_scope core user_id in
-    (* A private flight identity leaves the live graph's generations untouched. *)
     let account = { account with lifecycle_generation = Int64.of_int core.next_effect_id } in
     let scope = { account; graph_id; graph_generation = snapshot.startup.graph_generation } in
     let next = set_snapshot
@@ -3407,7 +3384,6 @@ let step_graph core event =
             then Local_mirror_unavailable else Local_restore_failed)
         | access -> access
       in
-      (* Presentation tickets retire independently of the retained DB/key scope. *)
       let startup = { snapshot.startup with
         authenticated = false;
         presentation_generation = snapshot.startup.presentation_generation + 1;
@@ -3524,8 +3500,6 @@ let step_graph core event =
         let snapshot=core.public_state.snapshot in
         set_snapshot core {snapshot with startup={snapshot.startup with authenticated=false}}
         else core in
-      (* Publishing opens the native gate; its verified identity round-trip owns
-         catalog admission when this request resumes a local-only session. *)
       if needs_permission || not core.public_state.snapshot.startup.authenticated
       then {next=core;effects=[publish core]}
       else request_catalog_reconciliation ~coalesce:true core
@@ -3562,8 +3536,6 @@ let step_graph core event =
          let requested = begin_e2ee_key_access core scope in
          { requested with effects = publish requested.next :: requested.effects }
        | Some scope, _ ->
-         (* The existing explicit-online entry owns manual freshness demand.
-            Busy work keeps a single intent until its response/commit retires. *)
          let inspected = inspect_sync { core with force_pull_pending = true } scope in
          let pulled = request_pull inspected.next in
          { pulled with effects = inspected.effects @ pulled.effects }
@@ -3646,9 +3618,6 @@ let step_graph core event =
       (match core.pending_outbox_transition with
        | Some _ when pending_outbox_matches core request
            && not(Overlay.sync_token_equal request.expected(Overlay.sync_view_token sync))->
-         (* An independently completed inspection may already have replaced the
-            preparation's view. Tokens are opaque: retain that observation
-            rather than guessing that the superseded result is newer. *)
          let sync=match core.sync_view with
            | Some observed when not(Overlay.sync_token_equal request.expected(Overlay.sync_view_token observed))->observed
            | Some _ | None -> sync in
@@ -3656,8 +3625,6 @@ let step_graph core event =
          (match request.transition with
           | Overlay.Submit_group _ | Retry_group _ -> plan_submission core
           | Accept_group _ | Reject_group _ ->
-            (* Keep the exact server outcome. Replanning submission here could
-               discard an accepted prefix or repeat already executed work. *)
             let request = { request with attempt_id = core.next_effect_id
                                         ; expected = Overlay.sync_view_token sync } in
             {next={core with pending_outbox_transition=Some request
@@ -3745,8 +3712,6 @@ let step_graph core event =
       })
 ;;
 
-(* Asset execution is a separate identity/acceptance owner. Download demand and
-   durable import publication remain in their respective policy reducers. *)
 let asset_public_request (request : asset_io_request) : asset_request =
   { scope = request.context.scope
   ; operation = request.operation
@@ -4303,8 +4268,6 @@ let websocket_retired core scope =
   | _ -> unchanged core
 ;;
 
-(* Physical ownership is distinct from the current graph. A scope change may
-   invalidate business events while the old socket still requires retirement. *)
 let step_websocket core event =
   match event with
   | Websocket_retired scope -> websocket_retired core scope
@@ -4420,8 +4383,6 @@ let step_graph_policy core event =
 ;;
 
 
-(* Resident sessions use the existing graph policy as a lens. Account/catalog
-   fields and the global effect serial are never stored in graph_session. *)
 let graph_pending (Pending_effect ticket) = ticket.scope.graph_generation <> None
 let freeze_session identity core =
   { saved_identity = identity
@@ -4655,8 +4616,6 @@ let run_session core (identity : graph_scope) event =
     let updated=if fresh=identity then updated else {updated with
       resident_sessions=List.filter(fun session->session.saved_identity<>identity) updated.resident_sessions} in
     let next=remember_session fresh updated |> fun core -> restore_visible core visible in
-    (* A cleanup-only lens must not replace the account's picker or startup
-       authority when no graph is visible. Its tickets still advance above. *)
     let next=if visible=None then {next with public_state=core.public_state} else next in
     {next;effects=if visible=Some fresh.graph_id then transition.effects
       else scoped_publications fresh transition.effects}
@@ -4747,10 +4706,6 @@ let prune_sessions core =
     else if session.saved_asset_known_scopes=[]
     then None
     else (
-      (* Original native leases retain cleanup authority across graph/account
-         retirement. This tombstone cannot acquire/read: it has no live snapshot,
-         key, or execution owner. Keep it for idempotent release even after a
-         checked cache close, including a lost per-handle ACK. *)
       Some(cleanup_session core session))) core.resident_sessions}
 let step_residents core event =
   match event with
@@ -4788,8 +4743,6 @@ let step_residents core event =
         freeze_session session.saved_identity part.next::sessions,
         effects @ scoped_publications session.saved_identity part.effects) ([],[]) retired in
     let signed_out=step_graph_policy core event in
-    (* Account cleanup owns the old physical files. Already admitted requests
-       must still receive their completion while their native owners retire. *)
     let cleanup=List.filter_map(fun session ->
       if session.saved_assets_pending=[] && session.saved_protected_pending=[]
          && session.saved_asset_known_scopes=[] then None
@@ -4829,8 +4782,6 @@ let step_residents core event =
           remember_current {transition.next with resident_sessions=List.filter
             (fun session->session.saved_identity<>old) transition.next.resident_sessions}
         | _->remember_current transition.next in
-      (* Only a new network grant or explicit reauthentication may wake all
-         residents. An unowned event must respect terminal failures and backoff. *)
       let resumed =
         match event with
         | Account_authenticated { user_id = Some _ } -> resume_resident_network next
@@ -4840,7 +4791,6 @@ let step_residents core event =
       in
       let transition={next=resumed.next;effects=transition.effects @ resumed.effects} in
       let next=transition.next in
-      (* Catalog/authentication have one authority. Revoke removed sessions. *)
       let ids=List.filter (fun id -> Option.is_some (graph_in_catalog next.public_state.snapshot.catalog id)) next.resident_order in
       if ids<>next.resident_order then
         let reconciled=configure_residents next ids in
@@ -4862,8 +4812,6 @@ let step_resident_policy core event =
   { next; effects }
 ;;
 
-(* Physical host settlement outlives the selected graph lens. Keep its tickets
-   outside resident snapshots, including captured scopes without a saved session. *)
 let step_host_assets core event =
   let transition = step_assets { core with assets_pending = core.host_assets_pending } event in
   { transition with next =
@@ -5158,8 +5106,6 @@ module Test : Stm_spec.TEST
         core.user_id
   ;;
 
-  (* Account/connection properties below observe the single-graph protocol.
-     Resident routing can independently publish work for other graph owners. *)
   let single_graph_turn core =
     not (core.resident_enabled || core.closed || core.force_pull_pending)
   ;;

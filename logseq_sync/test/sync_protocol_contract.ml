@@ -363,8 +363,6 @@ let test_cursor_wire_range () =
           (Client.Pull { since = Some (server_cursor_of_int 9007199254740992) })))
 ;;
 
-(* Core receives typed Server.message values, so raw extension acceptance is
-   owned by this public codec boundary rather than a fabricated reducer event. *)
 let external_server_cases =
   [ {|{"type":"hello","t":0}|}
   ; {|{"type":"online-users","online-users":[{"user-id":"u","future-user":{"nested":true}}]}|}

@@ -2,7 +2,6 @@ import Foundation
 import JavaScriptCore
 import SwiftUI
 
-/// Runs the bundled grammars off the main actor and returns native text.
 actor JournalCodeHighlight {
   static let shared = JournalCodeHighlight()
 
@@ -29,7 +28,6 @@ actor JournalCodeHighlight {
   }()
 
   func highlight(_ request: Request) -> AttributedString? {
-    // Keep a single very large block from delaying other cards' highlighting.
     guard !Task.isCancelled, request.code.utf8.count <= 128 * 1024 else { return nil }
     let language = Self.grammar(for: request.language)
     guard !language.isEmpty, let highlighter = context?.objectForKeyedSubscript("hljs"),
