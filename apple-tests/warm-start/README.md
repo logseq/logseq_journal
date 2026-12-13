@@ -7,7 +7,7 @@ python3 tool/test_swiftui_warm_start.py --rows 500 --children 135
 ```
 
 For distinct graph selection and draft scoping, use `--graphs 2 --rows 5
---children 0`. The bounded graph count is 1–4. Each graph has its own database,
+--children 0`. Use between one and four graphs. Each graph has its own database,
 identity and checkpoint, a numbered catalog name and a numbered first entry.
 Block UUIDs deliberately repeat across graphs. The version 2 fixture JSON has a
 required `graphs` array; regenerate earlier single-graph fixture files.
@@ -52,8 +52,9 @@ successful selection persists graph 2 as the next launch target.
 
 ## Isolated iPhone host
 
-Build the simulator host (device builds additionally need the shared iOS OCaml
-toolchain object — see .agents/skills/journal-build/scripts/build_journal_apple.sh):
+Device builds also require the shared iOS OCaml toolchain object described in
+`.agents/skills/journal-build/scripts/build_journal_apple.sh`. To build the
+Simulator host:
 
 ```sh
 python3 tool/test_swiftui_warm_start.py --platform ios-simulator \

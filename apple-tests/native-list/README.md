@@ -1,4 +1,4 @@
-# Native List checks
+# Native list checks
 
 `python3 tool/test_swiftui_list.py` exercises application row-index projection and token-scoped scroll completion through public OCaml interfaces. It does not execute native geometry.
 
@@ -108,7 +108,7 @@ The List's pixel offset cannot be reproduced by the pure OCaml reducer. The
 original native regression loses row8's offset after a complete graph cycle.
 SwiftUI `ScrollPosition` did not restore this List in the same failing case, so
 restoration reuses the existing resolved `UIScrollView` and native offset API.
-`JournalListSnapshotTests.swift` additionally verifies runtime separation,
+`JournalListSnapshotTests.swift` also verifies runtime separation,
 resident-generation retirement and rejection of late offset writes after logout.
 
 ## Graph name feedback
