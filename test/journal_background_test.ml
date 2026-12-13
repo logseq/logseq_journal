@@ -280,7 +280,7 @@ let test_initial_wake_demand () =
     check "no wake without a snapshot" (demand () = No_wake);
     publish true;
     check "authenticated account requests the normal interval even without a selected graph"
-      (demand () = After_seconds 900);
+      (demand () = After_seconds 600);
     publish false;
     check "signed-out snapshot requests no wake" (demand () = No_wake);
     publish true;

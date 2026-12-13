@@ -62,7 +62,7 @@ let monotonic_now () = Int64.to_float (Mtime_clock.elapsed_ns ()) *. 1e-9
 
 (* Include local startup in the run budget and reserve time for retirement. *)
 let run_budget_seconds = 20.
-let normal_wake = After_seconds 900
+let normal_wake = After_seconds 600
 
 let recommended_next_wake t =
   if t.stopped || t.worker_terminal || Worker.Private.is_stopping (Session.client t.session)
