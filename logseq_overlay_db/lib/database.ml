@@ -5230,11 +5230,11 @@ let logical_tree_candidate snapshot cache uuid =
     candidate
 ;;
 
-let ordered_tree_children snapshot cache parent =
+let tree_child_uuids snapshot cache parent =
   let database = Option.get snapshot.authoritative_database in
   let authoritative =
     match tree_entity snapshot cache parent with
-    | None -> []
+    | None -> Seq.empty
     | Some entity ->
       Datascript.datoms
         database
@@ -5244,14 +5244,14 @@ let ordered_tree_children snapshot cache parent =
         ()
       |> Seq.filter_map (fun (d : Datascript.datom) ->
         cached_uuid_of_entity database cache.hydration d.e)
-      |> List.of_seq
   in
   let local =
     Uuid_map.find_opt (Graph.Uuid.to_string parent) (Option.get snapshot.children_effects)
     |> Option.value ~default:[]
-    |> List.concat_map (fun (record : outbox_record) ->
+    |> List.to_seq
+    |> Seq.flat_map (fun (record : outbox_record) ->
       if not (record_is_logically_active record)
-      then []
+      then Seq.empty
       else (
         let inserted =
           match record.mutation with
@@ -5288,10 +5288,16 @@ let ordered_tree_children snapshot cache parent =
               else None)
           else []
         in
-        inserted @ shadows))
-    |> List.filter (fun uuid -> not (block_is_tombstoned snapshot uuid))
+        Seq.append (List.to_seq inserted) (List.to_seq shadows)))
+    |> Seq.filter (fun uuid -> not (block_is_tombstoned snapshot uuid))
   in
-  List.sort_uniq Graph.Uuid.compare (authoritative @ local)
+  Seq.append authoritative local
+;;
+
+let ordered_tree_children snapshot cache parent =
+  tree_child_uuids snapshot cache parent
+  |> List.of_seq
+  |> List.sort_uniq Graph.Uuid.compare
   |> List.filter_map (fun uuid ->
     match logical_tree_candidate snapshot cache uuid with
     | Some candidate when Graph.Uuid.equal candidate.tree_parent parent -> Some candidate
@@ -5816,22 +5822,25 @@ let maximum_unread_blocks = 10_000
 
 let logical_unread_roots snapshot ~page ~since_ms ~tags ~statuses ~block_budget =
   let context = read_context snapshot in
+  let cache = timeline_tree_cache (Option.get snapshot.authoritative_database) in
   let remaining = ref block_budget and roots = ref Rrbvec.empty in
   let seen = Hashtbl.create 64 in
   let children parent =
     if !remaining = 0 then Seq.empty
     else
-      match timeline_direct_candidates ~truncate:true snapshot parent with
-      | Some items -> Rrbvec.to_seq items
-      | None -> Seq.empty in
-  let consume candidate =
-    let uuid = candidate.tree_uuid in
-    if Hashtbl.mem seen uuid then None
-    else (
-      Hashtbl.add seen uuid ();
-      decr remaining;
-      if !remaining mod maximum_read_page_size = 0 then Eio.Fiber.yield ();
-      read_block context uuid) in
+      tree_child_uuids snapshot cache parent
+      |> Seq.filter_map (fun uuid ->
+        if Hashtbl.mem seen uuid then None
+        else match logical_tree_candidate snapshot cache uuid with
+          | Some candidate when Graph.Uuid.equal candidate.tree_parent parent ->
+            Hashtbl.add seen uuid ();
+            (match read_block context uuid with
+             | Some record when Graph.Uuid.equal record.block.page page ->
+               decr remaining;
+               if !remaining mod maximum_read_page_size = 0 then Eio.Fiber.yield ();
+               Some record
+             | _ -> None)
+          | _ -> None) in
   let visit_group (root : Types.block_record) =
     let changed = ref false and matches = ref (tags = [] && statuses = []) in
     let inspect depth ordinary (record : Types.block_record) =
@@ -5843,26 +5852,25 @@ let logical_unread_roots snapshot ~page ~since_ms ~tags ~statuses ~block_budget 
       | (depth, ordinary, candidates) :: rest ->
         match candidates () with
         | Seq.Nil -> visit rest
-        | Seq.Cons (candidate, siblings) ->
+        | Seq.Cons ((record : Types.block_record), siblings) ->
           let pending = (depth, ordinary, siblings) :: rest in
-          match consume candidate with
-          | Some record when Graph.Uuid.equal record.block.page page ->
-            let ordinary = ordinary && ordinary_timeline_block ~page record.block in
-            inspect depth ordinary record;
-            if ordinary || depth < 2 then
-              visit ((depth + 1, ordinary, children record.block.uuid) :: pending)
-            else visit pending
-          | _ -> visit pending in
+          let ordinary = ordinary && ordinary_timeline_block ~page record.block in
+          inspect depth ordinary record;
+          if ordinary || depth < 2 then
+            visit ((depth + 1, ordinary, children record.block.uuid) :: pending)
+          else visit pending in
     inspect 0 true root;
     visit [1, true, children root.block.uuid];
     if !changed && !matches then roots := Rrbvec.push_back !roots root.block.uuid in
-  children page
-  |> Seq.take_while (fun _ -> !remaining > 0)
-  |> Seq.iter (fun candidate ->
-    match consume candidate with
-    | Some root when ordinary_timeline_block ~page root.block && visible_timeline_root root.block ->
-      visit_group root
-    | _ -> ());
+  let rec visit_roots candidates =
+    if !remaining > 0 then
+      match candidates () with
+      | Seq.Nil -> ()
+      | Seq.Cons ((root : Types.block_record), siblings) ->
+        if ordinary_timeline_block ~page root.block && visible_timeline_root root.block then
+          visit_group root;
+        visit_roots siblings in
+  visit_roots (children page);
   !roots, !remaining
 ;;
 
