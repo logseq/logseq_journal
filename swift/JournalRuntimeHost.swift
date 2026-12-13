@@ -172,15 +172,15 @@ struct JournalStartupLoadingSurface: View {
   }
   var body: some View {
     VStack(spacing: 12) {
-      Group {
-        if let value { ProgressView(value: value).frame(width: 160) }
-        else { ProgressView() }
-      }.frame(height: 24).accessibilityIdentifier("journal-startup-loading")
-      Text("Loading journal")
-      Text(message).font(.footnote).foregroundStyle(.secondary).frame(height: 20)
+      if visible {
+        Group {
+          if let value { ProgressView(value: value).frame(width: 160) }
+          else { ProgressView() }
+        }.frame(height: 24).accessibilityIdentifier("journal-startup-loading")
+        Text("Loading journal")
+        Text(message).font(.footnote).foregroundStyle(.secondary).frame(height: 20)
+      }
     }
-    .opacity(visible ? 1 : 0)
-    .accessibilityHidden(!visible)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     // Recovery actions do not change the centered waiting canvas.
     .overlay(alignment: .bottom) {
