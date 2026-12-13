@@ -19,6 +19,8 @@ private func rejectDelivery()
 private func setWakeDelay(_ delay: Int32)
 @_silgen_name("fixture_set_expiration_delay")
 private func setExpirationDelay(_ delay: Int32)
+@_silgen_name("journal_ocaml_background_pump")
+private func pumpNativeOutcomes()
 
 enum JournalNativeServices {
   static func startupPayload() throws -> Data { Data("LDB1".utf8) }
@@ -43,6 +45,7 @@ enum JournalNativeServices {
     case "expiration": try await terminalRace(.expire(delay: 317))
     case "expiration-cancels": try await terminalRace(.expire(delay: -1))
     case "stale": try await terminalRace(.stale)
+    case "consumed-stale": try await terminalRace(.consumedStale)
     case "revocation": try await terminalRace(.revoke)
     case "completed": try await terminalRace(.complete)
     case "undelivered": expireBeforeDelivery()
@@ -95,6 +98,7 @@ enum JournalNativeServices {
   private enum TerminalSignal {
     case expire(delay: Int32)
     case stale
+    case consumedStale
     case revoke
     case complete
   }
@@ -104,10 +108,16 @@ enum JournalNativeServices {
     let completions = Mutex<[(success: Bool, pending: Date?)]>([])
     let contexts = AsyncStream<JournalBackgroundRefresh.TaskContext>.makeStream()
     let retirements = AsyncStream<Void>.makeStream()
+    let holdOutcomeReturn = Mutex(false)
+    let outcomeConsumed = Mutex(false)
     let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { context in
       contexts.continuation.yield(context)
       let result = await JournalBackgroundRuntime.execute(context)
       retirements.continuation.yield(())
+      if case .consumedStale = signal {
+        outcomeConsumed.withLock { $0 = true }
+        while !holdOutcomeReturn.withLock({ $0 }) { await Task.yield() }
+      }
       return result
     }, onSystemExpiration: JournalBackgroundRuntime.expire)
     let initial = Date(timeIntervalSinceNow: 900)
@@ -137,12 +147,28 @@ enum JournalNativeServices {
       }
       queueOutcome(1, 0, delay)
     case .stale:
-      // The native delivery has already finished but its outcome has yet to reach Swift.
+      // The native delivery has already finished. Its outcome reached the Swift
+      // callback but has yet to retire the executor when expiration wins.
       queueOutcome(1, 1, 317)
+      let before = Date()
+      pumpNativeOutcomes()
+      expire?()
+      let result = completions.withLock { $0.first! }
+      precondition(expires() == 1 && expired() == 1)
+      assertDate(result.pending!, delay: 317, since: before)
+      precondition(scheduler.submissions == [initial, result.pending!])
+    case .consumedStale:
+      // The executor consumed the native outcome, so its waiter is gone, but the
+      // outcome has not yet reached the adapter when expiration wins.
+      queueOutcome(1, 1, 317)
+      pumpNativeOutcomes()
+      await waitUntil { outcomeConsumed.withLock { $0 } }
+      let before = Date()
       expire?()
       precondition(expires() == 1 && expired() == 1)
-      precondition(completions.withLock { $0.first?.pending } == initial)
-      precondition(scheduler.submissions == [initial])
+      precondition(scheduler.submissions.count == 2)
+      assertDate(scheduler.submissions[1], delay: 317, since: before)
+      holdOutcomeReturn.withLock { $0 = true }
     case .revoke:
       refresh.revoke()
       expire?()
