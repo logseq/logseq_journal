@@ -59,6 +59,8 @@ module Request_context : sig
   type 'push t
 
   val request_id : 'push t -> Journal_worker_ids.Worker.request_id
+  val runtime_epoch : 'push t -> Journal_worker_ids.Runtime.epoch
+  val worker_generation : 'push t -> Journal_worker_ids.Worker.generation
   val switch : 'push t -> Eio.Switch.t
   val environment : 'push t -> environment
   val clock : 'push t -> mono_clock
