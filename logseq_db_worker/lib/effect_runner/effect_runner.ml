@@ -1483,39 +1483,40 @@ let typed_read_error ?code error =
 let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses ~position =
   let ( let* ) = Result.bind in
   let limit = Worker_pure_data.maximum_page_size in
-  let encode_position journal member =
+  let encode_position journal member block_budget =
     let encode f = function None -> `Null | Some value -> `String (f value) in
     Yojson.Safe.to_string (`List [encode Database.journal_position_to_string journal;
-      encode Database.member_position_to_string member]) in
+      encode Database.member_position_to_string member; `Int block_budget]) in
   let invalid = Error (Overlay.Invalid_read_request "Invalid unread timeline cursor") in
   let decode f = function
     | `Null -> Ok None
     | `String value -> Result.map Option.some (f value)
     | _ -> invalid in
-  let* journal, member = match position with
-    | None -> Ok (None, None)
+  let* journal, member, block_budget = match position with
+    | None -> Ok (None, None, Database.maximum_unread_blocks)
     | Some value ->
       (match Yojson.Safe.from_string value with
-       | `List [date; root] ->
+       | `List [date; root; `Int budget] when budget > 0 && budget <= Database.maximum_unread_blocks ->
          let* journal = decode Database.journal_position_of_string date in
          let* member = decode Database.member_position_of_string root in
-         Ok (journal, member)
+         Ok (journal, member, budget)
        | _ | exception Yojson.Json_error _ -> invalid) in
   Eio.Fiber.yield ();
   let* dates, next_date =
     Database.get_timeline_journals snapshot ~from_day ~through_day ~limit:1 ~after:journal in
-  let* unread, next_root = match dates with
+  let* unread, next_root, remaining = match dates with
     | [item] ->
       let page = item.page.page in
       (match page.kind with
        | Graph.Journal_page _ when not page.recycled ->
-         Database.get_timeline_unread_roots snapshot ~page:page.uuid ~since_ms ~tags ~statuses ~limit ~after:member
-       | _ -> Ok ([], None))
-    | _ -> Ok ([], None) in
+         Database.get_timeline_unread_roots snapshot ~page:page.uuid ~since_ms ~tags ~statuses
+           ~block_budget ~limit ~after:member
+       | _ -> Ok ([], None, block_budget))
+    | _ -> Ok ([], None, block_budget) in
   let next = match next_root, next_date with
-    | Some _, _ -> Some (encode_position journal next_root)
-    | None, Some _ -> Some (encode_position next_date None)
-    | None, None -> None in
+    | Some _, _ -> Some (encode_position journal next_root block_budget)
+    | None, Some _ when remaining > 0 -> Some (encode_position next_date None remaining)
+    | None, _ -> None in
   Ok (Rrbvec.singleton unread, next)
 ;;
 
