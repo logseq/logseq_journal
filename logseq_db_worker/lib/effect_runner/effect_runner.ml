@@ -1488,6 +1488,87 @@ let typed_read_error ?code error =
       "Fatal_read_state" "The read storage requires recovery."
 ;;
 
+let ordinary_timeline_block ~page (block : Graph.block) =
+  Graph.Uuid.equal block.page page
+  && not (List.exists (fun (property : Graph.property_summary) ->
+    property.ident = "logseq.property/created-from-property" && property.values <> [])
+    block.properties)
+;;
+
+let visible_timeline_root (block : Graph.block) =
+  String.trim block.title <> "" || block.tags <> []
+  || List.exists (fun (property : Graph.property_summary) ->
+    List.exists (function
+      | Graph.Asset_value _ -> true
+      | Node_value _ | Entity_value _ -> property.ident = "logseq.property/asset"
+      | String_value value -> property.ident = "logseq.property.asset/type" && String.trim value <> ""
+      | _ -> false) property.values) block.properties
+;;
+
+let timeline_unread snapshot ~from_day ~through_day ~since_ms ~tags ~statuses =
+  let ( let* ) = Result.bind in
+  let limit = Worker_pure_data.maximum_page_size in
+  let filtered = tags <> [] || statuses <> [] in
+  let roots = if filtered then Database.get_timeline_roots_through_grandchildren snapshot ~tags ~statuses
+    else Database.get_timeline_roots snapshot in
+  let rec iter visit = function
+    | [] -> Ok ()
+    | item :: rest ->
+      let* () = visit item in
+      iter visit rest in
+  let rec pages read visit after =
+    Eio.Fiber.yield ();
+    let* items, next = read ~limit ~after in
+    let* () = iter visit items in
+    match next with
+    | None -> Ok ()
+    | Some _ -> pages read visit next in
+  let updated (block : Graph.block) = Int64.compare block.updated_at_ms since_ms > 0 in
+  (* Filters select roots. Check their entire ordinary subtree, even when the
+     preview would truncate the sibling list or stop at a shallower depth. *)
+  let descendant_updated page root =
+    let seen = Hashtbl.create 16 in
+    Hashtbl.add seen root ();
+    let rec scan = function
+      | [] -> Ok false
+      | (parent, after) :: rest ->
+        Eio.Fiber.yield ();
+        let* items, next = Database.get_timeline_children snapshot ~parent ~limit ~after in
+        let rec inspect pending = function
+          | [] ->
+            (match next with
+             | None -> scan pending
+             | Some _ -> scan ((parent, next) :: pending))
+          | (item : Overlay.child_member) :: siblings ->
+            let block = item.block.block in
+            if not (ordinary_timeline_block ~page block) || Hashtbl.mem seen block.uuid
+            then inspect pending siblings
+            else if updated block then Ok true
+            else (
+              Hashtbl.add seen block.uuid ();
+              inspect ((block.uuid, None) :: pending) siblings) in
+        inspect rest items in
+    scan [root, None] in
+  let unread = ref [] and seen = Hashtbl.create 64 in
+  let visit_root page (item : Overlay.tree_member) =
+    let block = item.block.block in
+    if Hashtbl.mem seen block.uuid || not (ordinary_timeline_block ~page block && visible_timeline_root block)
+    then Ok ()
+    else (
+      Hashtbl.add seen block.uuid ();
+      let* changed = if updated block then Ok true else descendant_updated page block.uuid in
+      if changed then unread := block.uuid :: !unread;
+      Ok ()) in
+  let visit_journal (item : Overlay.journal_item) =
+    let page = item.page.page in
+    match page.kind with
+    | Graph.Journal_page _ when not page.recycled ->
+      pages (roots ~page:page.uuid) (visit_root page.uuid) None
+    | _ -> Ok () in
+  let* () = pages (Database.get_timeline_journals snapshot ~from_day ~through_day) visit_journal None in
+  Ok (List.rev !unread)
+;;
+
 (* A single pinned snapshot supplies each canonical value, including enrichment
    and every summary member. Changes retain their separate physical owner. *)
 let read_typed
@@ -1537,13 +1618,18 @@ let read_typed
         | Root_and_descendant_membership -> Database.Journal_root_and_descendant_membership)
         (Read.Timeline.coverage_scope query) in
     let timeline_version : type item. _ -> item Read.Timeline.query -> _ = fun snapshot query ->
-      let scope = match query with
-        | Read.Timeline.Dates _ -> Database.Journal_index
-        | Roots page -> Page_roots page
-        | Roots_through_grandchildren {page;_} -> Page_roots page
-        | Preview_children {parent;_} -> Parent_children parent in
-      Result.bind (Database.timeline_scope_version snapshot scope) (fun version ->
-        let version = Database.timeline_scope_version_to_string version in
+      let version scope = Database.timeline_scope_version snapshot scope
+        |> Result.map Database.timeline_scope_version_to_string in
+      let primary = match query with
+        | Read.Timeline.Dates _ -> version Journal_index
+        | Roots page -> version (Page_roots page)
+        | Roots_through_grandchildren {page;_} -> version (Page_roots page)
+        | Preview_children {parent;_} -> version (Parent_children parent)
+        | Unread _ ->
+          let snapshot = Database.snapshot_version snapshot in
+          Ok (Overlay.Generation.to_string snapshot.generation ^ "/" ^
+            Overlay.Projection_revision.to_string snapshot.projection_revision) in
+      Result.bind primary (fun version ->
         match query with
         | Preview_children {overflow_fallback=true;_} ->
           Database.timeline_scope_version snapshot Journal_root_and_descendant_membership
@@ -1574,6 +1660,11 @@ let read_typed
           let decode_position decode=match position with None->Ok None|Some value->Result.map Option.some(decode value) in
           let read : type item. item Timeline.query -> int -> (item Rrbvec.t * string option,Timeline.error)result =
             fun query limit->match query with
+            | Unread {from_day; through_day; since_ms; tags; statuses} ->
+              timeline_unread snapshot ~from_day:(F.journal_day_value from_day)
+                ~through_day:(F.journal_day_value through_day) ~since_ms ~tags ~statuses
+              |> Result.map_error source_error
+              |> Result.map (fun roots -> Rrbvec.singleton roots, None)
             |Dates {from_day;through_day;_}->
               Result.bind(decode_position Database.journal_position_of_string)(fun after->
                 Database.get_timeline_journals snapshot ~from_day:(F.journal_day_value from_day)
@@ -1622,7 +1713,8 @@ let read_typed
             let packet=F.timeline_packet ~receipt ~items ~next in
             if Read.encoded_value_bytes query (Ok packet)<=min maximum_bytes(F.read_budget_maximum_bytes budget)
             then Ok packet
-            else if limit>1 then bounded(max 1(limit/2))
+            else if limit>1 && (match timeline_query with Unread _ -> false | _ -> true)
+            then bounded(max 1(limit/2))
             else Error(Timeline.Limit_exceeded "Timeline packet exceeds its final encoded byte bound")) in
           bounded limit))) in
       (let elapsed_ms = (Unix.gettimeofday () -. t_query_start) *. 1000. in
@@ -1632,6 +1724,7 @@ let read_typed
            | Roots _ -> "roots"
            | Roots_through_grandchildren _ -> "roots_filtered"
            | Preview_children _ -> "preview_children"
+           | Unread _ -> "unread"
          in
          (try
             Printf.eprintf

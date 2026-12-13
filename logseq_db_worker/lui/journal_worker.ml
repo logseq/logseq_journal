@@ -228,6 +228,8 @@ end
 module Request_context = struct
   type 'push t =
     { request_id : ID.Worker.request_id
+    ; runtime_epoch : ID.Runtime.epoch
+    ; worker_generation : ID.Worker.generation
     ; switch : Eio.Switch.t
     ; environment : environment
     ; clock : mono_clock
@@ -237,6 +239,8 @@ module Request_context = struct
     }
 
   let request_id t = t.request_id
+  let runtime_epoch t = t.runtime_epoch
+  let worker_generation t = t.worker_generation
   let switch t = t.switch
   let environment t = t.environment
   let clock t = t.clock
@@ -1341,6 +1345,8 @@ let run_direct_session
                let context =
                  Request_context.
                    { request_id = request.request_id
+                   ; runtime_epoch = client.runtime_epoch
+                   ; worker_generation = client.worker_generation
                    ; switch = request_switch
                    ; environment = stdenv
                    ; clock = mono_clock

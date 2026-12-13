@@ -1144,7 +1144,11 @@ let test_observation_release_waits_for_initial_snapshot () =
             |_->failwith "Unexpected asset operation in observation fixture"in
             post(Sync.Runner_completed(Sync.Asset_completion(ticket,Ok value)))
           |_->())()in
-      let dependencies=Runner.dependencies ~config:fixture.config ~overlay:fixture.overlay ~sync_runner
+      let now = ref 1_700_000_000_000L in
+      let overlay = Logseq_overlay_db.Database.dependencies
+        ~limits:(Logseq_overlay_db.Database.dependency_limits fixture.overlay)
+        ~epoch_ms:(fun () -> !now) ~monotonic_ns:(fun () -> 1L) |> Result.get_ok in
+      let dependencies=Runner.dependencies ~config:fixture.config ~overlay ~sync_runner
         ~runtime:(Runner.runtime ~fork:(fun ~sw task->Eio.Fiber.fork ~sw task)
           ~sleep:(Eio.Time.sleep(Eio.Stdenv.clock env)) |> Result.get_ok) ~publish:(fun _->()) |> Result.get_ok in
       let db=Db.create ~sw ~config:(Core.config ~worker:fixture.config ~sync:(asset_sync_config()))
@@ -1268,9 +1272,19 @@ let test_observation_release_waits_for_initial_snapshot () =
           | Worker_pure_data.V2_present_block {revision;_} -> revision
           | _ -> Alcotest.fail "Timeline receipt fixture grandchild missing" in
         let preconditions = Worker_pure_data.{blocks=[grandchild, revision];pages=[];scopes=[]} in
+        let unread ~statuses ~since_ms =
+          let query = Timeline.unread ~from_day:day ~through_day:day ~since_ms ~tags:[] ~statuses in
+          Rrbvec.to_list (read_roots query).items in
+        let exit_ms = !now in
+        now := Int64.succ exit_ms;
         commit (Mutation.Mutation_intent (Mutation.create_mutation ~origin ~user ~graph
           ~mutation_id:(Fixture.mutation_uuid 29014)
           (Set_task_status {block=grandchild;status;preconditions}) |> Result.get_ok));
+        require (unread ~statuses:[] ~since_ms:exit_ms = [[root.block_id]]
+          && unread ~statuses:[status] ~since_ms:exit_ms = [[root.block_id]]
+          && unread ~statuses:[Fixture.missing_page_uuid] ~since_ms:exit_ms = [[]]
+          && unread ~statuses:[] ~since_ms:!now = [[]])
+          "a local grandchild edit after exit marks its matching root once";
         require (Rrbvec.length (read_roots filtered).items = 1) "descendant status makes the root match";
         require (check [fallback_receipt] = [Error (Timeline.Invalidated Scope_changed)])
           "fallback packet receipt rejects a changed depth witness";
