@@ -136,7 +136,6 @@ class Build:
         self.report["commands"].append(record)
         log = self.run_dir / (self.phase + ".log")
         print(f"[{self.phase}] {shlex.join(argv)}", file=sys.stderr, flush=True)
-        # Stream output directly to the phase log, including while a compiler is running.
         with log.open("a+") as stream:
             stream.write("+ " + shlex.join(argv) + "\n")
             stream.flush()
@@ -146,7 +145,6 @@ class Build:
             try:
                 code = process.wait()
             except BaseException:
-                # Keep locks until this command's descendants have stopped.
                 try:
                     os.killpg(process.pid, signal.SIGTERM)
                     process.wait(timeout=5)
@@ -191,7 +189,6 @@ class Build:
         errors = [f"{name}: lock={version}, installed={installed.get(name, 'missing')}"
                   for name, version in wanted.items() if name not in local and installed.get(name) != version]
         resolved = {}
-        # Both URL pins and CI's resolved local pins must resolve to a clean Git checkout.
         ci_path = ROOT / ".ci-reports/dependencies.json"
         ci = {r["package"]: r for r in json.loads(ci_path.read_text())} if ci_path.exists() else {}
         for package, expected in pins.items():
@@ -210,7 +207,6 @@ class Build:
             if actual != expected:
                 record = ci.get(package, {})
                 checkout = (ROOT / record.get("checkout", "missing-ci-checkout")).resolve()
-                # A local pin needs the existing CI resolution record, including exact source URL.
                 target = urlsplit(actual.removeprefix("git+"))
                 local_path = unquote(target.path) if target.scheme == "file" and not target.netloc else actual
                 if record.get("source") != expected or local_path != str(checkout):
@@ -248,7 +244,6 @@ class Build:
             "freshness": "offline: moving refs use the currently installed resolved checkout; no remote update"}
         if errors:
             raise RuntimeError("switch/lock mismatch (no pins changed):\n" + "\n".join(errors))
-        # Include installed native archives, stubs, interfaces and META in ABI identity.
         self.report["dependencies"]["installed_lib_hashes"] = files(self.prefix / "lib", native_only=True)
         return self.report["dependencies"]
 
@@ -277,8 +272,6 @@ class Build:
         path = Path(name)
         if not path.is_absolute() or ".." in path.parts:
             raise ValueError(f"native input identity needs an absolute path without parent traversal: {name}")
-        # The recorded pathname is historical identity. Resolving a symlink
-        # again after its removal/retargeting would change that identity.
         return os.path.normpath(str(path))
 
     @staticmethod
@@ -323,8 +316,6 @@ class Build:
             if not required.issubset(canonical):
                 raise ValueError(f"actual native link input is not hash-bound: {arg}")
             return path
-        # Object-only Dune argv. Unknown compiler/linker flags cannot introduce
-        # source, plugins, response files or unrecorded -l providers.
         switches = {"-output-complete-obj", "-g", "-strict-sequence", "-strict-formats",
                     "-short-paths", "-keep-locs"}
         index = 1
@@ -530,7 +521,6 @@ class Build:
             expected[str((directory / record["path"]).resolve())] = record["sha256"]
         if any(verified.get(path) != digest for path, digest in expected.items()):
             raise ValueError("validated build receipt native object/input hashes differ from producer")
-        # These headers are still consumed by this build's fresh target C compilation.
         headers = {str(p): sha(p) for p in self.native_include.rglob("*.h")}
         recorded = {p: h for p, h in verified.items()
                     if p.endswith(".h") and self.native_include in Path(p).parents}
@@ -614,7 +604,6 @@ class Build:
         if a.platform == "ios-simulator":
             triple += "-simulator"
         self.sdk, self.triple = sdk, triple
-        # The existing Dune/icon helpers read these legacy variables. Bind them to this CLI's target.
         self.env.update(JOURNAL_APPLE_SDK_ROOT=sdk, JOURNAL_MACOS_DEPLOYMENT_TARGET=a.deployment_target,
                         JOURNAL_IOS_DEPLOYMENT_TARGET=a.deployment_target)
         self.swift_dir = Path(os.environ.get("JOURNAL_SWIFT_DIR", ROOT / "swift")).resolve()
@@ -623,7 +612,6 @@ class Build:
         self.lui = Path(a.lui_package or os.environ.get("JOURNAL_LUI_PACKAGE_PATH", ROOT / "../lui/platform/apple")).resolve()
         if not (self.lui / "Package.swift").is_file():
             raise RuntimeError(f"LUI Apple package missing: {self.lui}; set --lui-package")
-        # Production Swift LUI must agree with the OCaml lock; link-only may intentionally inspect another backend.
         lui_sha = self.lui_sha = self.run("git", "-C", self.lui, "rev-parse", "HEAD")
         if not (a.link_only or probe):
             expected = re.search(r'"git\+https://github.com/logseq/lui.git#([0-9a-f]{40})"',
@@ -840,8 +828,6 @@ class Build:
             for include in includes + [runtime]:
                 for archive in sorted(include.glob("*.a")):
                     record(archive)
-            # Bind headers now: the first target import must reject later header changes,
-            # rather than adopting whatever bytes happen to be installed at handoff.
             headers = list((self.prefix / "lib/ocaml").rglob("*.h"))
             if not headers:
                 raise ValueError("producer OCaml runtime headers are missing")
@@ -868,7 +854,6 @@ class Build:
                 "patched_host_stub_archive_sha256": sha(patched),
                 "device_c_source_sha256": {p.name: sha(p) for p in
                     (ROOT / "logseq_sync/lib/effect_runner/platform").glob("platform_crypto_stubs.*")}}
-            # Reject unbound/unknown command forms before executing the current Dune-derived relink.
             self.ordinary_native_inputs(pre, link)
             link["command"] = self.ordinary_command
             self.phase = "producer-link"
@@ -957,7 +942,6 @@ class Build:
             self.link_map = workspace / "native-link-map.txt"
             argv += ["-Xlinker", "-map", "-Xlinker", self.link_map]
         self.run(*argv)
-        # Query the same product/configuration; never fall back to another platform's .build/debug.
         product = Path(self.run(*argv, "--show-bin-path").splitlines()[-1]) / "JournalApp"
         self.verify_target(product)
         if a.native_manifest:
@@ -1081,7 +1065,6 @@ class Build:
 
     def assemble(self, product, app):
         self.phase = "package"
-        # mkdir is exclusive: no existing output, rollback app or arbitrary directory is removed.
         app.mkdir(parents=True, exist_ok=False)
         mac = self.args.platform == "macos"
         resource = app / "Contents/Resources" if mac else app
@@ -1120,7 +1103,6 @@ class Build:
         team = None
         if mac:
             ent = plistlib.loads((self.entitlements / "macos-debug-profile.entitlements").read_bytes())
-            # Local adhoc signing; a team identity requires the explicit team id.
             ent.pop("application-identifier", None)
             team = os.environ.get("JOURNAL_MACOS_TEAM_ID")
             if self.args.sign_identity != "-":
@@ -1231,7 +1213,6 @@ def arguments():
         parser.error(f"output exists; preserve it and choose a new path: {a.app_dir}")
     if a.jobs < 1 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", a.deployment_target) or int(a.deployment_target.split(".")[0]) < 26:
         parser.error("jobs must be positive and deployment-target must be numeric >= 26.0 (Swift package minimum)")
-    # Ambient compiler and lookup overrides invalidate the declared switch/SDK identity.
     for name in ("OCAMLPATH", "OCAMLLIB", "OCAMLPARAM", "OCAMLFIND_CONF", "OCAMLFIND_TOOLCHAIN", "DUNE_PROFILE",
                  "DUNE_ROOT", "DUNE_WORKSPACE", "DUNE_CROSS_TARGET", "DUNE_INSTRUMENT_WITH", "DUNE_TARGET_EXEC",
                  "OCAMLFIND_COMMANDS", "OCAMLFIND_LDCONF", "CAML_LD_LIBRARY_PATH", "MACOSX_DEPLOYMENT_TARGET",

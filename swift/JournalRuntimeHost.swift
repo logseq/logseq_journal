@@ -6,10 +6,6 @@ import Observation
 import AppKit
 #endif
 
-/// Boots one `JournalRuntime` for the given startup payload and renders the
-/// lui root with the environment plumbing attached. Shared by the app
-/// scene (App.swift) and the apple-tests acceptance harnesses — it replaces
-/// `BonsaiApplicationView(entrypoint:payload:nativeViews:applicationBridge:)`.
 struct JournalRuntimeHost: View {
   @AppStorage(JournalReadingFont.preferenceKey) private var readingFont = JournalReadingFont.system
   let platform: JournalApplicationPlatform
@@ -136,7 +132,6 @@ struct JournalRuntimeHost: View {
             throw error
           }
         } catch is CancellationError {
-          // Cancellation retires only its own startup; a visible host retries.
         } catch {
           failure = error
           Logger(subsystem: "com.logseq.journal", category: "runtime")
@@ -182,7 +177,6 @@ struct JournalStartupLoadingSurface: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    // Recovery actions do not change the centered waiting canvas.
     .overlay(alignment: .bottom) {
       #if os(iOS)
       if active && initial && clock?.phase == .pickerRequested {
@@ -214,7 +208,6 @@ struct JournalRuntimeSetup {
   var prestartedRuntime: JournalRuntime? = nil
 }
 
-/// Production account entry points with injectable native capabilities for QA.
 struct JournalHost: View {
   let platform: JournalApplicationPlatform
   let prepare: @MainActor () async throws -> JournalRuntimeSetup
@@ -291,8 +284,6 @@ struct JournalHost: View {
       if required && platform.localAccountAvailable == false && !signInPresented {
         signInStartsImmediately = false; signInPresented = true
       }
-      // The authentication owner closes its sheet after account preparation.
-      // Closing on the intermediate native identity update can cancel that work.
     }
     .onChange(of: platform.localAccountAvailable, initial: true) { _, available in
       if available == false && platform.authenticationRequired && !signInPresented {

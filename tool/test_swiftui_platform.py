@@ -22,9 +22,6 @@ def run(directory, command):
 
 with tempfile.TemporaryDirectory(prefix='journal-platform-wire-') as directory:
     destination = Path(directory)
-    # journal_platform resolves its graph service through the installed
-    # logseq_db_worker.lui package (Logseq_db_worker_lui.*) — only the public
-    # codec files themselves are copied and compiled fresh.
     sources = [ROOT / 'app' / ('journal_validation' + suffix) for suffix in ['.mli', '.ml']]
     sources += [ROOT / 'app' / ('journal_environment' + suffix) for suffix in ['.mli', '.ml']]
     sources += [ROOT / 'app' / ('journal_platform' + suffix) for suffix in ['.mli', '.ml']]

@@ -127,7 +127,6 @@ private let receivePatch: PatchCallback = { source in
     for (event, expected) in cases {
       patches.removeAll()
       try check(JournalLUIEvents.dispatch(event) == 1, "event rejected: \(event)")
-      // This assertion executes immediately after the production adapter returns.
       try check(patches.count == 1, "patch was not delivered synchronously: \(event)")
       let object = try JSONSerialization.jsonObject(with: Data(patches[0].utf8)) as? [String: Any]
       let ops = object?["ops"] as? [[String: Any]]

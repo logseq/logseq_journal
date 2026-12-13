@@ -4,9 +4,6 @@ let server_cursor_of_int value =
 
 open Pure_reducer_bad_case_support
 
-(* Scenario: WebSocket_opened is replayed for an already live connection. The
-   reducer must not send a duplicate pull and must preserve the connection's
-   ownership of the next server message. *)
 let run () =
   let fixture = connected_fixture () in
   let event = Core.Websocket_opened fixture.connection in

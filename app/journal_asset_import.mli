@@ -28,7 +28,6 @@ val staged_title : staged -> string
 val staged_type : staged -> string
 val staged_source_identity : staged -> string option
 
-(** Build the worker import for a staged pick targeting [target]. *)
 val to_import
   :  staged
   -> target:Logseq_db_types.Graph_types.Uuid.t

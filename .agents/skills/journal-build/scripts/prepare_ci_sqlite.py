@@ -49,7 +49,6 @@ def main():
     with open(os.environ['GITHUB_ENV'], 'a') as output:
         print('PKG_CONFIG_PATH=' + str(lib / 'pkgconfig') + ':' + os.environ.get('PKG_CONFIG_PATH', ''), file=output)
     if version == '3.49.2':
-        # A real but irrelevant PATH change must not alter the toolchain key.
         empty = root / 'journal-empty-path'
         empty.mkdir()
         with open(os.environ['GITHUB_PATH'], 'a') as output:

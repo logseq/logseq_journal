@@ -79,9 +79,6 @@ module Editor = struct
     then None
     else (
       let value = value_of_edit edit in
-      (* A mount-time echo reports the identical document; treating it as an
-         edit would republish the model and (under a full-remount view) spawn
-         a fresh node that echoes again — an unbounded render loop. *)
       if Ui.Text_editing.Value.equal value editor.value
       then None
       else

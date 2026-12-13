@@ -204,8 +204,6 @@ let test_catalog_load_uses_account_and_origin_scoped_path () =
           (List.length (Core.state restored.next).snapshot.catalog))))
 ;;
 
-(* The runner owns whether a queued callback starts. A pure Core completion
-   cannot reproduce a cancelled callback writing to the filesystem. *)
 let test_cancelled_queued_catalog_save_does_not_write () =
   with_support (fun support ->
     Eio_main.run (fun environment ->
@@ -1028,8 +1026,6 @@ let scenarios =
   ]
 ;;
 
-(* These assertions execute staging/lease filesystem ownership, which pure Core
-   cannot reproduce; policy acceptance itself is covered by Core_contract. *)
 let test_asset_local_lifecycle_uses_completion_outputs () =
   with_support (fun support ->
     Eio_main.run (fun environment ->
@@ -1162,8 +1158,6 @@ let scenarios =
     ]
 ;;
 
-(* Core cannot prevent a runner from executing the same submitted capability twice.
-   Re-execution of Retain would mint an unaccepted lease and strand staging cleanup. *)
 let test_asset_submit_replay_does_not_mint_a_second_lease () =
   with_support (fun support ->
     Eio_main.run (fun environment ->
@@ -1412,7 +1406,6 @@ let scenarios =
     ]
 ;;
 
-(* Migrated asset cache public runner scenarios. *)
 let with_local_asset_cache ?(budget = 8L) ?(pending_budget = 8L) ?(with_causes = false)
       ?on_asset_diagnostic ?(acquire = fun _ -> Ok "token") test =
   with_support (fun support ->
@@ -1808,8 +1801,6 @@ let scenarios =
       ]
 ;;
 
-(* The runner owns distinct physical staging instances; Core only fences the
-   cancelled completion and asks to release that exact resource reference. *)
 let test_late_stage_cleanup_cannot_delete_a_replacement () =
   with_support (fun support ->
     Eio_main.run (fun environment ->
@@ -1980,8 +1971,6 @@ let scenarios =
     ]
 ;;
 
-(* Deletion must cancel registered work before any cache instance exists; Core's
-   cancelled pending state alone cannot stop a queued callback from doing I/O. *)
 let test_graph_asset_deletion_cancels_queued_fetch_before_cache_open () =
   with_support (fun support ->
     Eio_main.run (fun environment ->
@@ -2084,9 +2073,6 @@ let scenarios =
     ]
 ;;
 
-(* Replay bookkeeping belongs to the runner, and Core cannot reproduce retained
-   runner allocations. Drive issued effects and their real completions through
-   the public boundary, retaining only the current reducer state. *)
 let test_asset_submission_history_does_not_retain_completed_effects () =
   with_support (fun support ->
     Eio_main.run (fun environment ->
@@ -2155,8 +2141,6 @@ let scenarios =
     ]
 ;;
 
-(* Missing transport ownership is a runner fact, which a pure Core event cannot
-   reproduce. Exercise its public submission boundary without opening a socket. *)
 let test_pull_without_registered_socket_reports_closed () =
   with_support (fun support ->
     Eio_main.run (fun environment ->
@@ -2206,7 +2190,6 @@ let scenarios =
     ]
 ;;
 
-(* Unsupported internal manifests are a filesystem fact owned by the runner. *)
 let test_legacy_manifest_is_rejected_without_cleanup () =
   with_local_asset_cache (fun support request ->
     let version =
@@ -2268,8 +2251,6 @@ let scenarios = scenarios @ [Alcotest.test_case
 let scenarios = scenarios @ [Alcotest.test_case
   "asset retirement restore conflict is retryable" `Quick test_asset_retirement_restore_conflict]
 
-(* Cache publication owns verification, atomic residency, and lease lifetime;
-   the worker regression separately owns when an import requests publication. *)
 let test_cache_publish_staged_original () =
   with_local_asset_cache (fun support request ->
     let source = Filename.concat support "picker.bin" in
@@ -2348,8 +2329,6 @@ let scenarios =
     ]
 ;;
 
-(* Core already accepts an Error completion; cache initialization is physical IO,
-   so this regression exercises the public runner/reducer boundary. *)
 let test_staged_preview_cache_failure_is_not_missing_file () =
   with_local_asset_cache (fun support request ->
     Out_channel.with_open_bin (Filename.concat support "logseq-db-worker")
@@ -2365,8 +2344,6 @@ let scenarios = scenarios @ [Alcotest.test_case
   "staged preview cache IO failure stays an error" `Quick test_staged_preview_cache_failure_is_not_missing_file]
 ;;
 
-(* The runner owns checksum verification after loading the staged source. A pure
-   completion would already contain the lost diagnostic rather than cause it. *)
 let test_upload_checksum_cause_is_preserved () =
   with_local_asset_cache (fun support request ->
     let source = Filename.concat support "SENSITIVE-fixture.bin" in
@@ -2489,7 +2466,6 @@ let scenarios = scenarios @ [Alcotest.test_case
   "asset authentication cause is scoped" `Quick test_asset_authentication_cause_is_scoped]
 ;;
 
-(* Physical socket admission is owned by Runner, not the pure instruction producer. *)
 let test_resident_websocket_owners_are_independent () =
   with_support(fun support->Eio_main.run(fun environment->Eio.Switch.run(fun sw->
     let ids=[Core_contract.graph_id;Core_contract.other_graph_id] in
@@ -2531,8 +2507,6 @@ let test_resident_websocket_owners_are_independent () =
 let scenarios=scenarios @ [Alcotest.test_case "resident physical sockets admit and retire independently" `Quick test_resident_websocket_owners_are_independent]
 ;;
 
-(* Provider exceptions occur in the effect runner, not the pure reducer. Reproduce
-   through its public dependencies and completion output, never a fabricated result. *)
 let test_asset_provider_exception_keeps_safe_cause () =
   let module D = Logseq_db_types.Failure_diagnostic in
   List.iter (fun error ->

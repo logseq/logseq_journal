@@ -1,5 +1,4 @@
 #!/bin/sh
-# Compile the existing module through its .mli without changing Dune visibility.
 set -eu
 cd "$(dirname "$0")/../.."
 probe_directory=$(mktemp -d "${TMPDIR:-/tmp}/block-order-contract.XXXXXX")

@@ -8,7 +8,6 @@ import Synchronization
   func cancel()
 }
 
-/// Shares a single completion between the worker, system expiration and revocation.
 final class JournalBackgroundRefreshRun: Sendable {
   enum CancellationReason: Sendable, Equatable {
     case systemExpiration
@@ -72,7 +71,6 @@ final class JournalBackgroundRefreshRun: Sendable {
 
 @MainActor final class JournalBackgroundRefresh {
   struct TaskContext: Sendable {
-    /// This delivery's identity within the current app process.
     let taskID: UInt64
 
     fileprivate let run: JournalBackgroundRefreshRun

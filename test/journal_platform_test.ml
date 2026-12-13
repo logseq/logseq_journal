@@ -240,8 +240,6 @@ let test_generated_picker_preserves_uuid_validation () =
     "generated picker decoder accepted an invalid batch member"
 ;;
 
-(* Account JSON is owned by the platform byte decoder. The startup reducer only
-   sees its result and cannot reproduce omitted fields without injecting that result. *)
 let test_account_fields_are_required () =
   let accepted tag decode sources =
     List.filter_map

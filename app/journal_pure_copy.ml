@@ -565,7 +565,6 @@ module Test : Stm_spec.TEST
           | _ -> false)
     in
     let child_page { outline; current; parents } (reply : child_page) =
-      (* Detect invalid membership independently of the reducer's incremental walk. *)
       let ids = List.map (fun (child : block_text) -> child.uuid) reply.items in
       let unique = Keys.of_list ids in
       let valid_membership =

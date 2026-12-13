@@ -44,9 +44,6 @@ module Properties = Map.Make (struct
     let compare = Graph.Uuid.compare
   end)
 
-(* These are session resource bounds, independent of the total graph size.
-   Exhaustion publishes Failed without releasing resident consumers or issuing
-   a full-scope query. A genuine resync or graph replacement clears the cache. *)
 let maximum_dependency_facts = 4096
 let maximum_accepted_fact_requests = 4096
 let maximum_queued_dependency_reads = 4096
@@ -167,8 +164,6 @@ let projection_read_error t =
   if t.configuration<>None && t.degraded
   then Some "Offline attachment dependencies could not be read" else None
 
-(* A ticket is pending authority only. Checked ACKs/notices establish the exact
-   demand round; late results cannot replace a newer consumer registration. *)
 let retain_demand t consumer demand =
   match Hashtbl.find_opt t.bound_consumers consumer with
   | Some(ticket,previous) when Worker.equal_request_id (Coordination.ticket_id ticket)(Worker.asset_demand_round demand) ->
@@ -294,7 +289,6 @@ let execute t = function
     in
     if accepted
     then (
-      (* The logical scan identity is independent of the physical mailbox ID. *)
       observe_fact_request t ~request_id
           ~first_page:(match ticket.query with Favorite_roots None -> true | _ -> false);
       Hashtbl.replace t.pending (Graph.Uuid.to_string request_id) ticket;
@@ -646,7 +640,6 @@ let settle_dirty t =
              | Some block -> roots_for_block t block
            in
            affected := Uuids.union !affected (Uuids.union old_roots roots));
-         (* A known ancestry chain completes here. Unknown ancestors remain pending. *)
          let resolved =
            match current.block with
            | None -> true
@@ -951,8 +944,6 @@ let retire_coordinated_resources t =
   if t.resource_binding<>None then (
     t.resource_binding<-None;
     t.resume_configuration<-t.configuration;
-    (* Keep the scan/dependency tickets that the coordinator will replan. Only
-       physical demand registrations belong to the retiring binding. *)
     let consumers=ref(Hashtbl.to_seq_keys t.bound_consumers |> List.of_seq) in
     let reads=Queue.create() and cleanup=Queue.create() in
     Queue.iter(function
@@ -973,8 +964,6 @@ let bind_coordinated_resources t binding =
   t.resource_binding<-Some binding;t.resume_configuration<-None;
   match resume with
   |Some _->
-    (* Resync preserves in-flight read ownership, but discards any sealed scan
-       continuation before rebuilding demand against the replacement binding. *)
     dispatch t Policy.Resync;
     dispatch t Policy.Capacity_available
   |None->pump t

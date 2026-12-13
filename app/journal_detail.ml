@@ -359,13 +359,11 @@ let map_retained_capture draft ~f =
 
 let continuation (t : t) ~parent_id = (branch t parent_id).continuation
 
-(* Root is level one; typography independently caps at three levels. *)
 let maximum_depth = 9
 let maximum_automatic_reads = 128
 let page_limit = 128
 let maximum_materialized_blocks = 384
 
-(* Zero descendant count is unknown until a branch returns its own page. *)
 let needs_children current = not current.loaded
 
 let bot_reply_root (t : t) block =
@@ -565,8 +563,6 @@ let cached_snapshot (t : t) =
   | _ -> None
 ;;
 
-(* Transitions and staging may reuse existing presentation rows without mutating
-   the previous state's memo. Only rows installs a newly built snapshot. *)
 let read_snapshot t =
   match cached_snapshot t with
   | Some cached -> cached
@@ -894,9 +890,6 @@ let step (t : t) = function
     let current = branch t id in
     (match current.pending with
      | Some (expected, after) when generation = expected ->
-       (* The page owns membership/continuation, while point updates received
-          since dispatch own their newer content. Revisions are opaque; compare
-          with the immutable dispatch snapshot, never order revision strings. *)
        let preserve value =
          let id=Journal_model.id value in
          let before=Option.bind current.pending_blocks(Blocks.find_opt id) in
@@ -1023,7 +1016,6 @@ let reconcile_children (t : t) (detail : Journal_graph_projection.detail) =
   then t
   else (
     let current = branch t id in
-    (* Replace the authoritative prefix while retaining later loaded siblings. *)
     let ids = List.map Journal_model.id detail.children.blocks in
     let last = List.rev detail.children.blocks |> fun blocks -> List.nth_opt blocks 0 in
     let children =
@@ -1095,8 +1087,6 @@ let account_initial_update ~(previous : t) (t : t) =
     then t
     else { t with materialized_blocks; automatic_reads }
   in
-  (* A shared update can consume a page already reserved by another branch.
-     Keep the spent attempt and expose explicit continuation instead. *)
   if t.materialized_blocks + page_limit > maximum_materialized_blocks
   then cancel_initial_reads t
   else t
@@ -2047,8 +2037,6 @@ module Pure_observation = struct
              take_retirement old effects = Some []) previous
     ;;
 
-    (* Each pre-step entry consumes its own contiguous effects in path-map order.
-       This also rejects extra effects and any newly invented owner. *)
     let check_entries before { next; effects } check =
       Entries.for_all (fun id _ -> Entries.mem id before) next
       && Entries.fold (fun id old remaining ->

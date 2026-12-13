@@ -52,8 +52,6 @@ enum JournalLocalAccountBindingStore {
       throw JournalAccountIssue(kind: .corruptBinding, stage: .bindingRead, formatVersion: version,
         nativeDetail: .init(source: .bindingLoad, reason: .invalidRecord, causes: JournalAccountDiagnostic.Cause.chain(error)))
     }
-    // The key-management bridge accepts domain arguments, separate from the
-    // Keychain file's generated Codable representation.
     return ["version": 1, "userId": binding.userId, "managedSyncOrigin": binding.managedSyncOrigin]
   }
 
@@ -63,8 +61,6 @@ enum JournalLocalAccountBindingStore {
   }
 
   static func backgroundResponse() throws -> Data {
-    // Background execution cannot accept or repair a pending account proposal.
-    // A recovery marker that appears during the read invalidates its result.
     let before = try loadRecoveryData()
     let binding = before == nil ? try load() : nil
     let after = try loadRecoveryData()
@@ -76,8 +72,6 @@ enum JournalLocalAccountBindingStore {
     return try JSONSerialization.data(withJSONObject: ["value": binding as Any? ?? NSNull()])
   }
 
-  // Opaque snapshots are used only to undo this app's unaccepted write, never
-  // to migrate, authorize or expose a rejected account record.
   static func loadData() throws -> Data? {
     try loadData(query: query())
   }
@@ -135,7 +129,6 @@ enum JournalLocalAccountBindingStore {
   private static func writeData(_ data: Data, query: [CFString: Any],
     source: JournalAccountDiagnostic.Source = .bindingWrite,
     addition additionSource: JournalAccountDiagnostic.Source = .bindingAdd) throws {
-    // Keep the existing record if a replacement cannot be saved securely.
     var status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
     var operation = source
     if status == errSecItemNotFound {
@@ -153,7 +146,6 @@ enum JournalLocalAccountBindingStore {
   static func restoreData(_ data: Data?) throws {
     if let data { try writeData(data, query: query(), source: .bindingRestore, addition: .bindingRestore) }
     else {
-      // Remove only the newly proposed item when no item existed beforehand.
       let status = SecItemDelete(query() as CFDictionary)
       guard status == errSecSuccess || status == errSecItemNotFound else {
         throw JournalAccountIssue(kind: .secureStorageUnavailable, stage: .bindingWrite,
@@ -165,7 +157,6 @@ enum JournalLocalAccountBindingStore {
   static func clear() throws {
     let status = SecItemDelete(query() as CFDictionary)
     guard status == errSecSuccess || status == errSecItemNotFound else {
-      // Keep the prior generic/unavailable recovery policy of this failure.
       throw JournalAccountIssue(kind: .unavailable, stage: .bindingWrite,
         nativeDetail: .init(source: .bindingClear, reason: .status, osStatus: Int(status)))
     }

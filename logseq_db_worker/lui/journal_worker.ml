@@ -419,7 +419,6 @@ type packed_client =
 let client_phase client = (Atomic.get client.lifecycle).phase
 let stop_requested client = (Atomic.get client.lifecycle).stop_requested
 
-(* Every admitted request reserves a response slot until its reply is drained. *)
 let request_capacity = 128
 let injected_capacity = 1024
 let no_duration = -1L
@@ -686,9 +685,6 @@ let send_control client payload =
 ;;
 
 let take_service_control client =
-  (* The hint may be conservatively true after ticket revocation, but never
-     false while a pending payload exists. Slot mutations and hint resets share
-     the mutex; staging sets the hint before broadcasting the coordinator wake. *)
   if not (Atomic.get client.control_pending)
   then None
   else
@@ -714,9 +710,6 @@ let take_service_control client =
       result)
 ;;
 
-(* Claim is the linearization point for control execution. Invalidation can
-   revoke extracted but unclaimed work; callbacks that already claimed execute
-   outside this mutex and may safely yield or reenter control admission. *)
 let claim_service_control client (topic, version, control) =
   with_control_lock client (fun () ->
     let slot = control_slot client topic in
@@ -765,8 +758,6 @@ let send client payload =
   | Starting -> Not_ready
   | Stopping | Stopped | Terminal -> Stopping
   | Ready ->
-    (* Latest control state is mirrored independently of admission of its data
-       work. Replies use [send_control] and never reserve a data response. *)
     let control_barrier =
       match client.classify_control with
       | Some classify ->
@@ -959,8 +950,6 @@ let advance_lifecycle
       client
       event
   =
-  (* Competing startup and stop calls commit one transition at a time. Effects
-     run only after the successful commit, outside the atomic retry loop. *)
   let rec commit () =
     let before = Atomic.get client.lifecycle in
     let transition = Lifecycle.step before event in
@@ -1244,8 +1233,6 @@ let run_direct_session
         Error (Option.get !fatal_error))
       else
         match Eio.Promise.peek init_result with
-        (* A completed service belongs to the shutdown path even when stop won
-           the race to publish readiness. *)
         | Some (Ok _ as result) -> result
         | _ when stop_requested client ->
           cancel_initialization ();
@@ -1300,8 +1287,6 @@ let run_direct_session
              Eio.Cancel.protect(fun()->callbacks.request_settled state ~request_id request.payload);
              outcome
            with error->
-             (* A failed ownership fact cannot publish a successful result.
-                The same discarded-result owner settles its unpublished resource. *)
              discard_produced();Failed(callback_failed error))claimed in
          Option.iter (publish_response client request_id) claimed
        in
@@ -1579,7 +1564,6 @@ let raw_events client ~max_events =
     in
     let remaining = remaining - List.length injected in
     let pushes =
-      (* The sequence check in [accepted_event] spans drain batches. *)
       Journal_bounded_mailbox.Coalesced.drain client.pushes ~max_items:remaining
         ~compare:(fun (_, left) (_, right) ->
           match left, right with

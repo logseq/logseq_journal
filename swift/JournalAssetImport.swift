@@ -252,7 +252,6 @@ import UIKit
 
     var body: some SwiftUI.View {
       let _ = context.revision
-      // Composer owns the attachment cards; this extension only owns picking.
       VStack(spacing: 0) {
         context.content
         Color.clear.frame(width: 1, height: 1).allowsHitTesting(false)

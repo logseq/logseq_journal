@@ -1,6 +1,3 @@
-(* Cache filesystem scenarios run through Core.step/Effect_runner.submit in
-   runner_contract and transport_contract. This existing test entry checks the
-   public compiler boundary, without including implementation/private CMIs. *)
 let public_interfaces =
   [ ( "logseq_sync/spec/pure_reducer/.logseq_sync_pure_reducer.objs/byte"
     , "logseq_sync_pure_reducer.cmi" )
@@ -10,8 +7,6 @@ let public_interfaces =
   ]
 ;;
 
-(* Compiler inputs belong to this executable's build, including --build-dir
-   builds outside the source checkout. Only public interface paths are used. *)
 let rec compilation_root directory =
   if
     List.for_all

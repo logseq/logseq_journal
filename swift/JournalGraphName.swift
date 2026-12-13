@@ -1,6 +1,5 @@
 import Foundation
 
-/// Transient native feedback follows the gesture's scoped owners, not its name.
 struct JournalGraphNameFeedback {
   enum Phase { case preview, waiting, confirmed }
   struct Presentation: Identifiable {

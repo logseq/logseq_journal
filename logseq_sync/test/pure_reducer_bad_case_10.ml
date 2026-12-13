@@ -1,8 +1,5 @@
 open Pure_reducer_bad_case_support
 
-(* Scenario: An outbox completion commits a transition that differs from the
-   pending request. The mismatch must be ignored without consuming ownership,
-   then the exact completion must send the reserved transaction batch. *)
 let run () =
   let fixture = pending_submission_fixture () in
   let mismatched_commit = { fixture.commit with transition = Overlay.Submit_group [] } in

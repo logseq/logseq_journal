@@ -1,6 +1,5 @@
 import Foundation
 
-/// Bounded native event ownership for one runtime connection.
 struct JournalPlatformEvents {
   private(set) var backgrounded = false
   private(set) var generation: Int64 = 0
@@ -45,7 +44,6 @@ struct JournalPlatformEvents {
   private mutating func enqueueBackground() throws {
     guard generation < Int64.max else { throw JournalPlatformWire.Failure.invalidPacket }
     generation += 1
-    // Supersede older unsent cycles, retaining the barrier required by this resume.
     lifecycle = [try JournalPlatformWire.lifecycle(.backgrounded, generation: generation)]
   }
 

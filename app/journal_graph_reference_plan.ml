@@ -223,8 +223,6 @@ let source_text = function
 ;;
 
 let install_sources ~missing_is_final ~source_epoch plan values =
-  (* Install the whole fragment before discovery. Epochs describe request
-     issuance, so even an unchanged title advances its fence. *)
   Seq.fold_left
     (fun (plan, installed) ((id, label) as value) ->
        let previous = find id plan.state.sources in
@@ -321,8 +319,6 @@ let observe_fragment state ~source_epoch fragment =
              if is_page
              then state
              else (
-               (* A generic block miss is not a page miss. Semantic metadata
-                  refines the lookup kind and fences an older in-flight read. *)
                let state = remember_page state id in
                let state = match find id state.sources with
                  | Some (epoch, (Source_missing | Source_retryable)) ->
@@ -344,7 +340,6 @@ let observe_fragment state ~source_epoch fragment =
 ;;
 
 let observe_creators state ids =
-  (* Profile labels are terminal even when the text contains reference syntax. *)
   Rrbvec.fold_left
     (fun plan uuid -> discover_id (Journal_model.maximum_reference_depth - 1) plan (Graph.Uuid.to_string uuid))
     (plan state) ids
@@ -373,7 +368,6 @@ let settle state ~source_epoch { block_id; depth; _ } result =
       observe_sources ~missing_is_final:true ~source_epoch (plan state) depth
         (Seq.return (block_id, text))
     | Try_outline ->
-      (* The fallback remains part of the original snapshot observation. *)
       issue ~lookup:Outline_lookup ~source_epoch (plan state) block_id depth
     | Retryable ->
       update (plan (put_source state block_id source_epoch Source_retryable)) block_id None)
@@ -405,7 +399,6 @@ let step state event =
      (match result with
       | Page_missing -> settle state ~source_epoch read Try_outline
       | Page_title _ | Page_recycled ->
-        (* Own reads intentionally bypass the shared observer's capacity gate. *)
         let state =
           if current state ~source_epoch read.block_id && not (dirty state read.block_id)
           then remember_page state read.block_id

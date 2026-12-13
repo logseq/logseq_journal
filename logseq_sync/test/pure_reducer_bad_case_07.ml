@@ -1,8 +1,5 @@
 open Pure_reducer_bad_case_support
 
-(* Scenario: An old account's catalog fetch completes after local restoration
-   starts a new account generation. The stale completion must be ignored while
-   the new account's exact catalog load completion remains valid. *)
 let run () =
   let old_authenticated =
     Core.step (initial ()) (Core.Account_authenticated { user_id = Some "old-user" })

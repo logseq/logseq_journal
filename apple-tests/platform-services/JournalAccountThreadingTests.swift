@@ -1,8 +1,6 @@
 import Foundation
 import Synchronization
 
-// Replace only blocking storage and remote authentication. Exercise the actual
-// native factory, platform service, async admission and cleanup implementation.
 enum JournalLocalAccountBindingStore {
   struct State {
     var value: [String: String]? = [
@@ -106,7 +104,6 @@ enum JournalLocalAccountBindingStore {
   }
 
   @MainActor static func main() async throws {
-    // Recovery bytes are decoded by the native storage owner, before reducer events.
     for (payload, expected) in [("{", "decodeCorrupted"), ("{}", "decodeMissingKey"),
       (#"{"version":"PRIVATE"}"#, "decodeTypeMismatch")] {
       JournalLocalAccountBindingStore.state.withLock { $0.recovery = Data(payload.utf8) }
@@ -121,8 +118,6 @@ enum JournalLocalAccountBindingStore {
     }
     JournalLocalAccountBindingStore.state.withLock { $0.recovery = nil }
 
-    // Configuration encoding is owned by the native startup producer before
-    // any OCaml request. These strings do not access the filesystem/network.
     for (path,origin) in [("SECRET-relative-path","https://example.invalid"),
       ("/tmp/native-synthetic","http://example.invalid"),
       ("/"+String(repeating:"x",count:4097),"https://example.invalid")] {
@@ -143,8 +138,6 @@ enum JournalLocalAccountBindingStore {
     let actualJSON = try JSONSerialization.jsonObject(with:Data(actualStartup.dropFirst(8))) as! NSDictionary
     precondition(actualStartup.prefix(8) == expectedStartup.prefix(8) && actualJSON.isEqual(expectedJSON),
       "startup header and payload facts must remain unchanged")
-    // The native recovery owner must distinguish format/shape while retaining
-    // both the canonical binding and opaque recovery bytes on every rejection.
     for mode in ["format", "corrupt"] {
       let bytes = mode == "format" ? try JSONSerialization.data(withJSONObject: [
         "version": 9, "id": UUID().uuidString, "replacement": Data("private-token-sentinel".utf8).base64EncodedString()
@@ -173,7 +166,6 @@ enum JournalLocalAccountBindingStore {
     let lookupGate = JournalLocalAccountBindingStore.hold("load")
     let lookup = Task { try await platform.response(for: .localAccount) }
     try await waitFor { JournalLocalAccountBindingStore.state.withLock { $0.operations == ["load"] } }
-    // This completes on MainActor while the storage call remains blocked.
     let ready = try await platform.response(for: .terminationReady)
     precondition(ready == .terminationReady)
     platform.invalidateConnection()
@@ -196,7 +188,6 @@ enum JournalLocalAccountBindingStore {
     try await waitFor { JournalLocalAccountBindingStore.state.withLock { $0.operations.contains("save") } }
     let cleanup = Task { try await platform.response(for: .signOut) }
     try await waitFor { JournalCognitoSession.signOutCalls == 2 }
-    // Cancellation must not undo cleanup after the provider has confirmed sign-out.
     cleanup.cancel()
     let responsive = try await platform.response(for: .terminationReady)
     precondition(responsive == .terminationReady)
@@ -214,7 +205,6 @@ enum JournalLocalAccountBindingStore {
     cancellationGate.signal()
     try await canceled(abandoned)
 
-    // Run the real native factory/store owner with only Security I/O replaced.
     JournalLocalAccountBindingStore.state.withLock {
       $0.value = ["userId": "fixture-user", "managedSyncOrigin": "https://api.logseq.io"]
       $0.operations = []
@@ -284,7 +274,6 @@ enum JournalLocalAccountBindingStore {
   }
 }
 
-// The existing storage/undo scenarios exercise user-authorized online recovery.
 @MainActor private extension JournalPlatformServices {
   func explicitOnlineResponse(for request:JournalPlatformWire.Request) async throws -> JournalPlatformWire.Response {
     _ = try await response(for:.onlineRequested)

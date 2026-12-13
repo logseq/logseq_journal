@@ -109,8 +109,6 @@ let fixture ?(graph = graph) ?(graph_generation = 7) ?(limits = limits) epoch =
   issuer, raw, projection, session
 ;;
 
-(* Stable typed cursors for pure route tests; constructed only through the public
-   issuer/decode boundary, without exposing or inventing a continuation seal. *)
 let child_cursor_fixture = lazy (fixture 6100L)
 
 let child_continuation token =
@@ -200,8 +198,6 @@ let favorites
   produce after next wire_next favorites_page generation projection_revision items
 ;;
 
-(* Private resource capabilities for the existing business reducers are issued
-   through the actual Service request/reply boundary, never record construction. *)
 module Resources = struct
   module C = Journal_worker_coordination.Worker_pure_coordinator
   type t =

@@ -363,7 +363,6 @@ let with_integrity_context context value =
         context
       |> canonical
     in
-    (* Worker Error detail strings share its 512-byte display-safe budget. *)
     let rec fit entries =
       if
         String.length integrity_prefix

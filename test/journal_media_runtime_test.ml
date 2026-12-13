@@ -294,8 +294,6 @@ let () =
     "late import receipt releases its lease"
 ;;
 
-(* The pure media reducer has no queue admission input; it correctly keeps an
-   existing selection. Runtime owns whether a new reference can join that file. *)
 let test_preview_reference_when_requests_are_full () =
   let sent = Queue.create () in
   let full = ref false in
@@ -365,8 +363,6 @@ let test_preview_reference_when_requests_are_full () =
 
 let () = test_preview_reference_when_requests_are_full ()
 
-(* Runtime owns metadata query admission, cursor lifetime, and presentation
-   references; the pure file reducer cannot reproduce these transitions. *)
 let fixture () =
   let sent = Queue.create () in
   let views = Hashtbl.create 64 in
@@ -515,8 +511,6 @@ let run_cases cases =
   check (!failed = 0) (Printf.sprintf "%d media dependency cases failed" !failed)
 ;;
 
-(* Resource retirement is owned by this adapter, outside the coordinator reducer.
-   Its expected-owner read tickets already survive a binding handover. *)
 let test_binding_retains_media_reads () =
   List.iter (fun accepted ->
     let r,q,views,admitted = fixture () in
@@ -854,8 +848,6 @@ let () =
             done;
             check(Queue.is_empty q) "cached dependency recovery did not terminate"
           done;
-          (* Each reapplication can request its root, but a successful asset
-             listing cannot grant another dependency recovery on old facts. *)
           check(!fact_reads>=2 && !fact_reads<=3 && !listings=1) "cached old facts restarted failed dependency recovery"
       )
     ; ( "late owned raw response cannot revert reference facts"
@@ -970,7 +962,6 @@ let () =
           let r, q, _, _ = fixture () in
           observe r (raw_block 1 60);
           loaded r q (G.Uuid.to_string (uuid 1)) [];
-          (* Drain only dependency lookups, never manufacture a list-assets answer. *)
           let answer () =
             match take_read q with
             | (R.Read { query = W.Outline_block { uuid = block; _ }; _ } as request)
@@ -1107,8 +1098,6 @@ let () =
     ]
 ;;
 
-(* Runtime owns the imported receipt lease and the handoff to a normal media
-   controller and open-preview references; neither pure reducer owns these. *)
 let test_import_handoff preview =
   let sent = Queue.create ()
   and views = Hashtbl.create 1 in

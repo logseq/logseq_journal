@@ -8,7 +8,6 @@ import UIKit
 import AppKit
 #endif
 
-/// One queue preserves save/clear order and keeps blocking Security calls off the UI actor.
 private final class JournalCognitoKeychain: Sendable {
   private let queue = DispatchQueue(label: "com.logseq.journal.oauth-storage")
   private func perform<T>(_ operation: () throws -> T) rethrows -> T {
@@ -77,7 +76,6 @@ private final class JournalCognitoKeychain: Sendable {
   func retireLegacy() throws { try perform { try Self.clearLegacySession() } }
 }
 
-/// Cancels and resumes exactly once, including late callbacks, start failure and task cancellation.
 @MainActor final class JournalCognitoWebSession: NSObject, ASWebAuthenticationPresentationContextProviding {
   private var operation: UUID?
   private var session: ASWebAuthenticationSession?
@@ -143,7 +141,6 @@ private final class JournalCognitoKeychain: Sendable {
   func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { anchor ?? ASPresentationAnchor() }
 }
 
-/// Only finite reason codes and numeric metadata cross the credential bridge.
 private struct JournalCognitoDiagnosticWire: Codable {
   let category: JournalCognitoError
   let source: JournalAccountDiagnostic.Source
@@ -259,13 +256,9 @@ private enum JournalCognitoOCaml {
 
   @MainActor static func call(_ command: JournalCognitoCommand) async throws -> String? {
     try await withCheckedThrowingContinuation { continuation in
-      // Enqueue browser starts on the main actor in the order they were
-      // requested. A cancelled start can never overtake its replacement.
       let queue = command.operation == "beginSignIn" ? signInStarts : .global(qos: .userInitiated)
       queue.async {
         continuation.resume(with: Result {
-          // Resolve the native runtime entry without requiring any app/platform
-          // request handler or a dependency on the UI test harness's stub.
           guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "journal_ocaml_cognito_json") else {
             throw JournalCognitoError.unavailable
           }

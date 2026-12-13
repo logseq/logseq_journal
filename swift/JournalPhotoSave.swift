@@ -1,6 +1,5 @@
 import Foundation
 
-/// Owns one add-only save operation independently of the preview/graph lifetime.
 @MainActor final class JournalPhotoSave {
   enum Authorization { case notDetermined, authorized, denied, restricted }
   enum Feedback: Equatable { case saved, denied, restricted, notImage; case failed(JournalAssetDiagnostic) }
@@ -69,7 +68,6 @@ import Foundation
     switch result {
     case .authorized:
       current.writing = true
-      // Completion retains this owner and file even if the UI disappears.
       dependencies.write(current.file.url) { [self, current] result in
         guard operation === current else { return }
         switch result {

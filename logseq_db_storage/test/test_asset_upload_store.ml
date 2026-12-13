@@ -252,8 +252,6 @@ let retirement_capture_decode_causes () =
       "account", `String "synthetic"; "graph", `String "SENSITIVE-invalid-uuid"])
 ;;
 
-(* The upload store is the real state owner. A reducer cannot establish
-   additive SQLite migration, durable bytes, or a genuinely read-only reopen. *)
 let input_schema_additive_and_readonly_reopen () =
   let module M=Logseq_db_storage.Mutation_effect_store in
   let namespace=String.make 64 'a' in
@@ -290,8 +288,6 @@ let source_input ?(source_file="/isolated-picker/source.png") ?(namespace=String
   Logseq_db_types.Asset_import.Pure_intent.create ~namespace source |> Result.get_ok
 ;;
 
-(* Account retirement is owned by this SQLite store; a pure reducer cannot
-   reproduce which durable input rows survive deleting an account. *)
 let account_cleanup_retires_complete_inputs () =
   let module R = S.Inputs in
   fixture (fun path ->
@@ -530,7 +526,6 @@ let legacy_capture_never_captures_new_input_rows () =
       (Option.is_some(get(R.read db ~owner ~operation:(uuid 887))))))
 ;;
 
-(* The pure checkpoint codec owns generated JSON field validation, not a reducer. *)
 let checkpoint_field_error_survives () =
   let module D = Logseq_db_types.Failure_diagnostic in
   let payload = I.Pure_codec.encode (intent 991) in

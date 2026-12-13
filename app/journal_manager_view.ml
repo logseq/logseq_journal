@@ -277,8 +277,6 @@ let view ?picker_signal props ~on_action =
             owner.authenticated
             && not current && not (List.mem id owner.residents) && not owner.checking
             && owner.deleting = None && presence owner <> Some (Ok Graph_service.Not_downloaded) in
-          (* Native List cells retain their interactive children. Property signals
-             update status and enabled state without replacing callback owners. *)
           let row = V.of_lui (Lui_elements.scoped (fun context ->
             let select = V.Navigation_link.create ~key:(Ui.Key.string ("graph-picker:" ^ id))
                 ~activation_id:id ~disclosure:false ~enabled:(selection_enabled snapshot.live)

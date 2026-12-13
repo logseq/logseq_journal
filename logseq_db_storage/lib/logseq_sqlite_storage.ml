@@ -110,8 +110,6 @@ let verify_writable_pragmas db =
     "NORMAL"
 ;;
 
-(* Keep address/path/value text inside storage; expose only the typed stage and
-   the bounded source classification across the existing string boundary. *)
 let diagnostic_error ~operation error =
   let reason,source=match error with
     | Pragma_mismatch s -> "pragmaMismatch",s

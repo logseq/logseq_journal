@@ -27,8 +27,6 @@ let with_db path f =
        f db)
 ;;
 
-(* SQL store existence has no reducer model. Exercise the public read boundary
-   on a genuinely fresh database; absence is distinct from corrupt schema. *)
 let fresh_store_reads_are_empty_and_readonly () =
   fixture(fun path->
     let db=Sqlite3.db_open path in

@@ -251,8 +251,6 @@ let residency () =
   check ((P.offline s Favorites).enumeration = Inactive) "shutdown clears status"
 ;;
 
-(* Existing Refresh reproduces graph-push replacement in the baseline. GREEN
-   separates this invalidation from unchanged lifecycle configuration. *)
 let changed state = P.step state Resync
 
 let read_count ins =
@@ -431,7 +429,6 @@ let respond r (Runtime.Read request) produce =
   | _ -> failwith "invalid typed fixture completion"
 ;;
 
-(* Runtime, unlike Policy, owns accepted Worker request IDs and queued IO. *)
 let runtime_same_configuration () =
   let module R = Journal_asset_runtime in
   let module Read = Worker_pure_read in
@@ -515,7 +512,6 @@ let runtime_binding_restarts_waiting_demand accepted () =
   allow_reads:=false;
   Runtime.retire_coordinated_resources r;
   if accepted then check(!released=1) "retired demand cleanup waited behind a read";
-  (* Ordinary repeated model synchronization must not erase a pending rebind. *)
   Runtime.refresh r ~graph_generation:1 ~today:20260301 ~settings;
   allow_reads:=true;
   Runtime.bind_coordinated_resources r I.binding;
@@ -847,8 +843,6 @@ let runtime_unconfigured_changes after_shutdown () =
       ~settings:(P.settings ~recent_days:0 |> Result.get_ok);
     Runtime.shutdown r;
     Queue.clear sent);
-  (* Graph owns this inline-reference source and its target reads. No offline
-     configuration has admitted any recursive root or attachment consumer. *)
   raw r 600 (block 200 1 1 []);
   for n = 1 to 4 do
     let id = uuid (600+n) in
@@ -1179,8 +1173,6 @@ let runtime_reference_order () =
 
 let runtime_hidden_holder_fanout () =
   let r, sent = runtime_fixture () in
-  (* Initial recursive enumeration is empty; no raw fact for holder H exists.
-     A's class declaration changes on a separate assets page. *)
   Runtime.changes r [ window 1 [ 50; 2 ] [] ];
   let queried = ref false in
   while not (Queue.is_empty sent) do
@@ -1387,8 +1379,6 @@ let repeated_cursor_fails () =
     "repeated asset More created a new consumer or Read"
 ;;
 
-(* The pure scan owns continuations and lifecycle decisions; this generator
-   supplies equality-comparable payloads without access to any cursor decoder. *)
 let deferred_read_identity () =
   let s,ins=refresh P.empty in
   let s,ins=P.step s (Roots_loaded(read Favorites ins,[uuid 1],None)) in

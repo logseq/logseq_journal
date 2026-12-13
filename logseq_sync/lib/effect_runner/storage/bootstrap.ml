@@ -27,8 +27,6 @@ let artifact_row_count headers =
 let remove_if_exists path =
   try Sys.remove path with
   | Sys_error _ as error ->
-    (* Missing artifacts are normal idempotent cleanup. Preserve the original
-       unit completion if an artifact remains, but retain a safe support cause. *)
     if Sys.file_exists path then (
       let detail = Failure_diagnostic.of_source ~operation:"decodeSnapshot"
         ~reason:"cleanupFailed" (Printexc.to_string error) in
@@ -164,7 +162,6 @@ let peel_gzip_layers ~decompress_gzip ~maximum_bytes ~source ~destination ~tempo
     | [] | [ _ ] -> Error "two private gzip staging paths are required")
 ;;
 
-(* Cache IO is private to the runner interpreter. *)
 module Asset_cache = struct
   module Core = Logseq_sync_pure_reducer.Core
   module Asset = Logseq_db_types.Asset_descriptor
@@ -422,7 +419,6 @@ module Asset_cache = struct
           let size = Int64.of_int (String.length plaintext) in
           let* () = reserve t size in
           let name = name asset version in
-          (* A corrupt pinned record cannot be replaced beneath a renderer. *)
           if Hashtbl.mem t.records name
           then Error Full
           else (
@@ -541,8 +537,6 @@ module Asset_cache = struct
          let result=if record.retired then clean_retired_staging t record else Ok () in
          match result with
          | Error _ ->
-           (* The exact handle still owns this failed release. Restoring its pin
-              permits a same-handle retry without a second decrement. *)
            record.staged_pins <- record.staged_pins + 1;
            result
          | Ok () ->
@@ -693,8 +687,6 @@ module Asset_cache = struct
         else if commit then (
           if Sys.file_exists data && identity data <> captured then failwith "retired asset identity changed";
           write_retirement manifest (retirement_json captured "committed");
-          (* The producer owns deferred collection. A purge failure must not
-             block a replacement cache or undo the durable commit decision. *)
           (match remove_tree data with
            | Error error -> report_cleanup "collectRetiredAssets" error
            | Ok () ->
@@ -784,8 +776,6 @@ module Asset_cache = struct
             (Uuid.to_string scope.graph_id)
         in
         mkdir directory;
-        (* Validate all persisted JSON before cleaning anything. Unsupported
-           internal formats require an explicit caller-visible failure. *)
         let rec load_manifests records = function
           | [] -> Ok (List.rev records)
           | file :: rest when Filename.check_suffix file ".json" ->
@@ -934,8 +924,6 @@ module Asset_cache = struct
       protect (fun () ->
         let directory = pending_directory t in
         mkdir directory;
-        (* A delayed completion must name this physical instance, even if its
-           business operation is staged again after pruning or recovery. *)
         let nonce = Asset_codec.checksum (Mirage_crypto_rng_unix.getrandom 16) in
         let file = Uuid.to_string operation ^ "." ^ nonce ^ "." ^ file_type in
         let target = Filename.concat directory file in
@@ -1019,7 +1007,6 @@ module Asset_cache = struct
                         then Error (Invalid "Import source changed during staging")
                         else (
                           Unix.fsync output;
-                          (* Publish without replacing another physical instance. *)
                           Unix.link partial target;
                           unlink partial;
                           let fd = Unix.openfile directory [ Unix.O_RDONLY ] 0 in

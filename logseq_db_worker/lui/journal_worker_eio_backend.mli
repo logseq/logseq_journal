@@ -1,4 +1,3 @@
-(** Eio backend selected for the native Worker Domain. *)
 
 type environment =
   < stdin : Eio_unix.source_ty Eio.Resource.t

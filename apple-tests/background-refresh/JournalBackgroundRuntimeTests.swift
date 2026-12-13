@@ -86,7 +86,6 @@ enum JournalNativeServices {
       }
     }
 
-    // Seed pending demand so a rejected delivery must actively cancel it.
     try await refresh.request(earliestBeginDate: initial)
     rejectDelivery()
     receive()
@@ -147,8 +146,6 @@ enum JournalNativeServices {
       }
       queueOutcome(1, 0, delay)
     case .stale:
-      // The native delivery has already finished. Its outcome reached the Swift
-      // callback but has yet to retire the executor when expiration wins.
       queueOutcome(1, 1, 317)
       let before = Date()
       pumpNativeOutcomes()
@@ -158,8 +155,6 @@ enum JournalNativeServices {
       assertDate(result.pending!, delay: 317, since: before)
       precondition(scheduler.submissions == [initial, result.pending!])
     case .consumedStale:
-      // The executor consumed the native outcome, so its waiter is gone, but the
-      // outcome has not yet reached the adapter when expiration wins.
       queueOutcome(1, 1, 317)
       pumpNativeOutcomes()
       await waitUntil { outcomeConsumed.withLock { $0 } }

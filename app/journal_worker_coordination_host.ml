@@ -243,7 +243,6 @@ module Pure_source_recovery = struct
     let show = show
     let show_input_event = show_input_event
 
-    (* Late and duplicate completions are valid inputs and are ignored. *)
     let precond _ _ = true
 
     let next_matches next ~sources ~id =
@@ -387,9 +386,6 @@ let flush host =
     |Some(Worker.Safe_to_proceed _|Host_change_applied _|Handoff_failed _ as outcome)->
       callbacks:=(fun()->callback outcome)::!callbacks;retained
     |_->Rrbvec.push_back retained watch)Rrbvec.empty !(host.host_watches);
-  (* Publish already runs on the shared serial pump. Deliver after committing
-     the watch lists, without an extra queue gap in which its logical result
-     could be retired/replanned before a captured callback is applied. *)
   Rrbvec.iter (fun deliver -> deliver ()) !reads;
   List.iter (fun callback ->
     host.enqueue (fun () -> if Option.is_some !(host.changed) then callback ()))

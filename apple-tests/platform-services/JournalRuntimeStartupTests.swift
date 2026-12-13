@@ -53,7 +53,7 @@ let journalAppIcons: [String: String] = [:]
       precondition(!published, "root published before initial account request completed")
       precondition(calls() == 0 && reentrant() == 0)
       if scenario == "same-tag" {
-        emit() // Same tag enters the real C ingress while the first awaits.
+        emit()
         while p.waiters.count < 2 { await Task.yield() }
         let failure = Data([76,74,70,49,6,0,6,0]) + Data(repeating:0,count:16)
         p.waiters.removeFirst().resume(returning:failure)

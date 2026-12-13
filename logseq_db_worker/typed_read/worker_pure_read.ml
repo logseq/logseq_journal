@@ -508,8 +508,6 @@ module For_worker = struct
   let journal_day_value = Logseq_db_worker_contract.Worker_pure_day.value
 end
 
-(* These are encoded query identities and byte accounting, never another
-   business command representation. The original typed query reaches its owner. *)
 let smaller_page_size : type a. a query -> int -> int option = fun query count ->
   match query with
   |Journals _|Block_summary _|Children _|Child_members _|Tree _|Favorites _

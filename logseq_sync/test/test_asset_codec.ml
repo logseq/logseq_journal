@@ -130,8 +130,6 @@ let bounded_envelope_shape () =
     (get (decode (" \n" ^ envelope ^ "\t ")))
 ;;
 
-(* HTTP bytes are opaque to the pure reducer. The public codec is the narrowest
-   owner that can reproduce content classification and validation. *)
 let capture_stderr f =
   let saved = Unix.dup Unix.stderr in
   let input, output = Unix.pipe () in

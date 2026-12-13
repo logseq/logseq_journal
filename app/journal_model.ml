@@ -309,8 +309,6 @@ let with_tag_titles value ~tag_titles =
   }
 ;;
 
-(* The literal-text renderer recognizes only exact UUID links. Scanning is linear
-   in source bytes, with the same validator used for block identity. *)
 let fold_references source ~init ~f =
   let length = String.length source in
   let rec scan offset acc =
@@ -362,8 +360,6 @@ let expand_references ~fold ~lookup ~maximum_bytes ~maximum_expansions ~fallback
             if Option.is_none result then cyclic := true;
             result)
       in
-      (* Reserve space for the literal suffix, so a large expansion falls back
-         to its original token without truncating the surrounding source. *)
       let replacement =
         Option.bind replacement (fun text ->
           if
@@ -390,8 +386,6 @@ let render_references ~lookup source =
     ~fallback:(fun () -> None) source
 ;;
 
-(* Parse once per source, independently of graph identity. Resolved output is
-   never cached: graph-session sources and their epoch fences remain authoritative. *)
 module Title = struct
   module I = Mldoc.Inline
   module B = Mldoc.Type
@@ -725,8 +719,6 @@ module Title = struct
               let runs = brackets runs in
               match id with
               | Some id when reference_style = Linked && path = [] ->
-                (* The entire expansion opens the outer reference, even if its
-                   label contains references or URLs of its own. *)
                 emit (List.map (fun run -> { run with url = None; reference = Some id }) runs)
               | _ -> emit runs
             in

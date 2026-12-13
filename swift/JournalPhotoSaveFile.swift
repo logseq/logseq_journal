@@ -3,11 +3,10 @@ import OSLog
 import ImageIO
 import UniformTypeIdentifiers
 
-/// An exact, operation-owned copy; no image decoding/re-encoding or resizing.
 enum JournalPhotoSaveFile {
   private static func discard(_ directory: URL) {
     do { try FileManager.default.removeItem(at: directory) }
-    catch let error as CocoaError where error.code == .fileNoSuchFile { } // Idempotent cleanup.
+    catch let error as CocoaError where error.code == .fileNoSuchFile { }
     catch {
       let reason = JournalAssetDiagnostic.classify(error, stage: .cleanup)
       Logger(subsystem: "com.logseq.journal", category: "cleanup")
@@ -31,7 +30,6 @@ enum JournalPhotoSaveFile {
     let manager = FileManager.default
     let directory = manager.temporaryDirectory.appendingPathComponent("journal-photo-save-" + UUID().uuidString, isDirectory: true)
     try manager.createDirectory(at: directory, withIntermediateDirectories: false)
-    // Prefer the detected format to a cache filename's arbitrary extension.
     let staged = directory.appendingPathComponent("image").appendingPathExtension(type.preferredFilenameExtension ?? source.pathExtension)
     do { try manager.copyItem(at: source, to: staged) }
     catch { discard(directory); throw error }

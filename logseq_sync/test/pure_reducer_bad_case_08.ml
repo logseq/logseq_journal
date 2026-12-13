@@ -1,7 +1,5 @@
 open Pure_reducer_bad_case_support
 
-(* Scenario: An old WebSocket opens after recovery started a replacement.
-   The stale connection must be ignored without consuming the fresh scope. *)
 let run () =
   let fixture = connected_fixture () in
   let background =

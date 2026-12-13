@@ -67,8 +67,6 @@ let check_catalog_only label effects =
        effects)
 ;;
 
-(* Explicit online recovery can fail before authentication reconciliation; the
-   existing error must survive catalog reconciliation rather than leave loading. *)
 let preserves_local_restore_failure_during_reconciliation () =
   let user_id = "cached-account" in
   let restoring = Core.step (initial ()) (Core.Restore_local_account { user_id }) in

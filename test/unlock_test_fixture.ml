@@ -11,8 +11,6 @@ let finish_preparation (prepare : C.transition) =
     | _ -> None) wrapped.effects |> Option.get
 ;;
 
-(* Build opaque unlock evidence through the production reducer, including its
-   actual key-package and attachment owners. No boolean-to-receipt fixture. *)
 let synthetic_unlock_prompt graph_id =
   let limits = C.limits ~maximum_response_bytes:Logseq_db_types.Limits.maximum_response_bytes
     ~maximum_artifact_bytes:1048576 ~submission_batch_size:32 |> Result.get_ok in

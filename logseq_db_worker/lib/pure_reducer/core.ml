@@ -496,8 +496,6 @@ let failure_signal fallback error =
 ;;
 
 let report_sync_failure state transition signal =
-  (* Sync owns scope acceptance. An ignored completion must not be re-labelled
-     as an error belonging to whichever graph is now on screen. *)
   if Sync.state transition.next.sync_core = Sync.state state.sync_core
   then transition
   else { transition with effects = Publish (Diagnostic signal) :: transition.effects }
@@ -683,8 +681,6 @@ let step_worker state event =
       })
 ;;
 
-(* Drain all already-issued database operations before executing the existing close.
-   Their replies still finish; Sync rejects their superseded graph events. *)
 let step_with_detach state event =
   let transition = step_worker state event in
   match transition.next.deferred_detach, List.filter graph_pending transition.next.pending with
@@ -1849,7 +1845,6 @@ module Observation_registry = struct
     let show_input_event = show_input_event
     let show = show
 
-    (* Stale and malformed inputs are meaningful reducer inputs. *)
     let precond _ _ = true
 
     let retained_scope_equal (left : S.graph_scope) (right : S.graph_scope) =
@@ -2375,7 +2370,6 @@ module Changefeed_owner = struct
   module Test = struct
     include Machine
 
-    (* Stale events, foreign deliveries and invalid accounting are observable rejections. *)
     let precond _ _ = true
 
     let postcond state event { next; effects } =
@@ -2719,7 +2713,6 @@ module Orphan_cleanup = struct
   module Test = struct
     include Machine
 
-    (* Duplicate and late inputs are part of the protocol. *)
     let precond _ _ = true
 
     let delays = [| 0.; 0.05; 0.1; 0.2; 0.4; 0.8; 1. |]
@@ -3017,7 +3010,6 @@ module Demand_registry = struct
     let show = show
     let show_input_event = show_input_event
 
-    (* The runner may deliver stale, duplicate, or malformed inputs in any state. *)
     let precond _ _ = true
 
     let same_state a b =
@@ -3273,8 +3265,6 @@ module Writer_fence = struct
   module Test = struct
     include Machine
 
-    (* Any event may arrive. Rejected admissions and stale finishes are part of
-       the contract, so the generator and the checker both allow them. *)
     let precond _ _ = true
 
     let same_operations = Operations.equal ( = )
@@ -3543,7 +3533,6 @@ module Registration_retirement = struct
   module Test = struct
     include Machine
 
-    (* Stale and duplicate inputs are part of the contract and have defined outcomes. *)
     let precond _ _ = true
 
     let namespace_key (account : Sync.account_scope) =

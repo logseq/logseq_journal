@@ -14,8 +14,6 @@ final class JournalGraphNameAcceptance: XCTestCase {
     if accessibility { app.launchArguments.append("--accessibility-size") }
     app.launch()
     XCTAssertTrue(app.collectionViews.firstMatch.waitForExistence(timeout: 30))
-    // Restore the start through public gestures; last-graph persistence and
-    // virtualization of picker rows must not make test ordering significant.
     for _ in 0..<3 {
       if title(1, app).exists && title(1, app).isHittable { break }
       swipe(app)
@@ -31,7 +29,6 @@ final class JournalGraphNameAcceptance: XCTestCase {
     app.staticTexts["graph-switch-name"]
   }
   @MainActor private func swipe(_ app: XCUIApplication, short: Bool = false) {
-    // The list's top blank region avoids rows and the existing floating controls.
     app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.15))
       .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset:
         CGVector(dx: short ? 0.29 : 0.78, dy: 0.15)), withVelocity: .slow, thenHoldForDuration: 0)
@@ -80,7 +77,6 @@ final class JournalGraphNameAcceptance: XCTestCase {
     XCTAssertTrue(capsule(app).waitForExistence(timeout: 0.5))
     XCTAssertEqual(capsule(app).label, "Native encrypted graph 2")
     record("Dark capsule", app)
-    // The overlay must not consume touches destined for the production page.
     app.buttons["Options"].firstMatch.tap()
     XCTAssertTrue(app.buttons["Switch graph"].waitForExistence(timeout: 3))
     record("Menu works while name is visible", app)

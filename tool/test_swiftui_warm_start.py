@@ -117,8 +117,6 @@ for case in ['valid', 'missing']:
     fixture = run(['ocaml', '-noinit', '-noprompt', generator, support, str(arguments.rows), str(arguments.children), str(arguments.graphs), str(arguments.history_days)] + (["references"] if arguments.references else []), cwd=root)
     (host/(case+'.json')).write_text(json.dumps(json.loads(fixture), indent=2)+'\n')
 
-# XCODE_XCCONFIG_FILE enables DEBUG inside the probe build (the test host's
-# memory-only secret stores are gated on it).
 app = lui_probe_host.build(host, platform=arguments.platform,
                            app_name='JournalWarmStartProbe.app',
                            native_object=artifact,

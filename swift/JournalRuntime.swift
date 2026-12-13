@@ -38,8 +38,6 @@ private func journalOCamlSetWakeupCallback(_ callback: WakeupCallback?)
 @_silgen_name("journal_ocaml_set_platform_request_callback")
 private func journalOCamlSetPlatformRequestCallback(_ callback: PlatformRequestCallback?)
 
-/// Owns the native connection for the SwiftUI host's structural lifetime.
-/// A system fullscreen preview can hide the host without removing this owner.
 @Observable @MainActor final class JournalRuntimeLifetime {
   var runtime: JournalRuntime?
   var startingRuntime: JournalRuntime?
@@ -137,8 +135,6 @@ private let platformRequest: PlatformRequestCallback = { data, length in
   platformRequestIngress.submit(request)
 }
 
-/// Owns the lui backend, the OCaml runtime, and the platform bridge for one
-/// journal session. Replaces `BonsaiApplicationView` + `BonsaiApplicationBridge`.
 @Observable @MainActor final class JournalRuntime {
   enum Failure: String, Error, LocalizedError {
     case start = "runtime.start.failed"
@@ -217,7 +213,6 @@ private let platformRequest: PlatformRequestCallback = { data, length in
   let platform: JournalApplicationPlatform
   private let startupPayload: Data
   private(set) var rootID: Int?
-  /// Count of patch batches applied from the OCaml runtime (test visibility).
   private(set) var appliedPatches = 0
   private(set) var failure: Failure?
   private var started = false
@@ -333,8 +328,6 @@ private let platformRequest: PlatformRequestCallback = { data, length in
     Self.startupLogger.info("journal-startup stage=runtime.platform_ingress.activated elapsed_ms=\(Int(((tActivate - tOcaml) * 1000).rounded()), privacy: .public) initial_requests=\(requests.count, privacy: .public)")
   }
 
-  /// Waits for requests emitted during admission, after native start/connect.
-  /// Mounting the root afterwards lets local initialization precede UI work.
   func waitForInitialPlatformRequests() async throws {
     let identity = generation, tasks = initialPlatformTasks
     try await withTaskCancellationHandler {
@@ -350,9 +343,6 @@ private let platformRequest: PlatformRequestCallback = { data, length in
     }
   }
 
-  /// Waits briefly for the initial timeline tree to land in the backend before
-  /// mounting `LUISwiftUIRoot` so SwiftUI does not starve `@MainActor` worker
-  /// pumps while laying out an intermediate loading surface.
   func waitForStartupContent(timeoutMilliseconds: Int = 200) async throws {
     if startupContentReady { return }
     let identity = generation
@@ -469,8 +459,6 @@ private let platformRequest: PlatformRequestCallback = { data, length in
     }
     if kind == "timelinePresented" { startupTimelinePresented = true }
     guard started, ownsRequest(), !Task.isCancelled else { return }
-    // nil belongs to retired/suppressed work. Current cancellation is an LJF1
-    // result and still completes the original continuation without a ledger row.
     guard let response else { return }
     if response.prefix(4) == Data("LJF1".utf8) {
       let accepted = response.withUnsafeBytes { buffer in
@@ -487,7 +475,6 @@ private let platformRequest: PlatformRequestCallback = { data, length in
     if generation == identity, started, accepted != 1 { recordBridge(.platformResponse,5) }
   }
 
-  /// Pushes one host-originated LJP2 event envelope to OCaml.
   func sendPlatformEvent(_ bytes: Data) {
     guard started else { return }
     let identity = generation

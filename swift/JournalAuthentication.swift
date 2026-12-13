@@ -12,7 +12,6 @@ extension JournalAuthenticationAPI {
   var accountPreparationMessage: String? { nil }
 }
 
-/// Connects browser authentication to account preparation without owning graphs.
 @MainActor struct JournalPreparedAuthentication: JournalAuthenticationAPI {
   let api: any JournalAuthenticationAPI
   let prepare: () async throws -> Void

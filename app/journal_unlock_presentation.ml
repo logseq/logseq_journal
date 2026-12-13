@@ -89,8 +89,6 @@ let manager_phase scope previous = function
   | Unlock_presentable receipt when owns_graph scope (Unlock.unlock_attached_scope receipt) ->
     Complete receipt
   | Unlock_failed (Retry_password (challenge, message)) when owns_challenge scope challenge ->
-    (* A fresh password failure advertises a new challenge, even if the
-       worker coalesced away its running snapshot. *)
     if Option.exists (Unlock.equal_unlock_challenge challenge) (pending_challenge previous)
     then previous
     else Retry (challenge, message)

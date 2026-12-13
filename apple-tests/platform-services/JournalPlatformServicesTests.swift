@@ -52,8 +52,6 @@ import Foundation
   static func require(_ condition: Bool) { precondition(condition) }
   @MainActor static func main() async throws {
     let origin = "https://api.logseq.io"
-    // The Swift account owner catches these failures before any OCaml event.
-    // Drive its real response boundary so its projected issue is verified.
     let reasonAuth = Auth()
     let reasonService = JournalPlatformServices(auth: reasonAuth, account: Store(nil).capability,
       managedSyncOrigin: origin)

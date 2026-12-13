@@ -4,9 +4,6 @@ let server_cursor_of_int value =
 
 open Pure_reducer_bad_case_support
 
-(* Scenario: A server message arrives after its WebSocket connection closed.
-   The reducer must ignore the late message, then recover with a distinct
-   connection generation. *)
 let run () =
   let fixture = connected_fixture () in
   let closed_event =

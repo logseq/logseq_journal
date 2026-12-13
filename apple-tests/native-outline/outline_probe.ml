@@ -1,10 +1,3 @@
-(* Headless acceptance probe for journal-list disclosure expansion and
-   context-menu row actions, built on Lui_app + the journal extension mounts.
-   Dropped into a generated host as app/application.ml (see
-   tool/test_swiftui_outline.py). Row actions surface through the extension
-   "event" channel: the host emits {"type":"row_event","payload":<string>}
-   and {"type":"expanded","key":..,"expanded":..}; expansion and row presses
-   drive the reducer below. *)
 
 open Lui_protocol
 open Lui_elements
@@ -25,7 +18,6 @@ let reducer model = function
   | Expand value -> { model with expanded = value }
 ;;
 
-(* Exercise the production generated Native_list codec and its public handlers. *)
 let outline_list ~expanded send : Lui_elements.t =
   let module Ui = Journal_view in
   let module V = Ui.View in
@@ -60,9 +52,6 @@ let view _context model_source send =
     ]
 ;;
 
-(* --- headless host bridge ------------------------------------------------ *)
-(* Shape mirrors app/native_embed.ml: the generated host calls
-   Journal_bridge.register with these hooks. *)
 
 let latest_patch = ref ""
 let current_app : (model, action) Lui_app.reducer_app option ref = ref None

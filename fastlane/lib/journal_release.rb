@@ -32,7 +32,6 @@ module JournalRelease
 
   def self.external!(path, root: ROOT)
     expanded = File.expand_path(path)
-    # Resolve existing ancestors too, so a symlink cannot put artifacts in Git.
     ancestor = expanded
     ancestor = File.dirname(ancestor) until File.exist?(ancestor)
     resolved = File.realpath(ancestor) + expanded.delete_prefix(ancestor)
@@ -146,8 +145,6 @@ module JournalRelease
     end
   end
 
-  # Local attempt evidence is separate from Apple receipt/processing. A crash
-  # leaves a pending record that requires an explicit fresh ASC check and retry.
   class Ledger
     def initialize(directory, package)
       @directory, @package = directory, package

@@ -1,6 +1,5 @@
 import Foundation
 
-/// The application-owned protocol shared with Journal_platform in OCaml.
 enum JournalPlatformWire {
   enum Failure: Error { case invalidPacket }
   enum RequestFailure: UInt16 {
@@ -174,7 +173,6 @@ enum JournalPlatformWire {
   }
 
   static func prepareToTerminate() -> Data {
-    // An empty payload always satisfies the application envelope bound.
     try! frame(tag: 12, payload: Data())
   }
 

@@ -160,8 +160,6 @@ extension JournalImagePreview {
       controller.willMove(toParent: nil)
       controller.view.removeFromSuperview()
       controller.removeFromParent()
-      // Keep the failure inside the pager so its gestures and share action
-      // remain available even when AVKit cannot open the file.
       let chinese = Locale.current.language.languageCode?.identifier == "zh"
       var configuration = UIContentUnavailableConfiguration.empty()
       configuration.image = UIImage(systemName: "video.slash")

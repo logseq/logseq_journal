@@ -3,8 +3,6 @@ module Graph = Logseq_db_types.Graph_types
 module Production_runtime = Journal_graph_runtime
 module W = Journal_worker_coordination.Worker_api
 
-(* Domain fixtures use the public typed read boundary. The database Service is
-   exercised separately by worker_coordination_runtime_test. *)
 module Read_fixture = struct
   module W = Journal_worker_coordination.Worker_api
   module C = Journal_worker_coordination.Worker_pure_coordinator

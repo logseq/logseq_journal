@@ -201,7 +201,6 @@ private enum WrappedGraphKeyCryptoTest {
       ))
       throw HarnessError.failed("missing private key loaded the wrapped graph key")
     } catch JournalE2EECryptoError.localPrivateKeyUnavailable {
-      // Expected: the serialized worker can report a distinct recovery reason.
     }
     _ = try JournalE2EECrypto.handle(JournalCryptoRequest(
       operation: "installTestPrivateKey",

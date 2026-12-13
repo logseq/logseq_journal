@@ -579,8 +579,6 @@ module Insertion_machine = struct
     else
       let previous=stage t (Rrbvec.length t.stages-1) in
       let next=fresh ~creation:false (status_plan t summary) t.desired in
-      (* Only acknowledged history may be compacted. Rounds reject callbacks
-         from earlier indices, while each wire retains its original intent. *)
       writing {(canonical_state t summary) with stages=Rrbvec.of_list [previous;next];
         failure=None;applied=None} 1
   let retry t = match t.phase with

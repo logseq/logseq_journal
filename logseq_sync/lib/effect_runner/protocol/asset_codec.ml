@@ -60,8 +60,6 @@ let envelope_shape wire =
      if whitespace index = length then Some () else None)
 ;;
 
-(* Reserve JSON/Transit roots, including incomplete envelopes, for the existing
-   bounded decoder. A parse/authentication failure is never a raw-file signal. *)
 let transit_candidate wire =
   let length = String.length wire in
   let whitespace = function
@@ -129,8 +127,6 @@ let decode_error_message = function
   | Checksum_mismatch -> "Asset checksum mismatch"
 ;;
 
-(* These roles stay inside the decoder: a failed candidate has no raw constructor
-   path, and ciphertext cannot be fed directly to verification. *)
 type raw = Raw of string
 type envelope = Envelope of { iv : string; ciphertext : string }
 type plaintext = Plaintext of string

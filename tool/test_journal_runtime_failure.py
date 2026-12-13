@@ -67,7 +67,6 @@ int32_t journal_ocaml_platform_failure(const char *d,int32_t n) { platform_calls
         result = subprocess.run([str(executable), scenario], cwd=work, capture_output=True, text=True)
         print(f"runtime {scenario}: exit={result.returncode}")
         if result.returncode:
-            # Crash backtraces may include the synthetic fixture, never user data.
             failures.append(scenario)
         else:
             print(result.stdout.strip())

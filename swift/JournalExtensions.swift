@@ -94,8 +94,6 @@ enum JournalExtensionFingerprint {
       .init(name: "payload", kind: .string, isRequired: true),
     ])
 
-  /// Decodes the required `payload` string property into the same Codable
-  /// `Properties` structs the bonsai native views decoded.
   static func decode<Properties: Decodable>(
     _ type: Properties.Type, context: LUIAppleExtensionViewContext
   ) -> Properties? {
@@ -111,13 +109,9 @@ enum JournalExtensionFingerprint {
     }
   }
 
-  /// Reuse the registered event envelope for fixed diagnostic codes. The OCaml
-  /// adapter checks the mounted node and coalesces repeat reports in its scope.
   static func report(context: LUIAppleExtensionViewContext, code: String) {
     let revision = context.revision
-    guard revision >= 0 else { return } // Unmounted/retired context.
-    // Decoding may run in SwiftUI.body. Deliver after that render and discard
-    // the report if its node has changed or disappeared in the meantime.
+    guard revision >= 0 else { return }
     Task { @MainActor in
       guard context.revision == revision else { return }
       do {

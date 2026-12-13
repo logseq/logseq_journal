@@ -10,8 +10,6 @@ let require condition format =
   Printf.ksprintf (fun message -> if not condition then failwith message) format
 ;;
 
-(* Environment wire contract tests: the Apple host sends only product inputs,
-   independent of native geometry and keyboard layout. *)
 let environment_fields ~platform ~brightness ~high_contrast ~accessible_navigation =
   [ "platform", `String platform
   ; "brightness", `String brightness
@@ -325,10 +323,6 @@ let test_ios_capsules_mount_outside_toolbars () =
     [ Journal_header.Context.journals; Journal_header.Context.favorites ]
 ;;
 
-(* Relative luminance and contrast are independent of palette implementation.
-   [Ui.Style.Color.t] exposes no channel accessors on the lui shim; the
-   "#rrggbb" channels are recovered with ordered probes through the public
-   [rgb] constructor (a fully transparent color decodes to black). *)
 let color_luminance color =
   if color = Ui.Style.Color.argb ~alpha:0 ~red:0 ~green:0 ~blue:0
   then 0.

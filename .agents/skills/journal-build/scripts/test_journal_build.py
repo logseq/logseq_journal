@@ -195,7 +195,6 @@ class CacheBoundaryTests(unittest.TestCase):
                 native_manifest=None, switch='fixture'), root)
             build.env = env
             build.prefix = root / 'opam/fixture'
-            # Keep the active pin intact while storing the original no-url opam file.
             (build.prefix / '.opam-switch/packages/fixture.dev/opam').write_text(metadata)
             with patch.object(self.build, 'ROOT', journal):
                 yield SimpleNamespace(root=root, journal=journal, checkout=checkout, lock=lock, build=build)
@@ -281,7 +280,6 @@ class CacheBoundaryTests(unittest.TestCase):
         self.assertTrue(hasattr(ci, 'cache_identity'), 'CI switch identity missing')
         with self.pinned_switch() as f:
             self.compiler_fixture(f.build.prefix)
-            # Repository fixtures only contain inputs this boundary consumes.
             fixture_scripts = f.journal / '.agents/skills/journal-build/scripts'
             fixture_scripts.mkdir(parents=True)
             for name in ('prepare_ci_dependencies.py', 'journal_build.py'):
@@ -300,7 +298,6 @@ class CacheBoundaryTests(unittest.TestCase):
                 baseline = ci.cache_identity(f.journal)
                 self.assertEqual(baseline, ci.cache_identity(f.journal))
                 self.assertEqual(baseline['identity']['opam_prefix'], str(f.journal / '_opam'))
-                # Lookup must work before setup creates a compiler or a switch.
                 compiler = f.build.prefix / 'bin/ocamlopt.opt'
                 compiler.unlink()
                 self.assertEqual(baseline, ci.cache_identity(f.journal))
@@ -308,7 +305,6 @@ class CacheBoundaryTests(unittest.TestCase):
                 for path in inputs:
                     with self.subTest(path=path):
                         data = path.read_bytes()
-                        # JSON whitespace must not change resolution semantics; a new SHA does.
                         changed = data.replace(baseline['identity']['resolved'][0]['resolved_sha'].encode(), b'1' * 40) if path.suffix == '.json' else data + b'\n# changed bytes\n'
                         path.write_bytes(changed)
                         self.assertNotEqual(baseline['key'], ci.cache_identity(f.journal)['key'])
@@ -354,7 +350,6 @@ class CacheBoundaryTests(unittest.TestCase):
                 for name in ('CFLAGS', 'DEVELOPER_DIR', 'OPAMROOT', 'CI_OPAM_VERSION', 'CI_COMPILER', 'CI_OPAM_REPOSITORY'):
                     with self.subTest(environment=name), patch.dict(os.environ, {name: 'changed'}):
                         if name in ('DEVELOPER_DIR', 'CI_COMPILER', 'CI_OPAM_REPOSITORY', 'CI_OPAM_VERSION'):
-                            # An unavailable selected toolchain must fail, not restore an old key.
                             with self.assertRaises((subprocess.CalledProcessError, ValueError)):
                                 ci.cache_identity(f.journal)
                         else:
@@ -443,7 +438,6 @@ class CacheBoundaryTests(unittest.TestCase):
             env = dict(GITHUB_WORKSPACE=str(workspace), RUNNER_TEMP=str(runner_temp),
                        RUNNER_ENVIRONMENT='github-hosted', GITHUB_ACTIONS='true')
             with patch.dict(os.environ, env), patch('prepare_ci_dependencies.Path.home', return_value=opam_root.parent):
-                # A foreign root is refused; no caller-provided path is moved.
                 with self.assertRaises(ValueError):
                     ci.quarantine_cache(report)
                 self.assertTrue((prefix / 'keep').exists())
@@ -997,7 +991,6 @@ while True: time.sleep(1)
             archive = effect / 'logseq_sync_effect_runner_impl.cmxa'
             subprocess.run([compiler, '-a', '-o', archive, effect / 'effect.cmx',
                             '-cclib', '-llogseq_sync_effect_runner_impl_stubs'], check=True, capture_output=True)
-            # The fixture rule is opaque to the builder: it must read actual Dune argv.
             command = [str(compiler), '-output-complete-obj', '-w', '@1..3', '-o', 'app/native_embed.exe.o',
                        '-cclib', '-Llogseq_sync/lib/effect_runner', '-cclib', 'app/libgmp.a',
                        '-I', 'logseq_sync/lib/effect_runner', 'logseq_sync/lib/effect_runner/' + archive.name,
@@ -1105,7 +1098,6 @@ while True: time.sleep(1)
             headers = f.build.prefix / 'lib/ocaml'
             original = {path.relative_to(headers): path.read_bytes() for path in headers.rglob('*.h')}
             self.assertIn(Path('caml/memory.h'), original)
-            # Replace only the fixture's symlink with private header copies.
             headers.unlink()
             for relative, data in original.items():
                 path = headers / relative
@@ -1258,7 +1250,7 @@ while True: time.sleep(1)
 
     def test_ordinary_producer_rejects_changed_dependency_and_actual_inputs(self):
         with self.ordinary_producer_fixture() as f:
-            f.build.imported_native(f.source)  # Prove the valid baseline first.
+            f.build.imported_native(f.source)
             original = json.loads(json.dumps(f.link))
             cases = ('pin', 'compiler', 'archive', 'static_archive', 'cmx', 'object', 'source',
                      'source_git_path', 'linked_archive', 'unrecorded_input', 'extra_input')

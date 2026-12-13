@@ -16,7 +16,6 @@ val peel_gzip_layers
 
 val cleanup : string list -> unit
 
-(** Private storage implementation, interpreted only by runner submission. *)
 module Asset_cache : sig
   (** Verified files are local state, scoped by origin, account and graph. Calls are
       serialized by the effect runner; handles pin files until explicitly released. *)
