@@ -8941,7 +8941,13 @@ let start
       let sync = sync_phase after in
       let startup = startup_phase after in
       if sync_phase before <> sync then
-        Option.iter (fun phase -> record graph_id (Sync phase)) sync;
+        Option.iter (fun phase ->
+          let owner =
+            match graph_id, phase with
+            | None, Graph_service.Offline -> current_graph_generation before
+            | _ -> graph_id
+          in
+          record owner (Sync phase)) sync;
       if startup_phase before <> startup then
         Option.iter (fun phase ->
           let owner =
