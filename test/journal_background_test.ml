@@ -44,7 +44,8 @@ let test_headless_and_ui () =
         (match request with
          | Service.Client_command (Set_foreground false) -> Atomic.set suspended true
          | Client_command (Restore_local_account _) ->
-           if Atomic.fetch_and_add restored 1 = 1 then (
+           let attempt = Atomic.fetch_and_add restored 1 in
+           if attempt < 2 then (
              let snapshot : Service.snapshot =
                { sync_phase = Failed; catalog = []; selected_graph = None
                ; resident_graphs = []; resident_scopes = []; applied_server_t = None
@@ -60,7 +61,11 @@ let test_headless_and_ui () =
                    }
                }
              in
-             Worker.Request_context.emit context ~topic:(Journal_worker_ids.Worker.Push_topic.of_int 1)
+             let snapshot = if attempt = 1 then snapshot else
+               { snapshot with sync_phase = Offline; unlock = Unlock_inactive
+               ; startup = { snapshot.startup with account_generation = 1; bootstrapping = true
+                           ; local_access = Local_pending; failure = None } } in
+             Worker.Request_context.emit context ~topic:Service.manager_topic
                (Service.Client_state_changed { snapshot; diagnostics = { groups = [] } }))
          | Client_command (Acknowledge_timeline_presented _) -> Atomic.set timeline true
          | _ -> ());
@@ -140,7 +145,10 @@ let test_headless_and_ui () =
       check "no duplicate outcome" (Background.take_outcome background = None);
       Atomic.set hold_binding false;
       check "accept restore" (deliver 2L);
-      await pump "account restore reached worker" (fun () -> Atomic.get restored = 1);
+      await pump "account bootstrap reached controller" (fun () ->
+        Option.exists (fun state -> state.Service.snapshot.startup.bootstrapping)
+          (Session.manager session));
+      check "bootstrap waits for a stable snapshot" (Background.take_outcome background = None);
       let payload = Journal_startup.encode config |> Result.get_ok |> Bytes.to_string in
       check "no mount or Timeline admission during restore"
         (!roots = 0 && hooks.pump () = "" && not !platform_timeline && not (Atomic.get timeline));
@@ -201,11 +209,16 @@ let test_headless_and_ui () =
       Atomic.set entered_binding false;
       check "accept task before sign-out" (deliver 4L);
       await pump "verification in flight" (fun () -> Atomic.get entered_binding);
+      check "overlapping task queues a busy outcome" (deliver 5L);
       ignore (Cognito.sign_out owner |> Result.get_ok : unit);
-      outcome 4L Revoked;
-      check "accept task with a soft deadline" (deliver 5L);
+      check "queued wake cannot rearm after sign-out"
+        (Background.expire background ~task_id:5L = Some No_wake);
+      outcome ~next_wake:No_wake 5L Revoked;
+      check "expiration respects sign-out" (Background.expire background ~task_id:4L = Some No_wake);
+      outcome ~next_wake:No_wake 4L Revoked;
+      check "accept task with a soft deadline" (deliver 6L);
       Atomic.set clock 200.;
-      outcome 5L Deadline_elapsed;
+      outcome 6L Deadline_elapsed;
       Atomic.set hold_binding false;
       ignore (hooks.init 2 2 payload : string);
       Background.stop background;
@@ -217,7 +230,7 @@ let test_headless_and_ui () =
 
 let test_initial_wake_demand () =
   let origin = "https://example.invalid" in
-  let authenticated = Atomic.make true in
+  let status = Atomic.make (true, false, false) in
   let credential_calls = Atomic.make 0 in
   let unexpected () =
     Atomic.incr credential_calls;
@@ -239,10 +252,11 @@ let test_initial_wake_demand () =
       ~handle:(fun context () request ->
         (match request with
          | Service.Get_graph_state ->
+           let authenticated, restoring_local, bootstrapping = Atomic.get status in
            let startup : Service.startup_facts =
-             { authenticated = Atomic.get authenticated; local_access = Local_pending
+             { authenticated; local_access = Local_pending
              ; network_phase = Local_only; catalog_loading = false; awaiting_selection = false
-             ; restoring_local = false; bootstrapping = false; awaiting_e2ee_password = false
+             ; restoring_local; bootstrapping; awaiting_e2ee_password = false
              ; failure = None; account_generation = 1; graph_generation = 0
              ; presentation_generation = 0
              }
@@ -269,16 +283,22 @@ let test_initial_wake_demand () =
   let session = Background.session background in
   Fun.protect ~finally:(fun () -> Background.stop background) (fun () ->
     let demand () = Background.recommended_next_wake background in
-    let publish value =
-      Atomic.set authenticated value;
+    let publish ?(restoring = false) ?(bootstrap = false) value =
+      Atomic.set status (value, restoring, bootstrap);
       (match Session.send session Service.Get_graph_state with
        | Accepted _ -> ()
        | _ -> Alcotest.fail "worker refused snapshot request");
       await (fun () -> Background.pump background) "account snapshot observed" (fun () ->
-        Option.exists (fun state -> state.Service.snapshot.startup.authenticated = value)
+        Option.exists (fun state ->
+          let startup = state.Service.snapshot.startup in
+          (startup.authenticated, startup.restoring_local, startup.bootstrapping) = Atomic.get status)
           (Session.manager session))
     in
-    check "no wake without a snapshot" (demand () = No_wake);
+    check "missing manager preserves demand" (demand () = After_seconds 600);
+    publish ~restoring:true false;
+    check "local restore preserves demand" (demand () = After_seconds 600);
+    publish ~bootstrap:true false;
+    check "bootstrap preserves demand" (demand () = After_seconds 600);
     publish true;
     check "authenticated account requests the normal interval even without a selected graph"
       (demand () = After_seconds 600);

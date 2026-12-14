@@ -18,7 +18,20 @@ For every wake-producing background sync execution, the owner-selected wake deci
 
 Foreground sync has no discrete per-completion callback in the current architecture: the foreground WebSocket session remains live after reaching `Current`. The well-defined foreground boundary verified here is foreground exit, where `JournalRuntimeHost` retires foreground execution and `JournalBackgroundRuntime.requestOnForegroundExit` reads current native wake demand. The property for that boundary is that applying foreground exit arms the scheduler when native demand is positive.
 
-`No_wake` cancellation semantics for authentication, unlock, ineligibility and revocation are outside the TLA+ model. The Swift harness still exercises representative cancellation paths. Scheduler submission errors and iOS's decision about when or whether to deliver an armed request are outside scope; the model assumes `BGTaskScheduler.submit` succeeds when called.
+`JournalBackgroundWake` assumes successful submission and excludes `No_wake` decisions. Keep this single-delivery ownership check separate from the lifecycle contract below. The Swift harness also exercises representative cancellation paths.
+
+## Lifecycle Red/Green
+
+JournalLifecycle models the Swift scheduler and runtime in the working tree based on 59daf01e. The scheduler, native startup and acknowledgement gate are outside the pure OCaml reducer, so the Swift harness exercises those boundaries directly.
+
+- A delivery consumes the pending request, not a failed submission. Startup unavailable (-3 or Cocoa storage failure) carries that delivery forward at the normal 600-second cadence. Expiration before execution queries native demand if startup succeeds; expiration after failed startup uses the same decision without starting twice. Invalid or conflicting configuration does not create demand. Explicit cancellation and revocation clear outstanding demand.
+- Exit represents a positive recommendation, including the provisional 600 seconds for a missing or restoring manager. It cannot clear revocation. ConfirmAuthentication represents successful account preparation for the current cancellation generation, not a manager snapshot. It does not itself submit a request.
+- Rounds = 3 counts deliveries including overflow. At most one active and two total Swift jobs can exist. Expired jobs count until they return. A full owner reconciles a normal wake and acknowledges failure without allocating another job. Drain releases a slot, not a scheduling opportunity.
+- Dates 1 and 2 order deadlines; 3 means absent. Offer merges the earliest outstanding date. Submission failure retains that date in memory. Only a later eligible exit or a wake-producing delivery boundary can submit it; there is no timer or independent retry action.
+
+SuccessfulEligibleExit is a subset of Exit. Weak fairness **assumes** that if a failed submission remains outstanding, the environment eventually provides an eligible exit with successful reconciliation. Progress and Drain also assume executors advance and cancelled jobs retire. There is no fairness for authentication or iOS delivery, and no guarantee across suspension, process death, permanent denial or a lack of eligible exits. The stuck control removes the successful-exit fairness assumption and exposes indefinite stuttering.
+
+The other negative controls drop an early wake (early), cache failed startup (cache), postpone demand (replace), lose failed submissions (forget), admit revoked exits (auth), retain accepted IDs (leak), or bypass admission (backlog). TLC checks acknowledgement balance, startup recovery, resource bounds, demand coverage and conditional progress. It abstracts wall time, stale lookups, account identities, callback bytes and native eligibility details. The separate single-delivery model assumes positive demand, no revocation and successful submission.
 
 ## Run
 

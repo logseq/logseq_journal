@@ -1,11 +1,8 @@
 import Foundation
 import OSLog
-import Synchronization
 
 private typealias WakeupCallback = @convention(c) () -> Void
 private typealias OutcomeCallback = @convention(c) (Int64, Int32, Int32, Int32) -> Void
-
-private let nativeOutcomeWakeSeconds = Mutex<[Int64: Int32]>([:])
 
 @_silgen_name("journal_ocaml_background_start")
 private func journalOCamlBackgroundStart(
@@ -27,10 +24,9 @@ private let backgroundWakeup: WakeupCallback = {
 
 private let backgroundOutcome: OutcomeCallback = { taskID, success, _, nextWakeSeconds in
   let wake = backgroundWakeDecision(seconds: nextWakeSeconds)
-  nativeOutcomeWakeSeconds.withLock { $0[taskID] = nextWakeSeconds }
   let outcome: JournalBackgroundRefresh.Outcome = success != 0
     ? .success(nextWake: wake) : .failure(nextWake: wake)
-  Task { @MainActor in JournalBackgroundRuntime.receive(taskID, outcome: outcome) }
+  MainActor.assumeIsolated { JournalBackgroundRuntime.receive(taskID, outcome: outcome, seconds: nextWakeSeconds) }
 }
 
 private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.WakeDecision {
@@ -39,74 +35,117 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
 
 @MainActor enum JournalBackgroundRuntime {
   private static let logger = Logger(subsystem: "com.logseq.journal", category: "background-refresh")
-  private static var started: Bool?
-  private static var waiters: [Int64: CheckedContinuation<JournalBackgroundRefresh.Outcome, Never>] = [:]
-  private static var acceptedTasks: Set<Int64> = []
+  private static var started = false
+  private enum Delivery {
+    case notStarted(Int64, JournalBackgroundRefresh.WakeDecision?)
+    case waiting(Int64, CheckedContinuation<JournalBackgroundRefresh.Outcome, Never>)
+    case returned(Int64, Int32)
+  }
+  private static var delivery: Delivery?
 
-  private static func startIfNeeded() -> Bool {
-    if let started { return started }
-    started = false
-    guard let startup = try? JournalNativeServices.startupPayload() else { return false }
+  private enum Startup { case ready, unavailable, invalidConfiguration }
+
+  private static func startIfNeeded() -> Startup {
+    if started { return .ready }
+    let startup: Data
+    do { startup = try JournalNativeServices.startupPayload() }
+    catch {
+      logger.error("Headless Journal startup payload unavailable: \(String(describing: error))")
+      return error is CocoaError ? .unavailable : .invalidConfiguration
+    }
     #if os(iOS)
     let payload = JournalTimelineFilterPreferences(defaults: .standard).wrapStartup(startup)
     #else
     let payload = startup
     #endif
-    guard let length = Int32(exactly: payload.count), length > 0 else { return false }
+    guard let length = Int32(exactly: payload.count), length > 0 else { return .invalidConfiguration }
     let result = payload.withUnsafeBytes { bytes in
       journalOCamlBackgroundStart(
         bytes.baseAddress?.assumingMemoryBound(to: CChar.self), length, backgroundWakeup, backgroundOutcome)
     }
     guard result == 1 else {
       logger.error("Headless Journal startup unavailable with result \(result)")
-      return false
+      return result == -3 ? .unavailable : .invalidConfiguration
     }
     started = true
-    return true
+    return .ready
   }
 
   static func execute(_ context: JournalBackgroundRefresh.TaskContext) async -> JournalBackgroundRefresh.Outcome {
-    let unavailable = JournalBackgroundRefresh.Outcome.failure(nextWake: .cancel)
     guard let taskID = Int64(exactly: context.taskID), taskID > 0,
-      !Task.isCancelled, startIfNeeded(), !Task.isCancelled
-    else { return unavailable }
+      !Task.isCancelled else { return .unavailable }
+    switch startIfNeeded() {
+    case .invalidConfiguration:
+      delivery = .notStarted(taskID, nil)
+      return .unavailable
+    case .unavailable:
+      let wake = JournalBackgroundRefresh.WakeDecision.at(Date(timeIntervalSinceNow: JournalBackgroundRefresh.normalInterval))
+      delivery = .notStarted(taskID, wake)
+      return .failure(nextWake: wake)
+    case .ready: break
+    }
 
     return await withTaskCancellationHandler {
       await withCheckedContinuation { waiter in
-        waiters[taskID] = waiter
+        if case .waiting = delivery {
+          waiter.resume(returning: .unavailable)
+          return
+        }
+        delivery = .waiting(taskID, waiter)
         if journalOCamlBackgroundDeliver(taskID) != 1 {
-          receive(taskID, outcome: unavailable)
-        } else {
-          acceptedTasks.insert(taskID)
-          nativeOutcomeWakeSeconds.withLock { outcomes in
-            let stale = outcomes.keys.filter { $0 < taskID }
-            for staleID in stale { outcomes.removeValue(forKey: staleID) }
-          }
+          logger.error("Headless delivery rejected: \(taskID)")
+          retire(taskID)
         }
       }
     } onCancel: {
-      if context.cancellationReason != .systemExpiration {
-        Task { @MainActor in receive(taskID, outcome: unavailable) }
-      }
+      Task { @MainActor in retire(taskID) }
+    }
+  }
+
+  private static func retire(_ taskID: Int64) {
+    switch delivery {
+    case .waiting(taskID, let waiter):
+      delivery = nil
+      waiter.resume(returning: .failure(nextWake: .cancel))
+    case .returned(taskID, _):
+      delivery = nil
+    default: break
     }
   }
 
   static func expire(_ context: JournalBackgroundRefresh.TaskContext) -> JournalBackgroundRefresh.WakeDecision? {
     guard context.cancellationReason == .systemExpiration,
-      let taskID = Int64(exactly: context.taskID), acceptedTasks.contains(taskID)
-    else { return nil }
+      let taskID = Int64(exactly: context.taskID) else { return nil }
+    let buffered: Int32?
+    switch delivery {
+    case .notStarted(taskID, let wake):
+      delivery = nil
+      return wake
+    case .waiting(taskID, _): buffered = nil
+    case .returned(taskID, let wake): buffered = wake
+    default:
+      switch startIfNeeded() {
+      case .invalidConfiguration: return nil
+      case .unavailable: return .at(Date(timeIntervalSinceNow: JournalBackgroundRefresh.normalInterval))
+      case .ready: break
+      }
+      let delay = journalOCamlBackgroundWakeDelay()
+      return delay > 0 ? backgroundWakeDecision(seconds: delay) : nil
+    }
     let seconds = journalOCamlBackgroundExpire(taskID)
-    if seconds != -2 { return backgroundWakeDecision(seconds: seconds) }
-    guard let outcomeSeconds = nativeOutcomeWakeSeconds.withLock({ $0[taskID] }) else { return nil }
-    return backgroundWakeDecision(seconds: outcomeSeconds)
+    retire(taskID)
+    return seconds == -2 ? buffered.map(backgroundWakeDecision) : backgroundWakeDecision(seconds: seconds)
   }
 
-  fileprivate static func receive(_ taskID: Int64, outcome: JournalBackgroundRefresh.Outcome) {
-    waiters.removeValue(forKey: taskID)?.resume(returning: outcome)
+  fileprivate static func receive(_ taskID: Int64, outcome: JournalBackgroundRefresh.Outcome,
+    seconds: Int32) {
+    guard case .waiting(taskID, let waiter) = delivery else { return }
+    delivery = .returned(taskID, seconds)
+    waiter.resume(returning: outcome)
   }
 
   static func requestOnForegroundExit(using refresh: JournalBackgroundRefresh) async throws {
-    guard startIfNeeded() else { return }
+    guard startIfNeeded() == .ready else { return }
     let delay = journalOCamlBackgroundWakeDelay()
     logger.debug("Foreground exit wake delay: \(delay)")
     guard delay > 0 else { return }

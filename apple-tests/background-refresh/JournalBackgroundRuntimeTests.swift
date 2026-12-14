@@ -22,8 +22,12 @@ private func setExpirationDelay(_ delay: Int32)
 @_silgen_name("journal_ocaml_background_pump")
 private func pumpNativeOutcomes()
 
+@_silgen_name("fixture_fail_start")
+private func failStart()
+
 enum JournalNativeServices {
-  static func startupPayload() throws -> Data { Data("LDB1".utf8) }
+  @MainActor static var invalid = false
+  @MainActor static func startupPayload() throws -> Data { invalid ? Data() : Data("LDB1".utf8) }
 }
 
 @MainActor private final class Scheduler: JournalBackgroundRefreshScheduling {
@@ -48,7 +52,9 @@ enum JournalNativeServices {
     case "consumed-stale": try await terminalRace(.consumedStale)
     case "revocation": try await terminalRace(.revoke)
     case "completed": try await terminalRace(.complete)
-    case "undelivered": expireBeforeDelivery()
+    case "undelivered":
+      await expireDuringFailedStartupReturn()
+      expireBeforeDelivery()
     default: preconditionFailure("Expected a background runtime test scenario")
     }
   }
@@ -57,22 +63,45 @@ enum JournalNativeServices {
     let scheduler = Scheduler()
     let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: JournalBackgroundRuntime.execute)
     precondition(starts() == 0)
+    failStart()
+    try await JournalBackgroundRuntime.requestOnForegroundExit(using: refresh)
+    precondition(starts() == 1 && scheduler.pending == nil)
+    let coldScheduler = Scheduler()
+    let coldRefresh = JournalBackgroundRefresh(scheduler: coldScheduler, execute: JournalBackgroundRuntime.execute)
+    failStart()
+    let cold = AsyncStream<Bool>.makeStream()
+    let beforeCold = Date()
+    coldRefresh.receive(installExpirationHandler: { _ in }, acknowledge: { cold.continuation.yield($0) })
+    var coldResults = cold.stream.makeAsyncIterator()
+    let coldResult = await coldResults.next()
+    precondition(coldResult == false && coldScheduler.pending != nil, "Consumed cold wake lost")
+    assertDate(coldScheduler.pending!, delay: 600, since: beforeCold)
+    let existing = Date(timeIntervalSinceNow: 500)
+    try await refresh.request(earliestBeginDate: existing)
+    failStart()
+    let failed = AsyncStream<Bool>.makeStream()
+    refresh.receive(installExpirationHandler: { _ in }, acknowledge: { failed.continuation.yield($0) })
+    var failures = failed.stream.makeAsyncIterator()
+    let startupResult = await failures.next()
+    precondition(startupResult == false && starts() == 3 && delivered() == 0)
+    precondition(scheduler.pending == existing, "Unavailable startup cancelled existing demand")
     let initialDelay: Int32 = 431
     setWakeDelay(initialDelay)
     let before = Date()
     try await JournalBackgroundRuntime.requestOnForegroundExit(using: refresh)
+    precondition(starts() == 4 && scheduler.pending != nil, "Startup failure was cached")
     let initial = scheduler.submissions.last!
     assertDate(initial, delay: initialDelay, since: before)
     setWakeDelay(-1)
     try await JournalBackgroundRuntime.requestOnForegroundExit(using: refresh)
-    precondition(scheduler.submissions == [initial] && scheduler.pending == initial)
+    precondition(scheduler.submissions == [existing, initial] && scheduler.pending == initial)
 
     let results = AsyncStream<Bool>.makeStream()
     var completions = results.stream.makeAsyncIterator()
     func receive() {
       refresh.receive(installExpirationHandler: { _ in }, acknowledge: { results.continuation.yield($0) })
     }
-    for (taskID, success, delay) in [(Int64(1), Int32(1), Int32(317)), (2, 0, 129), (3, 1, -1)] {
+    for (taskID, success, delay) in [(Int64(2), Int32(1), Int32(317)), (3, 0, 129), (4, 1, -1)] {
       receive()
       await waitUntil { delivered() == taskID }
       let before = Date()
@@ -90,8 +119,8 @@ enum JournalNativeServices {
     rejectDelivery()
     receive()
     let rejected = await completions.next()
-    precondition(delivered() == 4 && rejected == false && scheduler.pending == nil)
-    precondition(starts() == 1)
+    precondition(delivered() == 5 && rejected == false && scheduler.pending == nil)
+    precondition(starts() == 4)
   }
 
   private enum TerminalSignal {
@@ -149,6 +178,8 @@ enum JournalNativeServices {
       queueOutcome(1, 1, 317)
       let before = Date()
       pumpNativeOutcomes()
+      queueOutcome(1, 0, -1)
+      pumpNativeOutcomes()
       expire?()
       let result = completions.withLock { $0.first! }
       precondition(expires() == 1 && expired() == 1)
@@ -169,6 +200,9 @@ enum JournalNativeServices {
       expire?()
       precondition(expires() == 0 && scheduler.submissions == [initial])
       precondition(completions.withLock { $0.first?.pending } == nil)
+      setWakeDelay(600)
+      try await JournalBackgroundRuntime.requestOnForegroundExit(using: refresh)
+      precondition(scheduler.pending == nil, "Exit rearmed revoked scope while manager unavailable")
       queueOutcome(1, 1, 317)
     case .complete:
       queueOutcome(1, 1, 317)
@@ -189,17 +223,49 @@ enum JournalNativeServices {
     precondition(completions.withLock { $0.map(\.success) } == [success])
   }
 
+  private static func expireDuringFailedStartupReturn() async {
+    let scheduler = Scheduler()
+    let gate = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { context in
+      let result = await JournalBackgroundRuntime.execute(context)
+      await withCheckedContinuation { gate.continuation.yield($0) }
+      return result
+    }, onSystemExpiration: JournalBackgroundRuntime.expire)
+    failStart()
+    var expire: (@Sendable () -> Void)?
+    refresh.receive(installExpirationHandler: { expire = $0 }, acknowledge: { precondition(!$0) })
+    var returns = gate.stream.makeAsyncIterator()
+    let resume = await returns.next()!
+    expire?()
+    precondition(starts() == 1 && scheduler.pending != nil, "Expiration retried startup instead of preserving demand")
+    resume.resume()
+  }
+
   private static func expireBeforeDelivery() {
+    let previousStarts = starts()
     let scheduler = Scheduler()
     let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: JournalBackgroundRuntime.execute,
       onSystemExpiration: JournalBackgroundRuntime.expire)
+    JournalNativeServices.invalid = true
+    let invalid = JournalBackgroundRefresh(scheduler: scheduler, execute: JournalBackgroundRuntime.execute,
+      onSystemExpiration: JournalBackgroundRuntime.expire)
+    invalid.receive(installExpirationHandler: { $0() }, acknowledge: { precondition(!$0) })
+    precondition(starts() == previousStarts && scheduler.pending == nil)
+    JournalNativeServices.invalid = false
+    failStart()
+    let early = Mutex<[Bool]>([])
+    refresh.receive(installExpirationHandler: { $0() }, acknowledge: { result in early.withLock { $0.append(result) } })
+    precondition(early.withLock { $0 } == [false] && scheduler.pending != nil, "Early cold expiration lost demand")
+    setWakeDelay(431)
+    let before = Date()
     let completions = Mutex<[Bool]>([])
     refresh.receive(installExpirationHandler: { handler in
       handler()
       handler()
     }, acknowledge: { success in completions.withLock { $0.append(success) } })
-    precondition(starts() == 0 && delivered() == 0 && expires() == 0)
-    precondition(scheduler.submissions.isEmpty && completions.withLock { $0 } == [false])
+    precondition(starts() == previousStarts + 2 && delivered() == 0 && expires() == 0)
+    precondition(scheduler.submissions.count == 2 && completions.withLock { $0 } == [false])
+    assertDate(scheduler.submissions[1], delay: 431, since: before)
   }
 
   private static func assertDate(_ date: Date, delay: Int32, since before: Date) {
