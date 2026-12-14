@@ -55,6 +55,7 @@ Dir.mktmpdir('journal-testflight-runner-') do |directory|
   final_dir = runner.send(:execute, metadata)
   raise 'accepted upload did not resume through its Apple receipt' unless inspect_calls.length == 1 &&
     inspect_calls.first[:apple_id] == apple_id && inspect_calls.first[:state_dir] == state_dir
+  raise 'publish recovery re-verified local artifacts' unless verify_calls.empty?
   raise 'publish was called for an accepted upload' unless publish_calls.empty?
   summary = JSON.parse(File.read(File.join(final_dir, 'release-summary.json')))
   raise 'release summary was not written' unless summary['status'] == 'published_to_logseq_team' && summary['ipa_sha256'] == sha256

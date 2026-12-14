@@ -97,13 +97,13 @@ After an upload attempt exists, recovery no longer depends on the device receipt
 archive, IPA, signing material, or original source checkout state. The command
 never uploads that build again. It uses the recorded delivery or build UUID and
 resumes processing and Logseq Team assignment. If the process stopped before
-saving the receipt, the command queries App Store Connect for exactly one visible receipt for the same version and build.
-It resumes that receipt. If no receipt is visible, it stops because the transport
+saving the receipt, the command queries App Store Connect for exactly one visible
+receipt for the same version and build. It resumes that receipt. If no receipt is visible, it stops because the transport
 result is uncertain.
 
 If `origin/main` or the TestFlight build sequence advances before any upload
 attempt, the command moves the stale pre-upload attempt under `abandoned/` and
-starts a fresh attempt on the next run. If an upload attempt exists, the command
+starts a fresh attempt in the same run. If an upload attempt exists, the command
 does not abandon it.
 
 For read-only status or a manual resume of an older attempt, use the existing
