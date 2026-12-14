@@ -20,58 +20,39 @@ let diagnostic_rows (diagnostics : Graph_service.diagnostics) =
     diagnostics.groups
 ;;
 
-let sync_phase_name : Graph_service.sync_phase -> string = function
-  | Offline -> "Offline"
-  | Connecting -> "Connecting"
-  | Pulling -> "Pulling"
-  | Submitting -> "Submitting"
-  | Current -> "Current"
-  | Paused -> "Paused"
-  | Failed -> "Failed"
-;;
+module Log = Journal_diagnostic_log
 
-let startup_phase_name : Journal_startup.startup_phase -> string = function
-  | Signed_out -> "Signed out"
-  | Loading_catalog -> "Loading catalog"
-  | Awaiting_selection -> "Awaiting selection"
-  | Restoring_local -> "Restoring local"
-  | Deleting_local -> "Deleting local copy"
-  | Bootstrapping -> "Bootstrapping"
-  | Awaiting_e2ee_password -> "Awaiting E2EE password"
-  | Ready -> "Ready"
-  | Failed -> "Failed"
-;;
+let sync_phase_name = Log.sync_phase_name
+let startup_phase_name = Log.startup_phase_name
+let graph_phase_name = Log.graph_phase_name
 
-let graph_phase_name : Logseq_db_worker.graph_phase -> string = function
-  | Graph_closed -> "Closed"
-  | Graph_opening -> "Opening"
-  | Graph_open -> "Open"
-  | Graph_closing -> "Closing"
-  | Graph_failed -> "Failed"
-;;
-
-let diagnostic_phase_rows ~snapshot ~(graph : Logseq_db_worker.graph_state) =
-  let worker_rows =
-    [ "Graph phase", graph_phase_name graph.phase
-    ; "Worker graph UUID",
-      Option.fold ~none:"Not available"
-        ~some:Logseq_db_types.Graph_types.Uuid.to_string graph.graph_id
-    ; "Worker graph generation", string_of_int graph.generation
-    ]
+let phase_rows ~snapshot ~(graph : Logseq_db_worker.graph_state) =
+  let sync, startup =
+    match snapshot with
+    | None -> "Not available", "Not available"
+    | Some snapshot ->
+      let startup = Journal_startup.derive ~snapshot ~graph in
+      sync_phase_name snapshot.sync_phase, startup_phase_name startup.phase
   in
-  match snapshot with
-  | None ->
-    [ "Sync phase", "Not available"
-    ; "Startup phase", "Not available"
-    ]
-    @ worker_rows
-  | Some snapshot ->
-    let startup = Journal_startup.derive ~snapshot ~graph in
-    [ "Sync phase", sync_phase_name snapshot.sync_phase
-    ; "Startup phase", startup_phase_name startup.phase
-    ]
-    @ worker_rows
-    @ Option.fold ~none:[] ~some:(fun message -> [ "Last error", message ]) snapshot.last_error
+  [ "Sync phase", sync; "Startup phase", startup; "Graph phase", graph_phase_name graph.phase ]
+;;
+
+let worker_rows (graph : Logseq_db_worker.graph_state) =
+  [ "Worker graph UUID",
+    Option.fold ~none:"Not available"
+      ~some:Logseq_db_types.Graph_types.Uuid.to_string graph.graph_id
+  ; "Worker graph generation", string_of_int graph.generation
+  ]
+;;
+
+let last_error snapshot =
+  Option.bind snapshot (fun (snapshot : Graph_service.snapshot) -> snapshot.last_error)
+;;
+
+let diagnostic_phase_rows ~snapshot ~graph =
+  phase_rows ~snapshot ~graph
+  @ worker_rows graph
+  @ Option.fold ~none:[] ~some:(fun message -> [ "Last error", message ]) (last_error snapshot)
 ;;
 
 let format_bytes bytes =
@@ -108,34 +89,6 @@ let admission_rows observation =
     values
 ;;
 
-let diagnostic_groups diagnostics =
-  let unavailable labels = List.map (fun label -> label, "Not available") labels in
-  match diagnostics with
-  | None ->
-    [ "Manager", unavailable [ "Last error" ]
-    ; ( "Scope fences"
-      , unavailable
-          [ "Account generation"
-          ; "Graph generation"
-          ; "Presentation generation"
-          ; "Connection generation"
-          ] )
-    ; ( "Graph"
-      , unavailable [ "Graph selected"; "Selected graph"; "Applied server transaction" ] )
-    ; "Transport", unavailable [ "Transport scope"; "Transport"; "WebSocket initialized" ]
-    ; "Pull", unavailable [ "Pull" ]
-    ; "Submission", unavailable [ "Submission" ]
-    ; "Recovery", unavailable [ "Reconnect attempt"; "Uncertain transactions" ]
-    ; "Serialization", unavailable [ "Serialization" ]
-    ; "Authorization", unavailable [ "Pending token challenges" ]
-    ]
-  | Some (diagnostics : Graph_service.diagnostics) ->
-    diagnostics.groups
-    |> List.filter_map (fun (group : Graph_service.diagnostic_group) ->
-      let entries = group.entries in
-      if entries = [] then None else Some (group.title, entries))
-;;
-
 let download_status (status : Journal_asset_policy.offline) =
   let files = Printf.sprintf "%d of %d attachments available offline" status.ready status.total in
   match status.enumeration with
@@ -150,26 +103,68 @@ let download_status (status : Journal_asset_policy.offline) =
   | Complete -> files ^ ". Downloads pending."
 ;;
 
-let labeled_value (label, value) =
-  V.column ~spacing:4. ~alignment:Leading [ V.text label; V.text value ]
+let secondary value =
+  V.text ~style:(Ui.Style.Text_style.create ~foreground:Secondary ()) value
+;;
+
+let detail (label, value) =
+  V.column ~spacing:4. ~alignment:Leading
+    [ secondary label; V.text value |> V.text_selection ~enabled:true ]
+;;
+
+let section title rows =
+  Presentation.section title [ V.column ~spacing:12. ~alignment:Leading rows ]
+;;
+
+let metric (label, value) = Presentation.labeled label (V.text value)
+
+let phases ~snapshot ~(graph : Logseq_db_worker.graph_state) ~on_logs =
+  let status =
+    match snapshot with
+    | None ->
+      [ "Sync and startup", "Not available"; "Graph phase", graph_phase_name graph.phase ]
+    | Some _ -> phase_rows ~snapshot ~graph
+  in
+  let logs =
+    V.Navigation_link.create
+      ~activation_id:"journal-diagnostics-logs"
+      ~on_activate:on_logs
+      ~label:(V.label ~title:(V.text "Logs") ~icon:(V.symbol ~name:"doc.text" ()) ())
+      ()
+    |> V.frame ~min_height:44.
+    |> V.with_test_id (Ui.Test_id.string "journal-diagnostics-logs")
+  in
+  Presentation.section "Phases" (List.map metric status @ [ logs ])
+;;
+
+let overlay_db admission =
+  let rows =
+    match (admission : Admission_refresh.observation) with
+    | Loading -> [ V.loading ~message:"Checking outbox…" () ]
+    | Unavailable -> [ secondary "Outbox status unavailable" ]
+    | Available _ -> List.map metric (admission_rows admission)
+  in
+  section "Overlay DB" rows
 ;;
 
 let attachment_transfers ~(graph : Logseq_db_worker.graph_state) ~offline ~uploads ~on_retry =
-  let recent, favorites =
+  let downloads =
     match offline with
-    | Some (recent, favorites) -> download_status recent, download_status favorites
+    | Some (recent, favorites) ->
+      [ detail ("Recent journals", download_status recent)
+      ; detail ("Favorites", download_status favorites)
+      ]
     | None ->
-      let waiting =
-        if graph.phase = Graph_open then "Waiting for attachment status" else "Waiting for a graph"
-      in
-      waiting, waiting
+      [ secondary
+          (if graph.phase = Graph_open then "Waiting for attachment status" else "Waiting for a graph")
+      ]
   in
   let upload_row (row : Journal_uploads.row) =
     let id = Logseq_db_types.Graph_types.Uuid.to_string row.upload_id in
     let status =
       if row.busy
-      then V.row ~spacing:8. [ V.progress (); V.text row.message ]
-      else V.text row.message
+      then V.row ~spacing:8. [ V.progress (); secondary row.message ]
+      else secondary row.message
     in
     let retry =
       if row.retry
@@ -188,36 +183,113 @@ let attachment_transfers ~(graph : Logseq_db_worker.graph_state) ~offline ~uploa
   in
   let uploads =
     match uploads with
-    | [] -> [ V.text "No recent uploads" ]
-    | rows -> List.map upload_row rows
+    | [] -> []
+    | rows -> secondary "Uploads" :: List.map upload_row rows
   in
-  Presentation.section "Attachment transfers"
-    ([ labeled_value ("Recent journals", recent)
-     ; labeled_value ("Favorites", favorites)
-     ; V.text "Uploads"
-     ] @ uploads)
+  section "Attachment transfers" (downloads @ uploads)
 ;;
 
 let view { snapshot; graph; admission; diagnostics; application_errors; offline; uploads }
-      ~on_retry ~on_close =
-  let groups =
-    [ "Phases", diagnostic_phase_rows ~snapshot ~graph
-    ; "Overlay DB", admission_rows admission
-    ]
-    @ diagnostic_groups diagnostics
-    @ (if application_errors=[] then [] else
-        [ "Application errors",
-          application_errors
-        ])
+      ~on_retry ~on_logs ~on_close =
+  let errors, details =
+    match diagnostics with
+    | None -> [], []
+    | Some diagnostics ->
+      diagnostics.groups
+      |> List.filter (fun (group : Graph_service.diagnostic_group) -> group.entries <> [])
+      |> List.partition (fun (group : Graph_service.diagnostic_group) ->
+        group.title = "Needs attention" || String.ends_with ~suffix:" errors" group.title)
+  in
+  let group_section (group : Graph_service.diagnostic_group) =
+    section group.title (List.map detail group.entries)
+  in
+  let problems =
+    Option.fold ~none:[] ~some:(fun message -> [ V.feedback_banner ~kind:`error ~message () ])
+      (last_error snapshot)
+    @ List.map group_section errors
+    @ (match application_errors with
+       | [] -> []
+       | rows -> [ section "Application errors" (List.map detail rows) ])
   in
   Presentation.form
-    (attachment_transfers ~graph ~offline ~uploads ~on_retry
-     :: List.map
-       (fun (title, rows) ->
-          Presentation.section title (List.map labeled_value rows))
-       groups)
+    ([ phases ~snapshot ~graph ~on_logs ]
+     @ problems
+     @ List.map group_section details
+     @ [ overlay_db admission
+       ; attachment_transfers ~graph ~offline ~uploads ~on_retry
+       ; section "Worker" (List.map detail (worker_rows graph))
+       ])
   |> Presentation.dismiss_toolbar
        ~test_id:"journal-diagnostics-close"
        ~on_close
   |> V.Body.with_test_id (Ui.Test_id.string "journal-diagnostics-dialog-page")
+;;
+
+let log_day_picker (page : Log.page) ~on_load =
+  let choices = List.mapi (fun index day -> Int64.of_int (index + 1), day) page.days in
+  let on_select = Ui.Event.Handler.create (function
+    | Ui.Event.Payload.Int64 id ->
+      Option.iter (fun day -> on_load (Log.Day day)) (List.assoc_opt id choices)
+    | _ -> ())
+  in
+  let items =
+    List.map (fun (id, day) ->
+      V.Menu.action ~id ~title:day ?icon:(if day = page.day then Some "checkmark.circle" else None) ())
+      choices
+  in
+  V.buttons
+    ~actions:
+      [ V.buttons_menu_action ~label:("Log date, " ^ page.day) ~icon:"calendar"
+          ~text:page.day ~on_select items ]
+    ()
+  |> V.with_test_id (Ui.Test_id.string "journal-log-date")
+;;
+
+let log_entry (entry : Log.entry) =
+  let time = String.sub entry.timestamp 11 12 in
+  let source = V.text ~style:(Ui.Style.Text_style.create ~font_weight:Semi_bold ()) entry.source in
+  let level = if entry.level = "error" then [ V.text "Error" ] else [] in
+  let heading = V.row ~spacing:8. (level @ [ source; V.spacer (); secondary time ]) in
+  V.column ~alignment:Leading ~spacing:4.
+    [ heading; V.text entry.message |> V.text_selection ~enabled:true ]
+;;
+
+let logs result ~on_load ~on_back =
+  let load query = Ui.Event.Handler.create (fun _ -> on_load query) in
+  let refresh =
+    match result with
+    | Some (Log.Page page) when List.nth_opt page.days 0 <> Some page.day -> Log.Day page.day
+    | _ -> Log.Latest
+  in
+  let content =
+    match result with
+    | None -> [ V.loading ~message:"Loading logs…" () ]
+    | Some Log.Unavailable -> [ V.text "Could not read logs. Tap Refresh to try again." ]
+    | Some Log.Empty -> [ V.text "No logs available for the last 7 days." ]
+    | Some (Log.Page page) ->
+      let notice show message = if show then [ secondary message ] else [] in
+      [ V.row [ log_day_picker page ~on_load; V.spacer (); secondary "Last 7 days" ] ]
+      @ notice page.incomplete "Some events could not be saved."
+      @ notice page.skipped "Some damaged entries were skipped."
+      @ notice (page.entries = [] && not page.skipped) "No entries on this date."
+      @ List.map log_entry page.entries
+      @ (match page.older with
+         | None -> []
+         | Some query ->
+           [ V.button ~on_press:(load query) ~child:(V.text "Older entries") ()
+             |> V.with_test_id (Ui.Test_id.string "journal-log-older") ])
+  in
+  let toolbar_button id placement title icon on_press =
+    V.button ~style:Plain ~on_press
+      ~child:(V.label ~title:(V.text title) ~icon:(V.symbol ~name:icon ()) ()) ()
+    |> V.with_test_id (Ui.Test_id.string id)
+    |> V.Toolbar.item ~key:(Ui.Key.string id) ~placement
+  in
+  Presentation.form content
+  |> V.Body.toolbar
+       ~items:
+         [ toolbar_button "journal-log-back" Cancellation_action "Diagnostics" "chevron.left" on_back
+         ; toolbar_button "journal-log-refresh" Primary_action "Refresh" "arrow.clockwise" (load refresh)
+         ]
+  |> V.Body.with_test_id (Ui.Test_id.string "journal-logs-page")
 ;;
