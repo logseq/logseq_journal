@@ -203,9 +203,15 @@ let view { snapshot; graph; admission; diagnostics; application_errors; offline;
   let group_section (group : Graph_service.diagnostic_group) =
     section group.title (List.map detail group.entries)
   in
+  let latest =
+    match last_error snapshot with
+    | Some message when not (List.exists (fun (group : Graph_service.diagnostic_group) ->
+        List.exists (fun (_, value) -> String.equal value message) group.entries) errors) ->
+      [ section "Last error" [ V.text message |> V.text_selection ~enabled:true ] ]
+    | _ -> []
+  in
   let problems =
-    Option.fold ~none:[] ~some:(fun message -> [ V.feedback_banner ~kind:`error ~message () ])
-      (last_error snapshot)
+    latest
     @ List.map group_section errors
     @ (match application_errors with
        | [] -> []
