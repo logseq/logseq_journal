@@ -1626,19 +1626,44 @@ let insert_bot_follow_up_with_status ~reopen database =
     ; add "block/title" (J.String name)
     ; add "block/name" (J.String (String.lowercase_ascii name))
     ] in
+  let task = T.mutation_uuid 7808 in
+  let result uuid author =
+    let add = T.status_add (T.status_lookup uuid) in
+    [ add "block/title" (J.String ("[[" ^ Graph.Uuid.to_string task ^ "]] Review complete"))
+    ; add "block/refs" (J.String "task")
+    ; add "logseq.property/created-by-ref" (J.String author)
+    ] in
   T.apply_test_transaction database ~cursor:2
     (page_fields "bot-tag" bot_tag "Bot" @ page_fields "bot" bot "Review"
+     @ page_fields "other" (T.mutation_uuid 7809) "Other"
+     @ page_fields "schedule" (T.mutation_uuid 7810) "schedule"
      @ [ T.status_add (J.String "bot-tag") "block/tags" (J.Keyword "logseq.class/Tag")
-       ; T.status_add (J.String "bot") "block/tags" (J.String "bot-tag") ]);
+       ; T.status_add (J.String "bot") "block/tags" (J.String "bot-tag")
+       ; T.status_add (J.String "other") "block/tags" (J.String "bot-tag")
+       ; T.status_add (J.String "schedule") "block/parent" (J.String "bot")
+       ; T.status_add (J.String "schedule") "block/tags" (J.Keyword "logseq.class/Page")
+       ; T.status_add (J.String "task") "block/uuid" (J.Uuid (Graph.Uuid.to_string task))
+       ; T.status_add (J.String "task") "block/title" (J.String "Review changes")
+       ; T.status_add (J.String "task") "block/order" (J.String "a0")
+       ; T.status_add (J.String "task") "block/parent" (J.String "schedule")
+       ; T.status_add (J.String "task") "block/page" (J.String "schedule")
+       ; T.status_add (J.String "task") "block/tags" (J.Keyword "logseq.class/Task")
+       ; T.status_add (J.String "task") "logseq.property/scheduled" (J.Int 1793552400000)
+       ; T.status_add (T.status_lookup T.page_uuid) "block/journal-day" (J.Int 20261101)
+       ]
+     @ result T.authoritative_block_uuid "bot"
+     @ result T.reference_source_uuid "other");
   ignore (T.commit_mutation database ~expected:(T.empty_precondition ~behavior) ~behavior
     (Append_journal {mutation_id=T.mutation_uuid 7804;page;title="2026-11-02";journal_day=20261102;
       root={uuid=root;title="Review request";task_status=None;bot_page=Some bot;children=Rrbvec.empty}}));
   let cases =
-    [ T.mutation_uuid 7805, None, T.builtin_todo_uuid
-    ; T.mutation_uuid 7806, Some T.builtin_todo_uuid, T.builtin_todo_uuid
-    ; T.mutation_uuid 7807, Some (T.status_uuid 3), T.status_uuid 3
+    [ root, T.mutation_uuid 7805, None, Some T.builtin_todo_uuid
+    ; root, T.mutation_uuid 7806, Some T.builtin_todo_uuid, Some T.builtin_todo_uuid
+    ; root, T.mutation_uuid 7807, Some (T.status_uuid 3), Some (T.status_uuid 3)
+    ; T.authoritative_block_uuid, T.mutation_uuid 7811, None, Some T.builtin_todo_uuid
+    ; T.reference_source_uuid, T.mutation_uuid 7812, None, None
     ] in
-  List.iter (fun (child, initial_task_status, _) ->
+  List.iter (fun (root, child, initial_task_status, _) ->
     let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
     let expected =
       Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
@@ -1656,15 +1681,15 @@ let insert_bot_follow_up_with_status ~reopen database =
   let check database =
     let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
     Fun.protect ~finally:(fun () -> Database.release_snapshot snapshot) (fun () ->
-      let ids = List.map (fun (child, _, _) -> child) cases in
+      let ids = List.map (fun (_, child, _, _) -> child) cases in
       let blocks = Database.get_outline_blocks snapshot ids |> T.require_ok ~behavior in
-      List.iter2 (fun (child, _, status) -> function
+      List.iter2 (fun (_, child, _, status) -> function
         | Present_block { value; _ } ->
           T.require
             (Graph.Uuid.equal child value.block.uuid
-             && value.task_status = Some (Status_uuid status)
-             && List.mem (T.uuid "00000002-1282-1814-5700-000000000000") value.block.tags)
-            "Bot follow-up has the wrong initial Task metadata"
+             && value.task_status = Option.map (fun uuid -> Types.Status_uuid uuid) status
+             && List.mem (T.uuid "00000002-1282-1814-5700-000000000000") value.block.tags = Option.is_some status)
+            "Bot follow-up %s has the wrong initial Task metadata" (Graph.Uuid.to_string child)
         | Missing_block _ -> Alcotest.fail "Bot follow-up is missing")
         cases blocks) in
   check database;
