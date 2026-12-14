@@ -58,8 +58,7 @@ let background_unread preferences (scope : Service.asset_scope) =
   | Error _ -> None
   | Ok calendar ->
     let today = Journal_calendar.local_day calendar in
-    try unread_request scope ~today ~criteria
-    with Invalid_argument _ -> unread_request scope ~today ~criteria:Filter.all
+    unread_request scope ~today ~criteria
 ;;
 
 let controller = ref None

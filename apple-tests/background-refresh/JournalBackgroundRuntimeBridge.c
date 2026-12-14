@@ -9,7 +9,8 @@ static journal_background_outcome_callback outcome;
 static int32_t starts, pumps, expires, wake_delay = -1, expiration_delay;
 static int64_t delivered, active, expired, result_id;
 static int32_t result_success, result_delay;
-static int reject_delivery;
+static int reject_delivery, fail_start;
+void fixture_fail_start(void) { fail_start = 1; }
 
 int32_t journal_ocaml_background_start(
     const char *data, int32_t length, journal_background_wakeup_callback on_wakeup,
@@ -17,6 +18,7 @@ int32_t journal_ocaml_background_start(
   assert(pthread_main_np());
   assert(length == 4 && memcmp(data, "LDB1", 4) == 0);
   ++starts;
+  if (fail_start) { fail_start = 0; return JOURNAL_BACKGROUND_START_UNAVAILABLE; }
   wakeup = on_wakeup;
   outcome = on_outcome;
   wakeup();

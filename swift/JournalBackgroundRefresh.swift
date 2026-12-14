@@ -88,6 +88,7 @@ final class JournalBackgroundRefreshRun: Sendable {
   enum Outcome: Sendable {
     case success(nextWake: WakeDecision)
     case failure(nextWake: WakeDecision)
+    case unavailable
   }
 
   /// The headless owner checks persisted eligibility, observes Swift task cancellation
@@ -101,6 +102,12 @@ final class JournalBackgroundRefreshRun: Sendable {
   private let execute: Execute?
   private let onSystemExpiration: SystemExpiration?
   private var demand = UUID()
+  private var outstanding: Date?
+  private var knownPending: Date?
+  private(set) var submissionFailure: (date: Date, error: any Error)?
+  private(set) var cancellationGeneration = UUID()
+  static let normalInterval: TimeInterval = 600
+  private var executorCount = 0
   private var revoked = false
   private var lastTaskID: UInt64 = 0
   private var activeRun: JournalBackgroundRefreshRun?
@@ -117,7 +124,7 @@ final class JournalBackgroundRefreshRun: Sendable {
   /// Call after registration and when the owner has current eligibility. The date
   /// sets the earliest eligible start, while iOS decides when to deliver the wake.
   func request(earliestBeginDate: Date) async throws {
-    guard execute != nil else { return }
+    guard !revoked, execute != nil else { return }
     try await reconcile(earliestBeginDate: earliestBeginDate)
   }
 
@@ -127,41 +134,55 @@ final class JournalBackgroundRefreshRun: Sendable {
     try Task.checkCancellation()
     let latest = UUID()
     demand = latest
+    outstanding = min(outstanding ?? earliestBeginDate, earliestBeginDate)
     let pendingDate = await scheduler.pendingEarliestBeginDate()
     try Task.checkCancellation()
     guard demand == latest else { return }
-    func submitIfNeeded() throws {
-      if pendingDate != earliestBeginDate {
-        try scheduler.submit(earliestBeginDate: earliestBeginDate)
-      }
-    }
+    knownPending = pendingDate
     if let (run, success) = completion {
-      // Win the completion race before submitting, then submit before iOS can suspend us.
-      run.complete(success: success) {
-        do { try submitIfNeeded() }
-        catch { Self.logger.error("Could not submit the next background refresh: \(error.localizedDescription)") }
-      }
+      run.complete(success: success) { try? submitOutstanding() }
     } else {
-      try submitIfNeeded()
-      revoked = false
+      try submitOutstanding()
     }
+  }
+
+  private func submitOutstanding() throws {
+    guard let date = outstanding else { return }
+    if knownPending.map({ $0 > date }) ?? true {
+      do {
+        try scheduler.submit(earliestBeginDate: date)
+        knownPending = date
+      } catch {
+        submissionFailure = (date, error)
+        Self.logger.error("Could not submit background refresh: \(String(describing: error))")
+        throw error
+      }
+    }
+    outstanding = nil
+    submissionFailure = nil
   }
 
   private func cancelPendingDemand() {
+    cancellationGeneration = UUID()
     demand = UUID()
+    outstanding = nil
+    knownPending = nil
+    submissionFailure = nil
     scheduler.cancel()
   }
 
-  private func applySystemExpiration(_ context: TaskContext) {
+  private func scheduleBeforeAcknowledging(_ date: Date) {
     demand = UUID()
-    // iOS can suspend the app after acknowledgement, so apply the decision
-    // synchronously without waiting for a pending-request lookup.
+    outstanding = min(outstanding ?? date, date)
+    try? submitOutstanding()
+  }
+
+  private func applySystemExpiration(_ context: TaskContext) {
     switch onSystemExpiration?(context) {
     case .at(let date):
-      do { try scheduler.submit(earliestBeginDate: date) }
-      catch { Self.logger.error("Could not submit the next background refresh: \(error.localizedDescription)") }
+      scheduleBeforeAcknowledging(date)
     case .cancel:
-      scheduler.cancel()
+      cancelPendingDemand()
     case nil:
       break
     }
@@ -169,6 +190,11 @@ final class JournalBackgroundRefreshRun: Sendable {
 
   private func release(_ run: JournalBackgroundRefreshRun) {
     if activeRun === run { activeRun = nil }
+  }
+
+  func confirmAuthentication(generation: UUID) {
+    guard generation == cancellationGeneration else { return }
+    revoked = false
   }
 
   func revoke() {
@@ -184,18 +210,35 @@ final class JournalBackgroundRefreshRun: Sendable {
     lastTaskID += 1
     let run = JournalBackgroundRefreshRun(acknowledge: acknowledge)
     let context = TaskContext(taskID: lastTaskID, run: run)
+    demand = UUID()
+    if let date = knownPending, date <= Date() { knownPending = nil }
     guard !revoked, let execute, activeRun == nil else {
       installExpirationHandler {}
       run.complete(success: false)
       return
     }
+    guard executorCount < 2 else {
+      installExpirationHandler {}
+      run.complete(success: false) {
+        scheduleBeforeAcknowledging(Date(timeIntervalSinceNow: Self.normalInterval))
+      }
+      return
+    }
+    executorCount += 1
     activeRun = run
     let job = Task { [weak self] in
-      defer { self?.release(run) }
+      defer {
+        self?.executorCount -= 1
+        self?.release(run)
+      }
       guard !Task.isCancelled else { return }
-      let (success, nextWake) = switch await execute(context) {
-      case .success(let wake): (true, wake)
-      case .failure(let wake): (false, wake)
+      let (success, nextWake): (Bool, WakeDecision)
+      switch await execute(context) {
+      case .success(let wake): (success, nextWake) = (true, wake)
+      case .failure(let wake): (success, nextWake) = (false, wake)
+      case .unavailable:
+        run.complete(success: false)
+        return
       }
       switch nextWake {
       case .at(let nextDate):

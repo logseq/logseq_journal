@@ -265,10 +265,12 @@ struct JournalHost: View {
         lifecycle(backgrounded: true)
         #if os(iOS)
         if previous != .background {
+          let refresh = JournalIOSApplicationDelegate.backgroundRefresh
+          let generation = refresh.cancellationGeneration
           Task {
+            guard generation == refresh.cancellationGeneration else { return }
             do {
-              try await JournalBackgroundRuntime.requestOnForegroundExit(
-                using: JournalIOSApplicationDelegate.backgroundRefresh)
+              try await JournalBackgroundRuntime.requestOnForegroundExit(using: refresh)
             } catch {
               Logger(subsystem: "com.logseq.journal", category: "background-refresh")
                 .error("Could not request background refresh: \(error.localizedDescription)")
@@ -293,7 +295,16 @@ struct JournalHost: View {
     .sheet(isPresented: $signInPresented) {
       NavigationStack {
         JournalAuthenticationView(api: JournalPreparedAuthentication(api: authentication,
-          prepare: { try await platform.prepareAccount() },
+          prepare: {
+            #if os(iOS)
+            let refresh = JournalIOSApplicationDelegate.backgroundRefresh
+            let generation = refresh.cancellationGeneration
+            #endif
+            try await platform.prepareAccount()
+            #if os(iOS)
+            refresh.confirmAuthentication(generation: generation)
+            #endif
+          },
           authorize: { try await platform.beginOnline() },
           cancelPreparation: { platform.cancelAccountPreparation() },
           preparationMessage: {

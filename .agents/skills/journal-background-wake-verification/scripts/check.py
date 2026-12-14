@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -90,6 +91,45 @@ def check_tla() -> None:
     print("PASS TLA+ wake reconciliation model", flush=True)
 
 
+def check_lifecycle() -> None:
+    cases = {
+        "early": "DemandCovered", "cache": "StartupRecoverable",
+        "replace": "DemandCovered", "forget": "DemandCovered",
+        "auth": "DemandCovered", "leak": "ResourceBound",
+        "backlog": "ResourceBound", "stuck": "EventuallyReconciled",
+        "fixed": None,
+    }
+    config = (TLA_DIR / "JournalLifecycle.cfg").read_text()
+    jar = tla_jar().resolve()
+    for fault, rule in cases.items():
+        with tempfile.TemporaryDirectory(prefix="journal-tlc-") as directory:
+            path = Path(directory)
+            shutil.copy(TLA_DIR / "JournalLifecycle.tla", path)
+            case = config.replace('"fixed"', f'"{fault}"')
+            if fault == "stuck":
+                case = "\n".join(f"PROPERTY {rule}" if line.startswith("PROPERTY ") else line
+                                 for line in case.splitlines()) + "\n"
+            (path / "JournalLifecycle.cfg").write_text(case)
+            result = subprocess.run([
+                os.environ.get("JAVA", "java"), "-XX:+UseParallelGC", "-jar", str(jar),
+                "-workers", "1", "-config", "JournalLifecycle.cfg", "JournalLifecycle.tla",
+            ], cwd=path, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = result.stdout
+        if rule is None:
+            ok = result.returncode == 0 and "Model checking completed. No error has been found" in output
+        elif fault == "stuck":
+            ok = result.returncode == 13 and "Temporal properties were violated" in output
+        else:
+            ok = result.returncode == 12 and f"Invariant {rule} is violated" in output
+        if not ok:
+            print(output)
+            raise RuntimeError(f"unexpected TLC verdict for {fault}: {result.returncode}")
+        print(f"RED {fault}: {rule}" if rule else "GREEN lifecycle", flush=True)
+        for line in output.splitlines():
+            if line.startswith("State ") or "distinct states found" in line:
+                print(line, flush=True)
+
+
 def check_ocaml_controller() -> None:
     command = ["opam", "exec"]
     switch = opam_switch()
@@ -109,7 +149,12 @@ def check_swift_runtime() -> None:
 
 def main() -> int:
     try:
+        if sys.argv[1:] not in ([], ["--tla-only"]):
+            raise RuntimeError("usage: check.py [--tla-only]")
+        check_lifecycle()
         check_tla()
+        if sys.argv[1:]:
+            return 0
         check_ocaml_controller()
         check_swift_runtime()
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
