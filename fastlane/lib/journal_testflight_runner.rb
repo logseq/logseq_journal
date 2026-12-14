@@ -343,6 +343,7 @@ module JournalRelease
 
     def archive_project!(_metadata)
       raise Failure, 'Archive already exists but is invalid; preserve it for inspection' if File.exist?(archive_path)
+      JournalRelease.configure_signing!(prepared_path, **signing_environment!.slice(:profile, :share_profile, :identity))
       JournalRelease.archive_signed!(prepared_path, archive: archive_path, cache: archive_cache, log: File.join(current_dir, 'archive.log'))
     end
 
