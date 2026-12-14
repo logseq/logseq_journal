@@ -225,13 +225,21 @@ let page ~overview ~logs ~children ~on_event ~on_close ~on_refresh =
     |> V.Toolbar.item ~key:(Ui.Key.string id) ~placement
   in
   let id = if Option.is_some logs then "journal-logs-page" else "journal-diagnostics-dialog-page" in
+  let close = button "journal-diagnostics-close" Cancellation_action "Close" "xmark" on_close in
+  let refresh =
+    match on_refresh with
+    | None -> []
+    | Some action ->
+      let id, label =
+        if Option.is_some logs then "journal-log-refresh", "Refresh"
+        else "journal-outbox-refresh", "Refresh outbox"
+      in
+      [ button id Primary_action label "arrow.clockwise" action ]
+  in
   Ui.Native_widget.widget Native.chrome
     ~props:{ mode = "diagnostics"; overview; logs } ~on_event ~children ()
   |> V.Body.static
-  |> V.Body.toolbar ~items:
-       [ button "journal-diagnostics-close" Cancellation_action "Close" "xmark" on_close
-       ; button "journal-log-refresh" Primary_action "Refresh" "arrow.clockwise" on_refresh
-       ]
+  |> V.Body.toolbar ~items:(close :: refresh)
   |> V.Body.with_test_id (Ui.Test_id.string id)
 ;;
 
@@ -286,6 +294,7 @@ let view { snapshot; graph; admission; diagnostics; application_errors; offline;
     ; V.column ~spacing:12. ~alignment:Leading details
     ]
   in
+  let on_refresh = if graph.phase = Graph_open then Some on_refresh else None in
   page ~overview:(Some overview) ~logs:None ~children ~on_close ~on_refresh
     ~on_event:(function `Logs -> on_logs () | _ -> ())
 ;;
@@ -330,5 +339,5 @@ let logs result ~on_load ~on_back ~on_close =
     | _ -> ()
   in
   page ~overview:None ~logs:(Some logs) ~children:[] ~on_event ~on_close
-    ~on_refresh:(Ui.Event.Handler.create (fun _ -> on_load refresh))
+    ~on_refresh:(Option.map (fun _ -> Ui.Event.Handler.create (fun _ -> on_load refresh)) result)
 ;;

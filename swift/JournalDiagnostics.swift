@@ -83,7 +83,8 @@ struct JournalDiagnostics: View {
             child(1)
           } label: {
             LabeledContent {
-              if state.uploadCount > 0 { Text("\(state.uploadCount) uploads") }
+              if state.uploadCount == 1 { Text("1 upload") }
+              else if state.uploadCount > 1 { Text("\(state.uploadCount) uploads") }
             } label: {
               Label("Attachments", systemImage: "paperclip")
             }
