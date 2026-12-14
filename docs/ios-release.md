@@ -99,13 +99,14 @@ archive, IPA, signing material, or original source checkout state. The command
 never uploads that build again. It uses the recorded delivery or build UUID and
 resumes processing and Logseq Team assignment. If the process stopped before
 saving the receipt, the command queries App Store Connect for exactly one visible
-receipt for the same version and build. It resumes that receipt. If no receipt is visible, it stops because the transport
-result is uncertain.
+receipt for the same version and build. It resumes that receipt. If no receipt
+is visible, it stops because the transport result is uncertain.
 
 If the same source already finished publishing, rerunning the command returns
 that result without uploading another build. If `origin/main` advances after a
 completed release, the command moves the old attempt under `completed/` and starts
-a fresh release.
+a fresh release. Readable receipt links in archived evidence are rewritten to the
+moved location; unreadable partial evidence is left untouched.
 
 If `origin/main` or the TestFlight build sequence advances before any upload
 attempt, the command moves the stale pre-upload attempt under `abandoned/` and
