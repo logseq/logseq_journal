@@ -42,7 +42,7 @@ The command performs these fixed steps in scripts:
 9. Recheck the source revision, build sequence, and IPA hash before upload.
 10. Upload once, wait for Apple processing, assign only the internal Logseq Team
     group, and verify that assignment.
-11. Move the completed attempt under `completed/` in the release work root.
+11. Keep the completed attempt as the no-op recovery state for the same source.
 
 The command writes logs, the device receipt, the archive, the IPA,
 `export/verification.json`, and `release-summary.json` outside the repository.
@@ -60,12 +60,13 @@ Provide these secrets in the process environment:
 - `JOURNAL_IOS_DISTRIBUTION_P12_BASE64`
 - `JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD`
 
-The command fetches the active App Store provisioning profiles for
+A full build fetches the active App Store provisioning profiles for
 `com.logseq.journal` and `com.logseq.journal.share` from App Store Connect on
 every run. It does not use saved profile secrets. It imports the existing Apple
 Distribution identity into a temporary keychain, verifies both profiles and the
 identity, signs a local probe, and removes the temporary keychain and installed
-profiles when the command exits.
+profiles when the command exits. Upload recovery uses the App Store Connect
+credentials without requiring the distribution certificate.
 
 Never put passwords, private keys, or API keys in lane arguments, shell commands,
 files in Git, or logs.
@@ -101,10 +102,15 @@ saving the receipt, the command queries App Store Connect for exactly one visibl
 receipt for the same version and build. It resumes that receipt. If no receipt is visible, it stops because the transport
 result is uncertain.
 
+If the same source already finished publishing, rerunning the command returns
+that result without uploading another build. If `origin/main` advances after a
+completed release, the command moves the old attempt under `completed/` and starts
+a fresh release.
+
 If `origin/main` or the TestFlight build sequence advances before any upload
 attempt, the command moves the stale pre-upload attempt under `abandoned/` and
-starts a fresh attempt in the same run. If an upload attempt exists, the command
-does not abandon it.
+starts a fresh attempt in the same run. If an unfinished upload attempt exists,
+the command does not abandon it.
 
 For read-only status or a manual resume of an older attempt, use the existing
 lanes:

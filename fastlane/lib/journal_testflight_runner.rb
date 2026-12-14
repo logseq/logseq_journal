@@ -27,10 +27,28 @@ module JournalRelease
       FileUtils.mkdir_p(work_root, mode: 0o700)
       File.open(File.join(work_root, 'runner.lock'), File::RDWR | File::CREAT, 0o600) do |lock|
         raise Failure, 'Another Journal TestFlight release command is running' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+        if recovery_candidate?
+          metadata = validate_metadata!(JSON.parse(File.read(metadata_path)))
+          execute(metadata)
+          return current_dir
+        end
         preflight_checkout!
         metadata = load_or_start_attempt
+        if publish_complete?(metadata)
+          puts "already published #{metadata.fetch('version')} (#{metadata.fetch('build')}); output: #{current_dir}"
+          return current_dir
+        end
         execute(metadata)
       end
+    end
+
+    def recovery_candidate?
+      return false unless File.file?(metadata_path)
+      metadata = JSON.parse(File.read(metadata_path))
+      return false unless metadata['version'].is_a?(String) && metadata['build'].is_a?(String)
+      ledger_records(metadata).any? && !publish_complete?(metadata)
+    rescue Failure, SystemCallError, JSON::ParserError, KeyError
+      false
     end
 
     private
@@ -47,9 +65,8 @@ module JournalRelease
         end
         $stdout.flush
       end
-      final_dir = rotate_completed_attempt!
-      puts "published #{metadata.fetch('version')} (#{metadata.fetch('build')}); output: #{final_dir}"
-      final_dir
+      puts "published #{metadata.fetch('version')} (#{metadata.fetch('build')}); output: #{current_dir}"
+      current_dir
     end
 
     def step_complete?(name, complete, metadata)
@@ -115,7 +132,8 @@ module JournalRelease
         metadata = JSON.parse(File.read(metadata_path))
         records = ledger_records(metadata)
         if publish_complete?(metadata)
-          rotate_completed_attempt!
+          return metadata if metadata['source_sha'] == @source_sha
+          rotate_attempt!('completed', metadata)
           return start_attempt!
         end
         if records.empty? && metadata['source_sha'] != @source_sha
@@ -173,18 +191,6 @@ module JournalRelease
         file.fsync
         File.rename(file.path, metadata_path)
       end
-    end
-
-    def rotate_completed_attempt!
-      metadata = JSON.parse(File.read(metadata_path))
-      destination = rotate_attempt!('completed', metadata)
-      inputs_path = File.join(destination, 'prepared/release-inputs.json')
-      if File.file?(inputs_path)
-        inputs = JSON.parse(File.read(inputs_path))
-        inputs['manifest_path'] = inputs.fetch('manifest_path').sub(current_dir, destination)
-        File.write(inputs_path, JSON.pretty_generate(inputs) + "\n", perm: 0o600)
-      end
-      destination
     end
 
     def rotate_attempt!(kind, metadata)
@@ -348,7 +354,8 @@ module JournalRelease
     end
 
     def export_complete?(metadata)
-      return false unless File.file?(ipa_path)
+      return false unless File.exist?(export_path)
+      raise Failure, 'Export directory is incomplete' unless File.file?(ipa_path)
       JournalRelease.verify_export!(prepared_path, ipa: ipa_path, output: export_path, version: metadata.fetch('version'), build: metadata.fetch('build'), source_sha: metadata.fetch('source_sha'))
       true
     end
@@ -378,8 +385,10 @@ module JournalRelease
       end
       result = nil
       if (accepted = records.find { |record| accepted_record?(record) })
-        apple_id = accepted['apple_upload_id'] || accepted['apple_build_id'] || accepted.dig('distribution', 'build_id')
-        raise Failure, 'Accepted publish record has no Apple receipt identifier' unless JournalRelease.apple_uuid?(apple_id)
+        apple_id = accepted['apple_upload_id'] || accepted['apple_build_id'] || accepted.dig('distribution', 'build_id') || visible_apple_receipt(metadata)
+        unless apple_id
+          raise Failure, 'A previous accepted upload has no visible Apple receipt; inspect App Store Connect before retrying'
+        end
         result = JournalRelease.inspect_testflight!(version: metadata.fetch('version'), build: metadata.fetch('build'), apple_id: apple_id, state_dir: state_dir, wait_timeout: wait_timeout)
       elsif records.any?
         apple_id = visible_apple_receipt(metadata)

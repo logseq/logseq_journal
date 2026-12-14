@@ -16,6 +16,9 @@ if [[ "${1:-}" == '--help' || "${1:-}" == '-h' ]]; then
 fi
 
 if [[ -z "${JOURNAL_TESTFLIGHT_SIGNING_ACTIVE:-}" ]]; then
+  if bundle exec ruby fastlane/testflight_release.rb "$@" --recovery-candidate >/dev/null 2>&1; then
+    exec bundle exec ruby fastlane/testflight_release.rb "$@"
+  fi
   exec bundle exec ruby fastlane/with_testflight_signing.rb -- \
     /usr/bin/env JOURNAL_TESTFLIGHT_SIGNING_ACTIVE=1 bash "$SCRIPT_DIR/release_testflight.sh" "$@"
 fi

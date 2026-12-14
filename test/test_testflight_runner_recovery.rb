@@ -33,7 +33,7 @@ Dir.mktmpdir('journal-testflight-runner-') do |directory|
   key = Digest::SHA256.hexdigest([JournalRelease::APP_ID, metadata.fetch('version'), metadata.fetch('build')].join('/'))
   FileUtils.mkdir_p(state_dir)
   File.write(File.join(state_dir, "#{key}-0001.json"), JSON.pretty_generate(package.merge(
-    'mode' => 'publish', 'status' => 'tool_reported_success', 'upload_accepted' => true, 'apple_upload_id' => apple_id
+    'mode' => 'publish', 'status' => 'tool_reported_success', 'upload_accepted' => true
   )) + "\n")
 
   verify_calls = []
@@ -52,7 +52,13 @@ Dir.mktmpdir('journal-testflight-runner-') do |directory|
     {'status' => 'published_to_logseq_team', 'apple_upload_id' => apple_id}
   end
 
-  final_dir = runner.send(:execute, metadata)
+  visible_calls = []
+  runner.define_singleton_method(:visible_apple_receipt) do |value|
+    visible_calls << value
+    apple_id
+  end
+  final_dir = runner.run!
+  raise 'accepted upload did not look up its visible Apple receipt' unless visible_calls.length == 1 && visible_calls.first['build'] == metadata.fetch('build')
   raise 'accepted upload did not resume through its Apple receipt' unless inspect_calls.length == 1 &&
     inspect_calls.first[:apple_id] == apple_id && inspect_calls.first[:state_dir] == state_dir
   raise 'publish recovery re-verified local artifacts' unless verify_calls.empty?
