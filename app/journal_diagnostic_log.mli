@@ -49,8 +49,14 @@ type t
 (** Create and close on the serialized host thread. Foreground and headless
     owners of the same directory share a writer until the last close. *)
 val create : directory:string -> clock:(unit -> float) -> t
-(** [over] runs once after the write attempt or rejection, on either thread. *)
-val record : ?over:(unit -> unit) -> t -> event -> unit
+(** Only the last four hex digits of [graph_id] appear in the message.
+    [over] runs once after the write attempt or rejection, on either thread. *)
+val record
+  :  ?over:(unit -> unit)
+  -> ?graph_id:Logseq_db_types.Graph_types.Uuid.t
+  -> t
+  -> event
+  -> unit
 
 (** The callback runs on the log writer thread after pending writes. *)
 val load : t -> query -> (result -> unit) -> unit

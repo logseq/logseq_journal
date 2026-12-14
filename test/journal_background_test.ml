@@ -30,6 +30,10 @@ let config origin =
 
 let test_headless_and_ui () =
   let origin = "https://example.invalid" in
+  let graph_id =
+    Journal_graph_runtime.Worker.Uuid.of_string "94000000-0000-4000-8000-000000000001"
+    |> Result.get_ok
+  in
   let config = config origin in
   let entered_binding = Atomic.make false in
   let hold_binding = Atomic.make false in
@@ -47,7 +51,7 @@ let test_headless_and_ui () =
            let attempt = Atomic.fetch_and_add restored 1 in
            if attempt < 2 then (
              let snapshot : Service.snapshot =
-               { sync_phase = Failed; catalog = []; selected_graph = None
+               { sync_phase = Failed; catalog = []; selected_graph = Some graph_id
                ; resident_graphs = []; resident_scopes = []; applied_server_t = None
                ; timeline_presentation_pending = false; local_deletion = None
                ; unlock = Unlock_failed (Retry_preparation "local mirror could not be opened")
@@ -191,6 +195,8 @@ let test_headless_and_ui () =
       unsubscribe_headless ();
       check "accept task before mirror restore fails" (deliver 3L);
       outcome ~next_wake:(After_seconds 300) 3L Local_restore_failed;
+      check "terminal log retains the failed restore target after outcome consumption"
+        (Background.target_graph background ~task_id:3L = Some graph_id);
       binding_requested := false;
       ignore (hooks.init 2 2 payload : string);
       let pump_ui () = ignore (hooks.pump () : string) in
@@ -210,6 +216,9 @@ let test_headless_and_ui () =
       check "accept task before sign-out" (deliver 4L);
       await pump "verification in flight" (fun () -> Atomic.get entered_binding);
       check "overlapping task queues a busy outcome" (deliver 5L);
+      check "unverified and busy deliveries do not inherit the last graph"
+        (Background.target_graph background ~task_id:4L = None
+         && Background.target_graph background ~task_id:5L = None);
       ignore (Cognito.sign_out owner |> Result.get_ok : unit);
       check "queued wake cannot rearm after sign-out"
         (Background.expire background ~task_id:5L = Some No_wake);

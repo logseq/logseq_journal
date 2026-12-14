@@ -8910,7 +8910,7 @@ let start
     if visible then (retire_absent_runtimes model;drain_retired_runtimes ();
       Journal_pump.enqueue pump(fun()-> !account_lifecycle_changed()));model in
   let record_changes before after =
-    let record = Diagnostic_log.record diagnostic_log in
+    let record graph_id = Diagnostic_log.record ?graph_id diagnostic_log in
     let before =
       match after.graph_state.graph_id with
       | Some id when before.graph_state.graph_id <> Some id
@@ -8921,8 +8921,15 @@ let start
     in
     if before.graph_state.phase <> after.graph_state.phase
        || before.graph_state.generation <> after.graph_state.generation
-    then record (Graph after.graph_state.phase);
+    then (
+      let graph_id =
+        match after.graph_state.graph_id, after.graph_state.phase with
+        | None, Graph_closed -> before.graph_state.graph_id
+        | id, _ -> id
+      in
+      record graph_id (Graph after.graph_state.phase));
     if before.manager != after.manager || before.graph_state != after.graph_state then (
+      let graph_id = current_graph_generation after in
       let startup_phase state =
         Option.map
           (fun snapshot -> (Journal_startup.derive ~snapshot ~graph:state.graph_state).phase)
@@ -8933,13 +8940,30 @@ let start
       in
       let sync = sync_phase after in
       let startup = startup_phase after in
-      if sync_phase before <> sync then Option.iter (fun phase -> record (Sync phase)) sync;
-      if startup_phase before <> startup then Option.iter (fun phase -> record (Startup phase)) startup);
+      if sync_phase before <> sync then
+        Option.iter (fun phase ->
+          let owner =
+            match graph_id, phase with
+            | None, Graph_service.Offline -> current_graph_generation before
+            | _ -> graph_id
+          in
+          record owner (Sync phase)) sync;
+      if startup_phase before <> startup then
+        Option.iter (fun phase ->
+          let owner =
+            match phase with
+            | Journal_startup.Deleting_local | Failed when local_deletion_active after ->
+              Option.map (fun (request : Graph_service.local_copy_request) -> request.graph_id)
+                after.local_copy_deleting
+            | _ -> graph_id
+          in
+          record owner (Startup phase)) startup);
     if before.next_worker_error_sequence < after.next_worker_error_sequence then
       List.iter (fun (entry : worker_error_occurrence) ->
         if entry.sequence >= before.next_worker_error_sequence then
           let module Error = Logseq_db_worker.Error in
-          record (Worker_error ((Error.trace entry.error).origin.component, Error.code entry.error)))
+          record entry.graph_id
+            (Worker_error ((Error.trace entry.error).origin.component, Error.code entry.error)))
         after.worker_errors
   in
   let update model = function

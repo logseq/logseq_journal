@@ -54,6 +54,7 @@ type t =
   ; wakeup : unit -> unit
   ; mutable active : delivery option
   ; mutable last_delivered : int64
+  ; mutable last_target : (int64 * Service.graph_id) option
   ; mutable pending_expiration : Sync.background_task option
   ; mutable credential_owner : int64 option
   ; mutable worker_terminal : bool
@@ -63,6 +64,12 @@ type t =
   }
 
 let session t = t.session
+let target_graph t ~task_id =
+  match t.last_target with
+  | Some (id, graph_id) when id = task_id -> Some graph_id
+  | _ -> None
+;;
+
 let current_authority t = Cognito.authority_generation t.cognito
 
 let current_outcome t (generation, outcome) =
@@ -227,7 +234,7 @@ let start ?(monotonic_now = monotonic_now) ?(unread = fun _ -> None)
     let (Logseq_db_worker.Config.Managed_sync { base_url }) = config.Logseq_db_worker.Config.target in
     let t =
       { session; unread; cognito; origin = base_url; load_binding; monotonic_now; wakeup; active = None
-      ; last_delivered = 0L; pending_expiration = None; credential_owner = None
+      ; last_delivered = 0L; last_target = None; pending_expiration = None; credential_owner = None
       ; worker_terminal = false; unsubscribe = ignore; stopped = false; outcomes = Queue.create ()
       }
     in
@@ -269,7 +276,8 @@ let task_scope t user_id (snapshot : Service.snapshot) =
   List.find_opt matching snapshot.resident_scopes
 ;;
 
-let reconcile_for_grant t delivery user_id (snapshot : Service.snapshot) =
+let reconcile_for_grant t (delivery : delivery) user_id (snapshot : Service.snapshot) =
+  t.last_target <- Option.map (fun id -> delivery.task_id, id) snapshot.selected_graph;
   let s = snapshot.startup in
   if needs_unlock snapshot
   then finish t delivery Unlock_required

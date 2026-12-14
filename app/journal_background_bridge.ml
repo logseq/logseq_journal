@@ -157,7 +157,10 @@ let record_background =
           writer := Some log;
           log
       in
-      Log.record ~over:log_finished log (Background_sync (task_id, event))
+      let graph_id =
+        Option.bind !controller (fun (_, t) -> Background.target_graph t ~task_id)
+      in
+      Log.record ~over:log_finished ?graph_id log (Background_sync (task_id, event))
 ;;
 
 let pump () =

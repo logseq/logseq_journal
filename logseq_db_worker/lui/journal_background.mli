@@ -39,6 +39,10 @@ val start
 
 val session : t -> Journal_worker_session.t
 
+(** The most recent target stays available for the native terminal log after
+    outcome consumption. Only its matching delivery can read it. *)
+val target_graph : t -> task_id:int64 -> Service.graph_id option
+
 (** Initial foreground-exit demand, based on the latest observed worker
     snapshot and live client phase. This reads memory without pumping the
     controller, verifying credentials, or producing a task outcome. *)
