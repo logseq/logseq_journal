@@ -692,3 +692,252 @@ module Share_inbox = struct
         Draft_store.sync_directory root;
         ignore (Draft_store.protect (fun () -> remove_consumed consumed))))
 end
+
+module Diagnostic_log = struct
+  module Error = Logseq_db_worker.Error
+
+  type event =
+    | Started
+    | Backgrounded
+    | Resumed
+    | Startup of Journal_startup.startup_phase
+    | Graph of Logseq_db_worker.graph_phase
+    | Sync of Graph_service.sync_phase
+    | Worker_error of Error.component * Error.code
+
+  type entry =
+    { timestamp : string
+    ; level : string
+    ; source : string
+    ; message : string
+    }
+  [@@deriving yojson]
+
+  type query = Latest | Day of string | Older of string * int
+
+  type page =
+    { days : string list
+    ; day : string
+    ; entries : entry list
+    ; older : query option
+    ; skipped : bool
+    ; incomplete : bool
+    }
+
+  type result = Empty | Unavailable | Page of page
+
+  let sync_phase_name : Graph_service.sync_phase -> string = function
+    | Offline -> "Offline"
+    | Connecting -> "Connecting"
+    | Pulling -> "Pulling"
+    | Submitting -> "Submitting"
+    | Current -> "Current"
+    | Paused -> "Paused"
+    | Failed -> "Failed"
+  ;;
+
+  let startup_phase_name : Journal_startup.startup_phase -> string = function
+    | Signed_out -> "Signed out"
+    | Loading_catalog -> "Loading catalog"
+    | Awaiting_selection -> "Awaiting selection"
+    | Restoring_local -> "Restoring local"
+    | Deleting_local -> "Deleting local copy"
+    | Bootstrapping -> "Bootstrapping"
+    | Awaiting_e2ee_password -> "Awaiting E2EE password"
+    | Ready -> "Ready"
+    | Failed -> "Failed"
+  ;;
+
+  let graph_phase_name : Logseq_db_worker.graph_phase -> string = function
+    | Graph_closed -> "Closed"
+    | Graph_opening -> "Opening"
+    | Graph_open -> "Open"
+    | Graph_closing -> "Closing"
+    | Graph_failed -> "Failed"
+  ;;
+
+  let describe = function
+    | Started -> "info", "Journal", "Started"
+    | Backgrounded -> "info", "Journal", "Entered background"
+    | Resumed -> "info", "Journal", "Returned to foreground"
+    | Startup phase ->
+      (if phase = Failed then "error" else "info"), "Startup", startup_phase_name phase
+    | Graph phase ->
+      (if phase = Graph_failed then "error" else "info"), "Graph", graph_phase_name phase
+    | Sync phase ->
+      (if phase = Failed then "error" else "info"), "Sync", sync_phase_name phase
+    | Worker_error (component, code) ->
+      "error", Error.component_string component, Error.code_string code
+  ;;
+
+  let date day =
+    Printf.sprintf "%04d-%02d-%02d" (day / 10000) (day / 100 mod 100) (day mod 100)
+  ;;
+
+  let parse_filename name =
+    try
+      Scanf.sscanf name "%4d-%2d-%2d.jsonl%!" (fun year month day ->
+        let value = year * 10000 + month * 100 + day in
+        if Journal_validation.is_journal_day value && name = date value ^ ".jsonl"
+        then Some value
+        else None)
+    with Scanf.Scan_failure _ | End_of_file | Failure _ -> None
+  ;;
+
+  let regular path =
+    try
+      let stat = Unix.lstat path in
+      stat.st_kind = S_REG && stat.st_uid = Unix.getuid () && stat.st_nlink = 1
+    with Unix.Unix_error (ENOENT, _, _) -> false
+  ;;
+
+  let prune directory today =
+    Draft_store.private_directory directory;
+    let today = Journal_calendar.days_from_civil today in
+    let days = ref [] in
+    Sys.readdir directory |> Array.iter (fun name ->
+      match parse_filename name with
+      | Some day when regular (Filename.concat directory name) ->
+        let age = today - Journal_calendar.days_from_civil day in
+        if age < 0 || age >= 7 then Unix.unlink (Filename.concat directory name)
+        else days := date day :: !days
+      | _ -> ());
+    List.sort (Fun.flip String.compare) !days
+  ;;
+
+  let append directory previous_day instant event =
+    let tm = Unix.localtime instant in
+    let day = Journal_calendar.day_of_tm tm in
+    if day <> !previous_day then (
+      ignore (prune directory day);
+      previous_day := day);
+    let timestamp =
+      Printf.sprintf "%sT%02d:%02d:%02d.%03d" (date day)
+        tm.tm_hour tm.tm_min tm.tm_sec (int_of_float (instant *. 1000.) mod 1000)
+    in
+    let level, source, message = describe event in
+    let line =
+      entry_to_yojson { timestamp; level; source; message }
+      |> Yojson.Safe.to_string
+    in
+    let path = Filename.concat directory (date day ^ ".jsonl") in
+    let create = if regular path then [] else [Unix.O_CREAT; O_EXCL] in
+    let fd = Unix.openfile path (O_RDWR :: O_APPEND :: O_CLOEXEC :: create) 0o600 in
+    Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
+      let length = Unix.lseek fd 0 SEEK_END in
+      let needs_separator =
+        length > 0 && (
+          ignore (Unix.lseek fd (-1) SEEK_END);
+          let last = Bytes.create 1 in
+          Unix.read fd last 0 1 = 1 && Bytes.get last 0 <> '\n')
+      in
+      let bytes = (if needs_separator then "\n" else "") ^ line ^ "\n" in
+      let length = String.length bytes in
+      if Unix.write_substring fd bytes 0 length <> length then raise (Sys_error "Short log write"))
+  ;;
+
+  let read_page path before =
+    In_channel.with_open_bin path (fun channel ->
+      let length = in_channel_length channel in
+      let limit = max 0 (min length before) in
+      let start = max 0 (limit - 16384) in
+      seek_in channel start;
+      let data = really_input_string channel (limit - start) in
+      let rec collect stop remaining entries skipped =
+        if stop = 0 || remaining = 0 then entries, start + stop, skipped
+        else
+          let last = if data.[stop - 1] = '\n' then stop - 1 else stop in
+          match String.rindex_from_opt data (last - 1) '\n' with
+          | None when start > 0 ->
+            if stop = String.length data then entries, start, true
+            else entries, start + stop, skipped
+          | previous ->
+            let first = Option.value previous ~default:(-1) + 1 in
+            let line = String.sub data first (last - first) in
+            let entry =
+              try entry_of_yojson (Yojson.Safe.from_string line) |> Result.to_option
+              with Yojson.Json_error _ -> None
+            in
+            match entry with
+            | Some entry when String.length entry.timestamp = 23 ->
+              collect first (remaining - 1) (entry :: entries) skipped
+            | _ -> collect first remaining entries true
+      in
+      let entries, offset, skipped = collect (String.length data) 40 [] false in
+      List.rev entries, offset, skipped)
+  ;;
+
+  let read directory query incomplete now =
+    let today = Journal_calendar.day_of_tm (Unix.localtime now) in
+    match prune directory today with
+    | [] -> if incomplete then Unavailable else Empty
+    | latest :: _ as days ->
+      let day, before =
+        match query with
+        | Latest -> latest, max_int
+        | Day day -> day, max_int
+        | Older (day, offset) -> day, offset
+      in
+      if not (List.mem day days) then Empty
+      else
+        let path = Filename.concat directory (day ^ ".jsonl") in
+        let entries, offset, skipped = read_page path before in
+        let older = if offset > 0 then Some (Older (day, offset)) else None in
+        Page { days; day; entries; older; skipped; incomplete }
+  ;;
+
+  type job = Write of float * event | Read of query * (result -> unit) | Stop
+
+  type t =
+    { clock : unit -> float
+    ; enqueue : job -> unit
+    ; thread : Thread.t
+    }
+
+  let create ~directory ~clock =
+    let directory = Filename.concat directory "Diagnostics" in
+    let pending = Queue.create () in
+    let mutex = Mutex.create () in
+    let ready = Condition.create () in
+    let incomplete = Atomic.make false in
+    let enqueue job =
+      Mutex.protect mutex (fun () ->
+        match job with
+        | Write _ when Queue.length pending >= 512 -> Atomic.set incomplete true
+        | _ ->
+          Queue.add job pending;
+          Condition.signal ready)
+    in
+    let take () =
+      Mutex.protect mutex (fun () ->
+        while Queue.is_empty pending do Condition.wait ready mutex done;
+        Queue.take pending)
+    in
+    let previous_day = ref 0 in
+    let rec work () =
+      match take () with
+      | Stop -> ()
+      | Write (instant, event) ->
+        (try append directory previous_day instant event
+         with Unix.Unix_error _ | Sys_error _ | Invalid_argument _ ->
+           previous_day := 0;
+           Atomic.set incomplete true);
+        work ()
+      | Read (query, reply) ->
+        let result =
+          try read directory query (Atomic.get incomplete) (clock ())
+          with Unix.Unix_error _ | Sys_error _ | Invalid_argument _ | End_of_file -> Unavailable
+        in
+        reply result;
+        work ()
+    in
+    { clock; enqueue; thread = Thread.create work () }
+  ;;
+
+  let record t event = t.enqueue (Write (t.clock (), event))
+  let load t query reply = t.enqueue (Read (query, reply))
+  let close t =
+    t.enqueue Stop;
+    Thread.join t.thread
+  ;;
+end

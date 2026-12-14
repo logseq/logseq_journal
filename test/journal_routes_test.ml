@@ -6652,6 +6652,44 @@ let test_restart_draft_store () =
 
 let () = test_restart_draft_store ()
 
+let test_daily_diagnostic_logs () =
+  let module Log = Journal_platform.Diagnostic_log in
+  let directory = Filename.temp_dir "journal-logs-" "" in
+  let logs = Filename.concat directory "Diagnostics" in
+  let file name = Filename.concat logs name in
+  let noon day =
+    fst (Unix.mktime { (Unix.localtime 0.) with tm_year = 126; tm_mon = 0;
+                                              tm_mday = day; tm_hour = 12 })
+  in
+  let now = ref (noon 1) in
+  let start () = Log.create ~directory ~clock:(fun () -> !now) in
+  Fun.protect
+    ~finally:(fun () ->
+      if Sys.file_exists logs then (
+        Array.iter (fun name -> Sys.remove (file name)) (Sys.readdir logs);
+        Sys.rmdir logs);
+      Sys.rmdir directory)
+    (fun () ->
+      let log = start () in
+      Log.record log Started;
+      now := noon 2;
+      Log.record log Backgrounded;
+      Log.close log;
+      assert (Sys.file_exists (file "2026-01-01.jsonl"));
+      now := noon 8;
+      let log = start () in
+      Log.record log Started;
+      Log.record log Resumed;
+      Log.close log;
+      assert (not (Sys.file_exists (file "2026-01-01.jsonl")));
+      assert (Sys.file_exists (file "2026-01-02.jsonl"));
+      let lines = In_channel.with_open_bin (file "2026-01-08.jsonl") In_channel.input_lines in
+      assert (List.length lines = 2);
+      List.iter (fun line -> ignore (Yojson.Safe.from_string line)) lines)
+;;
+
+let () = test_daily_diagnostic_logs ()
+
 let test_serial_draft_writer () =
   let module S=Journal_platform.Draft_store in
   let root=Filename.temp_file "journal-writer-test-" "" in

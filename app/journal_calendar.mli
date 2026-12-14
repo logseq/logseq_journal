@@ -21,6 +21,8 @@ module Sampler : sig
 end
 
 val error_message : error -> string
+val day_of_tm : Unix.tm -> int
+val days_from_civil : int -> int
 val instant_unix_ms : t -> int64
 val local_day : t -> int
 val local_minute_of_day : t -> int
