@@ -337,8 +337,15 @@ let create ~directory ~clock =
     t
 ;;
 
-let record ?(over = ignore) t event =
+let record ?(over = ignore) ?graph_id t event =
   let log source level message =
+    let message =
+      match graph_id with
+      | None -> message
+      | Some id ->
+        let uuid = Logseq_db_types.Graph_types.Uuid.to_string id in
+        Printf.sprintf "[graph-<%s>] %s" (String.sub uuid (String.length uuid - 4) 4) message
+    in
     t.reporter.report source level ~over ignore (fun m -> m "%s" message)
   in
   let status failed = if failed then Logs.Error else Logs.Info in
