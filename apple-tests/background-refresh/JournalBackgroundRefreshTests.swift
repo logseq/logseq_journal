@@ -38,6 +38,7 @@ import Synchronization
     await identifiesDeliveriesAndReconcilesTheirNextWake()
     await reconcilesFailedDeliveries()
     try await cancelsPendingDemandBeforeCompletion()
+    try await deliveryFencesForegroundExitLookup()
     try await expirationFencesPendingLookup()
     print("Journal background refresh scheduling and delivery checks passed")
   }
@@ -314,6 +315,36 @@ import Synchronization
       precondition(scheduler.pending == nil && scheduler.submissions == [earliest],
         "A lookup already in flight must not rearm cancelled demand")
     }
+  }
+
+  @MainActor static func deliveryFencesForegroundExitLookup() async throws {
+    let scheduler = Scheduler()
+    let consumed = Date.distantPast
+    let requested = Date(timeIntervalSince1970: 2_000_000_000)
+    let worker = AsyncStream<CheckedContinuation<JournalBackgroundRefresh.Outcome, Never>>.makeStream()
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
+      await withCheckedContinuation { worker.continuation.yield($0) }
+    }, onSystemExpiration: { _ in .at(requested.addingTimeInterval(60)) })
+    try await refresh.request(earliestBeginDate: consumed)
+
+    var expire: (@Sendable () -> Void)?
+    let results = AsyncStream<(Bool, Date?)>.makeStream()
+    scheduler.lookup = {
+      scheduler.cancel()
+      refresh.receive(installExpirationHandler: { expire = $0 }, acknowledge: {
+        results.continuation.yield(($0, scheduler.pending))
+      })
+    }
+    try await refresh.request(earliestBeginDate: requested)
+    scheduler.lookup = nil
+    var starts = worker.stream.makeAsyncIterator()
+    let finish = await starts.next()!
+    precondition(scheduler.pending == nil, "A consumed lookup must not submit during delivery")
+    expire?()
+    var completions = results.stream.makeAsyncIterator()
+    let (success, pending) = await completions.next()!
+    precondition(!success && pending == requested, "Expiration must rearm outstanding demand before acknowledging")
+    finish.resume(returning: .unavailable)
   }
 
   @MainActor static func expirationFencesPendingLookup() async throws {

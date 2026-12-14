@@ -210,12 +210,13 @@ final class JournalBackgroundRefreshRun: Sendable {
     lastTaskID += 1
     let run = JournalBackgroundRefreshRun(acknowledge: acknowledge)
     let context = TaskContext(taskID: lastTaskID, run: run)
+    demand = UUID()
+    if let date = knownPending, date <= Date() { knownPending = nil }
     guard !revoked, let execute, activeRun == nil else {
       installExpirationHandler {}
       run.complete(success: false)
       return
     }
-    if let date = knownPending, date <= Date() { knownPending = nil }
     guard executorCount < 2 else {
       installExpirationHandler {}
       run.complete(success: false) {
