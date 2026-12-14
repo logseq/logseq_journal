@@ -1627,11 +1627,18 @@ let insert_bot_follow_up_with_status ~reopen database =
     ; add "block/name" (J.String (String.lowercase_ascii name))
     ] in
   let task = T.mutation_uuid 7808 in
-  let result uuid author =
+  let result uuid author link_id =
     let add = T.status_add (T.status_lookup uuid) in
-    [ add "block/title" (J.String ("[[" ^ Graph.Uuid.to_string task ^ "]] Review complete"))
-    ; add "block/refs" (J.String "task")
+    let link = T.status_add (J.String ("link-" ^ author)) in
+    [ add "block/title" (J.String "Review complete")
     ; add "logseq.property/created-by-ref" (J.String author)
+    ; link "block/uuid" (J.Uuid (Graph.Uuid.to_string (T.mutation_uuid link_id)))
+    ; link "block/parent" (T.status_lookup uuid)
+    ; link "block/page" (T.status_lookup T.page_uuid)
+    ; link "block/order" (J.String "a0")
+    ; link "block/title" (J.String ("Scheduled task: [[" ^ Graph.Uuid.to_string task ^ "]]"))
+    ; link "block/refs" (J.String "task")
+    ; link "logseq.property/created-by-ref" (J.String author)
     ] in
   T.apply_test_transaction database ~cursor:2
     (page_fields "bot-tag" bot_tag "Bot" @ page_fields "bot" bot "Review"
@@ -1651,8 +1658,8 @@ let insert_bot_follow_up_with_status ~reopen database =
        ; T.status_add (J.String "task") "logseq.property/scheduled" (J.Int 1793552400000)
        ; T.status_add (T.status_lookup T.page_uuid) "block/journal-day" (J.Int 20261101)
        ]
-     @ result T.authoritative_block_uuid "bot"
-     @ result T.reference_source_uuid "other");
+     @ result T.authoritative_block_uuid "bot" 7813
+     @ result T.reference_source_uuid "other" 7814);
   ignore (T.commit_mutation database ~expected:(T.empty_precondition ~behavior) ~behavior
     (Append_journal {mutation_id=T.mutation_uuid 7804;page;title="2026-11-02";journal_day=20261102;
       root={uuid=root;title="Review request";task_status=None;bot_page=Some bot;children=Rrbvec.empty}}));
