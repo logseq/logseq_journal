@@ -208,12 +208,15 @@ module JournalRelease
       File.rename(current_dir, destination)
       inputs_path = File.join(destination, 'prepared/release-inputs.json')
       if File.file?(inputs_path)
-        inputs = JSON.parse(File.read(inputs_path))
-        manifest_path = inputs['manifest_path'].to_s
-        if manifest_path.start_with?(current_dir + '/')
-          inputs['manifest_path'] = destination + manifest_path.delete_prefix(current_dir)
-          File.write(inputs_path, JSON.pretty_generate(inputs) + "
-", perm: 0o600)
+        begin
+          inputs = JSON.parse(File.read(inputs_path))
+          manifest_path = inputs['manifest_path'].to_s
+          if manifest_path.start_with?(current_dir + '/')
+            inputs['manifest_path'] = destination + manifest_path.delete_prefix(current_dir)
+            File.write(inputs_path, JSON.pretty_generate(inputs) + "\n", perm: 0o600)
+          end
+        rescue SystemCallError, JSON::ParserError, TypeError => error
+          warn "preserved unreadable rotated release inputs: #{error.message}"
         end
       end
       destination
