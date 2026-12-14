@@ -26,14 +26,16 @@ let sync_phase_name = Log.sync_phase_name
 let startup_phase_name = Log.startup_phase_name
 let graph_phase_name = Log.graph_phase_name
 
+let phases ~snapshot ~graph =
+  match snapshot with
+  | None -> "Not available", "Not available"
+  | Some (snapshot : Graph_service.snapshot) ->
+    let startup = Journal_startup.derive ~snapshot ~graph in
+    sync_phase_name snapshot.sync_phase, startup_phase_name startup.phase
+;;
+
 let phase_rows ~snapshot ~(graph : Logseq_db_worker.graph_state) =
-  let sync, startup =
-    match snapshot with
-    | None -> "Not available", "Not available"
-    | Some snapshot ->
-      let startup = Journal_startup.derive ~snapshot ~graph in
-      sync_phase_name snapshot.sync_phase, startup_phase_name startup.phase
-  in
+  let sync, startup = phases ~snapshot ~graph in
   [ "Sync phase", sync; "Startup phase", startup; "Graph phase", graph_phase_name graph.phase ]
 ;;
 
@@ -118,25 +120,6 @@ let section title rows =
 
 let metric (label, value) = Presentation.labeled label (V.text value)
 
-let phases ~snapshot ~(graph : Logseq_db_worker.graph_state) ~on_logs =
-  let status =
-    match snapshot with
-    | None ->
-      [ "Sync and startup", "Not available"; "Graph phase", graph_phase_name graph.phase ]
-    | Some _ -> phase_rows ~snapshot ~graph
-  in
-  let logs =
-    V.Navigation_link.create
-      ~activation_id:"journal-diagnostics-logs"
-      ~on_activate:on_logs
-      ~label:(V.label ~title:(V.text "Logs") ~icon:(V.symbol ~name:"doc.text" ()) ())
-      ()
-    |> V.frame ~min_height:44.
-    |> V.with_test_id (Ui.Test_id.string "journal-diagnostics-logs")
-  in
-  Presentation.section "Phases" (List.map metric status @ [ logs ])
-;;
-
 let overlay_db admission =
   let rows =
     match (admission : Admission_refresh.observation) with
@@ -189,8 +172,71 @@ let attachment_transfers ~(graph : Logseq_db_worker.graph_state) ~offline ~uploa
   section "Attachment transfers" (downloads @ uploads)
 ;;
 
+module Native = struct
+  type overview =
+    { sync : string
+    ; startup : string
+    ; graph : string
+    ; pending : int option
+    ; hasProblems : bool
+    ; hasTransfers : bool
+    ; uploadCount : int
+    }
+  [@@deriving to_yojson]
+
+  type logs =
+    { day : string option
+    ; days : string list
+    ; text : string
+    ; notices : string list
+    ; older : bool
+    ; loading : bool
+    }
+  [@@deriving to_yojson]
+
+  type props =
+    { mode : string
+    ; overview : overview option
+    ; logs : logs option
+    }
+  [@@deriving to_yojson]
+
+  let chrome =
+    Ui.Native_widget.Extension.create
+      ~kind_id:(Journal_ids.Native_widget.Kind_id.of_int 2103)
+      ~encode_props:(fun props ->
+        props_to_yojson props |> Yojson.Safe.to_string |> Bytes.of_string)
+      ~decode_event:(fun ~event_id bytes ->
+        match Journal_ids.Native_widget.Event_id.to_int event_id, Bytes.to_string bytes with
+        | 1, "overview" -> Ok `Overview
+        | 1, "logs" -> Ok `Logs
+        | 1, "older" -> Ok `Older
+        | 1, day when String.length day = 10 -> Ok (`Day day)
+        | _ -> Error "Unknown diagnostics event")
+      ()
+  ;;
+end
+
+let page ~overview ~logs ~children ~on_event ~on_close ~on_refresh =
+  let button id placement title icon on_press =
+    V.button ~style:Plain ~on_press
+      ~child:(V.label ~title:(V.text title) ~icon:(V.symbol ~name:icon ()) ()) ()
+    |> V.with_test_id (Ui.Test_id.string id)
+    |> V.Toolbar.item ~key:(Ui.Key.string id) ~placement
+  in
+  let id = if Option.is_some logs then "journal-logs-page" else "journal-diagnostics-dialog-page" in
+  Ui.Native_widget.widget Native.chrome
+    ~props:{ mode = "diagnostics"; overview; logs } ~on_event ~children ()
+  |> V.Body.static
+  |> V.Body.toolbar ~items:
+       [ button "journal-diagnostics-close" Cancellation_action "Close" "xmark" on_close
+       ; button "journal-log-refresh" Primary_action "Refresh" "arrow.clockwise" on_refresh
+       ]
+  |> V.Body.with_test_id (Ui.Test_id.string id)
+;;
+
 let view { snapshot; graph; admission; diagnostics; application_errors; offline; uploads }
-      ~on_retry ~on_logs ~on_close =
+      ~on_retry ~on_logs ~on_refresh ~on_close =
   let errors, details =
     match diagnostics with
     | None -> [], []
@@ -217,85 +263,72 @@ let view { snapshot; graph; admission; diagnostics; application_errors; offline;
        | [] -> []
        | rows -> [ section "Application errors" (List.map detail rows) ])
   in
-  Presentation.form
-    ([ phases ~snapshot ~graph ~on_logs ]
-     @ problems
-     @ List.map group_section details
-     @ [ overlay_db admission
-       ; attachment_transfers ~graph ~offline ~uploads ~on_retry
-       ; section "Worker" (List.map detail (worker_rows graph))
-       ])
-  |> Presentation.dismiss_toolbar
-       ~test_id:"journal-diagnostics-close"
-       ~on_close
-  |> V.Body.with_test_id (Ui.Test_id.string "journal-diagnostics-dialog-page")
-;;
-
-let log_day_picker (page : Log.page) ~on_load =
-  let choices = List.mapi (fun index day -> Int64.of_int (index + 1), day) page.days in
-  let on_select = Ui.Event.Handler.create (function
-    | Ui.Event.Payload.Int64 id ->
-      Option.iter (fun day -> on_load (Log.Day day)) (List.assoc_opt id choices)
-    | _ -> ())
+  let sync, startup = phases ~snapshot ~graph in
+  let pending =
+    match admission with
+    | Available inspection when inspection.active_records > 0 -> Some inspection.active_records
+    | _ -> None
   in
-  let items =
-    List.map (fun (id, day) ->
-      V.Menu.action ~id ~title:day ?icon:(if day = page.day then Some "checkmark.circle" else None) ())
-      choices
+  let overview : Native.overview =
+    { sync; startup; graph = graph_phase_name graph.phase; pending
+    ; hasProblems = problems <> []
+    ; hasTransfers = Option.is_some offline || uploads <> []
+    ; uploadCount = List.length uploads
+    }
   in
-  V.buttons
-    ~actions:
-      [ V.buttons_menu_action ~label:("Log date, " ^ page.day) ~icon:"calendar"
-          ~text:page.day ~on_select items ]
-    ()
-  |> V.with_test_id (Ui.Test_id.string "journal-log-date")
+  let details =
+    List.map group_section details
+    @ [ overlay_db admission; section "Worker" (List.map detail (worker_rows graph)) ]
+  in
+  let children =
+    [ V.column ~spacing:12. ~alignment:Leading problems
+    ; attachment_transfers ~graph ~offline ~uploads ~on_retry
+    ; V.column ~spacing:12. ~alignment:Leading details
+    ]
+  in
+  page ~overview:(Some overview) ~logs:None ~children ~on_close ~on_refresh
+    ~on_event:(function `Logs -> on_logs () | _ -> ())
 ;;
 
-let log_entry (entry : Log.entry) =
-  let time = String.sub entry.timestamp 11 12 in
-  let source = V.text ~style:(Ui.Style.Text_style.create ~font_weight:Semi_bold ()) entry.source in
-  let level = if entry.level = "error" then [ V.text "Error" ] else [] in
-  let heading = V.row ~spacing:8. (level @ [ source; V.spacer (); secondary time ]) in
-  V.column ~alignment:Leading ~spacing:4.
-    [ heading; V.text entry.message |> V.text_selection ~enabled:true ]
+let log_line (entry : Log.entry) =
+  Printf.sprintf "%s %-5s %-7s %s"
+    (String.sub entry.timestamp 11 8) (String.uppercase_ascii entry.level) entry.source entry.message
 ;;
 
-let logs result ~on_load ~on_back =
-  let load query = Ui.Event.Handler.create (fun _ -> on_load query) in
-  let refresh =
+let logs result ~on_load ~on_back ~on_close =
+  let empty : Native.logs =
+    { day = None; days = []; text = ""; notices = []; older = false; loading = false }
+  in
+  let logs, older =
     match result with
-    | Some (Log.Page page) when List.nth_opt page.days 0 <> Some page.day -> Log.Day page.day
+    | None -> { empty with loading = true }, None
+    | Some Log.Unavailable ->
+      { empty with notices = [ "Could not read logs. Tap Refresh to try again." ] }, None
+    | Some Log.Empty -> { empty with notices = [ "No logs available for the last 7 days." ] }, None
+    | Some (Log.Page page) ->
+      let notice show message = if show then Some message else None in
+      let notices = List.filter_map Fun.id
+          [ notice page.incomplete "Some events could not be saved."
+          ; notice page.skipped "Some damaged entries were skipped."
+          ; notice (page.entries = [] && not page.skipped) "No entries on this date."
+          ]
+      in
+      { Native.day = Some page.day; days = page.days; notices; loading = false
+      ; text = String.concat "\n" (List.map log_line page.entries)
+      ; older = Option.is_some page.older
+      }, page.older
+  in
+  let refresh =
+    match logs.day with
+    | Some day when List.nth_opt logs.days 0 <> Some day -> Log.Day day
     | _ -> Log.Latest
   in
-  let content =
-    match result with
-    | None -> [ V.loading ~message:"Loading logs…" () ]
-    | Some Log.Unavailable -> [ V.text "Could not read logs. Tap Refresh to try again." ]
-    | Some Log.Empty -> [ V.text "No logs available for the last 7 days." ]
-    | Some (Log.Page page) ->
-      let notice show message = if show then [ secondary message ] else [] in
-      [ V.row [ log_day_picker page ~on_load; V.spacer (); secondary "Last 7 days" ] ]
-      @ notice page.incomplete "Some events could not be saved."
-      @ notice page.skipped "Some damaged entries were skipped."
-      @ notice (page.entries = [] && not page.skipped) "No entries on this date."
-      @ List.map log_entry page.entries
-      @ (match page.older with
-         | None -> []
-         | Some query ->
-           [ V.button ~on_press:(load query) ~child:(V.text "Older entries") ()
-             |> V.with_test_id (Ui.Test_id.string "journal-log-older") ])
+  let on_event = function
+    | `Overview -> on_back ()
+    | `Day day when List.mem day logs.days -> on_load (Log.Day day)
+    | `Older -> Option.iter on_load older
+    | _ -> ()
   in
-  let toolbar_button id placement title icon on_press =
-    V.button ~style:Plain ~on_press
-      ~child:(V.label ~title:(V.text title) ~icon:(V.symbol ~name:icon ()) ()) ()
-    |> V.with_test_id (Ui.Test_id.string id)
-    |> V.Toolbar.item ~key:(Ui.Key.string id) ~placement
-  in
-  Presentation.form content
-  |> V.Body.toolbar
-       ~items:
-         [ toolbar_button "journal-log-back" Cancellation_action "Diagnostics" "chevron.left" on_back
-         ; toolbar_button "journal-log-refresh" Primary_action "Refresh" "arrow.clockwise" (load refresh)
-         ]
-  |> V.Body.with_test_id (Ui.Test_id.string "journal-logs-page")
+  page ~overview:None ~logs:(Some logs) ~children:[] ~on_event ~on_close
+    ~on_refresh:(Ui.Event.Handler.create (fun _ -> on_load refresh))
 ;;

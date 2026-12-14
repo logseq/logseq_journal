@@ -3677,7 +3677,8 @@ let diagnostics_page ?(errors = []) ~snapshot ~(graph : Logseq_db_worker.graph_s
     }
     ~on_retry:(fun operation ->
       bind_action dispatch (Retry_attachment_upload (graph.generation, operation)))
-    ~on_logs:(bind_action dispatch (Load_logs Latest))
+    ~on_logs:(fun () -> dispatch.send (Load_logs Latest))
+    ~on_refresh:(bind_action dispatch Open_diagnostics)
     ~on_close:(bind_action dispatch Close_diagnostics)
 ;;
 
@@ -8334,13 +8335,14 @@ let start
         | _ -> state)
     | Open_diagnostics ->
       set_state_and_effect (fun state ->
+        let graph : Admission_refresh.graph_status =
+          { graph_generation = state.graph_state.generation
+          ; graph_open = (state.graph_state.phase = Graph_open)
+          }
+        in
         let transition =
-          Admission_refresh.step
-            state.admission_refresh
-            (Opened
-               { graph_generation = state.graph_state.generation
-               ; graph_open = (state.graph_state.phase = Graph_open)
-               })
+          Admission_refresh.step state.admission_refresh
+            (if state.modal = Diagnostics then Refresh_requested graph else Opened graph)
         in
         ( { state with modal = Diagnostics; admission_refresh = transition.next }
         , run_admission_effects set_state_and_effect transition.effects ))
@@ -9860,7 +9862,8 @@ let start
         let result = match modal with Logs page -> Some page | _ -> None in
         Some (Journal_diagnostics_view.logs result
                 ~on_load:(fun query -> dispatch.send (Load_logs query))
-                ~on_back:(bind_action dispatch Back_to_diagnostics))
+                ~on_back:(fun () -> dispatch.send Back_to_diagnostics)
+                ~on_close:(bind_action dispatch Close_diagnostics))
       | Diagnostics ->
         let offline =
           match state.asset_offline with
@@ -9902,8 +9905,7 @@ let start
       | Append_sheet -> "Append"
       | Status_sheet _ -> "Set status"
       | Cache_reset_confirmation _ -> "Delete local graph copy?"
-      | Diagnostics -> "Diagnostics"
-      | Loading_logs _ | Logs _ -> "Logs"
+      | Diagnostics | Loading_logs _ | Logs _ -> "Diagnostics"
       | Error_info -> "Error info"
     in
     let modal =

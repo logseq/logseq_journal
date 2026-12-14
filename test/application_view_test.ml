@@ -2426,7 +2426,8 @@ let run_favorites_native_visibility
              (find "accessibility-identifier" "journal-diagnostics-close"))))) malformed_native_event;
        if check_pending_changes || check_import_recovery then (
          dispatch (Lui_protocol.Press (Option.get (find "text" "Diagnostics")));
-         wait "original Diagnostics opens" (fun () -> Option.is_some(find "text" "Phases"));
+         wait "Diagnostics opens" (fun () ->
+           Option.is_some (find "accessibility-identifier" "journal-diagnostics-dialog-page"));
          Alcotest.(check bool) "refactor keeps the original Diagnostics sections" true
            (Option.is_none(find "text" "Pending local changes")
             && Option.is_none(find "text" "Recorded attachment inputs"));

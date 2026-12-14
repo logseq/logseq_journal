@@ -229,7 +229,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
 @MainActor enum JournalChrome {
   private enum Mode: String, Decodable {
-    case page, header, detail, unlock, startup
+    case page, header, detail, unlock, startup, diagnostics
     case graphPages = "graph-pages"
     case timelineHost = "timeline-host"
     case timelineInteraction = "timeline-interaction"
@@ -374,6 +374,8 @@ struct JournalSheetDismissButton: SwiftUI.View {
 
   private struct Properties: Decodable {
     let mode: Mode
+    let overview: JournalDiagnostics.Overview?
+    let logs: JournalDiagnostics.Logs?
     let title: String?
     let connecting: Bool?
     let controls: Bool?
@@ -1970,6 +1972,12 @@ struct JournalSheetDismissButton: SwiftUI.View {
     var body: some SwiftUI.View {
       let properties = self.properties
       switch properties?.mode {
+      case .diagnostics:
+        if let properties {
+          JournalDiagnostics(
+            overview: properties.overview, logs: properties.logs, child: child,
+            send: { JournalExtensions.emit(context: context, payload: Data($0.utf8)) })
+        }
       case .graphPages:
         if let properties {
           #if os(iOS)
