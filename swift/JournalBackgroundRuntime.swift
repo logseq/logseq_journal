@@ -21,6 +21,7 @@ private func journalOCamlBackgroundWakeDelay() -> Int32
 @_silgen_name("journal_ocaml_background_log")
 private func journalOCamlBackgroundLog(
   _ directory: UnsafePointer<CChar>, _ taskID: Int64, _ code: Int32, _ detail: Int32,
+  _ executorStartMS: Int32, _ mainDelayMS: Int32, _ lowPower: Int32, _ thermal: Int32,
   _ finished: WakeupCallback)
 
 private let logWrites = DispatchGroup()
@@ -58,17 +59,29 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
   static func record(_ id: UInt64, _ event: JournalBackgroundRefresh.Event) {
     let code: Int32
     var detail: Int32 = -1
+    var executorStartMS: Int32 = -1
+    var mainDelayMS: Int32 = -1
+    var device: ProcessInfo?
     switch event {
-    case .triggered: code = -1
+    case .triggered:
+      code = -1
+      device = .processInfo
     case .revoked: code = -2
-    case .expired: code = -3
+    case .expired(let elapsed, let start, let delay):
+      code = -3
+      detail = elapsed
+      executorStartMS = start ?? -1
+      mainDelayMS = delay
+      device = .processInfo
     case .busy: code = -4
     case .overloaded: code = -5
     case .unavailable: code = -6
     case .invalidConfiguration: code = -7
     case .startupUnavailable: code = -8
     case .deliveryRejected: code = -9
-    case .submitted: code = -10
+    case .submitted(let seconds):
+      code = -10
+      detail = seconds
     case .submissionFailed(let error):
       code = -11
       detail = error
@@ -78,9 +91,12 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
       code = reason
       detail = seconds
     }
+    let lowPower: Int32 = device.map { $0.isLowPowerModeEnabled ? 1 : 0 } ?? -1
+    let thermal = device.map { Int32(clamping: $0.thermalState.rawValue) } ?? -1
     logWrites.enter()
     logDirectory.withCString {
-      journalOCamlBackgroundLog($0, Int64(bitPattern: id), code, detail, logWriteFinished)
+      journalOCamlBackgroundLog($0, Int64(bitPattern: id), code, detail,
+        executorStartMS, mainDelayMS, lowPower, thermal, logWriteFinished)
     }
   }
   #endif

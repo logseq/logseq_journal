@@ -68,10 +68,16 @@ int32_t journal_ocaml_background_wake_delay(void);
 /* Main thread, including before headless startup. Task zero denotes scheduler
    events. Positive codes preserve journal_background_reason and its wake delay,
    negative codes describe native events. For submission failure, detail is the
-   BGTaskScheduler error code. Supply one process-wide, thread-safe callback
+   BGTaskScheduler error code, for submission the earliest delay in seconds.
+   Expiration detail is elapsed ms from delivery to callback. Executor start
+   is relative to delivery (-1 if not started at callback), main delay is
+   relative to callback. Trigger and expiration sample low power (0/1) and
+   NSProcessInfoThermalState. Unused fields are -1.
+   Supply one process-wide, thread-safe callback
    for all writes. It runs once per attempt, including on failure. */
 void journal_ocaml_background_log(
     const char *directory, int64_t task_id, int32_t code, int32_t detail,
+    int32_t executor_start_ms, int32_t main_delay_ms, int32_t low_power, int32_t thermal,
     journal_background_wakeup_callback finished);
 
 #endif

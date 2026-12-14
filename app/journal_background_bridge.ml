@@ -118,18 +118,23 @@ let reason_code : Background.reason -> int = function
   | Local_restore_failed -> 12
 ;;
 
-let background_event code detail : Journal_diagnostic_log.background_event option =
+let background_event task_id code detail executor_start_ms main_delay_ms power_mode thermal
+    : Journal_diagnostic_log.background_event option =
+  let device : Journal_diagnostic_log.device_state = { low_power = (power_mode = 1); thermal } in
   match code with
-  | -1 -> Some Triggered
+  | -1 -> Some (Triggered device)
   | -2 -> Some Revoked
-  | -3 -> Some Expired
+  | -3 ->
+    let progress = Option.bind !controller (fun (_, t) -> Background.active_progress t ~task_id) in
+    let executor_start_ms = if executor_start_ms < 0 then None else Some executor_start_ms in
+    Some (Expired { elapsed_ms = detail; executor_start_ms; main_delay_ms; device; progress })
   | -4 -> Some Busy
   | -5 -> Some Overloaded
   | -6 -> Some Unavailable_executor
   | -7 -> Some Invalid_configuration
   | -8 -> Some Startup_unavailable
   | -9 -> Some Delivery_rejected
-  | -10 -> Some Submitted
+  | -10 -> Some (Submitted detail)
   | -11 -> Some (Submission_failed detail)
   | -12 -> Some Registration_failed
   | -13 -> Some No_wake
@@ -145,8 +150,8 @@ let background_event code detail : Journal_diagnostic_log.background_event optio
 let record_background =
   let module Log = Journal_diagnostic_log in
   let writer = ref None in
-  fun directory task_id code detail ->
-    match background_event code detail with
+  fun directory task_id code detail executor_start_ms main_delay_ms low_power thermal ->
+    match background_event task_id code detail executor_start_ms main_delay_ms low_power thermal with
     | None -> log_finished ()
     | Some event ->
       let log =

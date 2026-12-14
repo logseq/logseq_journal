@@ -1,17 +1,25 @@
 module Graph_service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
 module Error = Logseq_db_worker.Error
 
+type device_state = { low_power : bool; thermal : int }
+
 type background_event =
-  | Triggered
+  | Triggered of device_state
   | Revoked
-  | Expired
+  | Expired of
+      { elapsed_ms : int
+      ; executor_start_ms : int option
+      ; main_delay_ms : int
+      ; device : device_state
+      ; progress : (Logseq_db_worker_lui.Journal_background.stage * int) option
+      }
   | Busy
   | Overloaded
   | Unavailable_executor
   | Invalid_configuration
   | Startup_unavailable
   | Delivery_rejected
-  | Submitted
+  | Submitted of int
   | Submission_failed of int
   | Registration_failed
   | No_wake
@@ -85,17 +93,54 @@ let sync = Logs.Src.create "Sync"
 let worker = Logs.Src.create "Worker"
 let background = Logs.Src.create "BackgroundSync"
 
+let device_state { low_power; thermal } =
+  let thermal =
+    match thermal with
+    | 0 -> "nominal"
+    | 1 -> "fair"
+    | 2 -> "serious"
+    | 3 -> "critical"
+    | _ -> "unknown"
+  in
+  Printf.sprintf "low power: %s · thermal: %s" (if low_power then "on" else "off") thermal
+;;
+
+let progress_message = function
+  | None -> "no active OCaml delivery"
+  | Some (stage, remaining) ->
+    let stage =
+      match (stage : Logseq_db_worker_lui.Journal_background.stage) with
+      | Checking_account -> "checking account"
+      | Restoring_graph -> "restoring graph"
+      | Reconciling_account -> "reconciling account"
+      | Syncing None -> "sync granted"
+      | Syncing (Some phase) -> "sync " ^ sync_phase_name phase
+      | Updating_unread -> "updating unread"
+    in
+    Printf.sprintf "last stage: %s · Journal deadline in %dms" stage remaining
+;;
+
 let background_message = function
-  | Triggered -> Logs.Info, "Triggered"
+  | Triggered device -> Logs.Info, "Triggered · " ^ device_state device
   | Revoked -> Logs.Warning, "Cancelled: revoked"
-  | Expired -> Logs.Error, "Failed: iOS expired the task"
+  | Expired { elapsed_ms; executor_start_ms; main_delay_ms; device; progress } ->
+    let start =
+      match executor_start_ms with
+      | None -> "not started at callback"
+      | Some ms -> Printf.sprintf "+%dms" ms
+    in
+    Logs.Error,
+    Printf.sprintf
+      "Failed: iOS expired the task · callback at +%dms · executor: %s · main wait: %dms · %s · %s"
+      elapsed_ms start main_delay_ms (progress_message progress) (device_state device)
   | Busy -> Logs.Warning, "Skipped: another refresh is active"
   | Overloaded -> Logs.Warning, "Skipped: executor limit reached"
   | Unavailable_executor -> Logs.Error, "Failed: executor unavailable"
   | Invalid_configuration -> Logs.Error, "Failed: invalid startup configuration"
   | Startup_unavailable -> Logs.Error, "Failed: headless startup unavailable"
   | Delivery_rejected -> Logs.Error, "Failed: delivery rejected"
-  | Submitted -> Logs.Info, "Wake request submitted"
+  | Submitted seconds ->
+    Logs.Info, Printf.sprintf "Wake request submitted · earliest in %ds" seconds
   | Submission_failed code ->
     let reason =
       match code with

@@ -43,6 +43,17 @@ val session : t -> Journal_worker_session.t
     outcome consumption. Only its matching delivery can read it. *)
 val target_graph : t -> task_id:int64 -> Service.graph_id option
 
+type stage =
+  | Checking_account
+  | Restoring_graph
+  | Reconciling_account
+  | Syncing of Service.sync_phase option
+  | Updating_unread
+
+(** Last observed stage and milliseconds left until Journal's soft deadline
+    for this live delivery. Reads the current snapshot without pumping. *)
+val active_progress : t -> task_id:int64 -> (stage * int) option
+
 (** Initial foreground-exit demand, based on the latest observed worker
     snapshot and live client phase. This reads memory without pumping the
     controller, verifying credentials, or producing a task outcome. *)

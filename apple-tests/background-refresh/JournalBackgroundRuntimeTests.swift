@@ -228,7 +228,12 @@ enum JournalNativeServices {
     switch signal {
     case .complete: expected = .outcome(reason: 1, delay: 317)
     case .revoke: expected = .revoked
-    default: expected = .expired
+    default:
+      guard case .expired(let elapsed, let executorStart?, let mainDelay) = events.last else {
+        preconditionFailure("The delivered task must report expiration timing")
+      }
+      precondition(executorStart >= 0 && executorStart <= elapsed && mainDelay >= 0)
+      expected = .expired(elapsedMS: elapsed, executorStartMS: executorStart, mainDelayMS: mainDelay)
     }
     precondition(events == [.triggered, expected], "A late outcome must not replace the winning result")
   }
