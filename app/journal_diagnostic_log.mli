@@ -1,14 +1,22 @@
+type device_state = { low_power : bool; thermal : int }
+
 type background_event =
-  | Triggered
+  | Triggered of device_state
   | Revoked
-  | Expired
+  | Expired of
+      { elapsed_ms : int
+      ; executor_start_ms : int option
+      ; main_delay_ms : int
+      ; device : device_state
+      ; progress : (Logseq_db_worker_lui.Journal_background.stage * int) option
+      }
   | Busy
   | Overloaded
   | Unavailable_executor
   | Invalid_configuration
   | Startup_unavailable
   | Delivery_rejected
-  | Submitted
+  | Submitted of int
   | Submission_failed of int
   | Registration_failed
   | No_wake

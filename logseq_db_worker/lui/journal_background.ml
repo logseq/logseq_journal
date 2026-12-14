@@ -276,6 +276,37 @@ let task_scope t user_id (snapshot : Service.snapshot) =
   List.find_opt matching snapshot.resident_scopes
 ;;
 
+type stage =
+  | Checking_account
+  | Restoring_graph
+  | Reconciling_account
+  | Syncing of Service.sync_phase option
+  | Updating_unread
+
+let active_progress t ~task_id =
+  match t.active with
+  | Some delivery when delivery.task_id = task_id ->
+    let stage =
+      match delivery.phase with
+      | Verifying _ -> Checking_account
+      | Restoring _ -> Restoring_graph
+      | Reconciling _ -> Reconciling_account
+      | Granted task ->
+        let phase =
+          match Session.manager t.session with
+          | Some { snapshot; _ }
+            when task_scope t task.graph.account.user_id snapshot = Some task.graph ->
+            Some snapshot.sync_phase
+          | _ -> None
+        in
+        Syncing phase
+      | Reading_unread _ -> Updating_unread
+    in
+    let remaining = max 0. (delivery.soft_deadline -. t.monotonic_now ()) in
+    Some (stage, int_of_float (remaining *. 1000.))
+  | _ -> None
+;;
+
 let reconcile_for_grant t (delivery : delivery) user_id (snapshot : Service.snapshot) =
   t.last_target <- Option.map (fun id -> delivery.task_id, id) snapshot.selected_graph;
   let s = snapshot.startup in

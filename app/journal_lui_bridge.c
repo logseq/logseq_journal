@@ -216,6 +216,7 @@ CAMLprim value journal_ml_background_log_finished(value unit) {
 
 LUI_EXPORT void journal_ocaml_background_log(
     const char *directory, int64_t task_id, int32_t code, int32_t detail,
+    int32_t executor_start_ms, int32_t main_delay_ms, int32_t low_power, int32_t thermal,
     journal_background_wakeup_callback finished) {
   atomic_store(&log_finished, finished);
   enter_or_start_runtime();
@@ -224,12 +225,16 @@ LUI_EXPORT void journal_ocaml_background_log(
     finished();
   } else {
     CAMLparam0();
-    CAMLlocalN(args, 4);
+    CAMLlocalN(args, 8);
     args[0] = caml_copy_string(directory);
     args[1] = caml_copy_int64(task_id);
     args[2] = Val_int(code);
     args[3] = Val_int(detail);
-    value result = caml_callbackN_exn(*log, 4, args);
+    args[4] = Val_int(executor_start_ms);
+    args[5] = Val_int(main_delay_ms);
+    args[6] = Val_int(low_power);
+    args[7] = Val_int(thermal);
+    value result = caml_callbackN_exn(*log, 8, args);
     if (Is_exception_result(result)) {
       report_ocaml_exception("journal_ocaml_background_log", classify_exception(result));
       finished();

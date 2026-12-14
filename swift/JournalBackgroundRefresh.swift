@@ -71,10 +71,11 @@ final class JournalBackgroundRefreshRun: Sendable {
 
 @MainActor final class JournalBackgroundRefresh {
   enum Event: Sendable, Equatable {
-    case triggered, revoked, expired, busy, overloaded, unavailable
+    case triggered, revoked, busy, overloaded, unavailable
+    case expired(elapsedMS: Int32, executorStartMS: Int32?, mainDelayMS: Int32)
     case invalidConfiguration, startupUnavailable, deliveryRejected
     case outcome(reason: Int32, delay: Int32)
-    case submitted, submissionFailed(code: Int32), registrationFailed, noWake
+    case submitted(earliestInSeconds: Int32), submissionFailed(code: Int32), registrationFailed, noWake
   }
 
   typealias Record = @MainActor @Sendable (UInt64, Event) -> Void
@@ -177,7 +178,8 @@ final class JournalBackgroundRefreshRun: Sendable {
       do {
         try scheduler.submit(earliestBeginDate: date)
         knownPending = date
-        record(0, .submitted)
+        let delay = max(0, date.timeIntervalSinceNow).rounded(.up)
+        record(0, .submitted(earliestInSeconds: Int32(clamping: Int64(delay))))
       } catch {
         submissionFailure = (date, error)
         #if os(iOS)
@@ -241,6 +243,7 @@ final class JournalBackgroundRefreshRun: Sendable {
     installExpirationHandler: (@escaping @Sendable () -> Void) -> Void,
     acknowledge: @escaping @Sendable (Bool) -> Void
   ) {
+    let received = ContinuousClock.now
     lastTaskID += 1
     let run = JournalBackgroundRefreshRun(acknowledge: acknowledge)
     let context = TaskContext(taskID: lastTaskID, run: run, record: record)
@@ -261,12 +264,14 @@ final class JournalBackgroundRefreshRun: Sendable {
     }
     executorCount += 1
     active = context
+    var executorStarted: ContinuousClock.Instant?
     let job = Task { [weak self] in
       defer {
         self?.executorCount -= 1
         self?.release(run)
       }
       guard !Task.isCancelled else { return }
+      executorStarted = .now
       let (success, nextWake, event): (Bool, WakeDecision, Event)
       switch await execute(context) {
       case .success(let wake, let result): (success, nextWake, event) = (true, wake, result)
@@ -289,19 +294,27 @@ final class JournalBackgroundRefreshRun: Sendable {
       }
     }
     run.attach(job)
-    let expire: @MainActor @Sendable () -> Void = { [weak self] in
+    let expire: @MainActor @Sendable (ContinuousClock.Instant) -> Void = { [weak self] callback in
+      let handled = ContinuousClock.now
       run.cancel(.systemExpiration) {
-        context.record(context.taskID, .expired)
+        func milliseconds(_ duration: Duration) -> Int32 {
+          Int32(clamping: Int64(duration / .milliseconds(1)))
+        }
+        // The executor may have started while the callback waited for the main actor.
+        let start = executorStarted.flatMap { $0 <= callback ? milliseconds($0 - received) : nil }
+        context.record(context.taskID, .expired(elapsedMS: milliseconds(callback - received),
+          executorStartMS: start, mainDelayMS: milliseconds(handled - callback)))
         self?.applySystemExpiration(context)
         // iOS can resume us with the retry before the old executor retires.
         self?.release(run)
       }
     }
     installExpirationHandler {
+      let callback = ContinuousClock.now
       if Thread.isMainThread {
-        MainActor.assumeIsolated { expire() }
+        MainActor.assumeIsolated { expire(callback) }
       } else {
-        Task { @MainActor in expire() }
+        Task { @MainActor in expire(callback) }
       }
     }
   }
