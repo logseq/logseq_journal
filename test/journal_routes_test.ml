@@ -6653,7 +6653,7 @@ let test_restart_draft_store () =
 let () = test_restart_draft_store ()
 
 let test_daily_diagnostic_logs () =
-  let module Log = Journal_platform.Diagnostic_log in
+  let module Log = Journal_diagnostic_log in
   let directory = Filename.temp_dir "journal-logs-" "" in
   let logs = Filename.concat directory "Diagnostics" in
   let file name = Filename.concat logs name in

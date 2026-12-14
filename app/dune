@@ -36,6 +36,7 @@
   application
   journal_action_dispatch
   journal_admission_refresh
+  journal_diagnostic_log
   journal_diagnostics_view
   journal_status_view
   journal_composer_view
@@ -87,6 +88,7 @@
   datascript-ocaml-native
   journal_app_business
   rrbvec
+  logs
   mtime.clock
   lui
   ocaml-signal
