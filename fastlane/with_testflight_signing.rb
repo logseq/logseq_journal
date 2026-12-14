@@ -28,7 +28,7 @@ module JournalTestFlightSigning
     value.dup
   end
 
-  def self.fetch_profile!(identifier)
+  def self.fetch_profile_contents!(identifier)
     require 'spaceship'
     api_key = JournalRelease.asc_api_key!
     begin
@@ -43,13 +43,41 @@ module JournalTestFlightSigning
         profile.bundle_id&.identifier == identifier && profile.valid?
       end
       raise JournalRelease::Failure, "No active iOS App Store profile exists for #{identifier}" if profiles.empty?
-      profile = profiles.max_by { |candidate| Time.parse(candidate.expiration_date) }
-      content = profile.profile_content.to_s
-      raise JournalRelease::Failure, "ASC returned no profile content for #{identifier}" if content.empty?
-      Base64.decode64(content)
+      profiles.map do |profile|
+        content = profile.profile_content.to_s
+        raise JournalRelease::Failure, "ASC returned no profile content for #{identifier}" if content.empty?
+        [Time.parse(profile.expiration_date), Base64.decode64(content)]
+      end.sort_by(&:first).reverse.map(&:last)
     ensure
       JournalRelease.wipe_api_key(api_key) if api_key
     end
+  end
+
+  def self.profile_certificate_sha1s(profile)
+    profile.fetch('DeveloperCertificates').map do |certificate|
+      data = certificate.respond_to?(:string) ? certificate.string : certificate
+      Digest::SHA1.hexdigest(data).upcase
+    end
+  end
+
+  def self.select_profile!(contents, certificate_sha1s:, identifier:, directory:)
+    candidates = contents.filter_map do |content|
+      candidate = nil
+      Tempfile.create(['profile-', '.mobileprovision'], directory, binmode: true) do |file|
+        file.write(content)
+        file.flush
+        profile = JournalRelease.profile_plist!(file.path)
+        if (profile_certificate_sha1s(profile) & certificate_sha1s).any?
+          expiration = profile.fetch('ExpirationDate')
+          expiration_time = expiration.respond_to?(:to_time) ? expiration.to_time : Time.parse(expiration.to_s)
+          candidate = [expiration_time, content, profile]
+        end
+      end
+      candidate
+    end
+    selected = candidates.max_by(&:first)
+    raise JournalRelease::Failure, "No active iOS App Store profile for #{identifier} contains the imported distribution certificate" unless selected
+    selected[1, 2]
   end
 
   def self.install_profile!(source, destination)
@@ -85,14 +113,6 @@ module JournalTestFlightSigning
 
     p12_b64 = signing_secret!('JOURNAL_IOS_DISTRIBUTION_P12_BASE64')
     p12_password = signing_secret!('JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD')
-    File.binwrite(profile_path, fetch_profile!(JournalRelease::BUNDLE))
-    File.binwrite(share_profile_path, fetch_profile!(JournalRelease::SHARE_BUNDLE))
-    profile = Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl', 'smime', '-inform', 'der', '-verify', '-noverify', '-in', profile_path), marshal: false)
-    uuid = profile.fetch('UUID')
-    raise JournalRelease::Failure, 'Expected an iOS App Store provisioning profile' unless JournalRelease.apple_uuid?(uuid) && Array(profile['Platform']).include?('iOS')
-    share_profile = Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl', 'smime', '-inform', 'der', '-verify', '-noverify', '-in', share_profile_path), marshal: false)
-    share_uuid = share_profile.fetch('UUID')
-    raise JournalRelease::Failure, 'Expected an iOS Share Extension profile' unless JournalRelease.apple_uuid?(share_uuid) && Array(share_profile['Platform']).include?('iOS')
     entitlements = {
       'application-identifier' => "#{JournalRelease::TEAM}.#{JournalRelease::BUNDLE}",
       'com.apple.developer.team-identifier' => JournalRelease::TEAM,
@@ -101,8 +121,6 @@ module JournalTestFlightSigning
       'keychain-access-groups' => ["#{JournalRelease::TEAM}.#{JournalRelease::BUNDLE}"],
       'com.apple.security.application-groups' => [JournalRelease::SHARE_GROUP],
     }
-    certs = profile.fetch('DeveloperCertificates').map { |cert| Digest::SHA1.hexdigest(cert.string).upcase }
-    JournalRelease.validate_profile!(profile, entitlements, certs.fetch(0))
     entitlements_path = File.join(dir, 'Journal.entitlements')
     File.write(entitlements_path, Plist::Emit.dump(entitlements))
     intermediate = File.join(dir, 'AppleWWDRCAG3.cer')
@@ -129,10 +147,23 @@ module JournalTestFlightSigning
     end
     security!('list-keychains', '-d', 'user', '-s', keychain, *prior)
 
-    matching = security!('find-identity', '-v', '-p', 'codesigning', keychain)
-                 .scan(/([0-9A-F]{40}) "Apple Distribution:/).flatten & certs
+    available = security!('find-identity', '-v', '-p', 'codesigning', keychain)
+                  .scan(/([0-9A-F]{40}) "Apple Distribution:/).flatten
+    raise JournalRelease::Failure, 'No valid Apple Distribution identity exists in the imported certificate' if available.empty?
+    profile_content, profile = select_profile!(fetch_profile_contents!(JournalRelease::BUNDLE),
+                                               certificate_sha1s: available, identifier: JournalRelease::BUNDLE, directory: dir)
+    share_content, share_profile = select_profile!(fetch_profile_contents!(JournalRelease::SHARE_BUNDLE),
+                                                   certificate_sha1s: available, identifier: JournalRelease::SHARE_BUNDLE, directory: dir)
+    File.binwrite(profile_path, profile_content)
+    File.binwrite(share_profile_path, share_content)
+    uuid = profile.fetch('UUID')
+    raise JournalRelease::Failure, 'Expected an iOS App Store provisioning profile' unless JournalRelease.apple_uuid?(uuid) && Array(profile['Platform']).include?('iOS')
+    share_uuid = share_profile.fetch('UUID')
+    raise JournalRelease::Failure, 'Expected an iOS Share Extension profile' unless JournalRelease.apple_uuid?(share_uuid) && Array(share_profile['Platform']).include?('iOS')
+    matching = available & profile_certificate_sha1s(profile)
     raise JournalRelease::Failure, 'Expected one valid Apple Distribution identity matching the Journal profile' unless matching.one?
     fingerprint = matching.first
+    JournalRelease.validate_profile!(profile, entitlements, fingerprint)
     probe = File.join(dir, 'signing-probe')
     FileUtils.cp('/usr/bin/true', probe)
     sign_probe = ['/usr/bin/codesign', '--force', '--sign', fingerprint, probe]
