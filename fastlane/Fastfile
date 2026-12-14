@@ -1,5 +1,4 @@
 require_relative 'lib/journal_release'
-require 'shellwords'
 ENV['FASTLANE_OPT_OUT_USAGE']='1'
 ENV['FASTLANE_SKIP_UPDATE_CHECK']='1'
 default_platform(:ios)
@@ -32,64 +31,42 @@ platform :ios do
       version: o.fetch(:version),build: o.fetch(:build),experimental: o[:experimental]==true || o[:experimental]=='true')
   end
 
-  desc 'Archive Swift Release with existing native provenance; no signing, cleaning or dependency updates'
+  desc 'Resolve dependencies, archive a signed Swift Release, and validate both signed bundles'
   lane :archive do |o|
-    prepared,inputs=prepared_inputs(o)
+    prepared,_inputs=prepared_inputs(o)
     archive=required_path(o,:archive); cache=required_path(o,:cache)
-    UI.user_error!('Archive already exists; preserve it') if File.exist?(archive)
-    build_app(project: File.join(prepared,'Journal.xcodeproj'),scheme: 'Journal',
-      configuration: 'Release',sdk: 'iphoneos',destination: 'generic/platform=iOS',
-      archive_path: archive,derived_data_path: File.join(cache,'DerivedData'),
-      buildlog_path: File.join(cache,'logs'),build_path: File.join(cache,'archives'),
-      clean: false,skip_codesigning: true,skip_package_ipa: true,skip_profile_detection: true,
-      skip_package_dependencies_resolution: true,disable_package_automatic_updates: true,
-      skip_package_repository_fetches: true,xcodebuild_formatter: '',
-      xcargs: "CODE_SIGNING_ALLOWED=NO -jobs 1 -packageCachePath #{Shellwords.escape(File.join(cache,'PackageCache'))} -clonedSourcePackagesDirPath #{Shellwords.escape(File.join(cache,'SourcePackages'))}")
-    prepared_inputs(o)
-    app=File.join(archive,'Products/Applications/JournalApp.app')
-    JournalRelease.validate_info!(JournalRelease.read_plist(File.join(app,'Info.plist')),version: inputs.fetch('version'),build: inputs.fetch('build'),source_sha: inputs.fetch('source_sha'),experimental: true)
-    JournalRelease.share_extension!(app,version: inputs.fetch('version'),build: inputs.fetch('build'))
-    executable=File.join(app,'JournalApp'); symbols=File.join(archive,'dSYMs/JournalApp.app.dSYM')
-    ids=->(path) { JournalRelease.run!('xcrun','dwarfdump','--uuid',path).scan(/UUID: ([0-9A-F-]+) \(([^)]+)\)/).sort }
-    UI.user_error!('Archive dSYM UUID mismatch') unless !ids.call(executable).empty? && ids.call(executable)==ids.call(symbols)
+    profile=o[:profile] || ENV['EXISTING_APPSTORE_PROFILE']
+    share_profile=o[:share_profile] || ENV['EXISTING_SHARE_APPSTORE_PROFILE']
+    identity=(o[:identity] || ENV['EXISTING_CERTIFICATE_SHA1']).to_s.upcase
+    UI.user_error!('App Store profile, share profile and certificate SHA1 are required') if profile.to_s.empty? || share_profile.to_s.empty? || !identity.match?(/\A[0-9A-F]{40}\z/)
+    unless File.exist?(archive)
+      JournalRelease.configure_signing!(prepared,profile: File.expand_path(profile),share_profile: File.expand_path(share_profile),identity: identity)
+      JournalRelease.resolve_packages!(prepared,cache: cache,log: File.join(cache,'logs','resolve-packages.log'))
+      JournalRelease.archive_signed!(prepared,archive: archive,cache: cache,log: File.join(cache,'logs','archive.log'))
+    end
+    JournalRelease.validate_archive!(prepared,archive: archive,signed: true)
   end
 
-  desc 'Export using existing App Store profiles for Journal and its share extension'
+  desc 'Export and verify a signed IPA using App Store profiles for Journal and its share extension'
   lane :export do |o|
     prepared,inputs=prepared_inputs(o)
     archive=required_path(o,:archive); output=required_path(o,:output)
     profile_path=File.expand_path(o.fetch(:profile)); identity=o.fetch(:identity).upcase
     UI.user_error!('Expected a certificate SHA1, not a private key or password') unless identity.match?(/\A[0-9A-F]{40}\z/)
-    profile=Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl','smime','-inform','der','-verify','-noverify','-in',profile_path),marshal: false)
-    JournalRelease.validate_profile!(profile,profile.fetch('Entitlements'),identity)
     share_profile_path=File.expand_path(o.fetch(:share_profile))
-    share_profile=Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl','smime','-inform','der','-verify','-noverify','-in',share_profile_path),marshal: false)
-    JournalRelease.validate_profile!(share_profile,share_profile.fetch('Entitlements'),identity,bundle: JournalRelease::SHARE_BUNDLE)
+    JournalRelease.validate_profile!(JournalRelease.profile_plist!(profile_path),JournalRelease.profile_plist!(profile_path).fetch('Entitlements'),identity)
+    JournalRelease.validate_profile!(JournalRelease.profile_plist!(share_profile_path),JournalRelease.profile_plist!(share_profile_path).fetch('Entitlements'),identity,bundle: JournalRelease::SHARE_BUNDLE)
     identities=JournalRelease.run!('security','find-identity','-v','-p','codesigning')
     UI.user_error!('Existing Apple Distribution identity is unavailable') unless identities.lines.any? { |line| line.include?(identity) && line.include?('Apple Distribution:') }
-    UI.user_error!('Export directory already exists; preserve it') if File.exist?(output)
-    app=File.join(archive,'Products/Applications/JournalApp.app')
-    JournalRelease.validate_info!(JournalRelease.read_plist(File.join(app,'Info.plist')),version: inputs.fetch('version'),build: inputs.fetch('build'),source_sha: inputs.fetch('source_sha'),experimental: true)
-    JournalRelease.share_extension!(app,version: inputs.fetch('version'),build: inputs.fetch('build'))
-    original_path=ENV['PATH']
-    begin
-      # Xcode's /usr/bin/rsync delegates to `rsync` from PATH; Homebrew rsync rejects its legacy export flags.
-      ENV['PATH']='/usr/bin:/bin:/usr/sbin:/sbin'
-      build_app(project: File.join(prepared,'Journal.xcodeproj'),scheme: 'Journal',
-        skip_build_archive: true,archive_path: archive,output_directory: output,output_name: 'Journal.ipa',
-        buildlog_path: File.join(output,'logs'),export_method: 'app-store',skip_profile_detection: true,xcodebuild_formatter: '',
-        export_options: {method: 'app-store-connect',destination: 'export',signingStyle: 'manual',
-          teamID: JournalRelease::TEAM,signingCertificate: identity,
-          provisioningProfiles: {JournalRelease::BUNDLE=>profile.fetch('UUID'),
-            JournalRelease::SHARE_BUNDLE=>share_profile.fetch('UUID')},
-          manageAppVersionAndBuildNumber: false,uploadSymbols: true})
-    ensure
-      ENV['PATH']=original_path
+    JournalRelease.validate_archive!(prepared,archive: archive,signed: true)
+    unless File.exist?(output)
+      options=output+'.export-options.plist'
+      JournalRelease.write_export_options!(options,profile: profile_path,share_profile: share_profile_path,identity: identity)
+      JournalRelease.export_archive!(archive: archive,output: output,export_options: options,log: output+'.log')
     end
-    prepared_inputs(o)
-    ipa=File.join(output,'Journal.ipa'); hash=Digest::SHA256.file(ipa).hexdigest
-    report=JournalRelease.verify_ipa!(ipa: ipa,version: inputs.fetch('version'),build: inputs.fetch('build'),sha256: hash,source_sha: inputs.fetch('source_sha'),experimental: true)
-    File.write(File.join(output,'verification.json'),JSON.pretty_generate(report)+"\n",mode:'wx',perm:0o600)
+    ipa=File.join(output,'Journal.ipa')
+    report=JournalRelease.verify_export!(prepared,ipa: ipa,output: output,version: inputs.fetch('version'),build: inputs.fetch('build'),source_sha: inputs.fetch('source_sha'))
+    UI.message("Verified Journal.ipa #{report.fetch('ipa_sha256')}")
   end
 
   desc 'Verify a signed IPA offline without changing it or contacting Apple'

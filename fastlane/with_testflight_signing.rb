@@ -28,6 +28,30 @@ module JournalTestFlightSigning
     value.dup
   end
 
+  def self.fetch_profile!(identifier)
+    require 'spaceship'
+    api_key = JournalRelease.asc_api_key!
+    begin
+      JournalRelease.connect_api_login!(api_key)
+      profiles = Spaceship::ConnectAPI::Profile.all(
+        filter: {
+          profileType: Spaceship::ConnectAPI::Profile::ProfileType::IOS_APP_STORE,
+          profileState: Spaceship::ConnectAPI::Profile::ProfileState::ACTIVE
+        },
+        includes: 'bundleId,certificates'
+      ).select do |profile|
+        profile.bundle_id&.identifier == identifier && profile.valid?
+      end
+      raise JournalRelease::Failure, "No active iOS App Store profile exists for #{identifier}" if profiles.empty?
+      profile = profiles.max_by { |candidate| Time.parse(candidate.expiration_date) }
+      content = profile.profile_content.to_s
+      raise JournalRelease::Failure, "ASC returned no profile content for #{identifier}" if content.empty?
+      Base64.decode64(content)
+    ensure
+      JournalRelease.wipe_api_key(api_key) if api_key
+    end
+  end
+
   def self.install_profile!(source, destination)
     FileUtils.mkdir_p(XCODE_PROFILES)
     Tempfile.create('.journal-testflight-', XCODE_PROFILES, binmode: true) do |file|
@@ -59,12 +83,10 @@ module JournalTestFlightSigning
     login_intermediate_was_missing = false
     keychain_created = false
 
-    profile_b64 = signing_secret!('JOURNAL_IOS_APPSTORE_PROFILE_BASE64')
-    share_profile_b64 = signing_secret!('JOURNAL_IOS_SHARE_APPSTORE_PROFILE_BASE64')
     p12_b64 = signing_secret!('JOURNAL_IOS_DISTRIBUTION_P12_BASE64')
     p12_password = signing_secret!('JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD')
-    File.binwrite(profile_path, Base64.strict_decode64(profile_b64.gsub(/\s+/, '')))
-    File.binwrite(share_profile_path, Base64.strict_decode64(share_profile_b64.gsub(/\s+/, '')))
+    File.binwrite(profile_path, fetch_profile!(JournalRelease::BUNDLE))
+    File.binwrite(share_profile_path, fetch_profile!(JournalRelease::SHARE_BUNDLE))
     profile = Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl', 'smime', '-inform', 'der', '-verify', '-noverify', '-in', profile_path), marshal: false)
     uuid = profile.fetch('UUID')
     raise JournalRelease::Failure, 'Expected an iOS App Store provisioning profile' unless JournalRelease.apple_uuid?(uuid) && Array(profile['Platform']).include?('iOS')
@@ -148,7 +170,7 @@ module JournalTestFlightSigning
     }, command)
   ensure
     begin
-      [profile_b64, share_profile_b64, p12_b64, p12_password, keychain_password].each { |value| JournalRelease.wipe(value) if value }
+      [p12_b64, p12_password, keychain_password].each { |value| JournalRelease.wipe(value) if value }
       installed_profiles.each do |destination, source|
         File.unlink(destination) if File.file?(destination) && FileUtils.compare_file(source, destination)
       end
@@ -182,19 +204,21 @@ module JournalTestFlightSigning
   end
 end
 
-if ARGV.empty? || %w[-h --help].include?(ARGV.first)
-  puts 'Usage: bundle exec ruby fastlane/with_testflight_signing.rb -- COMMAND [ARG ...]'
-  exit(ARGV.empty? ? 1 : 0)
-end
-unless ARGV.shift == '--' && !ARGV.empty?
-  abort 'Pass a command after --. Use --help for usage.'
-end
+if __FILE__ == $PROGRAM_NAME
+  if ARGV.empty? || %w[-h --help].include?(ARGV.first)
+    puts 'Usage: bundle exec ruby fastlane/with_testflight_signing.rb -- COMMAND [ARG ...]'
+    exit(ARGV.empty? ? 1 : 0)
+  end
+  unless ARGV.shift == '--' && !ARGV.empty?
+    abort 'Pass a command after --. Use --help for usage.'
+  end
 
-Signal.trap('TERM') { raise Interrupt }
-begin
-  exit JournalTestFlightSigning.run(ARGV)
-rescue Interrupt
-  exit 130
-rescue JournalRelease::Failure, ArgumentError, KeyError, SystemCallError => error
-  abort "TestFlight signing preparation: #{error.message}"
+  Signal.trap('TERM') { raise Interrupt }
+  begin
+    exit JournalTestFlightSigning.run(ARGV)
+  rescue Interrupt
+    exit 130
+  rescue JournalRelease::Failure, ArgumentError, KeyError, SystemCallError => error
+    abort "TestFlight signing preparation: #{error.message}"
+  end
 end
