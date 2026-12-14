@@ -8831,8 +8831,11 @@ let start
        | Some sequence -> arm_sync_error_timer sequence));
     model)
   in
+  let resident_key id generation =
+    Logseq_db_types.Graph_types.Uuid.to_string id ^ ":" ^ string_of_int generation
+  in
   let graph_model root (owner:Graph_service.timeline_scope) =
-    let key=Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id ^ ":" ^ string_of_int owner.graph_generation in
+    let key = resident_key owner.graph_id owner.graph_generation in
     if model_key root=Some(owner_key owner) then root else
     let saved=match Graph_drafts.find_opt key root.resident_states with
       | Some saved -> saved
@@ -8904,14 +8907,48 @@ let start
     state_ref:=model;save_runtime ();processing_owner:=previous;
     if visible then (retire_absent_runtimes model;drain_retired_runtimes ();
       Journal_pump.enqueue pump(fun()-> !account_lifecycle_changed()));model in
+  let record_changes before after =
+    let record = Diagnostic_log.record diagnostic_log in
+    let before =
+      match after.graph_state.graph_id with
+      | Some id when before.graph_state.graph_id <> Some id
+                     || before.graph_state.generation <> after.graph_state.generation ->
+        Graph_drafts.find_opt (resident_key id after.graph_state.generation) before.resident_states
+        |> Option.value ~default:before
+      | _ -> before
+    in
+    if before.graph_state.phase <> after.graph_state.phase
+       || before.graph_state.generation <> after.graph_state.generation
+    then record (Graph after.graph_state.phase);
+    if before.manager != after.manager || before.graph_state != after.graph_state then (
+      let startup_phase state =
+        Option.map
+          (fun snapshot -> (Journal_startup.derive ~snapshot ~graph:state.graph_state).phase)
+          state.manager
+      in
+      let sync_phase state =
+        Option.map (fun (snapshot : Graph_service.snapshot) -> snapshot.sync_phase) state.manager
+      in
+      let sync = sync_phase after in
+      let startup = startup_phase after in
+      if sync_phase before <> sync then Option.iter (fun phase -> record (Sync phase)) sync;
+      if startup_phase before <> startup then Option.iter (fun phase -> record (Startup phase)) startup);
+    if before.next_worker_error_sequence < after.next_worker_error_sequence then
+      List.iter (fun (entry : worker_error_occurrence) ->
+        if entry.sequence >= before.next_worker_error_sequence then
+          let module Error = Logseq_db_worker.Error in
+          record (Worker_error ((Error.trace entry.error).origin.component, Error.code entry.error)))
+        after.worker_errors
+  in
   let update model = function
     | Graph_update (owner,_) when not(runtime_owner_is_live model owner) -> model
     | Graph_update (owner,transition) ->
       let visible=model_key model=Some(owner_key owner) in
       let working=graph_model model owner in
       let next=process_transition ~visible working transition in
+      if not visible then record_changes working next;
       let model=if visible then next
-        else let key=Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id ^ ":" ^ string_of_int owner.graph_generation in
+        else let key = resident_key owner.graph_id owner.graph_generation in
           {model with resident_states=Graph_drafts.add key {next with resident_states=Graph_drafts.empty} model.resident_states;
             graph_preview_revision=(if model.graph_preview=Some(Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id)
               then model.graph_preview_revision+1 else model.graph_preview_revision)} in
@@ -9169,31 +9206,6 @@ let start
         (match Draft_store.Writer.enqueue writer (fun()->draft_snapshot snapshot) with
         |Error cause->Error cause |Ok()->flush_drafts())
       |Some _->Error "Draft recovery is blocked for this account."));
-  let record_changes before after =
-    let record = Diagnostic_log.record diagnostic_log in
-    if before.graph_state.phase <> after.graph_state.phase
-       || before.graph_state.generation <> after.graph_state.generation
-    then record (Graph after.graph_state.phase);
-    if before.manager != after.manager || before.graph_state != after.graph_state then (
-      let startup_phase state =
-        Option.map
-          (fun snapshot -> (Journal_startup.derive ~snapshot ~graph:state.graph_state).phase)
-          state.manager
-      in
-      let sync_phase state =
-        Option.map (fun (snapshot : Graph_service.snapshot) -> snapshot.sync_phase) state.manager
-      in
-      let sync = sync_phase after in
-      let startup = startup_phase after in
-      if sync_phase before <> sync then Option.iter (fun phase -> record (Sync phase)) sync;
-      if startup_phase before <> startup then Option.iter (fun phase -> record (Startup phase)) startup);
-    if before.next_worker_error_sequence < after.next_worker_error_sequence then
-      List.iter (fun (entry : worker_error_occurrence) ->
-        if entry.sequence >= before.next_worker_error_sequence then
-          let module Error = Logseq_db_worker.Error in
-          record (Worker_error ((Error.trace entry.error).origin.component, Error.code entry.error)))
-        after.worker_errors
-  in
   let update_without_checkpoint = update in
   let update state action =
     let next=update_without_checkpoint state action |> checkpoint_drafts |> reconcile_shares in
