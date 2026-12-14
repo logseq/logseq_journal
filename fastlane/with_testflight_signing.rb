@@ -167,6 +167,10 @@ module JournalTestFlightSigning
       'EXISTING_SHARE_APPSTORE_PROFILE' => share_profile_path,
       'EXISTING_CERTIFICATE_SHA1' => fingerprint,
       'JOURNAL_IOS_SIGN_ENTITLEMENTS' => entitlements_path,
+      'JOURNAL_IOS_APPSTORE_PROFILE_BASE64' => nil,
+      'JOURNAL_IOS_SHARE_APPSTORE_PROFILE_BASE64' => nil,
+      'JOURNAL_IOS_DISTRIBUTION_P12_BASE64' => nil,
+      'JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD' => nil,
     }, command)
   ensure
     begin
