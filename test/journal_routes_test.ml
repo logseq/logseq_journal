@@ -6685,7 +6685,20 @@ let test_daily_diagnostic_logs () =
       assert (Sys.file_exists (file "2026-01-02.jsonl"));
       let lines = In_channel.with_open_bin (file "2026-01-08.jsonl") In_channel.input_lines in
       assert (List.length lines = 2);
-      List.iter (fun line -> ignore (Yojson.Safe.from_string line)) lines)
+      List.iter (fun line -> ignore (Yojson.Safe.from_string line)) lines;
+      now := noon 7;
+      let log = start () in
+      Log.record log Resumed;
+      Log.close log;
+      assert (Sys.file_exists (file "2026-01-08.jsonl"));
+      now := noon 9;
+      let log = start () in
+      let result = ref Log.Empty in
+      Log.load log (Day "2026-01-02") (fun page -> result := page);
+      Log.close log;
+      match !result with
+      | Page page -> assert (page.day = "2026-01-08")
+      | _ -> failwith "A date expired while other logs were still available")
 ;;
 
 let () = test_daily_diagnostic_logs ()

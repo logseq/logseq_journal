@@ -88,28 +88,33 @@ let regular path =
   with Unix.Unix_error (ENOENT, _, _) -> false
 ;;
 
-let prune directory today =
+let prune ~writing directory today =
   (try Unix.mkdir directory 0o700 with Unix.Unix_error (EEXIST, _, _) -> ());
   let stat = Unix.lstat directory in
   if stat.st_kind <> S_DIR || stat.st_uid <> Unix.getuid () || stat.st_perm land 0o077 <> 0
   then raise (Sys_error "Diagnostic log directory is not private");
-  let today = Journal_calendar.days_from_civil today in
+  let today_index = Journal_calendar.days_from_civil today in
   let days = ref [] in
   Sys.readdir directory |> Array.iter (fun name ->
     match parse_filename name with
     | Some day when regular (Filename.concat directory name) ->
-      let age = today - Journal_calendar.days_from_civil day in
-      if age < 0 || age >= 7 then Unix.unlink (Filename.concat directory name)
-      else days := date day :: !days
+      let age = today_index - Journal_calendar.days_from_civil day in
+      if abs age >= 7 then Unix.unlink (Filename.concat directory name)
+      else days := day :: !days
     | _ -> ());
-  List.sort (Fun.flip String.compare) !days
+  let current, others = List.partition (( = ) today) !days in
+  let others = List.sort (Fun.flip Int.compare) others in
+  let capacity = if writing || current <> [] then 6 else 7 in
+  List.drop capacity others |> List.iter (fun day ->
+    Unix.unlink (Filename.concat directory (date day ^ ".jsonl")));
+  List.map date (current @ List.take capacity others)
 ;;
 
 let append directory previous_day instant level source message =
   let tm = Unix.localtime instant in
   let day = Journal_calendar.day_of_tm tm in
   if day <> !previous_day then (
-    ignore (prune directory day);
+    ignore (prune ~writing:true directory day);
     previous_day := day);
   let timestamp =
     Printf.sprintf "%sT%02d:%02d:%02d.%03d" (date day)
@@ -170,21 +175,19 @@ let read_page path before =
 
 let read directory query incomplete now =
   let today = Journal_calendar.day_of_tm (Unix.localtime now) in
-  match prune directory today with
+  match prune ~writing:false directory today with
   | [] -> if incomplete then Unavailable else Empty
   | latest :: _ as days ->
     let day, before =
       match query with
-      | Latest -> latest, max_int
-      | Day day -> day, max_int
-      | Older (day, offset) -> day, offset
+      | Day day when List.mem day days -> day, max_int
+      | Older (day, offset) when List.mem day days -> day, offset
+      | Latest | Day _ | Older _ -> latest, max_int
     in
-    if not (List.mem day days) then Empty
-    else
-      let path = Filename.concat directory (day ^ ".jsonl") in
-      let entries, offset, skipped = read_page path before in
-      let older = if offset > 0 then Some (Older (day, offset)) else None in
-      Page { days; day; entries; older; skipped; incomplete }
+    let path = Filename.concat directory (day ^ ".jsonl") in
+    let entries, offset, skipped = read_page path before in
+    let older = if offset > 0 then Some (Older (day, offset)) else None in
+    Page { days; day; entries; older; skipped; incomplete }
 ;;
 
 type job =
