@@ -1,10 +1,27 @@
 module Graph_service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
 module Error = Logseq_db_worker.Error
 
+type background_event =
+  | Triggered
+  | Revoked
+  | Expired
+  | Busy
+  | Overloaded
+  | Unavailable_executor
+  | Invalid_configuration
+  | Startup_unavailable
+  | Delivery_rejected
+  | Submitted
+  | Submission_failed
+  | Registration_failed
+  | No_wake
+  | Outcome of Logseq_db_worker_lui.Journal_background.reason * int
+
 type event =
   | Started
   | Backgrounded
   | Resumed
+  | Background_sync of int64 * background_event
   | Startup of Journal_startup.startup_phase
   | Graph of Logseq_db_worker.graph_phase
   | Sync of Graph_service.sync_phase
@@ -66,6 +83,41 @@ let startup = Logs.Src.create "Startup"
 let graph = Logs.Src.create "Graph"
 let sync = Logs.Src.create "Sync"
 let worker = Logs.Src.create "Worker"
+let background = Logs.Src.create "BackgroundSync"
+
+let background_message = function
+  | Triggered -> Logs.Info, "Triggered"
+  | Revoked -> Logs.Warning, "Cancelled: revoked"
+  | Expired -> Logs.Error, "Failed: iOS expired the task"
+  | Busy -> Logs.Warning, "Skipped: another refresh is active"
+  | Overloaded -> Logs.Warning, "Skipped: executor limit reached"
+  | Unavailable_executor -> Logs.Error, "Failed: executor unavailable"
+  | Invalid_configuration -> Logs.Error, "Failed: invalid startup configuration"
+  | Startup_unavailable -> Logs.Error, "Failed: headless startup unavailable"
+  | Delivery_rejected -> Logs.Error, "Failed: delivery rejected"
+  | Submitted -> Logs.Info, "Wake request submitted"
+  | Submission_failed -> Logs.Error, "Wake request submission failed"
+  | Registration_failed -> Logs.Error, "Refresh handler registration failed"
+  | No_wake -> Logs.Info, "Foreground exit: no wake requested"
+  | Outcome (reason, delay) ->
+    let level, result =
+      match reason with
+      | Completed -> Logs.Info, "Succeeded"
+      | Foreground_active -> Logs.Info, "Skipped: foreground active"
+      | Authentication_required -> Logs.Error, "Failed: authentication required"
+      | Unlock_required -> Logs.Error, "Failed: unlock required"
+      | Storage_unavailable -> Logs.Error, "Failed: storage unavailable"
+      | Local_restore_failed -> Logs.Error, "Failed: local restore failed"
+      | Ineligible -> Logs.Warning, "Skipped: ineligible"
+      | System_expired -> Logs.Error, "Failed: system expiration"
+      | Deadline_elapsed -> Logs.Error, "Failed: soft deadline elapsed"
+      | Revoked -> Logs.Warning, "Cancelled: revoked"
+      | Busy -> Logs.Warning, "Skipped: worker busy"
+      | Worker_unavailable -> Logs.Error, "Failed: worker unavailable"
+    in
+    let wake = if delay < 0 then "none" else Printf.sprintf "%ds" delay in
+    level, result ^ " · recommended wake: " ^ wake
+;;
 
 let date day =
   Printf.sprintf "%04d-%02d-%02d" (day / 10000) (day / 100 mod 100) (day mod 100)
@@ -199,10 +251,11 @@ type t =
   { reporter : Logs.reporter
   ; enqueue : job -> unit
   ; thread : Thread.t
+  ; directory : string
+  ; mutable owners : int
   }
 
-let create ~directory ~clock =
-  let directory = Filename.concat directory "Diagnostics" in
+let start_writer directory clock =
   let pending = Queue.create () in
   let mutex = Mutex.create () in
   let ready = Condition.create () in
@@ -245,7 +298,19 @@ let create ~directory ~clock =
       reply result;
       work ()
   in
-  { reporter = { Logs.report }; enqueue; thread = Thread.create work () }
+  { reporter = { Logs.report }; enqueue; thread = Thread.create work (); directory; owners = 1 }
+;;
+
+let writers = Hashtbl.create 1
+
+let create ~directory ~clock =
+  let directory = Filename.concat directory "Diagnostics" in
+  match Hashtbl.find_opt writers directory with
+  | Some t -> t.owners <- t.owners + 1; t
+  | None ->
+    let t = start_writer directory clock in
+    Hashtbl.add writers directory t;
+    t
 ;;
 
 let record t event =
@@ -257,6 +322,9 @@ let record t event =
   | Started -> log journal Info "Started"
   | Backgrounded -> log journal Info "Entered background"
   | Resumed -> log journal Info "Returned to foreground"
+  | Background_sync (id, event) ->
+    let level, message = background_message event in
+    log background level (if id = 0L then message else Printf.sprintf "#%Ld %s" id message)
   | Startup phase -> log startup (status (phase = Failed)) (startup_phase_name phase)
   | Graph phase -> log graph (status (phase = Graph_failed)) (graph_phase_name phase)
   | Sync phase -> log sync (status (phase = Failed)) (sync_phase_name phase)
@@ -267,6 +335,9 @@ let record t event =
 let load t query reply = t.enqueue (Read (query, reply))
 
 let close t =
-  t.enqueue Stop;
-  Thread.join t.thread
+  t.owners <- t.owners - 1;
+  if t.owners = 0 then (
+    Hashtbl.remove writers t.directory;
+    t.enqueue Stop;
+    Thread.join t.thread)
 ;;

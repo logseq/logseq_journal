@@ -1,7 +1,24 @@
+type background_event =
+  | Triggered
+  | Revoked
+  | Expired
+  | Busy
+  | Overloaded
+  | Unavailable_executor
+  | Invalid_configuration
+  | Startup_unavailable
+  | Delivery_rejected
+  | Submitted
+  | Submission_failed
+  | Registration_failed
+  | No_wake
+  | Outcome of Logseq_db_worker_lui.Journal_background.reason * int
+
 type event =
   | Started
   | Backgrounded
   | Resumed
+  | Background_sync of int64 * background_event
   | Startup of Journal_startup.startup_phase
   | Graph of Logseq_db_worker.graph_phase
   | Sync of Logseq_db_worker_lui.Logseq_db_worker_lui_service.sync_phase
@@ -29,6 +46,8 @@ type result = Empty | Unavailable | Page of page
 
 type t
 
+(** Create and close on the serialized host thread. Foreground and headless
+    owners of the same directory share a writer until the last close. *)
 val create : directory:string -> clock:(unit -> float) -> t
 val record : t -> event -> unit
 

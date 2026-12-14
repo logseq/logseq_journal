@@ -205,6 +205,25 @@ LUI_EXPORT int32_t lui_ocaml_start(
   return release_and_deliver(response);
 }
 
+LUI_EXPORT void journal_ocaml_background_log(
+    const char *directory, int64_t task_id, int32_t code, int32_t delay) {
+  enter_or_start_runtime();
+  const value *log = caml_named_value("journal_ocaml_background_log");
+  if (log != NULL) {
+    CAMLparam0();
+    CAMLlocalN(args, 4);
+    args[0] = caml_copy_string(directory);
+    args[1] = caml_copy_int64(task_id);
+    args[2] = Val_int(code);
+    args[3] = Val_int(delay);
+    value result = caml_callbackN_exn(*log, 4, args);
+    if (Is_exception_result(result))
+      report_ocaml_exception("journal_ocaml_background_log", classify_exception(result));
+    CAMLdrop;
+  }
+  caml_enter_blocking_section();
+}
+
 static int32_t start_background_locked(const char *data, int32_t length) {
   CAMLparam0();
   CAMLlocal2(payload, result);

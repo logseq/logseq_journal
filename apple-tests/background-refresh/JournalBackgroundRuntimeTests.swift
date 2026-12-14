@@ -138,6 +138,7 @@ enum JournalNativeServices {
     let retirements = AsyncStream<Void>.makeStream()
     let holdOutcomeReturn = Mutex(false)
     let outcomeConsumed = Mutex(false)
+    var events: [JournalBackgroundRefresh.Event] = []
     let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { context in
       contexts.continuation.yield(context)
       let result = await JournalBackgroundRuntime.execute(context)
@@ -147,7 +148,9 @@ enum JournalNativeServices {
         while !holdOutcomeReturn.withLock({ $0 }) { await Task.yield() }
       }
       return result
-    }, onSystemExpiration: JournalBackgroundRuntime.expire)
+    }, onSystemExpiration: JournalBackgroundRuntime.expire, record: { id, event in
+      if id == 1 { events.append(event) }
+    })
     let initial = Date(timeIntervalSinceNow: 900)
     try await refresh.request(earliestBeginDate: initial)
     var expire: (@Sendable () -> Void)?
@@ -221,6 +224,13 @@ enum JournalNativeServices {
     precondition(expires() == expirationCount && scheduler.submissions == submissions)
     let success = if case .complete = signal { true } else { false }
     precondition(completions.withLock { $0.map(\.success) } == [success])
+    let expected: JournalBackgroundRefresh.Event
+    switch signal {
+    case .complete: expected = .outcome(reason: 1, delay: 317)
+    case .revoke: expected = .revoked
+    default: expected = .expired
+    }
+    precondition(events == [.triggered, expected], "A late outcome must not replace the winning result")
   }
 
   private static func expireDuringFailedStartupReturn() async {

@@ -17,15 +17,21 @@ private func journalOCamlBackgroundExpire(_ taskID: Int64) -> Int32
 private func journalOCamlBackgroundPump()
 @_silgen_name("journal_ocaml_background_wake_delay")
 private func journalOCamlBackgroundWakeDelay() -> Int32
+#if os(iOS)
+@_silgen_name("journal_ocaml_background_log")
+private func journalOCamlBackgroundLog(
+  _ directory: UnsafePointer<CChar>, _ taskID: Int64, _ code: Int32, _ delay: Int32)
+#endif
 
 private let backgroundWakeup: WakeupCallback = {
   Task { @MainActor in journalOCamlBackgroundPump() }
 }
 
-private let backgroundOutcome: OutcomeCallback = { taskID, success, _, nextWakeSeconds in
+private let backgroundOutcome: OutcomeCallback = { taskID, success, reason, nextWakeSeconds in
   let wake = backgroundWakeDecision(seconds: nextWakeSeconds)
+  let event = JournalBackgroundRefresh.Event.outcome(reason: reason, delay: nextWakeSeconds)
   let outcome: JournalBackgroundRefresh.Outcome = success != 0
-    ? .success(nextWake: wake) : .failure(nextWake: wake)
+    ? .success(nextWake: wake, event: event) : .failure(nextWake: wake, event: event)
   MainActor.assumeIsolated { JournalBackgroundRuntime.receive(taskID, outcome: outcome, seconds: nextWakeSeconds) }
 }
 
@@ -34,6 +40,36 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
 }
 
 @MainActor enum JournalBackgroundRuntime {
+  #if os(iOS)
+  private static var logDirectory: String?
+
+  static func record(_ id: UInt64, _ event: JournalBackgroundRefresh.Event) {
+    if logDirectory == nil { logDirectory = try? JournalNativeServices.applicationSupportPath() }
+    guard let logDirectory else { return }
+    let code: Int32
+    var delay: Int32 = -1
+    switch event {
+    case .triggered: code = -1
+    case .revoked: code = -2
+    case .expired: code = -3
+    case .busy: code = -4
+    case .overloaded: code = -5
+    case .unavailable: code = -6
+    case .invalidConfiguration: code = -7
+    case .startupUnavailable: code = -8
+    case .deliveryRejected: code = -9
+    case .submitted: code = -10
+    case .submissionFailed: code = -11
+    case .registrationFailed: code = -12
+    case .noWake: code = -13
+    case .outcome(let reason, let seconds):
+      code = reason
+      delay = seconds
+    }
+    logDirectory.withCString { journalOCamlBackgroundLog($0, Int64(bitPattern: id), code, delay) }
+  }
+  #endif
+
   private static let logger = Logger(subsystem: "com.logseq.journal", category: "background-refresh")
   private static var started = false
   private enum Delivery {
@@ -77,11 +113,11 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
     switch startIfNeeded() {
     case .invalidConfiguration:
       delivery = .notStarted(taskID, nil)
-      return .unavailable
+      return .invalidConfiguration
     case .unavailable:
       let wake = JournalBackgroundRefresh.WakeDecision.at(Date(timeIntervalSinceNow: JournalBackgroundRefresh.normalInterval))
       delivery = .notStarted(taskID, wake)
-      return .failure(nextWake: wake)
+      return .failure(nextWake: wake, event: .startupUnavailable)
     case .ready: break
     }
 
@@ -94,7 +130,8 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
         delivery = .waiting(taskID, waiter)
         if journalOCamlBackgroundDeliver(taskID) != 1 {
           logger.error("Headless delivery rejected: \(taskID)")
-          retire(taskID)
+          delivery = nil
+          waiter.resume(returning: .failure(nextWake: .cancel, event: .deliveryRejected))
         }
       }
     } onCancel: {
@@ -145,10 +182,21 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
   }
 
   static func requestOnForegroundExit(using refresh: JournalBackgroundRefresh) async throws {
-    guard startIfNeeded() == .ready else { return }
+    switch startIfNeeded() {
+    case .invalidConfiguration:
+      refresh.recordForegroundExit(.invalidConfiguration)
+      return
+    case .unavailable:
+      refresh.recordForegroundExit(.startupUnavailable)
+      return
+    case .ready: break
+    }
     let delay = journalOCamlBackgroundWakeDelay()
     logger.debug("Foreground exit wake delay: \(delay)")
-    guard delay > 0 else { return }
+    guard delay > 0 else {
+      refresh.recordForegroundExit(.noWake)
+      return
+    }
     try await refresh.request(earliestBeginDate: Date(timeIntervalSinceNow: TimeInterval(delay)))
   }
 }
