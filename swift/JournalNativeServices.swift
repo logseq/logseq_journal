@@ -15,16 +15,13 @@ import OSLog
       managedSyncOrigin: managedSyncOrigin)
   }
 
-  nonisolated static func applicationSupportPath() throws -> String {
+  nonisolated static func startupPayload() throws -> Data {
     let manager = FileManager.default
     let support = try manager.url(for: .applicationSupportDirectory,
       in: .userDomainMask, appropriateFor: nil, create: true)
     // The existing Apple host uses this directory directly, without a suffix.
-    return support.resolvingSymlinksInPath().path
-  }
-
-  nonisolated static func startupPayload() throws -> Data {
-    try startupPayload(applicationSupportPath: applicationSupportPath(), managedSyncOrigin: managedSyncOrigin)
+    let canonical = support.resolvingSymlinksInPath().path
+    return try startupPayload(applicationSupportPath:canonical,managedSyncOrigin:managedSyncOrigin)
   }
 
   nonisolated static func startupPayload(applicationSupportPath:String,managedSyncOrigin:String) throws -> Data {

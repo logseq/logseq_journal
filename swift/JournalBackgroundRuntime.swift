@@ -20,7 +20,11 @@ private func journalOCamlBackgroundWakeDelay() -> Int32
 #if os(iOS)
 @_silgen_name("journal_ocaml_background_log")
 private func journalOCamlBackgroundLog(
-  _ directory: UnsafePointer<CChar>, _ taskID: Int64, _ code: Int32, _ delay: Int32)
+  _ directory: UnsafePointer<CChar>, _ taskID: Int64, _ code: Int32, _ detail: Int32,
+  _ finished: WakeupCallback)
+
+private let logWrites = DispatchGroup()
+private let logWriteFinished: WakeupCallback = { logWrites.leave() }
 #endif
 
 private let backgroundWakeup: WakeupCallback = {
@@ -41,13 +45,19 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
 
 @MainActor enum JournalBackgroundRuntime {
   #if os(iOS)
-  private static var logDirectory: String?
+  private static let logDirectory = URL.applicationSupportDirectory.resolvingSymlinksInPath().path
+
+  nonisolated static func afterLogWrites(_ acknowledge: @escaping @Sendable () -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      // iOS can suspend us at acknowledgement, but expiration also bounds cleanup.
+      _ = logWrites.wait(timeout: .now() + .milliseconds(100))
+      acknowledge()
+    }
+  }
 
   static func record(_ id: UInt64, _ event: JournalBackgroundRefresh.Event) {
-    if logDirectory == nil { logDirectory = try? JournalNativeServices.applicationSupportPath() }
-    guard let logDirectory else { return }
     let code: Int32
-    var delay: Int32 = -1
+    var detail: Int32 = -1
     switch event {
     case .triggered: code = -1
     case .revoked: code = -2
@@ -59,14 +69,19 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
     case .startupUnavailable: code = -8
     case .deliveryRejected: code = -9
     case .submitted: code = -10
-    case .submissionFailed: code = -11
+    case .submissionFailed(let error):
+      code = -11
+      detail = error
     case .registrationFailed: code = -12
     case .noWake: code = -13
     case .outcome(let reason, let seconds):
       code = reason
-      delay = seconds
+      detail = seconds
     }
-    logDirectory.withCString { journalOCamlBackgroundLog($0, Int64(bitPattern: id), code, delay) }
+    logWrites.enter()
+    logDirectory.withCString {
+      journalOCamlBackgroundLog($0, Int64(bitPattern: id), code, detail, logWriteFinished)
+    }
   }
   #endif
 

@@ -74,7 +74,7 @@ final class JournalBackgroundRefreshRun: Sendable {
     case triggered, revoked, expired, busy, overloaded, unavailable
     case invalidConfiguration, startupUnavailable, deliveryRejected
     case outcome(reason: Int32, delay: Int32)
-    case submitted, submissionFailed, registrationFailed, noWake
+    case submitted, submissionFailed(code: Int32), registrationFailed, noWake
   }
 
   typealias Record = @MainActor @Sendable (UInt64, Event) -> Void
@@ -180,7 +180,12 @@ final class JournalBackgroundRefreshRun: Sendable {
         record(0, .submitted)
       } catch {
         submissionFailure = (date, error)
-        record(0, .submissionFailed)
+        #if os(iOS)
+        let code = (error as? BGTaskScheduler.Error).map { Int32(clamping: $0.code.rawValue) } ?? 0
+        #else
+        let code: Int32 = 0
+        #endif
+        record(0, .submissionFailed(code: code))
         Self.logger.error("Could not submit background refresh: \(String(describing: error))")
         throw error
       }
@@ -347,7 +352,9 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
     MainActor.assumeIsolated {
       backgroundRefresh.receive(
         installExpirationHandler: { deliveredTask.expirationHandler = $0 },
-        acknowledge: { deliveredTask.setTaskCompleted(success: $0) })
+        acknowledge: { success in
+          JournalBackgroundRuntime.afterLogWrites { deliveredTask.setTaskCompleted(success: success) }
+        })
     }
   }
 

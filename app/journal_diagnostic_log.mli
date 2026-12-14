@@ -9,7 +9,7 @@ type background_event =
   | Startup_unavailable
   | Delivery_rejected
   | Submitted
-  | Submission_failed
+  | Submission_failed of int
   | Registration_failed
   | No_wake
   | Outcome of Logseq_db_worker_lui.Journal_background.reason * int
@@ -49,7 +49,8 @@ type t
 (** Create and close on the serialized host thread. Foreground and headless
     owners of the same directory share a writer until the last close. *)
 val create : directory:string -> clock:(unit -> float) -> t
-val record : t -> event -> unit
+(** [over] runs once after the write attempt or rejection, on either thread. *)
+val record : ?over:(unit -> unit) -> t -> event -> unit
 
 (** The callback runs on the log writer thread after pending writes. *)
 val load : t -> query -> (result -> unit) -> unit

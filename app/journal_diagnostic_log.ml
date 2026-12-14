@@ -12,7 +12,7 @@ type background_event =
   | Startup_unavailable
   | Delivery_rejected
   | Submitted
-  | Submission_failed
+  | Submission_failed of int
   | Registration_failed
   | No_wake
   | Outcome of Logseq_db_worker_lui.Journal_background.reason * int
@@ -96,7 +96,16 @@ let background_message = function
   | Startup_unavailable -> Logs.Error, "Failed: headless startup unavailable"
   | Delivery_rejected -> Logs.Error, "Failed: delivery rejected"
   | Submitted -> Logs.Info, "Wake request submitted"
-  | Submission_failed -> Logs.Error, "Wake request submission failed"
+  | Submission_failed code ->
+    let reason =
+      match code with
+      | 1 -> "scheduler unavailable"
+      | 2 -> "too many pending requests"
+      | 3 -> "not permitted"
+      | 4 -> "immediate run ineligible"
+      | _ -> "unknown scheduler error"
+    in
+    Logs.Error, "Wake request submission failed: " ^ reason
   | Registration_failed -> Logs.Error, "Refresh handler registration failed"
   | No_wake -> Logs.Info, "Foreground exit: no wake requested"
   | Outcome (reason, delay) ->
@@ -141,7 +150,12 @@ let regular path =
 ;;
 
 let prune ~writing directory today =
-  (try Unix.mkdir directory 0o700 with Unix.Unix_error (EEXIST, _, _) -> ());
+  let mkdir path =
+    try Unix.mkdir path 0o700 with Unix.Unix_error (EEXIST, _, _) -> ()
+  in
+  (try mkdir directory with Unix.Unix_error (ENOENT, _, _) ->
+    mkdir (Filename.dirname directory);
+    mkdir directory);
   let stat = Unix.lstat directory in
   if stat.st_kind <> S_DIR || stat.st_uid <> Unix.getuid () || stat.st_perm land 0o077 <> 0
   then raise (Sys_error "Diagnostic log directory is not private");
@@ -243,7 +257,7 @@ let read directory query incomplete now =
 ;;
 
 type job =
-  | Write of float * Logs.level * Logs.src * string
+  | Write of float * Logs.level * Logs.src * string * (unit -> unit)
   | Read of query * (result -> unit)
   | Stop
 
@@ -260,19 +274,28 @@ let start_writer directory clock =
   let mutex = Mutex.create () in
   let ready = Condition.create () in
   let incomplete = Atomic.make false in
+  let max_pending = 512 in
+  let background_reserve = 32 in
+  let limit source =
+    if Logs.Src.equal source background then max_pending + background_reserve else max_pending
+  in
   let enqueue job =
-    Mutex.protect mutex (fun () ->
+    let dropped = Mutex.protect mutex (fun () ->
       match job with
-      | Write _ when Queue.length pending >= 512 -> Atomic.set incomplete true
+      | Write (_, _, source, _, over) when Queue.length pending >= limit source ->
+        Atomic.set incomplete true;
+        Some over
       | _ ->
         Queue.add job pending;
-        Condition.signal ready)
+        Condition.signal ready;
+        None)
+    in
+    Option.iter (fun over -> over ()) dropped
   in
   let report src level ~over k msgf =
     msgf (fun ?header:_ ?tags:_ fmt ->
       Format.kasprintf (fun message ->
-        enqueue (Write (clock (), level, src, message));
-        over ();
+        enqueue (Write (clock (), level, src, message, over));
         k ()) fmt)
   in
   let take () =
@@ -284,11 +307,12 @@ let start_writer directory clock =
   let rec work () =
     match take () with
     | Stop -> ()
-    | Write (instant, level, source, message) ->
+    | Write (instant, level, source, message, over) ->
       (try append directory previous_day instant level source message
        with Unix.Unix_error _ | Sys_error _ | Invalid_argument _ ->
          previous_day := 0;
          Atomic.set incomplete true);
+      over ();
       work ()
     | Read (query, reply) ->
       let result =
@@ -313,9 +337,9 @@ let create ~directory ~clock =
     t
 ;;
 
-let record t event =
+let record ?(over = ignore) t event =
   let log source level message =
-    t.reporter.report source level ~over:ignore ignore (fun m -> m "%s" message)
+    t.reporter.report source level ~over ignore (fun m -> m "%s" message)
   in
   let status failed = if failed then Logs.Error else Logs.Info in
   match event with
