@@ -1327,6 +1327,8 @@ int32_t journal_ocaml_background_start(
 int32_t journal_ocaml_background_deliver(int64_t task) { (void)task; return 0; }
 int32_t journal_ocaml_background_expire(int64_t task) { (void)task; return -2; }
 void journal_ocaml_background_pump(void) {}
+void journal_ocaml_background_log(const char *d, int64_t id, int32_t code, int32_t detail, wakeup_cb done)
+  { (void)d; (void)id; (void)code; (void)detail; done(); }
 int32_t journal_ocaml_background_wake_delay(void) { return -1; }"""
 
 

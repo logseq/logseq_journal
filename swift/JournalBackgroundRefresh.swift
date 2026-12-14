@@ -70,10 +70,27 @@ final class JournalBackgroundRefreshRun: Sendable {
 }
 
 @MainActor final class JournalBackgroundRefresh {
+  enum Event: Sendable, Equatable {
+    case triggered, revoked, expired, busy, overloaded, unavailable
+    case invalidConfiguration, startupUnavailable, deliveryRejected
+    case outcome(reason: Int32, delay: Int32)
+    case submitted, submissionFailed(code: Int32), registrationFailed, noWake
+  }
+
+  typealias Record = @MainActor @Sendable (UInt64, Event) -> Void
+
   struct TaskContext: Sendable {
     let taskID: UInt64
 
     fileprivate let run: JournalBackgroundRefreshRun
+    fileprivate let record: Record
+
+    @MainActor fileprivate func complete(_ success: Bool, _ event: Event, beforeAcknowledging: () -> Void = {}) {
+      run.complete(success: success) {
+        record(taskID, event)
+        beforeAcknowledging()
+      }
+    }
 
     /// The winning cancellation reason, published before Swift task cancellation.
     /// It remains nil if normal completion wins.
@@ -86,9 +103,10 @@ final class JournalBackgroundRefreshRun: Sendable {
   }
 
   enum Outcome: Sendable {
-    case success(nextWake: WakeDecision)
-    case failure(nextWake: WakeDecision)
+    case success(nextWake: WakeDecision, event: Event = .outcome(reason: 1, delay: -1))
+    case failure(nextWake: WakeDecision, event: Event = .unavailable)
     case unavailable
+    case invalidConfiguration
   }
 
   /// The headless owner checks persisted eligibility, observes Swift task cancellation
@@ -101,6 +119,7 @@ final class JournalBackgroundRefreshRun: Sendable {
   private let scheduler: any JournalBackgroundRefreshScheduling
   private let execute: Execute?
   private let onSystemExpiration: SystemExpiration?
+  private let record: Record
   private var demand = UUID()
   private var outstanding: Date?
   private var knownPending: Date?
@@ -110,15 +129,17 @@ final class JournalBackgroundRefreshRun: Sendable {
   private var executorCount = 0
   private var revoked = false
   private var lastTaskID: UInt64 = 0
-  private var activeRun: JournalBackgroundRefreshRun?
+  private var active: TaskContext?
 
   init(
     scheduler: any JournalBackgroundRefreshScheduling, execute: Execute? = nil,
-    onSystemExpiration: SystemExpiration? = nil
+    onSystemExpiration: SystemExpiration? = nil,
+    record: @escaping Record = { _, _ in }
   ) {
     self.scheduler = scheduler
     self.execute = execute
     self.onSystemExpiration = onSystemExpiration
+    self.record = record
   }
 
   /// Call after registration and when the owner has current eligibility. The date
@@ -128,8 +149,12 @@ final class JournalBackgroundRefreshRun: Sendable {
     try await reconcile(earliestBeginDate: earliestBeginDate)
   }
 
+  func recordForegroundExit(_ event: Event) {
+    record(0, event)
+  }
+
   private func reconcile(
-    earliestBeginDate: Date, completing completion: (run: JournalBackgroundRefreshRun, success: Bool)? = nil
+    earliestBeginDate: Date, completing completion: (TaskContext, Bool, Event)? = nil
   ) async throws {
     try Task.checkCancellation()
     let latest = UUID()
@@ -139,8 +164,8 @@ final class JournalBackgroundRefreshRun: Sendable {
     try Task.checkCancellation()
     guard demand == latest else { return }
     knownPending = pendingDate
-    if let (run, success) = completion {
-      run.complete(success: success) { try? submitOutstanding() }
+    if let (context, success, event) = completion {
+      context.complete(success, event) { try? submitOutstanding() }
     } else {
       try submitOutstanding()
     }
@@ -152,8 +177,15 @@ final class JournalBackgroundRefreshRun: Sendable {
       do {
         try scheduler.submit(earliestBeginDate: date)
         knownPending = date
+        record(0, .submitted)
       } catch {
         submissionFailure = (date, error)
+        #if os(iOS)
+        let code = (error as? BGTaskScheduler.Error).map { Int32(clamping: $0.code.rawValue) } ?? 0
+        #else
+        let code: Int32 = 0
+        #endif
+        record(0, .submissionFailed(code: code))
         Self.logger.error("Could not submit background refresh: \(String(describing: error))")
         throw error
       }
@@ -189,7 +221,7 @@ final class JournalBackgroundRefreshRun: Sendable {
   }
 
   private func release(_ run: JournalBackgroundRefreshRun) {
-    if activeRun === run { activeRun = nil }
+    if active?.run === run { active = nil }
   }
 
   func confirmAuthentication(generation: UUID) {
@@ -200,7 +232,9 @@ final class JournalBackgroundRefreshRun: Sendable {
   func revoke() {
     revoked = true
     cancelPendingDemand()
-    activeRun?.cancel(.revoked)
+    if let active {
+      active.run.cancel(.revoked) { record(active.taskID, .revoked) }
+    }
   }
 
   func receive(
@@ -209,43 +243,47 @@ final class JournalBackgroundRefreshRun: Sendable {
   ) {
     lastTaskID += 1
     let run = JournalBackgroundRefreshRun(acknowledge: acknowledge)
-    let context = TaskContext(taskID: lastTaskID, run: run)
+    let context = TaskContext(taskID: lastTaskID, run: run, record: record)
+    record(context.taskID, .triggered)
     demand = UUID()
     if let date = knownPending, date <= Date() { knownPending = nil }
-    guard !revoked, let execute, activeRun == nil else {
+    guard !revoked, let execute, active == nil else {
       installExpirationHandler {}
-      run.complete(success: false)
+      context.complete(false, revoked ? .revoked : (execute == nil ? .unavailable : .busy))
       return
     }
     guard executorCount < 2 else {
       installExpirationHandler {}
-      run.complete(success: false) {
+      context.complete(false, .overloaded) {
         scheduleBeforeAcknowledging(Date(timeIntervalSinceNow: Self.normalInterval))
       }
       return
     }
     executorCount += 1
-    activeRun = run
+    active = context
     let job = Task { [weak self] in
       defer {
         self?.executorCount -= 1
         self?.release(run)
       }
       guard !Task.isCancelled else { return }
-      let (success, nextWake): (Bool, WakeDecision)
+      let (success, nextWake, event): (Bool, WakeDecision, Event)
       switch await execute(context) {
-      case .success(let wake): (success, nextWake) = (true, wake)
-      case .failure(let wake): (success, nextWake) = (false, wake)
+      case .success(let wake, let result): (success, nextWake, event) = (true, wake, result)
+      case .failure(let wake, let result): (success, nextWake, event) = (false, wake, result)
       case .unavailable:
-        run.complete(success: false)
+        context.complete(false, .unavailable)
+        return
+      case .invalidConfiguration:
+        context.complete(false, .invalidConfiguration)
         return
       }
       switch nextWake {
       case .at(let nextDate):
-        try? await self?.reconcile(earliestBeginDate: nextDate, completing: (run, success))
-        run.complete(success: success)
+        try? await self?.reconcile(earliestBeginDate: nextDate, completing: (context, success, event))
+        context.complete(success, event)
       case .cancel:
-        run.complete(success: success) {
+        context.complete(success, event) {
           self?.cancelPendingDemand()
         }
       }
@@ -253,6 +291,7 @@ final class JournalBackgroundRefreshRun: Sendable {
     run.attach(job)
     let expire: @MainActor @Sendable () -> Void = { [weak self] in
       run.cancel(.systemExpiration) {
+        context.record(context.taskID, .expired)
         self?.applySystemExpiration(context)
         // iOS can resume us with the retry before the old executor retires.
         self?.release(run)
@@ -302,7 +341,7 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
       await JournalTimelineUnread.shared.finishBadgeUpdate()
       return outcome
     },
-    onSystemExpiration: JournalBackgroundRuntime.expire)
+    onSystemExpiration: JournalBackgroundRuntime.expire, record: JournalBackgroundRuntime.record)
 
   private static let refreshRegistered = BGTaskScheduler.shared.register(
     forTaskWithIdentifier: JournalSystemBackgroundRefreshScheduler.identifier, using: .main
@@ -313,7 +352,9 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
     MainActor.assumeIsolated {
       backgroundRefresh.receive(
         installExpirationHandler: { deliveredTask.expirationHandler = $0 },
-        acknowledge: { deliveredTask.setTaskCompleted(success: $0) })
+        acknowledge: { success in
+          JournalBackgroundRuntime.afterLogWrites { deliveredTask.setTaskCompleted(success: success) }
+        })
     }
   }
 
@@ -321,6 +362,7 @@ private struct JournalSystemBackgroundRefreshScheduler: JournalBackgroundRefresh
     _ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     if !Self.refreshRegistered {
+      JournalBackgroundRuntime.record(0, .registrationFailed)
       Logger(subsystem: "com.logseq.journal", category: "background-refresh")
         .error("Could not register the Journal background refresh handler")
     }

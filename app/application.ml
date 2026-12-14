@@ -3,6 +3,7 @@ module ID = Journal_ids
 module Ui = Journal_view
 module V = Ui.View
 module Graph_service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
+module Diagnostic_log = Journal_diagnostic_log
 module Worker = Logseq_db_worker_lui.Journal_worker
 module Worker_session = Logseq_db_worker_lui.Journal_worker_session
 module Journal_worker_ids = Journal_worker_ids
@@ -152,6 +153,8 @@ type modal =
   | Append_sheet
   | Status_sheet of string
   | Diagnostics
+  | Loading_logs of int64
+  | Logs of Diagnostic_log.result
   | Error_info
   | Feature_demos
   | Cache_reset_confirmation of Logseq_db_types.Graph_types.Uuid.t
@@ -911,6 +914,8 @@ let apply_manager_state ~discard state (manager_state : Graph_service.state) =
         | Append_sheet
         | Status_sheet _
         | Diagnostics
+        | Loading_logs _
+        | Logs _
         | Feature_demos
         | Error_info )
       , _ ) -> state.modal
@@ -2793,6 +2798,8 @@ type command =
   | Reset_filter_error of int
   | Submit_filters of int * Timeline_filter.command
   | Open_diagnostics
+  | Load_logs of Diagnostic_log.query
+  | Back_to_diagnostics
   | Close_diagnostics
   | Open_error_info
   | Dismiss_operation_error
@@ -3670,6 +3677,8 @@ let diagnostics_page ?(errors = []) ~snapshot ~(graph : Logseq_db_worker.graph_s
     }
     ~on_retry:(fun operation ->
       bind_action dispatch (Retry_attachment_upload (graph.generation, operation)))
+    ~on_logs:(fun () -> dispatch.send (Load_logs Latest))
+    ~on_refresh:(bind_action dispatch Open_diagnostics)
     ~on_close:(bind_action dispatch Close_diagnostics)
 ;;
 
@@ -4104,6 +4113,7 @@ type app_context =
   { app : (state, action) Lui_app.reducer_app
   ; pump : Journal_pump.t
   ; session : Worker_session.t
+  ; diagnostic_log : Diagnostic_log.t
   ; send_action : action -> unit
   ; apply_platform : bytes -> unit Effect.t
   ; fail_platform : int -> string -> (int64 * int64) option -> unit
@@ -4129,6 +4139,7 @@ let dispose_context context =
     report_cleanup_warning ("journal: operation=" ^ operation ^ " " ^ D.message detail ^ "\n") in
   (try context.retire_coordination () with error -> warning "retireCoordination" error);
   context.unsubscribe_worker ();
+  Diagnostic_log.close context.diagnostic_log;
   (try context.release_staging () with error -> warning "releaseDraftStaging" error);
   (try ignore (Lui_app.dispose context.app) with error -> warning "disposeApplication" error);
   Worker_session.release context.session Foreground_ui
@@ -4206,6 +4217,7 @@ let graph_switch_enabled state =
 ;;
 
 let start
+      ~diagnostic_log
       ~on_view_region
       ~on_platform_request
       ~allow_test_token_challenges
@@ -6883,6 +6895,7 @@ let start
     match Journal_platform.decode_network_lifecycle payload with
     | Error _ -> Effect.ignore
     | Ok (Backgrounded _) ->
+      Diagnostic_log.record diagnostic_log Backgrounded;
       !flush_restart_drafts ();
       calendar_foreground := false;
       unread_context := None;
@@ -6891,6 +6904,7 @@ let start
         step_startup_presentation state.startup_presentation (Foreground false)}))
         ~f:(fun () -> send_manager (Graph_service.Set_foreground false))
     | Ok (Foreground_resumed _) ->
+      Diagnostic_log.record diagnostic_log Resumed;
       calendar_foreground := true;
       refresh_share_inbox := true;
       Effect.bind (set_state (fun state -> {state with startup_presentation=
@@ -7896,7 +7910,7 @@ let start
     | Native_payload (Ui.Event.Payload.Bool false) ->
       update (fun state ->
         match state.modal with
-        | Diagnostics ->
+        | Diagnostics | Loading_logs _ | Logs _ ->
           { state with
             modal = No_modal
           ; admission_refresh = (Admission_refresh.step state.admission_refresh Closed).next
@@ -8321,16 +8335,38 @@ let start
         | _ -> state)
     | Open_diagnostics ->
       set_state_and_effect (fun state ->
+        let graph : Admission_refresh.graph_status =
+          { graph_generation = state.graph_state.generation
+          ; graph_open = (state.graph_state.phase = Graph_open)
+          }
+        in
         let transition =
-          Admission_refresh.step
-            state.admission_refresh
-            (Opened
-               { graph_generation = state.graph_state.generation
-               ; graph_open = (state.graph_state.phase = Graph_open)
-               })
+          Admission_refresh.step state.admission_refresh
+            (if state.modal = Diagnostics then Refresh_requested graph else Opened graph)
         in
         ( { state with modal = Diagnostics; admission_refresh = transition.next }
         , run_admission_effects set_state_and_effect transition.effects ))
+    | Load_logs query ->
+      set_root_state_and_effect (fun state ->
+        match state.modal with
+        | Diagnostics | Logs _ ->
+          let request = state.next_request_generation in
+          let read () =
+            Diagnostic_log.load diagnostic_log query (fun result ->
+              Journal_pump.enqueue pump (fun () ->
+                Effect.run (set_root_state (fun current ->
+                  if current.modal = Loading_logs request
+                  then { current with modal = Logs result }
+                  else current))))
+          in
+          { state with modal = Loading_logs request; next_request_generation = Int64.succ request },
+          Effect.of_thunk read
+        | _ -> state, Effect.ignore)
+    | Back_to_diagnostics ->
+      set_root_state (fun state ->
+        match state.modal with
+        | Loading_logs _ | Logs _ -> { state with modal = Diagnostics }
+        | _ -> state)
     | Close_diagnostics ->
       update (fun state ->
         { state with
@@ -8610,7 +8646,7 @@ let start
        | Filters_sheet, _, _, _, _
        | Capture_sheet, _, _, _, _
        | Append_sheet, _, _, _, _
-       | Diagnostics, _, _, _, _
+       | (Diagnostics | Loading_logs _ | Logs _), _, _, _, _
        | Error_info, _, _, _, _
        | Feature_demos, _, _, _, _
        | Cache_reset_confirmation _, _, _, _, _
@@ -8797,8 +8833,11 @@ let start
        | Some sequence -> arm_sync_error_timer sequence));
     model)
   in
+  let resident_key id generation =
+    Logseq_db_types.Graph_types.Uuid.to_string id ^ ":" ^ string_of_int generation
+  in
   let graph_model root (owner:Graph_service.timeline_scope) =
-    let key=Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id ^ ":" ^ string_of_int owner.graph_generation in
+    let key = resident_key owner.graph_id owner.graph_generation in
     if model_key root=Some(owner_key owner) then root else
     let saved=match Graph_drafts.find_opt key root.resident_states with
       | Some saved -> saved
@@ -8870,14 +8909,48 @@ let start
     state_ref:=model;save_runtime ();processing_owner:=previous;
     if visible then (retire_absent_runtimes model;drain_retired_runtimes ();
       Journal_pump.enqueue pump(fun()-> !account_lifecycle_changed()));model in
+  let record_changes before after =
+    let record = Diagnostic_log.record diagnostic_log in
+    let before =
+      match after.graph_state.graph_id with
+      | Some id when before.graph_state.graph_id <> Some id
+                     || before.graph_state.generation <> after.graph_state.generation ->
+        Graph_drafts.find_opt (resident_key id after.graph_state.generation) before.resident_states
+        |> Option.value ~default:before
+      | _ -> before
+    in
+    if before.graph_state.phase <> after.graph_state.phase
+       || before.graph_state.generation <> after.graph_state.generation
+    then record (Graph after.graph_state.phase);
+    if before.manager != after.manager || before.graph_state != after.graph_state then (
+      let startup_phase state =
+        Option.map
+          (fun snapshot -> (Journal_startup.derive ~snapshot ~graph:state.graph_state).phase)
+          state.manager
+      in
+      let sync_phase state =
+        Option.map (fun (snapshot : Graph_service.snapshot) -> snapshot.sync_phase) state.manager
+      in
+      let sync = sync_phase after in
+      let startup = startup_phase after in
+      if sync_phase before <> sync then Option.iter (fun phase -> record (Sync phase)) sync;
+      if startup_phase before <> startup then Option.iter (fun phase -> record (Startup phase)) startup);
+    if before.next_worker_error_sequence < after.next_worker_error_sequence then
+      List.iter (fun (entry : worker_error_occurrence) ->
+        if entry.sequence >= before.next_worker_error_sequence then
+          let module Error = Logseq_db_worker.Error in
+          record (Worker_error ((Error.trace entry.error).origin.component, Error.code entry.error)))
+        after.worker_errors
+  in
   let update model = function
     | Graph_update (owner,_) when not(runtime_owner_is_live model owner) -> model
     | Graph_update (owner,transition) ->
       let visible=model_key model=Some(owner_key owner) in
       let working=graph_model model owner in
       let next=process_transition ~visible working transition in
+      if not visible then record_changes working next;
       let model=if visible then next
-        else let key=Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id ^ ":" ^ string_of_int owner.graph_generation in
+        else let key = resident_key owner.graph_id owner.graph_generation in
           {model with resident_states=Graph_drafts.add key {next with resident_states=Graph_drafts.empty} model.resident_states;
             graph_preview_revision=(if model.graph_preview=Some(Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id)
               then model.graph_preview_revision+1 else model.graph_preview_revision)} in
@@ -9138,6 +9211,7 @@ let start
   let update_without_checkpoint = update in
   let update state action =
     let next=update_without_checkpoint state action |> checkpoint_drafts |> reconcile_shares in
+    record_changes state next;
     state_ref:=next;
     (match !visible_copy_range, visible_copy_owner next with
      | None, _ -> ()
@@ -9273,6 +9347,7 @@ let start
   let equal_modal_presentation left right =
     match left.modal, right.modal with
     | (No_modal, No_modal) | (Feature_demos, Feature_demos) -> true
+    | (Loading_logs _ | Logs _), _ -> left.modal == right.modal
     | Capture_sheet, Capture_sheet -> equal_capture_presentation left right
     | Append_sheet, Append_sheet ->
       equal_capture_presentation left right
@@ -9783,6 +9858,12 @@ let start
           (fun current -> status_sheet_page ~state ~tokens ~current ~id dispatch)
           current
       | Cache_reset_confirmation _ -> None
+      | (Loading_logs _ | Logs _) as modal ->
+        let result = match modal with Logs page -> Some page | _ -> None in
+        Some (Journal_diagnostics_view.logs result
+                ~on_load:(fun query -> dispatch.send (Load_logs query))
+                ~on_back:(fun () -> dispatch.send Back_to_diagnostics)
+                ~on_close:(bind_action dispatch Close_diagnostics))
       | Diagnostics ->
         let offline =
           match state.asset_offline with
@@ -9824,7 +9905,7 @@ let start
       | Append_sheet -> "Append"
       | Status_sheet _ -> "Set status"
       | Cache_reset_confirmation _ -> "Delete local graph copy?"
-      | Diagnostics -> "Diagnostics"
+      | Diagnostics | Loading_logs _ | Logs _ -> "Diagnostics"
       | Error_info -> "Error info"
     in
     let modal =
@@ -10257,7 +10338,7 @@ let start
     unsubscribe_worker ()
   in
   let context =
-    { app; pump; session; send_action; apply_platform; fail_platform; running
+    { app; pump; session; diagnostic_log; send_action; apply_platform; fail_platform; running
     ; release_staging; retire_coordination; unsubscribe_worker }
   in
   current_app := Some context;
@@ -10304,9 +10385,18 @@ let create
           let (Managed_sync { base_url }) = config.Logseq_db_worker.Config.target in
           managed_sync_origin := base_url;
           draft_support_directory := Some config.application_support_directory;
+          let diagnostic_log =
+            try Diagnostic_log.create
+                ~directory:config.application_support_directory ~clock:Unix.gettimeofday
+            with error ->
+              Worker_session.release session Foreground_ui;
+              raise error
+          in
           (try
+             Diagnostic_log.record diagnostic_log Started;
              ignore
                (start
+                  ~diagnostic_log
                   ~on_view_region
                   ~on_platform_request
                   ~allow_test_token_challenges
@@ -10324,7 +10414,9 @@ let create
              let backtrace=Printexc.get_raw_backtrace () in
              (match !current_app with
               | Some context when context.session == session -> dispose_context context
-              | _ -> Worker_session.release session Foreground_ui);
+              | _ ->
+                Diagnostic_log.close diagnostic_log;
+                Worker_session.release session Foreground_ui);
              Printexc.raise_with_backtrace (Journal_bridge.initialization_exception error) backtrace)));
     !latest_patch
   in

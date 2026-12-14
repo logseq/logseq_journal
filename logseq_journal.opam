@@ -20,6 +20,7 @@ depends: [
   "lui" {= "0.1.0"}
   "ocaml-signal" {= "0.1.0"}
   "bigstringaf" {= "0.10.0"}
+  "logs" {= "0.10.0"}
   "mtime" {= "2.1.0"}
   "mldoc" {= "dev"}
   "ca-certs-nss" {= "3.131.1"}

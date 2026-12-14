@@ -5,6 +5,7 @@ module Filter = Journal_timeline_filter.Timeline_filter
 module Uuid = Logseq_db_types.Graph_types.Uuid
 
 external wakeup : unit -> unit = "journal_ml_background_wakeup"
+external log_finished : unit -> unit = "journal_ml_background_log_finished"
 external cutoff : unit -> int64 = "journal_ml_unread_cutoff"
 external update : string -> unit = "journal_ml_unread_update"
 
@@ -117,6 +118,48 @@ let reason_code : Background.reason -> int = function
   | Local_restore_failed -> 12
 ;;
 
+let background_event code detail : Journal_diagnostic_log.background_event option =
+  match code with
+  | -1 -> Some Triggered
+  | -2 -> Some Revoked
+  | -3 -> Some Expired
+  | -4 -> Some Busy
+  | -5 -> Some Overloaded
+  | -6 -> Some Unavailable_executor
+  | -7 -> Some Invalid_configuration
+  | -8 -> Some Startup_unavailable
+  | -9 -> Some Delivery_rejected
+  | -10 -> Some Submitted
+  | -11 -> Some (Submission_failed detail)
+  | -12 -> Some Registration_failed
+  | -13 -> Some No_wake
+  | code ->
+    List.find_opt (fun reason -> reason_code reason = code)
+      [ Completed; Foreground_active; Authentication_required; Unlock_required
+      ; Storage_unavailable; Ineligible; System_expired; Deadline_elapsed; Revoked
+      ; Busy; Worker_unavailable; Local_restore_failed
+      ]
+    |> Option.map (fun reason -> Journal_diagnostic_log.Outcome (reason, detail))
+;;
+
+let record_background =
+  let module Log = Journal_diagnostic_log in
+  let writer = ref None in
+  fun directory task_id code detail ->
+    match background_event code detail with
+    | None -> log_finished ()
+    | Some event ->
+      let log =
+        match !writer with
+        | Some log -> log
+        | None ->
+          let log = Log.create ~directory ~clock:Unix.gettimeofday in
+          writer := Some log;
+          log
+      in
+      Log.record ~over:log_finished log (Background_sync (task_id, event))
+;;
+
 let pump () =
   Option.bind !controller (fun (_, t) ->
     Background.pump t;
@@ -126,6 +169,7 @@ let pump () =
 ;;
 
 let register () =
+  Callback.register "journal_ocaml_background_log" record_background;
   Callback.register "journal_ocaml_background_start" start;
   Callback.register "journal_ocaml_background_deliver" deliver;
   Callback.register "journal_ocaml_background_expire" expire;

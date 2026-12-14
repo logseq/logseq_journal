@@ -2426,7 +2426,8 @@ let run_favorites_native_visibility
              (find "accessibility-identifier" "journal-diagnostics-close"))))) malformed_native_event;
        if check_pending_changes || check_import_recovery then (
          dispatch (Lui_protocol.Press (Option.get (find "text" "Diagnostics")));
-         wait "original Diagnostics opens" (fun () -> Option.is_some(find "text" "Phases"));
+         wait "Diagnostics opens" (fun () ->
+           Option.is_some (find "accessibility-identifier" "journal-diagnostics-dialog-page"));
          Alcotest.(check bool) "refactor keeps the original Diagnostics sections" true
            (Option.is_none(find "text" "Pending local changes")
             && Option.is_none(find "text" "Recorded attachment inputs"));
@@ -6931,7 +6932,12 @@ let test_native_authority_precedes_delayed_local_binding () =
       Option.iter Logseq_db_worker_lui.Journal_worker_runtime.stop !client;
       ignore(Drafts.clear store);
       ignore(Drafts.clear(Drafts.create ~directory:support ~binding:{user_id="current-B";managed_sync_origin="https://example.invalid"}));
-      Unix.rmdir(Filename.concat support "JournalDrafts-v1");Unix.rmdir support) (fun () ->
+      Unix.rmdir(Filename.concat support "JournalDrafts-v1");
+      let logs = Filename.concat support "Diagnostics" in
+      if Sys.file_exists logs then (
+        Array.iter (fun name -> Sys.remove (Filename.concat logs name)) (Sys.readdir logs);
+        Unix.rmdir logs);
+      Unix.rmdir support) (fun () ->
       ignore(hooks.init 2 2 startup);
       let deadline = Unix.gettimeofday () +. 2. in
       while not(List.exists(fun bytes->Bytes.length bytes>=8 && Bytes.get_uint16_le bytes 6=20) !requests)

@@ -103,6 +103,7 @@
   (logseq_sync (= 0.1.0))
   (lui (= 0.1.0))
   (ocaml-signal (= 0.1.0))
+  (logs (= 0.10.0))
   (mtime (= 2.1.0))
   (datascript_ocaml (= dev))
   (datascript-ocaml-native (= dev))

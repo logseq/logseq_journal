@@ -11,6 +11,8 @@ type props =
 val view
   :  props
   -> on_retry:(Logseq_db_types.Graph_types.Uuid.t -> Journal_view.Event.Handler.t)
+  -> on_logs:(unit -> unit)
+  -> on_refresh:Journal_view.Event.Handler.t
   -> on_close:Journal_view.Event.Handler.t
   -> Journal_view.View.Body.t
 
@@ -31,3 +33,10 @@ val diagnostic_rows
 
 val format_bytes : int -> string
 val admission_rows : Journal_admission_refresh.observation -> (string * string) list
+
+val logs
+  :  Journal_diagnostic_log.result option
+  -> on_load:(Journal_diagnostic_log.query -> unit)
+  -> on_back:(unit -> unit)
+  -> on_close:Journal_view.Event.Handler.t
+  -> Journal_view.View.Body.t

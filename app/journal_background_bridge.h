@@ -65,4 +65,13 @@ void journal_ocaml_background_pump(void);
    Delivered tasks still check eligibility. */
 int32_t journal_ocaml_background_wake_delay(void);
 
+/* Main thread, including before headless startup. Task zero denotes scheduler
+   events. Positive codes preserve journal_background_reason and its wake delay,
+   negative codes describe native events. For submission failure, detail is the
+   BGTaskScheduler error code. Supply one process-wide, thread-safe callback
+   for all writes. It runs once per attempt, including on failure. */
+void journal_ocaml_background_log(
+    const char *directory, int64_t task_id, int32_t code, int32_t detail,
+    journal_background_wakeup_callback finished);
+
 #endif
