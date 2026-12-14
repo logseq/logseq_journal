@@ -1,326 +1,226 @@
 # Journal iOS release
 
-Journal targets iPhone with `TARGETED_DEVICE_FAMILY=1` and a final
-`UIDeviceFamily=[1]`. Keep the existing iPhone orientations. Users can still
-install Journal on iPad in compatibility mode.
+Journal targets iPhone with `TARGETED_DEVICE_FAMILY=1` and `UIDeviceFamily=[1]`.
+Users can install Journal on iPad in compatibility mode.
 
 ## Supported path and limits
 
-Use the maintained [Apple build entry](../.agents/skills/journal-build/SKILL.md)
-to produce a current, hash-verified device build receipt. The Fastlane preparation
-lane reuses its native object and target C object, and builds Swift as Release.
-At present this adapter supports only **explicit experimental host-restamp**.
-It preserves `JournalCrossABIValidated=false`, the source SHA and actual native
-configuration. An Xcode Release archive or Apple accepting an upload does not
-prove full iOS cross-compilation, ABI correctness, runtime acceptance or testability.
-There is no implicit production cross-release fallback.
+The TestFlight path uses the maintained [Apple build entry](../.agents/skills/journal-build/SKILL.md).
+It produces a hash-verified device build receipt through the explicit experimental
+host-restamp route. The receipt preserves `JournalCrossABIValidated=false`, the
+source SHA, and the native configuration. An Xcode archive or Apple upload does
+not prove full iOS cross-compilation, ABI correctness, runtime acceptance, or
+testability.
 
-Use a clean checkout and a prepared, clean LUI checkout matching the receipt.
-Never edit a receipt to make stale inputs pass. New source revisions require new
-verified receipts; compatible caches may be reused through the build entry.
-Preparation fixes the receipt digest and native linker paths. Replacing a receipt
-or changing the prepared project's link inputs requires a new prepared project.
-Coordinate build/cache ownership with other tasks. No lane runs `clean`, installs
-dependencies, creates certificates/profiles, or installs on a phone.
+The release command never edits a receipt to make stale inputs pass. A new source
+revision requires a new verified receipt. The command may reuse cached native
+objects only through the build entry's hash checks.
 
-## Dependencies and separate lanes
+## Publish to TestFlight
 
-On a Mac with Xcode and Ruby 3.4, run `bundle install` using the checked-in lockfile
-(RubyGems). Keep Bundler's local dependencies outside tracked source. Set
-`FASTLANE_OPT_OUT_USAGE=1` and `FASTLANE_SKIP_UPDATE_CHECK=1` before the CLI.
-Do not put passwords, tokens or private keys in lane parameters or shell commands.
-The release driver keeps a UTF-8 locale if one is configured and sets
-`LANG` and `LC_ALL` to `en_US.UTF-8` when the effective locale uses another encoding.
-Set `LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8` before running lanes directly if
-Fastlane reports `invalid byte sequence in US-ASCII` while reading Xcode output.
-
-Choose external paths for the release variables. Use `RELEASE_DIR` for a new
-release, `RELEASE_CACHE` for an exclusively owned reusable cache, and
-`RELEASE_STATE` for durable attempt history. Set `DEVICE_RECEIPT` and
-`LUI_PACKAGE` to existing verified inputs. Keep generated outputs outside the
-repository. Preserve old packages and attempt records. Use an unused release
-directory and serialize access to each cache.
-
-TestFlight build numbers use `yyyymmddXXXX`, the UTC date followed by a
-zero-padded four-digit sequence that continues across dates. Each release adds
-one to the latest sequence visible in App Store Connect, including legacy
-dotted build numbers such as `1.5877.91`. Generate the build number immediately
-before preparation and use the same value for every later lane:
+Run one command from the repository root:
 
 ```sh
-BUILD="$(bundle exec ruby fastlane/next_testflight_build_number.rb)"
-```
-
-The script requires the ASC API key environment described below. It fails rather
-than resetting the sequence if no prior sequence is visible or the four-digit
-suffix is exhausted.
-
-### One-command TestFlight release
-
-To publish the current `origin/main`, run `fastlane/release_testflight.sh`. It
-requires a clean checkout at the remote main tip and an unused `RELEASE_DIR`.
-It generates the build number, runs the prepare, archive and export lanes, and
-validates the exported IPA. Before it runs the automated publish lane, it checks
-the build sequence, source revision and IPA hash again. It does not provision
-signing material or repair a keychain.
-
-```sh
-MAIN_WORKTREE="$MAIN_WORKTREE" \
-DEVICE_RECEIPT="$DEVICE_RECEIPT" \
-LUI_PACKAGE="$LUI_PACKAGE" \
-RELEASE_DIR="$RELEASE_DIR" \
-RELEASE_CACHE="$RELEASE_CACHE" \
-RELEASE_STATE="$RELEASE_STATE" \
-EXISTING_APPSTORE_PROFILE="$EXISTING_APPSTORE_PROFILE" \
-EXISTING_SHARE_APPSTORE_PROFILE="$EXISTING_SHARE_APPSTORE_PROFILE" \
-EXISTING_CERTIFICATE_SHA1="$EXISTING_CERTIFICATE_SHA1" \
 fastlane/release_testflight.sh
 ```
 
-The script stores step logs and a small `release-summary.json` in the external
-release directory. For debugging or staged manual operation, the same path can
-still be run lane by lane:
+The command publishes the clean checkout at the current `origin/main` tip. It
+fails if the checkout differs from the remote tip or contains tracked or
+untracked changes.
 
-```sh
-BUILD="$(bundle exec ruby fastlane/next_testflight_build_number.rb)"
-bundle exec fastlane ios prepare root:"$MAIN_WORKTREE" manifest:"$DEVICE_RECEIPT" lui:"$LUI_PACKAGE" \
-  prepared:"$RELEASE_DIR/prepared" version:"$VERSION" build:"$BUILD" experimental:true
-bundle exec fastlane ios archive prepared:"$RELEASE_DIR/prepared" \
-  archive:"$RELEASE_DIR/Journal.xcarchive" cache:"$RELEASE_CACHE"
-bundle exec fastlane ios export prepared:"$RELEASE_DIR/prepared" \
-  archive:"$RELEASE_DIR/Journal.xcarchive" output:"$RELEASE_DIR/export" \
-  profile:"$EXISTING_APPSTORE_PROFILE" share_profile:"$EXISTING_SHARE_APPSTORE_PROFILE" \
-  identity:"$EXISTING_CERTIFICATE_SHA1"
-```
+The command performs these fixed steps in scripts:
 
-Signing uses the same Apple Distribution identity for `com.logseq.journal`
-and `com.logseq.journal.share`. Both App Store profiles must grant
-`group.com.logseq.journal`. For a device build, pass the extension profile with
-`--share-provisioning-profile` and include this App Group in the main app's
-signing entitlements.
+1. Check the checkout, lock the release work root, and read App Store Connect.
+2. Generate the next TestFlight build number and write run metadata.
+3. Produce macOS native producer evidence and an iOS device receipt when no valid
+   receipt exists for the exact source revision.
+4. Prepare the external Xcode project from the receipt and the locked LUI package.
+5. Configure manual signing for the app and share extension.
+6. Resolve Swift packages and require the SwiftDraw `0.24.0` pin.
+7. Archive a signed iPhoneOS Release build and validate both signed bundles.
+8. Export `Journal.ipa` and verify the real IPA offline.
+9. Recheck the source revision, build sequence, and IPA hash before upload.
+10. Upload once, wait for Apple processing, assign only the internal Logseq Team
+    group, and verify that assignment.
+11. Keep the completed attempt as the no-op recovery state for the same source.
 
-### Signing preparation on a fresh macOS host
+The command writes logs, the device receipt, the archive, the IPA,
+`export/verification.json`, and `release-summary.json` outside the repository.
+Its default work root is `~/Library/Caches/com.logseq.journal/testflight-release`.
+Its default upload state directory is
+`~/Library/Caches/com.logseq.journal/testflight-state`.
 
-For a host with no configured release identity, inject these existing repo-scoped
-secrets into the process environment through the approved secret manager:
+## Required credentials
 
-- `JOURNAL_IOS_APPSTORE_PROFILE_BASE64`
-- `JOURNAL_IOS_SHARE_APPSTORE_PROFILE_BASE64`
-- `JOURNAL_IOS_DISTRIBUTION_P12_BASE64`
-- `JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD`
-
-With the remaining release variables set as above, start the driver in a temporary
-signing environment:
-
-```sh
-bundle exec ruby fastlane/with_testflight_signing.rb -- fastlane/release_testflight.sh
-```
-
-The wrapper validates both profiles' bundle identifiers, team, expiry, and entitlements, then
-imports the existing identity into a temporary keychain and signs a local probe
-before starting the command. It supplies `EXISTING_APPSTORE_PROFILE`, `EXISTING_SHARE_APPSTORE_PROFILE`, and
-`EXISTING_CERTIFICATE_SHA1` to the child. For earlier device-receipt preparation,
-run the device build in the same wrapper and pass the two profiles with
-`--provisioning-profile` and `--share-provisioning-profile`. Use the provided
-certificate fingerprint and pass `JOURNAL_IOS_SIGN_ENTITLEMENTS` to
-`--sign-entitlements`. The child does not inherit the four signing secrets.
-
-The wrapper serializes temporary signing setup for the current Mac user.
-If the signing probe cannot build a trust chain with the temporary keychain,
-the wrapper also makes Apple's public WWDR G3 intermediate available in the
-login keychain and retries the probe. The existing trust settings are preserved.
-The wrapper removes its keychain, any profile it installed and any copy of
-the public intermediate it added to the login keychain when the command exits,
-including on handled interruption. Existing profiles are reused only when
-their contents match. Keep signing commands under the wrapper for as long as
-they use its temporary paths.
-
-### Local export verification
-
-Export preserves version/build numbers, verifies dSYM UUIDs at archive time, and
-writes `export/verification.json`. The export lane temporarily limits child
-processes to system paths because Xcode's `/usr/bin/rsync` delegates to `rsync`
-from `PATH`; Homebrew rsync rejects the legacy flags used by Xcode export.
-Final IPA verification checks its SHA256,
-Bundle, Team, version/build, device family, encryption declaration, source SHA,
-experimental provenance, code signature, App Store profile, signed entitlements,
-certificate membership, arm64 architecture and iPhoneOS Mach-O platform. Source
-SHA must equal the current verified receipt, not merely have the right format.
-It does not certify full runtime ABI compatibility.
-
-## Upload and repeat-attempt rules
-
-Stable identity is `com.logseq.journal`, Developer Team `K378MFWK59`, ASC app
-`6824952205`, account `dev@logseq.com`. Do not replace the original Logseq app.
-`SOURCE_SHA` is the intended full source revision from the verified build receipt;
-the upload preflight requires an exact match in the IPA.
-
-### Automated TestFlight publish
-
-Use `ios publish` for the unattended path. It verifies the exact IPA offline,
-uses the App Store Connect API to reject a visible or active duplicate build,
-checks that no non-target beta group automatically receives all builds, uploads
-with Pilot, waits for processing, assigns only the internal **Logseq Team** group,
-and re-queries that assignment. It never selects all groups, invites testers,
-enables external testing or publishes to the App Store.
-
-App Store Connect web login requires interactive two-factor authentication. An
-app-specific password only authenticates the binary transporter. For unattended
-group management, provide a team App Store Connect API key with enough
-TestFlight administration privileges. Supply it through these environment
-variables:
+Provide these secrets in the process environment:
 
 - `JOURNAL_ASC_KEY_ID`
 - `JOURNAL_ASC_ISSUER_ID`
-- `JOURNAL_ASC_PRIVATE_KEY` (PEM content) or `JOURNAL_ASC_PRIVATE_KEY_BASE64`
+- `JOURNAL_ASC_PRIVATE_KEY` as PEM content, or `JOURNAL_ASC_PRIVATE_KEY_BASE64`
+- `JOURNAL_IOS_DISTRIBUTION_P12_BASE64`
+- `JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD`
 
-Never pass the key in lane arguments or store it in Git. In App Store Connect,
-open Users and Access, select Integrations, then choose App Store Connect API to
-create the key. Keep the downloaded `.p8` outside Git. The lane reads the key
-into the release process and uses Fastlane's API-key transporter support without
-saving the key to a credential manager.
+A full build fetches the active App Store provisioning profiles for
+`com.logseq.journal` and `com.logseq.journal.share` from App Store Connect on
+every run. It does not use saved profile secrets. It imports the existing Apple
+Distribution identity into a temporary keychain, verifies both profiles and the
+identity, signs a local probe, and removes the temporary keychain and installed
+profiles when the command exits. Upload recovery uses the App Store Connect
+credentials without requiring the distribution certificate.
 
-```sh
-bundle exec fastlane ios publish ipa:"$RELEASE_DIR/export/Journal.ipa" \
-  version:"$VERSION" build:"$BUILD" sha256:"$IPA_SHA256" source:"$SOURCE_SHA" experimental:true \
-  state:"$RELEASE_STATE" wait_timeout:3600
-```
+Never put passwords, private keys, or API keys in lane arguments, shell commands,
+files in Git, or logs.
 
-The automated preflight replaces the human receipt check below. If it reports
-that Apple has already received the build, follow that build instead of uploading
-again. The publish lane checkpoints transporter success and the Apple receipt
-in the attempt record under `RELEASE_STATE` before waiting for Apple processing.
-It prints observed processing and distribution milestones as the state changes.
-A recorded successful transport blocks another upload even if the delivery UUID
-was temporarily unavailable.
+## Optional environment
 
-### Check status or resume after an interruption
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MAIN_WORKTREE` | this repository checkout | Clean checkout of the intended `origin/main` revision |
+| `RELEASE_WORK_ROOT` | `~/Library/Caches/com.logseq.journal/testflight-release` | Reusable release work root |
+| `RELEASE_STATE` | `~/Library/Caches/com.logseq.journal/testflight-state` | Durable upload attempt records |
+| `WAIT_TIMEOUT` | `3600` | Apple processing wait in seconds |
 
-Use the exact same version/build and the delivery UUID from the publish output,
-the attempt's `apple_upload_id`, or App Store Connect Build Uploads. The attempt
-stores the processed `apple_build_id` separately when it becomes visible. Querying
-status is read-only and can run while the original publish is waiting:
+Keep every work and state path outside the repository. Do not share a work root
+between concurrent release commands. The command also takes a lock, so a second
+process fails instead of interleaving artifacts.
+
+## Rerun and recovery behavior
+
+Rerun the same command after a failure or interruption. Do not invent a new
+sequence of manual steps.
+
+The rerun reads the existing run metadata and validates each real artifact before
+reusing it. Missing receipt, project, package resolution, archive, export, and
+verification outputs are rebuilt. Before any upload attempt exists, an invalid
+artifact is moved under `invalid/` in the attempt directory and rebuilt.
+
+After an upload attempt exists, recovery no longer depends on the device receipt,
+archive, IPA, signing material, or original source checkout state. The command
+never uploads that build again. It uses the recorded delivery or build UUID and
+resumes processing and Logseq Team assignment. If the process stopped before
+saving the receipt, the command queries App Store Connect for exactly one visible
+receipt for the same version and build. It resumes that receipt. If no receipt
+is visible, it stops because the transport result is uncertain.
+
+If the same source already finished publishing, rerunning the command returns
+that result without uploading another build. If `origin/main` advances after a
+completed release, the command moves the old attempt under `completed/` and starts
+a fresh release. Readable receipt links in archived evidence are rewritten to the
+moved location; unreadable partial evidence is left untouched.
+
+If `origin/main` or the TestFlight build sequence advances before any upload
+attempt, the command moves the stale pre-upload attempt under `abandoned/` and
+starts a fresh attempt in the same run. If an unfinished upload attempt exists,
+the command does not abandon it.
+
+For read-only status or a manual resume of an older attempt, use the existing
+lanes:
 
 ```sh
 bundle exec fastlane ios testflight_status \
   version:"$VERSION" build:"$BUILD" apple_id:"$APPLE_BUILD_ID"
-```
 
-For a recorded automated publish whose process has stopped, use the same durable
-`RELEASE_STATE` directory. This also works with older attempts that recorded
-the automated upload or group verification stage.
-
-```sh
 bundle exec fastlane ios resume_testflight \
   version:"$VERSION" build:"$BUILD" apple_id:"$APPLE_BUILD_ID" \
   state:"$RELEASE_STATE" wait_timeout:3600
 ```
 
-Resume verifies the UUID against the exact Journal version/build in ASC, waits
-if needed, and assigns only the existing internal Logseq Team group. It does
-not need the IPA or signing secrets because it cannot upload. If the original
-process stopped before saving the receipt, use the matching UUID from ASC.
-Keep the attempt record even after a timeout, and use status or resume once
-Apple reports the build again.
-
 | Status | Meaning and next step |
 | --- | --- |
-| `awaiting_apple_receipt`, `awaiting_upload`, `processing` | The build is not yet installable. Check Build Uploads, then resume the existing attempt after it stops. |
-| `compliance_pending` | ASC reports missing export compliance or review in progress. Check the build in ASC and resume after the declaration or review is resolved. |
-| `ready_to_assign` | Apple reports a valid build ready for testing. Resume can assign the group or verify a pending assignment. |
-| `published_to_logseq_team` | ASC reports `VALID`, an internal Ready to Test or Testing state, and verified Logseq Team membership. |
-| `upload_failed`, `processing_failed`, `failed_or_uncertain` | Inspect Apple and the existing attempt before taking any action. A repeat upload requires the checks below. |
+| `awaiting_apple_receipt`, `awaiting_upload`, `processing` | The build is not installable yet. Rerun the same command later. |
+| `compliance_pending` | App Store Connect reports missing export compliance or review in progress. Resolve that state, then rerun the command. |
+| `ready_to_assign` | Apple reports a valid build. The command can assign Logseq Team. |
+| `published_to_logseq_team` | Apple reports a valid build assigned to Logseq Team. |
+| `upload_failed`, `processing_failed`, `failed_or_uncertain` | Inspect Apple and the attempt record before any new upload. |
 
-### Manual upload-only fallback
+## Build numbers and signing
 
-Before **each manual attempt**, inspect that app's ASC Build Uploads and TestFlight
-records for the same version/build. Check for active uploads and confirm that
-automatic distribution cannot send the build to any non-target group. An empty
-build list alone does not resolve an interrupted transport or pending upload.
-If Apple has received the build, follow that build instead of uploading again.
+TestFlight build numbers use `yyyymmddXXXX`. The first eight digits are the UTC
+date. The last four digits are a sequence that continues across dates. The command
+adds one to the latest sequence visible in App Store Connect, including legacy
+dotted build numbers such as `1.5877.91`. It fails if no prior sequence is visible
+or the four-digit suffix is exhausted.
 
-After the check, copy `verification.json` to an external `receipt-check.json` and
-add these operator-attested fields: `checked_utc` (current UTC ISO8601),
-`accepted_build_visible: false`, `active_upload: false`, and
-`non_target_automatic_distribution: false`. Keep all verification fields intact.
-The upload gate requires an exact package match and a check less than 15 minutes
-old. This file records a human ASC check; it is not an automated Apple API result.
+Signing uses one Apple Distribution identity for `com.logseq.journal` and
+`com.logseq.journal.share`. Both App Store profiles must grant
+`group.com.logseq.journal`. The signed app and share extension must carry the
+profile-granted App Group and keychain access group entitlements. Archive-time
+verification checks those entitlements before export, so an unsigned archive
+cannot reach upload.
 
-```sh
-bundle exec fastlane ios upload ipa:"$RELEASE_DIR/export/Journal.ipa" \
-  version:"$VERSION" build:"$BUILD" sha256:"$IPA_SHA256" source:"$SOURCE_SHA" experimental:true \
-  state:"$RELEASE_STATE" receipt_check:"$RELEASE_DIR/receipt-check.json"
-```
+## Fastlane lanes
 
-Run locally in a terminal. Enter the existing App-specific password in the hidden
-prompt, never in chat, arguments, an env file, history or a saved credential store.
-The password is supplied only to this process and Apple's upload child, using an
-environment-variable reference in the Altool command. The IPA is copied and
-hash-checked before upload. Only the sanitized error text and process exit code
-are persisted. The uploader does not perform ordinary Apple login, 2FA, credential
-creation or credential-store fallback. It does not automatically retry.
+The one-command driver is the supported release path. The lanes remain useful for
+debugging individual verified artifacts:
 
-Use the **same durable state directory** for this app. A lock and per-build attempt
-records prevent a silent repeat, including a changed IPA with the same build.
-If an attempt failed or was interrupted, first resolve Apple receipt status and
-get authorization for another attempt. Only then pass `retry_upload:true` with a
-fresh exact-package check. A tool-reported successful upload is never retried by
-this entry. Do not delete locks/history, increment the build number, or change
-state directories merely to escape an uncertain result.
+- `ios prepare` creates the external project from a device receipt.
+- `ios archive` configures signing, resolves packages, creates a signed archive,
+  and validates it.
+- `ios export` exports and verifies `Journal.ipa`.
+- `ios verify` verifies an existing signed IPA offline.
+- `ios publish` performs the automated upload and distribution state machine.
+- `ios testflight_status` reads Apple state for one exact build.
+- `ios resume_testflight` resumes a recorded automated publish.
 
-## Completion and distribution
+The archive lane reads the signing profile paths and certificate fingerprint from
+the temporary environment created by `fastlane/with_testflight_signing.rb` when
+they are not passed as lane arguments. Keep signing commands inside that wrapper
+for as long as they use its temporary paths.
 
-Record the upload result and Apple's delivery UUID or receipt. Track processing
-as Complete or Invalid, export compliance as Missing Compliance or cleared, and
-the group's testing state as Ready to Test or Testing. Check the tool result and
-its output because Altool can print `ERROR:` with exit 0. The uploader retains
-sanitized multiline and structured errors alongside the exit code. Preserve the
-report and check App Store Connect before taking another step. Never infer a
-password or ABI cause from a generic failure.
+## Upload and distribution rules
 
-`ios publish` waits for processing, assigns only the existing internal
-**Logseq Team** group (`3fcd1cd3-cafa-44e4-987d-47a752174c32`) and verifies the
-result through ASC before exiting successfully. The manual `ios upload` lane
-still skips submission, waiting and tester distribution. If that fallback is
-used, assign the same group later under separately authorized account access and
-verify build availability there. No lane selects all groups, invites testers,
-enables external testing or publishes to the App Store. App-specific upload
-credentials do not provide group-management access.
+Stable identity is bundle ID `com.logseq.journal`, Developer Team `K378MFWK59`,
+App Store Connect app `6824952205`, and account `dev@logseq.com`. Do not replace
+the original Logseq app.
+
+The automated publisher verifies the exact IPA offline. It uses the App Store
+Connect API to reject a visible or active duplicate build, checks that no
+non-target beta group automatically receives all builds, uploads with Pilot,
+waits for processing, assigns only the internal Logseq Team group, and re-queries
+that assignment. It never selects all groups, invites testers, enables external
+testing, or publishes to the App Store.
+
+The publisher checkpoints transporter success and Apple receipt data in the
+attempt record before waiting for Apple processing. A recorded successful
+transport blocks another upload even if the delivery UUID was temporarily
+unavailable. Do not delete locks or attempt records, increment the build number,
+or change state directories to escape an uncertain result.
+
+The manual `ios upload` lane remains an upload-only fallback for a separately
+authorized operator workflow. It does not wait, assign groups, or replace the
+one-command path.
 
 ## Encryption declaration basis
 
 `apple/Info.plist` carries `ITSAppUsesNonExemptEncryption=false`, matching the
 team's original Logseq iOS declaration at
 [3d41a46](https://github.com/logseq/logseq/blob/3d41a46bcd40b07c60856f76f4ea1ad89aad1db7/ios/App/App/Info.plist#L53).
-The owner confirmed the same encryption implementation applies to Journal; this
-configuration carries forward the existing team declaration. It is not a general legal guarantee.
-Apple defines `false` as either no encryption **or only exempt encryption**,
-including linked third-party libraries; it does not mean no cryptography exists.
-See [Apple's key semantics](https://developer.apple.com/documentation/bundleresources/information-property-list/itsappusesnonexemptencryption).
+The owner confirmed the same encryption implementation applies to Journal. This
+configuration carries forward the existing team declaration. It is not a general
+legal guarantee.
 
-Graph/assets use AES-GCM via CryptoKit and RSA-OAEP via Security; Swift implements
-PBKDF2 using CryptoKit HMAC-SHA256. OCaml TLS/Mirage-crypto is also shipped.
-Algorithm-type questionnaire answers and documentation exemptions are distinct.
-Reassess the declaration when encryption functionality, dependencies or intended
-distribution changes, including applicable France requirements. Never set `false`
-solely to bypass Missing Compliance. A previously uploaded build missing this
-key can have its declaration completed in ASC without reuploading just for this key.
+Apple defines `false` as either no encryption or only exempt encryption. See
+[Apple's key semantics](https://developer.apple.com/documentation/bundleresources/information-property-list/itsappusesnonexemptencryption).
+Graph and asset code uses AES-GCM through CryptoKit and RSA-OAEP through Security.
+Swift implements PBKDF2 using CryptoKit HMAC-SHA256. OCaml TLS and Mirage-crypto
+are also shipped. Reassess the declaration when encryption functionality,
+dependencies, or intended distribution changes.
 
 ## Offline verification
+
+Run the release tooling checks:
+
+```sh
+bundle exec ruby test/test_testflight_info.rb
+bundle exec ruby test/test_testflight_recovery.rb
+bundle exec ruby test/test_testflight_runner_recovery.rb
+```
+
+Run the build-tool test suite when changing the Apple build entry:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/journal-build/scripts/test_journal_build.py
 ```
 
-Run the offline recovery regression with:
-
-```sh
-bundle exec ruby test/test_testflight_recovery.rb
-```
-
-Release tooling was also checked using temporary, external synthetic fixtures and the
-actual pinned Pilot/Altool parser with its PTY execution replaced. Those fixtures
-are not shipped in this repository. No Apple network call, credential store,
-signing identity or graph is needed for that check. Keep credentials, profiles,
-private certificates/keys, recovery GPG material, graphs, raw upload logs,
-IPAs/archives/dSYMs and local attempt evidence outside Git.
+Keep credentials, profiles, private certificates and keys, graphs, raw upload
+logs, IPAs, archives, dSYMs, and local attempt evidence outside Git.

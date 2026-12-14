@@ -253,3 +253,4 @@ end
 require_relative 'journal_project'
 require_relative 'journal_verify'
 require_relative 'journal_upload'
+require_relative 'journal_testflight_build'

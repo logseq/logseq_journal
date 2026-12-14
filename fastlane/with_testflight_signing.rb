@@ -28,6 +28,58 @@ module JournalTestFlightSigning
     value.dup
   end
 
+  def self.fetch_profile_contents!(identifier)
+    require 'spaceship'
+    api_key = JournalRelease.asc_api_key!
+    begin
+      JournalRelease.connect_api_login!(api_key)
+      profiles = Spaceship::ConnectAPI::Profile.all(
+        filter: {
+          profileType: Spaceship::ConnectAPI::Profile::ProfileType::IOS_APP_STORE,
+          profileState: Spaceship::ConnectAPI::Profile::ProfileState::ACTIVE
+        },
+        includes: 'bundleId,certificates'
+      ).select do |profile|
+        profile.bundle_id&.identifier == identifier && profile.valid?
+      end
+      raise JournalRelease::Failure, "No active iOS App Store profile exists for #{identifier}" if profiles.empty?
+      profiles.map do |profile|
+        content = profile.profile_content.to_s
+        raise JournalRelease::Failure, "ASC returned no profile content for #{identifier}" if content.empty?
+        [Time.parse(profile.expiration_date), Base64.decode64(content)]
+      end.sort_by(&:first).reverse.map(&:last)
+    ensure
+      JournalRelease.wipe_api_key(api_key) if api_key
+    end
+  end
+
+  def self.profile_certificate_sha1s(profile)
+    profile.fetch('DeveloperCertificates').map do |certificate|
+      data = certificate.respond_to?(:string) ? certificate.string : certificate
+      Digest::SHA1.hexdigest(data).upcase
+    end
+  end
+
+  def self.select_profile!(contents, certificate_sha1s:, identifier:, directory:)
+    candidates = contents.filter_map do |content|
+      candidate = nil
+      Tempfile.create(['profile-', '.mobileprovision'], directory, binmode: true) do |file|
+        file.write(content)
+        file.flush
+        profile = JournalRelease.profile_plist!(file.path)
+        if (profile_certificate_sha1s(profile) & certificate_sha1s).any?
+          expiration = profile.fetch('ExpirationDate')
+          expiration_time = expiration.respond_to?(:to_time) ? expiration.to_time : Time.parse(expiration.to_s)
+          candidate = [expiration_time, content, profile]
+        end
+      end
+      candidate
+    end
+    selected = candidates.max_by(&:first)
+    raise JournalRelease::Failure, "No active iOS App Store profile for #{identifier} contains the imported distribution certificate" unless selected
+    selected[1, 2]
+  end
+
   def self.install_profile!(source, destination)
     FileUtils.mkdir_p(XCODE_PROFILES)
     Tempfile.create('.journal-testflight-', XCODE_PROFILES, binmode: true) do |file|
@@ -59,18 +111,8 @@ module JournalTestFlightSigning
     login_intermediate_was_missing = false
     keychain_created = false
 
-    profile_b64 = signing_secret!('JOURNAL_IOS_APPSTORE_PROFILE_BASE64')
-    share_profile_b64 = signing_secret!('JOURNAL_IOS_SHARE_APPSTORE_PROFILE_BASE64')
     p12_b64 = signing_secret!('JOURNAL_IOS_DISTRIBUTION_P12_BASE64')
     p12_password = signing_secret!('JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD')
-    File.binwrite(profile_path, Base64.strict_decode64(profile_b64.gsub(/\s+/, '')))
-    File.binwrite(share_profile_path, Base64.strict_decode64(share_profile_b64.gsub(/\s+/, '')))
-    profile = Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl', 'smime', '-inform', 'der', '-verify', '-noverify', '-in', profile_path), marshal: false)
-    uuid = profile.fetch('UUID')
-    raise JournalRelease::Failure, 'Expected an iOS App Store provisioning profile' unless JournalRelease.apple_uuid?(uuid) && Array(profile['Platform']).include?('iOS')
-    share_profile = Plist.parse_xml(JournalRelease.run!('/usr/bin/openssl', 'smime', '-inform', 'der', '-verify', '-noverify', '-in', share_profile_path), marshal: false)
-    share_uuid = share_profile.fetch('UUID')
-    raise JournalRelease::Failure, 'Expected an iOS Share Extension profile' unless JournalRelease.apple_uuid?(share_uuid) && Array(share_profile['Platform']).include?('iOS')
     entitlements = {
       'application-identifier' => "#{JournalRelease::TEAM}.#{JournalRelease::BUNDLE}",
       'com.apple.developer.team-identifier' => JournalRelease::TEAM,
@@ -79,8 +121,6 @@ module JournalTestFlightSigning
       'keychain-access-groups' => ["#{JournalRelease::TEAM}.#{JournalRelease::BUNDLE}"],
       'com.apple.security.application-groups' => [JournalRelease::SHARE_GROUP],
     }
-    certs = profile.fetch('DeveloperCertificates').map { |cert| Digest::SHA1.hexdigest(cert.string).upcase }
-    JournalRelease.validate_profile!(profile, entitlements, certs.fetch(0))
     entitlements_path = File.join(dir, 'Journal.entitlements')
     File.write(entitlements_path, Plist::Emit.dump(entitlements))
     intermediate = File.join(dir, 'AppleWWDRCAG3.cer')
@@ -107,10 +147,23 @@ module JournalTestFlightSigning
     end
     security!('list-keychains', '-d', 'user', '-s', keychain, *prior)
 
-    matching = security!('find-identity', '-v', '-p', 'codesigning', keychain)
-                 .scan(/([0-9A-F]{40}) "Apple Distribution:/).flatten & certs
+    available = security!('find-identity', '-v', '-p', 'codesigning', keychain)
+                  .scan(/([0-9A-F]{40}) "Apple Distribution:/).flatten
+    raise JournalRelease::Failure, 'No valid Apple Distribution identity exists in the imported certificate' if available.empty?
+    profile_content, profile = select_profile!(fetch_profile_contents!(JournalRelease::BUNDLE),
+                                               certificate_sha1s: available, identifier: JournalRelease::BUNDLE, directory: dir)
+    share_content, share_profile = select_profile!(fetch_profile_contents!(JournalRelease::SHARE_BUNDLE),
+                                                   certificate_sha1s: available, identifier: JournalRelease::SHARE_BUNDLE, directory: dir)
+    File.binwrite(profile_path, profile_content)
+    File.binwrite(share_profile_path, share_content)
+    uuid = profile.fetch('UUID')
+    raise JournalRelease::Failure, 'Expected an iOS App Store provisioning profile' unless JournalRelease.apple_uuid?(uuid) && Array(profile['Platform']).include?('iOS')
+    share_uuid = share_profile.fetch('UUID')
+    raise JournalRelease::Failure, 'Expected an iOS Share Extension profile' unless JournalRelease.apple_uuid?(share_uuid) && Array(share_profile['Platform']).include?('iOS')
+    matching = available & profile_certificate_sha1s(profile)
     raise JournalRelease::Failure, 'Expected one valid Apple Distribution identity matching the Journal profile' unless matching.one?
     fingerprint = matching.first
+    JournalRelease.validate_profile!(profile, entitlements, fingerprint)
     probe = File.join(dir, 'signing-probe')
     FileUtils.cp('/usr/bin/true', probe)
     sign_probe = ['/usr/bin/codesign', '--force', '--sign', fingerprint, probe]
@@ -145,10 +198,14 @@ module JournalTestFlightSigning
       'EXISTING_SHARE_APPSTORE_PROFILE' => share_profile_path,
       'EXISTING_CERTIFICATE_SHA1' => fingerprint,
       'JOURNAL_IOS_SIGN_ENTITLEMENTS' => entitlements_path,
+      'JOURNAL_IOS_APPSTORE_PROFILE_BASE64' => nil,
+      'JOURNAL_IOS_SHARE_APPSTORE_PROFILE_BASE64' => nil,
+      'JOURNAL_IOS_DISTRIBUTION_P12_BASE64' => nil,
+      'JOURNAL_IOS_DISTRIBUTION_P12_PASSWORD' => nil,
     }, command)
   ensure
     begin
-      [profile_b64, share_profile_b64, p12_b64, p12_password, keychain_password].each { |value| JournalRelease.wipe(value) if value }
+      [p12_b64, p12_password, keychain_password].each { |value| JournalRelease.wipe(value) if value }
       installed_profiles.each do |destination, source|
         File.unlink(destination) if File.file?(destination) && FileUtils.compare_file(source, destination)
       end
@@ -182,19 +239,21 @@ module JournalTestFlightSigning
   end
 end
 
-if ARGV.empty? || %w[-h --help].include?(ARGV.first)
-  puts 'Usage: bundle exec ruby fastlane/with_testflight_signing.rb -- COMMAND [ARG ...]'
-  exit(ARGV.empty? ? 1 : 0)
-end
-unless ARGV.shift == '--' && !ARGV.empty?
-  abort 'Pass a command after --. Use --help for usage.'
-end
+if __FILE__ == $PROGRAM_NAME
+  if ARGV.empty? || %w[-h --help].include?(ARGV.first)
+    puts 'Usage: bundle exec ruby fastlane/with_testflight_signing.rb -- COMMAND [ARG ...]'
+    exit(ARGV.empty? ? 1 : 0)
+  end
+  unless ARGV.shift == '--' && !ARGV.empty?
+    abort 'Pass a command after --. Use --help for usage.'
+  end
 
-Signal.trap('TERM') { raise Interrupt }
-begin
-  exit JournalTestFlightSigning.run(ARGV)
-rescue Interrupt
-  exit 130
-rescue JournalRelease::Failure, ArgumentError, KeyError, SystemCallError => error
-  abort "TestFlight signing preparation: #{error.message}"
+  Signal.trap('TERM') { raise Interrupt }
+  begin
+    exit JournalTestFlightSigning.run(ARGV)
+  rescue Interrupt
+    exit 130
+  rescue JournalRelease::Failure, ArgumentError, KeyError, SystemCallError => error
+    abort "TestFlight signing preparation: #{error.message}"
+  end
 end
