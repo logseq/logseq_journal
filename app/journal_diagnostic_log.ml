@@ -114,7 +114,7 @@ let progress_message = function
       | Restoring_graph -> "restoring graph"
       | Reconciling_account -> "reconciling account"
       | Syncing None -> "sync granted"
-      | Syncing (Some phase) -> "sync " ^ sync_phase_name phase
+      | Syncing (Some phase) -> "sync granted · last graph snapshot: " ^ sync_phase_name phase
       | Updating_unread -> "updating unread"
     in
     Printf.sprintf "last stage: %s · Journal deadline in %dms" stage remaining
