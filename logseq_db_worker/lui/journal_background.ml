@@ -65,7 +65,7 @@ type t =
   ; mutable last_worker_failure : (int64 * worker_failure) option
   ; mutable unsubscribe : unit -> unit
   ; mutable stopped : bool
-  ; outcomes : (int64 * outcome) Queue.t
+  ; outcomes : (int64 * outcome * worker_failure option) Queue.t
   }
 
 let session t = t.session
@@ -73,16 +73,6 @@ let worker_failure t ~task_id =
   match t.last_worker_failure with
   | Some (id, detail) when id = task_id -> Some detail
   | _ -> None
-;;
-
-let unavailable t task_id detail =
-  t.last_worker_failure <- Some (task_id, detail);
-  Worker_unavailable
-;;
-
-let verification_reason t task_id = function
-  | Rejected reason -> reason
-  | Unavailable detail -> unavailable t task_id detail
 ;;
 
 let target_graph t ~task_id =
@@ -93,12 +83,20 @@ let target_graph t ~task_id =
 
 let current_authority t = Cognito.authority_generation t.cognito
 
-let current_outcome t (generation, outcome) =
+let current_outcome t (generation, outcome, _) =
   if generation = current_authority t then outcome
   else { outcome with reason = Revoked; success = false; next_wake = No_wake }
 ;;
 
-let take_outcome t = Option.map (current_outcome t) (Queue.take_opt t.outcomes)
+let take_outcome t =
+  Option.map (fun ((_, _, detail) as queued) ->
+    let outcome = current_outcome t queued in
+    if outcome.reason = Worker_unavailable then
+      t.last_worker_failure <- Option.map (fun cause -> outcome.task_id, cause) detail;
+    outcome)
+    (Queue.take_opt t.outcomes)
+;;
+
 let monotonic_now () = Int64.to_float (Mtime_clock.elapsed_ns ()) *. 1e-9
 
 let run_budget_seconds = 20.
@@ -147,20 +145,25 @@ let decision = function
   | Authentication_required | Unlock_required | Ineligible | Revoked -> false, No_wake
 ;;
 
-let report t generation task_id reason =
+let report ?detail t generation task_id reason =
   let success, next_wake = decision reason in
-  Queue.add (generation, { task_id; reason; success; next_wake }) t.outcomes;
+  Queue.add (generation, { task_id; reason; success; next_wake }, detail) t.outcomes;
   t.wakeup ()
 ;;
 
-let finish t (delivery : delivery) reason =
+let finish ?detail t (delivery : delivery) reason =
   Atomic.set delivery.live false;
   t.active <- None;
-  report t delivery.authority_generation delivery.task_id reason
+  report ?detail t delivery.authority_generation delivery.task_id reason
 ;;
 
 let fail_worker t (delivery : delivery) detail =
-  finish t delivery (unavailable t delivery.task_id detail)
+  finish ~detail t delivery Worker_unavailable
+;;
+
+let finish_verification_failure t delivery = function
+  | Rejected reason -> finish t delivery reason
+  | Unavailable detail -> fail_worker t delivery detail
 ;;
 
 let worker_error summary error =
@@ -488,7 +491,7 @@ let advance t =
     | Verifying verified ->
       (match Atomic.get verified with
        | None -> ()
-       | Some (Error failure) -> finish t delivery (verification_reason t delivery.task_id failure)
+       | Some (Error failure) -> finish_verification_failure t delivery failure
        | Some (Ok user_id) ->
          let state = Session.manager t.session in
          let snapshot = Option.map (fun state -> state.Service.snapshot) state in
@@ -546,7 +549,7 @@ let deliver t ~task_id =
     pump t;
     let authority_generation = current_authority t in
     (match t.worker_terminal with
-    | Some error -> report t authority_generation task_id (unavailable t task_id ("delivery · " ^ error))
+    | Some error -> report ~detail:("delivery · " ^ error) t authority_generation task_id Worker_unavailable
     | None when t.active <> None || t.pending_expiration <> None ->
       report t authority_generation task_id Busy
     | None when Session.foreground t.session -> report t authority_generation task_id Foreground_active
@@ -595,17 +598,14 @@ let expire t ~task_id =
     Session.pump t.session;
     match t.active with
     | Some delivery when delivery.task_id = task_id ->
-      let reason =
-        if delivery.authority_generation <> current_authority t then Revoked
-        else match delivery.phase with
-        | Reading_unread read -> unread_result t delivery read.task
-        | Verifying verified ->
-          (match Atomic.get verified with
-           | Some (Error failure) -> verification_reason t delivery.task_id failure
-           | _ -> System_expired)
-        | _ -> System_expired
-      in
-      interrupt t delivery reason;
+      (match delivery.phase with
+       | _ when delivery.authority_generation <> current_authority t -> interrupt t delivery Revoked
+       | Reading_unread read -> interrupt t delivery (unread_result t delivery read.task)
+       | Verifying verified ->
+         (match Atomic.get verified with
+          | Some (Error failure) -> finish_verification_failure t delivery failure
+          | _ -> interrupt t delivery System_expired)
+       | _ -> interrupt t delivery System_expired);
       queued_wake t task_id
     | _ -> queued_wake t task_id)
 ;;

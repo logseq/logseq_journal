@@ -815,10 +815,15 @@ let worker_cause source =
   if String.length source > 4096 then None
   else if String.starts_with ~prefix:"workerOperation:" source
           || String.starts_with ~prefix:"Worker daemon " source then (
+    (* The session appends any secondary shutdown failure on a new line. *)
+    let primary = match String.index_opt source '\n' with
+      | Some offset -> String.sub source 0 offset
+      | None -> source
+    in
     let base = create ~operation ~reason () in
     List.find_map (fun (source_name, label) ->
-      if source_name <> "unknown" && String.ends_with ~suffix:(label ^ ".") source
-         && String.ends_with ~suffix:(message { base with source_name }) source
+      if source_name <> "unknown" && String.ends_with ~suffix:(label ^ ".") primary
+         && String.ends_with ~suffix:(message { base with source_name }) primary
       then Some label else None)
       source_classes)
   else
