@@ -21,8 +21,11 @@ type reason =
 type next_wake = No_wake | After_seconds of int
 type outcome = { task_id : int64; reason : reason; success : bool; next_wake : next_wake }
 
+type worker_failure = string
+type verification_failure = Rejected of reason | Unavailable of worker_failure
+
 type phase =
-  | Verifying of (string, reason) result option Atomic.t
+  | Verifying of (string, verification_failure) result option Atomic.t
   | Restoring of { user_id : string; after_generation : int option }
   | Reopening of Sync.graph_scope
   | Reconciling of
@@ -58,13 +61,20 @@ type t =
   ; mutable last_target : (int64 * Service.graph_id) option
   ; mutable pending_expiration : Sync.background_task option
   ; mutable credential_owner : int64 option
-  ; mutable worker_terminal : bool
+  ; mutable worker_terminal : string option
+  ; mutable last_worker_failure : (int64 * worker_failure) option
   ; mutable unsubscribe : unit -> unit
   ; mutable stopped : bool
-  ; outcomes : (int64 * outcome) Queue.t
+  ; outcomes : (int64 * outcome * worker_failure option) Queue.t
   }
 
 let session t = t.session
+let worker_failure t ~task_id =
+  match t.last_worker_failure with
+  | Some (id, detail) when id = task_id -> Some detail
+  | _ -> None
+;;
+
 let target_graph t ~task_id =
   match t.last_target with
   | Some (id, graph_id) when id = task_id -> Some graph_id
@@ -73,12 +83,20 @@ let target_graph t ~task_id =
 
 let current_authority t = Cognito.authority_generation t.cognito
 
-let current_outcome t (generation, outcome) =
+let current_outcome t (generation, outcome, _) =
   if generation = current_authority t then outcome
   else { outcome with reason = Revoked; success = false; next_wake = No_wake }
 ;;
 
-let take_outcome t = Option.map (current_outcome t) (Queue.take_opt t.outcomes)
+let take_outcome t =
+  Option.map (fun ((_, _, detail) as queued) ->
+    let outcome = current_outcome t queued in
+    if outcome.reason = Worker_unavailable then
+      t.last_worker_failure <- Option.map (fun cause -> outcome.task_id, cause) detail;
+    outcome)
+    (Queue.take_opt t.outcomes)
+;;
+
 let monotonic_now () = Int64.to_float (Mtime_clock.elapsed_ns ()) *. 1e-9
 
 let run_budget_seconds = 20.
@@ -101,7 +119,7 @@ let recovering (startup : Service.startup_facts) =
 ;;
 
 let recommended_next_wake t =
-  if t.stopped || t.worker_terminal || Worker.Private.is_stopping (Session.client t.session)
+  if t.stopped || Option.is_some t.worker_terminal || Worker.Private.is_stopping (Session.client t.session)
   then No_wake
   else match Session.manager t.session with
   | None -> normal_wake
@@ -127,16 +145,31 @@ let decision = function
   | Authentication_required | Unlock_required | Ineligible | Revoked -> false, No_wake
 ;;
 
-let report t generation task_id reason =
+let report ?detail t generation task_id reason =
   let success, next_wake = decision reason in
-  Queue.add (generation, { task_id; reason; success; next_wake }) t.outcomes;
+  Queue.add (generation, { task_id; reason; success; next_wake }, detail) t.outcomes;
   t.wakeup ()
 ;;
 
-let finish t (delivery : delivery) reason =
+let finish ?detail t (delivery : delivery) reason =
   Atomic.set delivery.live false;
   t.active <- None;
-  report t delivery.authority_generation delivery.task_id reason
+  report ?detail t delivery.authority_generation delivery.task_id reason
+;;
+
+let fail_worker t (delivery : delivery) detail =
+  finish ~detail t delivery Worker_unavailable
+;;
+
+let finish_verification_failure t delivery = function
+  | Rejected reason -> finish t delivery reason
+  | Unavailable detail -> fail_worker t delivery detail
+;;
+
+let worker_error summary error =
+  match Logseq_db_types.Failure_diagnostic.worker_cause error with
+  | Some cause -> summary ^ " · " ^ cause
+  | None -> summary
 ;;
 
 let post t command = Session.send t.session (Service.Client_command command)
@@ -227,9 +260,12 @@ let on_event t = function
        when reconciliation.request_id = request_id ->
        (match outcome with
         | Completed Service.Client_command_completed -> reconciliation.acknowledged <- true
-        | _ -> finish t delivery Worker_unavailable)
+        | Completed _ -> fail_worker t delivery "reconciling account · unexpected response"
+        | Failed error -> fail_worker t delivery (worker_error "reconciling account · command failed" error)
+        | Cancelled -> fail_worker t delivery "reconciling account · command cancelled"
+        | Shutdown -> fail_worker t delivery "reconciling account · worker shut down")
      | _ -> ())
-  | Terminal _ -> t.worker_terminal <- true
+  | Terminal { error; _ } -> t.worker_terminal <- Some (worker_error "worker terminated" error)
   | _ -> ()
 ;;
 
@@ -240,7 +276,8 @@ let start ?(monotonic_now = monotonic_now) ?(unread = fun _ -> None)
     let t =
       { session; unread; cognito; origin = base_url; load_binding; monotonic_now; wakeup; active = None
       ; last_delivered = 0L; last_target = None; pending_expiration = None; credential_owner = None
-      ; worker_terminal = false; unsubscribe = ignore; stopped = false; outcomes = Queue.create ()
+      ; worker_terminal = None; last_worker_failure = None
+      ; unsubscribe = ignore; stopped = false; outcomes = Queue.create ()
       }
     in
     t.unsubscribe <- Session.subscribe session ~wakeup (on_event t);
@@ -249,30 +286,62 @@ let start ?(monotonic_now = monotonic_now) ?(unread = fun _ -> None)
     (Session.acquire Headless service config)
 ;;
 
-let verification_error = function
-  | Cognito.Cancelled -> Revoked
-  | Authentication_required -> Authentication_required
+(* Only known endpoint and failure labels may reach the exported log. *)
+let verification_error operation = function
+  | Cognito.Cancelled -> Rejected Revoked
+  | Authentication_required -> Rejected Authentication_required
   | Failure (`Assoc fields) ->
     let field name = List.assoc_opt name fields in
+    let request_failure () =
+      let stage =
+        match field "source" with
+        | Some (`String "token") -> "token refresh"
+        | Some (`String "jwks") -> "signing key request (JWKS)"
+        | Some (`String "tokenValidation") -> "token validation"
+        | _ -> operation
+      in
+      let cause =
+        match field "reason" with
+        | Some (`String "transport") -> "network transport failed"
+        | Some (`String "redirect") -> "unexpected redirect"
+        | Some (`String "responseShape") -> "malformed response"
+        | Some (`String "responseTooLarge") -> "response too large"
+        | Some (`String "signingKeyMissing") -> "matching signing key missing"
+        | Some (`String "httpStatus") -> "request failed"
+        | _ -> "verification failed"
+      in
+      let status =
+        match field "httpStatus" with
+        | Some (`Int n) when n >= 100 && n <= 599 -> Printf.sprintf " · HTTP %d" n
+        | _ -> ""
+      in
+      Unavailable (stage ^ status ^ " · " ^ cause)
+    in
     (match field "category", field "source", field "reason" with
-     | Some (`String ("storage" | "unavailable")), _, _ -> Storage_unavailable
+     | Some (`String ("storage" | "unavailable")), _, _ -> Rejected Storage_unavailable
      | Some (`String "invalidToken"), Some (`String "tokenValidation"),
-       Some (`String "signingKeyMissing") -> Worker_unavailable
+       Some (`String "signingKeyMissing")
      | Some (`String "invalidToken"), Some (`String ("token" | "jwks")),
-       Some (`String ("responseShape" | "responseTooLarge")) -> Worker_unavailable
-     | Some (`String ("invalidToken" | "invalidGrant")), _, _ -> Authentication_required
-     | _ -> Worker_unavailable)
-  | Failure _ -> Worker_unavailable
+       Some (`String ("responseShape" | "responseTooLarge")) -> request_failure ()
+     | Some (`String ("invalidToken" | "invalidGrant")), _, _ -> Rejected Authentication_required
+     | _ -> request_failure ())
+  | Failure _ -> Unavailable (operation ^ " · verification failed")
 ;;
 
 let verify t =
   let open Result in
   let ( let* ) = bind in
-  let* binding = map_error verification_error (t.load_binding ()) in
-  let* user_id, origin = match binding with Some binding -> Ok binding | None -> Error Authentication_required in
-  if origin <> t.origin then Error Authentication_required else
-  let* user = map_error verification_error (Cognito.current_user t.cognito) in
-  if user = Some user_id then Ok user_id else Error Authentication_required
+  let check operation action =
+    try map_error (verification_error operation) (action ())
+    with exn -> Error (Unavailable (worker_error (operation ^ " · exception") (Printexc.to_string exn)))
+  in
+  let* binding = check "loading account binding" t.load_binding in
+  let required = Error (Rejected Authentication_required) in
+  match binding with
+  | Some (user_id, origin) when origin = t.origin ->
+    let* user = check "checking account" (fun () -> Cognito.current_user t.cognito) in
+    if user = Some user_id then Ok user_id else required
+  | _ -> required
 ;;
 
 let task_scope t user_id (snapshot : Service.snapshot) =
@@ -343,7 +412,7 @@ let reconcile_for_grant t (delivery : delivery) user_id (snapshot : Service.snap
     | None -> ()
     | Some graph ->
       (match post t (Reconcile_authenticated_user { user_id = Some user_id }) with
-       | Stopping -> finish t delivery Worker_unavailable
+       | Stopping -> fail_worker t delivery "reconciling account · worker stopping"
        | Full | Not_ready -> ()
        | Accepted request_id ->
          delivery.phase <- Reconciling { graph; request_id; acknowledged = false }))
@@ -364,7 +433,7 @@ let resume_resident t (delivery : delivery) (graph : Sync.graph_scope) (snapshot
     t.last_target <- Some (delivery.task_id, graph.graph_id);
     match post t (Begin_online_recovery scope) with
     | Accepted _ -> delivery.phase <- Reopening graph
-    | Stopping -> finish t delivery Worker_unavailable
+    | Stopping -> fail_worker t delivery "reopening graph · worker stopping"
     | Full | Not_ready -> ())
   else (
     let user_id = graph.account.user_id in
@@ -383,7 +452,7 @@ let grant t delivery graph =
   else
     match post t (Background_granted { task; now; soft_deadline = delivery.soft_deadline }) with
     | Accepted _ -> delivery.phase <- Granted task
-    | Stopping -> finish t delivery Worker_unavailable
+    | Stopping -> fail_worker t delivery "granting sync · worker stopping"
     | Full | Not_ready -> ()
 ;;
 
@@ -393,10 +462,19 @@ let advance t =
   | Some delivery when delivery.authority_generation <> current_authority t ->
     interrupt t delivery Revoked
   | Some ({ phase = Reading_unread read; _ } as delivery)
-    when t.worker_terminal || t.monotonic_now () >= delivery.soft_deadline
+    when Option.is_some t.worker_terminal || t.monotonic_now () >= delivery.soft_deadline
          || not (still_current t read.task) ->
     interrupt t delivery (unread_result t delivery read.task)
-  | Some delivery when t.worker_terminal -> finish t delivery Worker_unavailable
+  | Some delivery when Option.is_some t.worker_terminal ->
+    let stage = match delivery.phase with
+      | Verifying _ -> "checking account"
+      | Restoring _ -> "restoring graph"
+      | Reopening _ -> "reopening graph"
+      | Reconciling _ -> "reconciling account"
+      | Granted _ -> "sync granted"
+      | Reading_unread _ -> "updating unread"
+    in
+    fail_worker t delivery (stage ^ " · " ^ Option.get t.worker_terminal)
   | Some delivery when t.monotonic_now () >= delivery.soft_deadline ->
     interrupt t delivery Deadline_elapsed
   | Some delivery ->
@@ -413,7 +491,7 @@ let advance t =
     | Verifying verified ->
       (match Atomic.get verified with
        | None -> ()
-       | Some (Error reason) -> finish t delivery reason
+       | Some (Error failure) -> finish_verification_failure t delivery failure
        | Some (Ok user_id) ->
          let state = Session.manager t.session in
          let snapshot = Option.map (fun state -> state.Service.snapshot) state in
@@ -428,7 +506,7 @@ let advance t =
              t.credential_owner <- Some delivery.authority_generation;
              delivery.phase <- Restoring { user_id; after_generation =
                Some (Option.fold ~none:0 ~some:(fun s -> s.Service.startup.account_generation) snapshot) }
-           | Stopping -> finish t delivery Worker_unavailable
+           | Stopping -> fail_worker t delivery "restoring account · worker stopping"
            | Full | Not_ready -> ())
     | Reopening graph ->
       (* Only a new delivery can retry. Wait for the new graph lifetime,
@@ -470,10 +548,12 @@ let deliver t ~task_id =
     t.last_delivered <- task_id;
     pump t;
     let authority_generation = current_authority t in
-    if t.worker_terminal then report t authority_generation task_id Worker_unavailable
-    else if t.active <> None || t.pending_expiration <> None then report t authority_generation task_id Busy
-    else if Session.foreground t.session then report t authority_generation task_id Foreground_active
-    else (
+    (match t.worker_terminal with
+    | Some error -> report ~detail:("delivery · " ^ error) t authority_generation task_id Worker_unavailable
+    | None when t.active <> None || t.pending_expiration <> None ->
+      report t authority_generation task_id Busy
+    | None when Session.foreground t.session -> report t authority_generation task_id Foreground_active
+    | None ->
       let verified = Atomic.make None in
       let live = Atomic.make true in
       let wakeup () = if Atomic.get live then t.wakeup () in
@@ -485,7 +565,7 @@ let deliver t ~task_id =
       t.active <- Some delivery;
       (try
          ignore (Thread.create (fun () ->
-           let result = try verify t with _ -> Error Worker_unavailable in
+           let result = verify t in
            Atomic.set verified (Some result);
            wakeup ()) ());
          ignore (Thread.create (fun () ->
@@ -496,7 +576,8 @@ let deliver t ~task_id =
                else (Thread.delay (min 1. remaining); wait ()))
            in
            wait ()) ())
-       with Sys_error _ -> finish t delivery Worker_unavailable));
+       with Sys_error error ->
+         fail_worker t delivery (worker_error "starting background threads · system error" error)));
     true)
 ;;
 
@@ -517,15 +598,14 @@ let expire t ~task_id =
     Session.pump t.session;
     match t.active with
     | Some delivery when delivery.task_id = task_id ->
-      let reason =
-        if delivery.authority_generation <> current_authority t then Revoked
-        else match delivery.phase with
-        | Reading_unread read -> unread_result t delivery read.task
-        | Verifying verified ->
-          (match Atomic.get verified with Some (Error reason) -> reason | _ -> System_expired)
-        | _ -> System_expired
-      in
-      interrupt t delivery reason;
+      (match delivery.phase with
+       | _ when delivery.authority_generation <> current_authority t -> interrupt t delivery Revoked
+       | Reading_unread read -> interrupt t delivery (unread_result t delivery read.task)
+       | Verifying verified ->
+         (match Atomic.get verified with
+          | Some (Error failure) -> finish_verification_failure t delivery failure
+          | _ -> interrupt t delivery System_expired)
+       | _ -> interrupt t delivery System_expired);
       queued_wake t task_id
     | _ -> queued_wake t task_id)
 ;;

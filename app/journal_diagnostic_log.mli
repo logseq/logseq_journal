@@ -21,6 +21,7 @@ type background_event =
   | Registration_failed
   | No_wake
   | Outcome of Logseq_db_worker_lui.Journal_background.reason * int
+      * Logseq_db_worker_lui.Journal_background.worker_failure option
 
 type event =
   | Started

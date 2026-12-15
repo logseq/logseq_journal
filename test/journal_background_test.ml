@@ -314,12 +314,24 @@ let test_initial_wake_demand () =
     publish false;
     check "signed-out snapshot requests no wake" (demand () = No_wake);
     publish true;
+    let terminal =
+      "workerOperation: Resource could not be opened. Cause: Operation timed out.\n\
+       workerOperation: Resource could not be opened. Cause: SQLite database is locked."
+    in
     Worker.Private.fail_unrecoverable
-      (Worker.Private.pack_client (Session.client session)) "test worker terminal";
+      (Worker.Private.pack_client (Session.client session)) terminal;
     check "terminal worker requests no wake before the terminal event is pumped"
       (demand () = No_wake);
     check "initial wake query never contacts the credential owners" (Atomic.get credential_calls = 0);
-    check "initial wake query produces no task outcome" (Background.take_outcome background = None))
+    check "initial wake query produces no task outcome" (Background.take_outcome background = None);
+    check "two terminal outcomes queued"
+      (Background.deliver background ~task_id:1L && Background.deliver background ~task_id:2L);
+    let first = Option.get (Background.take_outcome background) in
+    check "first queued task retains the primary failure before shutdown"
+      (first.task_id = 1L && first.reason = Worker_unavailable && first.next_wake = After_seconds 300
+       && match Background.worker_failure background ~task_id:first.task_id with
+          | Some detail -> String.ends_with ~suffix:"Operation timed out" (detail :> string)
+          | None -> false))
 ;;
 
 let () =

@@ -43,6 +43,11 @@ val session : t -> Journal_worker_session.t
     outcome consumption. Only its matching delivery can read it. *)
 val target_graph : t -> task_id:int64 -> Service.graph_id option
 
+(** Sanitized context for the most recently dequeued worker-unavailable
+    outcome, only when its task ID matches the native log callback. *)
+type worker_failure = private string
+val worker_failure : t -> task_id:int64 -> worker_failure option
+
 type stage =
   | Checking_account
   | Restoring_graph
