@@ -1009,6 +1009,7 @@ type graph_session =
   ; saved_unlock_preparation : unlock_preparation
   ; saved_bootstrap : bootstrap
   ; saved_sync_view : Overlay.sync_view option
+  ; saved_socket_failure : string option
   ; saved_pending_sync_inspection : graph_scope option
   ; saved_pending_outbox_transition : outbox_transition_request option
   ; saved_submission_owner : submission_owner option
@@ -1070,6 +1071,7 @@ type t =
   ; unlock_preparation : unlock_preparation
   ; bootstrap : bootstrap
   ; sync_view : Overlay.sync_view option
+  ; socket_failure : string option
   ; pending_sync_inspection : graph_scope option
   ; pending_outbox_transition : outbox_transition_request option
   ; submission_owner : submission_owner option
@@ -1160,6 +1162,7 @@ let initialize config =
     ; unlock_preparation = No_unlock_preparation
     ; bootstrap = No_bootstrap
     ; sync_view = None
+    ; socket_failure = None
     ; pending_sync_inspection = None
     ; pending_outbox_transition = None
     ; pull_owner = None
@@ -1230,7 +1233,10 @@ let set_snapshot core (snapshot : snapshot) =
     then None
     else core.diagnostic_remote_cursor
   in
-  { core with public_state = { snapshot; diagnostics }; diagnostic_remote_cursor }
+  let socket_failure =
+    if snapshot.startup.failure = Some During_catalog then core.socket_failure else None
+  in
+  { core with public_state = { snapshot; diagnostics }; diagnostic_remote_cursor; socket_failure }
 ;;
 
 let network_allowed core =
@@ -1280,7 +1286,7 @@ let local_unavailable core reason message =
   {next;effects=[publish next]}
 ;;
 
-let fail core stage message =
+let fail ?(socket = false) core stage message =
   let startup =
     { core.public_state.snapshot.startup with
       failure = Some stage
@@ -1305,6 +1311,7 @@ let fail core stage message =
   let core =
     { core with
       pending_effects = []
+    ; socket_failure = (if socket then Some message else None)
     ; pull_owner = None
     ; pull_wanted = None; force_pull_pending = false
     ; pull_retry_delay = 1.
@@ -1346,6 +1353,10 @@ let connection_is_current core (scope : connection_scope) =
   graph_scope_is_current core scope.graph
   && scope.connection_generation = core.connection_generation
 ;;
+
+(* The public failure stage is shared with catalog refresh. Keep the socket
+   error with its graph so a successful pull can retire only its own failure. *)
+let fail_socket core message = fail ~socket:true core During_catalog message
 
 let request_kind : type a. a runner_request -> a request_kind = function
   | Load_catalog _ -> Load_catalog_kind
@@ -1545,6 +1556,7 @@ let reset_graph_operations core =
   ; unlock_preparation = No_unlock_preparation
   ; bootstrap = No_bootstrap
   ; sync_view = None
+  ; socket_failure = None
   ; pending_sync_inspection = None
   ; pending_outbox_transition = None
   ; submission_owner = None
@@ -2194,16 +2206,18 @@ let record_pull_catch_up core connection cursor =
     when owner.pull_connection = connection
          && not (pull_target_pending core connection.graph cursor) ->
     let snapshot = core.public_state.snapshot in
-    (match core.execution with
-     | Background lease ->
+    (match core.execution, core.socket_failure with
+     | Background lease, _ ->
        { core with execution = Background { lease with caught_up_on = Some connection } }
-     | Foreground
-       when snapshot.startup.local_access = Local_available
-            && snapshot.startup.failure = Some During_catalog ->
-       (* Socket failures also use During_catalog. Once this graph catches up,
-          the old failure must not block the next background delivery. *)
-       set_snapshot core { snapshot with startup = { snapshot.startup with failure = None } }
-     | Foreground | Suspended -> core)
+     | Foreground, Some message when snapshot.startup.local_access = Local_available ->
+       let last_error = if snapshot.last_error = Some message then None else snapshot.last_error in
+       let unlock = match snapshot.unlock with
+         | Unlock_failed (Retry_preparation error) when error = message -> Unlock_inactive
+         | other -> other
+       in
+       set_snapshot core
+         { snapshot with startup = { snapshot.startup with failure = None }; last_error; unlock }
+     | _ -> core)
   | _ -> core
 ;;
 
@@ -2439,7 +2453,7 @@ let apply_accept core owner t checksum_value =
   | Some sync, Some checksum_value ->
     let through = t in
     (match checksum checksum_value with
-     | Error _ -> fail core During_catalog "invalid acceptance checksum"
+     | Error _ -> fail_socket core "invalid acceptance checksum"
      | Ok checksum ->
        let core = note_remote_cursor core owner.connection.graph (Some t) in
        let request =
@@ -2461,7 +2475,7 @@ let apply_accept core owner t checksum_value =
            }
        ; effects = [ Delegate (Apply_outbox_transition request) ]
        })
-  | _ -> fail core During_catalog "invalid acceptance barrier"
+  | _ -> fail_socket core "invalid acceptance barrier"
 ;;
 
 let apply_rejection core owner rejection =
@@ -2531,7 +2545,7 @@ let apply_rejection core owner rejection =
             (acceptance_barrier ()))
     in
     (match resolution with
-     | Error message -> fail core During_catalog message
+     | Error message -> fail_socket core message
      | Ok resolution ->
        let core = note_remote_cursor core owner.connection.graph rejection.t in
        let request =
@@ -2589,7 +2603,7 @@ let websocket_message core connection message =
       else (
         let core = note_pull_target core connection.graph (Some t) in
         match authoritative_input core t checksum txs with
-        | Error message -> fail core During_catalog message
+        | Error message -> fail_socket core message
         | Ok None ->
           let completed = pull_no_progress core connection in
           let next =
@@ -2633,7 +2647,7 @@ let websocket_message core connection message =
          apply_rejection core owner rejection
        | _ -> unchanged core)
     | Hello { t; _ } | Changed { t } -> request_pull ~through:t core
-    | Error { message } -> fail core During_catalog ("sync server error: " ^ message)
+    | Error { message } -> fail_socket core ("sync server error: " ^ message)
     | Online_users _ | Presence _ | Pong -> unchanged core)
 ;;
 
@@ -2700,6 +2714,7 @@ let authoritative_applied core (result : authoritative_commit_result) =
         ; applied_server_t = Some applied_server_t
         ; last_error =
             (if has_blocked_submissions result.sync
+                || core.public_state.snapshot.startup.failure = Some During_catalog
              then core.public_state.snapshot.last_error
              else None)
         }
@@ -3479,7 +3494,7 @@ let step_graph core event =
     | Websocket_message (connection, message) -> websocket_message core connection message
     | Websocket_protocol_error (connection, error)
       when connection_is_current core connection ->
-      fail core During_catalog (Sync_protocol.error_to_string error)
+      fail_socket core (Sync_protocol.error_to_string error)
     | Websocket_protocol_error _ -> unchanged core
     | Websocket_closed (connection, message) -> websocket_closed core connection message
     | Websocket_retired _ -> unchanged core
@@ -4414,6 +4429,7 @@ let freeze_session identity core =
   ; saved_unlock_preparation = core.unlock_preparation
   ; saved_bootstrap = core.bootstrap
   ; saved_sync_view = core.sync_view
+  ; saved_socket_failure = core.socket_failure
   ; saved_pending_sync_inspection = core.pending_sync_inspection
   ; saved_pending_outbox_transition = core.pending_outbox_transition
   ; saved_submission_owner = core.submission_owner
@@ -4457,6 +4473,7 @@ let restore_session core session =
   ; unlock_preparation = session.saved_unlock_preparation
   ; bootstrap = session.saved_bootstrap
   ; sync_view = session.saved_sync_view
+  ; socket_failure = session.saved_socket_failure
   ; pending_sync_inspection = session.saved_pending_sync_inspection
   ; pending_outbox_transition = session.saved_pending_outbox_transition
   ; submission_owner = session.saved_submission_owner
