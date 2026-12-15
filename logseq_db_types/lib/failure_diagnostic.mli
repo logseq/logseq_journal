@@ -20,6 +20,10 @@ val create
     producer-owned HTTP status messages retain their numeric status (100–599). *)
 val of_source : operation:string -> reason:string -> string -> t
 
+(** Safe cause for a worker failure, including an already formatted worker
+    exception. Unknown free text has no cause. *)
+val worker_cause : string -> string option
+
 val operation : t -> string
 val phase : t -> string
 val code : t -> string

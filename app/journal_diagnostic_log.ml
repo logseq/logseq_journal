@@ -24,6 +24,7 @@ type background_event =
   | Registration_failed
   | No_wake
   | Outcome of Logseq_db_worker_lui.Journal_background.reason * int
+      * Logseq_db_worker_lui.Journal_background.worker_failure option
 
 type event =
   | Started
@@ -153,7 +154,7 @@ let background_message = function
     Logs.Error, "Wake request submission failed: " ^ reason
   | Registration_failed -> Logs.Error, "Refresh handler registration failed"
   | No_wake -> Logs.Info, "Foreground exit: no wake requested"
-  | Outcome (reason, delay) ->
+  | Outcome (reason, delay, failure) ->
     let level, result =
       match reason with
       | Completed -> Logs.Info, "Succeeded"
@@ -167,7 +168,9 @@ let background_message = function
       | Deadline_elapsed -> Logs.Error, "Failed: soft deadline elapsed"
       | Revoked -> Logs.Warning, "Cancelled: revoked"
       | Busy -> Logs.Warning, "Skipped: worker busy"
-      | Worker_unavailable -> Logs.Error, "Failed: worker unavailable"
+      | Worker_unavailable ->
+        let detail = match failure with None -> "" | Some cause -> " · " ^ (cause :> string) in
+        Logs.Error, "Failed: worker unavailable" ^ detail
     in
     let wake = if delay < 0 then "none" else Printf.sprintf "%ds" delay in
     level, result ^ " · recommended wake: " ^ wake

@@ -807,3 +807,23 @@ let of_source ~operation ~reason source =
     { value with operation_name = fixed operations "workerOperation" operation }
   | None -> create ~operation ~reason ~source ()
 ;;
+
+let worker_cause source =
+  let operation = "workerOperation" and reason = "resourceFailed" in
+  (* Worker exceptions may have already crossed the session as [message] text.
+     Recover only a known cause, never the surrounding exception or daemon name. *)
+  if String.length source > 4096 then None
+  else if String.starts_with ~prefix:"workerOperation:" source
+          || String.starts_with ~prefix:"Worker daemon " source then (
+    let base = create ~operation ~reason () in
+    List.find_map (fun (source_name, label) ->
+      if source_name <> "unknown" && String.ends_with ~suffix:(label ^ ".") source
+         && String.ends_with ~suffix:(message { base with source_name }) source
+      then Some label else None)
+      source_classes)
+  else
+    let detail = of_source ~operation ~reason source in
+    if detail.reason_name <> reason || Option.is_some detail.http_status then Some (message detail)
+    else if detail.source_name = "unknown" then None
+    else List.assoc_opt detail.source_name source_classes
+;;

@@ -144,7 +144,9 @@ let background_event task_id code detail executor_start_ms main_delay_ms power_m
       ; Storage_unavailable; Ineligible; System_expired; Deadline_elapsed; Revoked
       ; Busy; Worker_unavailable; Local_restore_failed
       ]
-    |> Option.map (fun reason -> Journal_diagnostic_log.Outcome (reason, detail))
+    |> Option.map (fun reason ->
+      let failure = Option.bind !controller (fun (_, t) -> Background.worker_failure t ~task_id) in
+      Journal_diagnostic_log.Outcome (reason, detail, failure))
 ;;
 
 let record_background =
