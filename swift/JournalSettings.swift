@@ -62,7 +62,7 @@ private struct BackgroundRefreshSection: View {
         .accessibilityIdentifier("journal-background-app-refresh")
         .alert(title, isPresented: $showGuidance) {
           if issue == .disabled, let url = URL(string: UIApplication.openSettingsURLString) {
-            Button("Open App Settings") { openURL(url) }
+            Button("Open Settings") { openURL(url) }
             Button("Cancel", role: .cancel) {}
           } else {
             Button("OK", role: .cancel) {}
@@ -71,7 +71,13 @@ private struct BackgroundRefreshSection: View {
           if issue == .lowPower {
             Text("Low Power Mode pauses background sync. Turn it off in Settings → Battery.")
           } else {
-            Text("For background sync, go to Settings → General → Background App Refresh. Turn on both Background App Refresh and Logseq Journal.")
+            Text("""
+              To sync in the background, turn on Background App Refresh in both places.
+
+              Settings → General → Background App Refresh
+
+              Settings → Apps → Logseq Journal
+              """)
           }
         }
     } footer: {
