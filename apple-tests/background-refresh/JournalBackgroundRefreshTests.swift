@@ -7,6 +7,7 @@ import Synchronization
   nonisolated var submissions: [Date] { state.withLock { $0.submissions } }
   enum SubmissionError: Error { case denied }
   var deny = false
+  var rejectFirst = false
   var attempts = 0
   var lookup: (@MainActor () async -> Void)?
 
@@ -18,7 +19,7 @@ import Synchronization
 
   func submit(earliestBeginDate: Date) throws {
     attempts += 1
-    if deny { throw SubmissionError.denied }
+    if deny || (rejectFirst && attempts == 1) { throw SubmissionError.denied }
     state.withLock {
       $0.pending = earliestBeginDate
       $0.submissions.append(earliestBeginDate)
@@ -33,6 +34,7 @@ import Synchronization
     try await boundedExecutors()
     try await reconcilesPendingRequest()
     try await retainsFailedSubmission()
+    try await retriesWithoutAnotherDelivery()
     acknowledgesFirstTerminalSignal()
     await reportsTheWinningCancellationReason()
     await identifiesDeliveriesAndReconcilesTheirNextWake()
@@ -114,7 +116,7 @@ import Synchronization
       refresh.receive(installExpirationHandler: { if mode == "expiration" { $0() } },
         acknowledge: { results.continuation.yield($0) })
       let result = await completions.next()
-      precondition(result == (mode != "expiration") && scheduler.attempts == 1)
+      precondition(result == (mode != "expiration"))
       precondition(refresh.submissionFailure?.date == date)
       precondition(refresh.submissionFailure?.error as? Scheduler.SubmissionError == .denied)
       if mode == "revocation" {
@@ -132,6 +134,30 @@ import Synchronization
       let cleared = mode == "revocation" || mode == "cancel"
       precondition(scheduler.submissions == [cleared ? later : date], "Wrong demand after submission failure")
     }
+  }
+
+  @MainActor static func retriesWithoutAnotherDelivery() async throws {
+    let date = Date(timeIntervalSinceNow: 300)
+    let scheduler = Scheduler()
+    let revoked = Scheduler()
+    let active = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in .unavailable })
+    let cancelled = JournalBackgroundRefresh(scheduler: revoked, execute: { _ in .unavailable })
+    for (owner, target) in [(active, scheduler), (cancelled, revoked)] {
+      target.deny = true
+      do {
+        try await owner.request(earliestBeginDate: date)
+        preconditionFailure("Expected a failed submission")
+      } catch Scheduler.SubmissionError.denied {
+        target.deny = false
+      }
+    }
+    cancelled.revoke()
+    let deadline = ContinuousClock.now + .seconds(4)
+    while scheduler.pending == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    precondition(scheduler.submissions == [date], "No retry after the scheduler recovered")
+    precondition(revoked.submissions.isEmpty, "A revoked retry resubmitted the wake")
   }
 
   static func acknowledgesFirstTerminalSignal() {
@@ -262,6 +288,7 @@ import Synchronization
       return await completions.next(isolation: #isolation)!
     }
 
+    scheduler.rejectFirst = true
     let first = await deliver(retryAt: retry)
     precondition(!first.success && first.submissions == [retry], "Retry must submit before acknowledging failure")
 

@@ -24,6 +24,7 @@ type outcome = { task_id : int64; reason : reason; success : bool; next_wake : n
 type phase =
   | Verifying of (string, reason) result option Atomic.t
   | Restoring of { user_id : string; after_generation : int option }
+  | Reopening of Sync.graph_scope
   | Reconciling of
       { graph : Sync.graph_scope
       ; request_id : Journal_worker_ids.Worker.request_id
@@ -109,6 +110,10 @@ let recommended_next_wake t =
     if needs_unlock snapshot || snapshot.local_deletion <> None then No_wake
     else if recovering startup then normal_wake
     else match startup.local_access with
+    | Local_unavailable Local_restore_failed when startup.failure = Some During_local_restore ->
+      After_seconds 300
+    | Local_unavailable Local_catalog_unavailable when startup.failure = Some During_catalog ->
+      After_seconds 300
     | Local_unavailable (No_local_account | Local_catalog_unavailable | Local_mirror_unavailable) -> No_wake
     | Local_available when snapshot.selected_graph <> None -> normal_wake
     | _ when startup.authenticated || startup.account_generation = 0 -> normal_wake
@@ -148,7 +153,7 @@ let interrupt t delivery reason =
   (match delivery.phase with
    | Granted task -> t.pending_expiration <- Some task; flush_expiration t
    | Reading_unread read -> Worker.cancel (Session.client t.session) ~request_id:read.request_id
-   | Verifying _ | Restoring _ | Reconciling _ -> ());
+   | Verifying _ | Restoring _ | Reopening _ | Reconciling _ -> ());
   finish t delivery reason
 ;;
 
@@ -248,9 +253,14 @@ let verification_error = function
   | Cognito.Cancelled -> Revoked
   | Authentication_required -> Authentication_required
   | Failure (`Assoc fields) ->
-    (match List.assoc_opt "category" fields with
-     | Some (`String ("storage" | "unavailable")) -> Storage_unavailable
-     | Some (`String ("invalidToken" | "invalidGrant")) -> Authentication_required
+    let field name = List.assoc_opt name fields in
+    (match field "category", field "source", field "reason" with
+     | Some (`String ("storage" | "unavailable")), _, _ -> Storage_unavailable
+     | Some (`String "invalidToken"), Some (`String "tokenValidation"),
+       Some (`String "signingKeyMissing") -> Worker_unavailable
+     | Some (`String "invalidToken"), Some (`String ("token" | "jwks")),
+       Some (`String ("responseShape" | "responseTooLarge")) -> Worker_unavailable
+     | Some (`String ("invalidToken" | "invalidGrant")), _, _ -> Authentication_required
      | _ -> Worker_unavailable)
   | Failure _ -> Worker_unavailable
 ;;
@@ -289,7 +299,7 @@ let active_progress t ~task_id =
     let stage =
       match delivery.phase with
       | Verifying _ -> Checking_account
-      | Restoring _ -> Restoring_graph
+      | Restoring _ | Reopening _ -> Restoring_graph
       | Reconciling _ -> Reconciling_account
       | Granted task ->
         let phase =
@@ -319,12 +329,15 @@ let reconcile_for_grant t (delivery : delivery) user_id (snapshot : Service.snap
   else if s.local_access = Local_unavailable Local_mirror_unavailable
   then finish t delivery Ineligible
   else if s.local_access = Local_unavailable Local_restore_failed
-          || s.failure = Some During_local_restore || s.failure = Some During_catalog
+          || s.failure = Some During_local_restore
+          || (s.failure = Some During_catalog && s.local_access <> Local_available)
   then finish t delivery Local_restore_failed
   else if snapshot.selected_graph = None
           || s.local_access = Local_unavailable Local_catalog_unavailable
   then finish t delivery Ineligible
-  else if s.failure <> None then finish t delivery Ineligible
+  (* Once the mirror has a checkpoint, a failed catalog refresh or a failed
+     write on an earlier lease must not veto a new, verified sync attempt. *)
+  else if s.failure = Some During_authentication then finish t delivery Authentication_required
   else if s.local_access = Local_available && Option.is_some snapshot.applied_server_t then (
     match task_scope t user_id snapshot with
     | None -> ()
@@ -334,6 +347,29 @@ let reconcile_for_grant t (delivery : delivery) user_id (snapshot : Service.snap
        | Full | Not_ready -> ()
        | Accepted request_id ->
          delivery.phase <- Reconciling { graph; request_id; acknowledged = false }))
+;;
+
+let resume_resident t (delivery : delivery) (graph : Sync.graph_scope) (snapshot : Service.snapshot) =
+  let s = snapshot.startup in
+  if s.local_access = Local_unavailable Local_restore_failed
+     && s.failure = Some During_local_restore && not (recovering s)
+     && not (needs_unlock snapshot) && snapshot.local_deletion = None
+  then (
+    let scope : Service.timeline_scope =
+      { graph_id = graph.graph_id; graph_generation = graph.graph_generation
+      ; startup = { account_generation = s.account_generation
+                  ; presentation_generation = s.presentation_generation }
+      }
+    in
+    t.last_target <- Some (delivery.task_id, graph.graph_id);
+    match post t (Begin_online_recovery scope) with
+    | Accepted _ -> delivery.phase <- Reopening graph
+    | Stopping -> finish t delivery Worker_unavailable
+    | Full | Not_ready -> ())
+  else (
+    let user_id = graph.account.user_id in
+    delivery.phase <- Restoring { user_id; after_generation = None };
+    reconcile_for_grant t delivery user_id snapshot)
 ;;
 
 let grant t delivery graph =
@@ -381,12 +417,12 @@ let advance t =
        | Some (Ok user_id) ->
          let state = Session.manager t.session in
          let snapshot = Option.map (fun state -> state.Service.snapshot) state in
-         if Option.exists (fun s -> Option.is_some (task_scope t user_id s)) snapshot
-         then (
+         match Option.bind snapshot (fun s ->
+             Option.map (fun graph -> graph, s) (task_scope t user_id s)) with
+         | Some (graph, s) ->
            t.credential_owner <- Some delivery.authority_generation;
-           delivery.phase <- Restoring { user_id; after_generation = None };
-           Option.iter (reconcile_for_grant t delivery user_id) snapshot)
-         else
+           resume_resident t delivery graph s
+         | None ->
            match Session.restore_headlessly t.session user_id with
            | Accepted _ ->
              t.credential_owner <- Some delivery.authority_generation;
@@ -394,6 +430,17 @@ let advance t =
                Some (Option.fold ~none:0 ~some:(fun s -> s.Service.startup.account_generation) snapshot) }
            | Stopping -> finish t delivery Worker_unavailable
            | Full | Not_ready -> ())
+    | Reopening graph ->
+      (* Only a new delivery can retry. Wait for the new graph lifetime,
+         even if the failed snapshot is observed on several pump turns. *)
+      Option.iter (fun state ->
+        let snapshot = state.Service.snapshot in
+        if snapshot.startup.account_generation <> graph.account.account_generation
+           || snapshot.selected_graph <> Some graph.graph_id
+        then finish t delivery Revoked
+        else if snapshot.startup.graph_generation > graph.graph_generation
+        then reconcile_for_grant t delivery graph.account.user_id snapshot)
+        (Session.manager t.session)
     | Restoring { user_id; after_generation } ->
       Option.iter (fun state ->
         let snapshot = state.Service.snapshot in

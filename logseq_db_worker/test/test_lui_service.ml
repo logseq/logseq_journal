@@ -454,6 +454,83 @@ let test_snapshot_topics_still_replace () =
     "Ordinary snapshot topics should retain their latest value"
 ;;
 
+let test_retry_without_foreground () =
+  let module Background = Logseq_db_worker_lui.Journal_background in
+  let module Cognito = Logseq_db_worker_lui.Journal_cognito_session in
+  let origin = "https://api.logseq.io" in
+  let graph_id = (asset_scope 1).graph_id in
+  let owner =
+    let unsupported = Error (Cognito.Failure `Null) in
+    Cognito.create ~now:Unix.gettimeofday
+      { configuration = (fun () -> Ok { issuer = origin; client_id = "fixture"; redirect_uri = "app:test" })
+      ; load = (fun () -> Ok (Some {|{"idToken":"id","accessToken":"access","refreshToken":"refresh","userID":"fixture-user","issuer":"https://api.logseq.io","clientID":"fixture","expiresAt":4000000000}|}))
+      ; save = (fun _ -> unsupported); clear = (fun () -> Ok ())
+      ; retire_legacy = (fun () -> Ok ()); changed = ignore
+      ; request = (fun _ _ -> unsupported)
+      ; verify_rs256 = (fun ~modulus:_ ~exponent:_ ~message:_ ~signature:_ -> unsupported)
+      }
+  in
+  let publish context generation local_access failure applied_server_t =
+    let scope = asset_scope generation in
+    let snapshot : Service.snapshot =
+      { sync_phase = Offline; catalog = []; selected_graph = Some graph_id
+      ; resident_graphs = [graph_id]; resident_scopes = [scope]; applied_server_t
+      ; timeline_presentation_pending = true; local_deletion = None
+      ; unlock = Unlock_inactive; last_error = None; last_error_attention = None
+      ; startup =
+          { authenticated = false; local_access; network_phase = Local_only
+          ; catalog_loading = false; awaiting_selection = false; restoring_local = false
+          ; bootstrapping = false; awaiting_e2ee_password = false; failure
+          ; account_generation = 1; graph_generation = generation; presentation_generation = 1
+          }
+      }
+    in
+    Worker.Request_context.emit context ~topic:Service.manager_topic
+      (Service.Client_state_changed { snapshot; diagnostics = { groups = [] } })
+  in
+  let service =
+    Worker.Service.create ~push_topic_count:11 ~concurrency:Serial
+      ~init:(fun _ _ -> Ok ())
+      ~handle:(fun context () request ->
+        let ready failure = publish context 2 Local_available failure
+            (Some Logseq_db_types.Server_cursor.zero) in
+        (match request with
+         | Service.Client_command (Restore_local_account _) ->
+           publish context 1 (Local_unavailable Local_restore_failed) (Some During_local_restore) None
+         | Client_command (Begin_online_recovery _) -> ready None
+         | Client_command (Background_granted { task; _ }) ->
+           ready (Some (if task.task_id = 2L then During_catalog else During_bootstrap));
+           Worker.Request_context.emit context ~topic:Service.background_topic
+             (Service.Background_finished (Rrbvec.singleton (task, Logseq_sync_pure_reducer.Core.System_expired)))
+         | _ -> ());
+        Ok Service.Client_command_completed)
+      ~shutdown:ignore ()
+  in
+  T.with_managed (fun fixture ->
+    let background = Background.start ~service ~config:fixture.config ~cognito:owner
+        ~load_binding:(fun () -> Ok (Some ("fixture-user", origin))) ~wakeup:ignore () |> Result.get_ok in
+    let run task_id reason =
+      T.require (Background.deliver background ~task_id) "delivery refused";
+      let deadline = Unix.gettimeofday () +. 5. in
+      let rec await () =
+        Background.pump background;
+        match Background.take_outcome background with
+        | Some outcome -> outcome
+        | None when Unix.gettimeofday () < deadline -> Unix.sleepf 0.001; await ()
+        | None -> T.fail "background task %Ld stalled" task_id
+      in
+      let outcome = await () in
+      T.require (outcome.next_wake = After_seconds 300) "lost retry after task %Ld" task_id;
+      T.require (outcome.task_id = task_id && outcome.reason = reason)
+        "task %Ld did not reach the expected recovery stage" task_id
+    in
+    Fun.protect ~finally:(fun () -> Background.stop background) (fun () ->
+      run 1L Local_restore_failed;
+      run 2L System_expired;
+      run 3L System_expired;
+      run 4L System_expired))
+;;
+
 let test_background_completions_survive_coalescing () =
   let module Sync = Logseq_sync_pure_reducer.Core in
   let first : Sync.background_task =
@@ -2027,6 +2104,7 @@ let () =
     ; T.case "uploads and downloads are independent" test_uploads_do_not_erase_downloads
     ; T.case "pending asset facts are bounded" test_pending_asset_facts_have_hard_bound
     ; T.case "snapshot topics still replace" test_snapshot_topics_still_replace
+    ; T.case "temporary faults retry without foreground" test_retry_without_foreground
     ; T.case "background completions survive coalescing" test_background_completions_survive_coalescing
     ; T.case
         "managed worker starts without query authority"
