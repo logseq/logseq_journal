@@ -174,7 +174,9 @@ final class JournalBackgroundRefreshRun: Sendable {
     @unknown default: break
     }
     #endif
-    guard knownPending != nil else { return }
+    // An in-flight reconciliation can submit under the same demand revision.
+    // Let it report the scheduler state instead of racing its lookup.
+    guard knownPending != nil, outstanding == nil else { return }
     let revision = demand
     let pending = await scheduler.pendingEarliestBeginDate()
     guard demand == revision, !Task.isCancelled else { return }
