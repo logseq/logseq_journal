@@ -2188,12 +2188,22 @@ let request_pull ?through ?(force = false) core =
   | _ -> unchanged core
 ;;
 
-let record_background_catch_up core connection cursor =
-  match core.execution, core.pull_owner with
-  | Background lease, Some owner
+let record_pull_catch_up core connection cursor =
+  match core.pull_owner with
+  | Some owner
     when owner.pull_connection = connection
          && not (pull_target_pending core connection.graph cursor) ->
-    { core with execution = Background { lease with caught_up_on = Some connection } }
+    let snapshot = core.public_state.snapshot in
+    (match core.execution with
+     | Background lease ->
+       { core with execution = Background { lease with caught_up_on = Some connection } }
+     | Foreground
+       when snapshot.startup.local_access = Local_available
+            && snapshot.startup.failure = Some During_catalog ->
+       (* Socket failures also use During_catalog. Once this graph catches up,
+          the old failure must not block the next background delivery. *)
+       set_snapshot core { snapshot with startup = { snapshot.startup with failure = None } }
+     | Foreground | Suspended -> core)
   | _ -> core
 ;;
 
@@ -2201,7 +2211,7 @@ let pull_no_progress core (connection : connection_scope) =
   let cursor =
     Option.value core.public_state.snapshot.applied_server_t ~default:Server_cursor.zero
   in
-  let core = record_background_catch_up core connection cursor in
+  let core = record_pull_catch_up core connection cursor in
   let core = { core with pull_owner = None } in
   if not (pull_target_pending core connection.graph cursor)
   then unchanged { core with pull_retry_delay = 1. }
@@ -2585,7 +2595,7 @@ let websocket_message core connection message =
           let next =
             set_snapshot
               completed.next
-              { core.public_state.snapshot with
+              { completed.next.public_state.snapshot with
                 sync_phase = settled_sync_phase completed.next
               }
           in
@@ -2673,7 +2683,7 @@ let authoritative_applied core (result : authoritative_commit_result) =
       | None -> None
     in
     let queued = core.queued_authoritative_batch in
-    let core = record_background_catch_up core result.request.scope applied_server_t in
+    let core = record_pull_catch_up core result.request.scope applied_server_t in
     let core =
       set_snapshot
         { core with

@@ -5333,6 +5333,38 @@ let resident_protocol_error_fences_unowned_events () =
   check_instructions "retired pull timer is inert" [] late.effects
 ;;
 
+let foreground_catch_up_recovers_background_eligibility () =
+  let opened, connection, sync = pull_fixture () in
+  let resident = Core.step opened.next (Core.Resident_graphs_changed [ connection.graph.graph_id ]) in
+  let error = Protocol.decode_server_message "{" |> Result.get_error in
+  let failed = Core.step resident.next (Core.Websocket_protocol_error (connection, error)) in
+  let retired = Core.step failed.next (Core.Websocket_retired connection) in
+  let lifecycle core foreground lifecycle_generation =
+    Core.step core (Core.Foreground_changed { foreground; lifecycle_generation })
+  in
+  let suspended = lifecycle retired.next false 1L in
+  let resumed = lifecycle suspended.next true 2L in
+  let fresh = recovery_connection resumed.effects in
+  let pulling = Core.step resumed.next (Core.Websocket_opened fresh) in
+  let check_pending core =
+    Alcotest.(check bool) "opening or receiving alone does not prove recovery" true
+      ((Core.state core).snapshot.startup.failure = Some During_catalog)
+  in
+  check_pending pulling.next;
+  let check_recovered core =
+    let background = lifecycle core false 3L in
+    let snapshot = (Core.state background.next).snapshot in
+    Alcotest.(check bool) "the next background delivery sees a usable local graph" true
+      (snapshot.startup.local_access = Local_available && snapshot.startup.failure = None)
+  in
+  check_recovered (pull_response pulling.next fresh ~after:0 0).next;
+  let received = pull_response pulling.next fresh ~after:0 1 in
+  check_pending received.next;
+  let applied = recovery_apply received.next (authoritative_request received.effects)
+      (recovery_sync sync ~checkpoint:1 1 []) in
+  check_recovered applied.next
+;;
+
 let reconnect_background_shutdown_and_scope_fence () =
   let scope, core = reconnect_fixture () in
   let closed =
@@ -5464,6 +5496,8 @@ let scenarios =
     ; Alcotest.test_case "protocol error fences outbox" `Quick protocol_error_fences_outbox
     ; Alcotest.test_case "resident protocol error fences unowned events" `Quick
         resident_protocol_error_fences_unowned_events
+    ; Alcotest.test_case "foreground catch-up recovers background eligibility" `Quick
+        foreground_catch_up_recovers_background_eligibility
     ; Alcotest.test_case
         "reconnect background shutdown and scope fencing"
         `Quick
