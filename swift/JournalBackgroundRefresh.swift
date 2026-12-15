@@ -121,7 +121,10 @@ final class JournalBackgroundRefreshRun: Sendable {
   private let execute: Execute?
   private let onSystemExpiration: SystemExpiration?
   private let record: Record
-  private var demand = UUID()
+  private var demand = UUID() {
+    didSet { submissionRetry?.cancel() }
+  }
+  private var submissionRetry: Task<Void, Never>?
   private var outstanding: Date?
   private var knownPending: Date?
   private(set) var submissionFailure: (date: Date, error: any Error)?
@@ -172,7 +175,25 @@ final class JournalBackgroundRefreshRun: Sendable {
     }
   }
 
-  private func submitOutstanding() throws {
+  private func retrySubmission(after seconds: Int, error: any Error) {
+    #if os(iOS)
+    if let error = error as? BGTaskScheduler.Error,
+       error.code == .notPermitted || error.code == .unavailable { return }
+    #endif
+    // A rejected request cannot wake us. While the process can still run,
+    // retry the same date, yielding to any newer lifecycle decision.
+    let revision = demand
+    submissionRetry = Task { [weak self, scheduler] in
+      do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+      guard self?.demand == revision else { return }
+      let pending = await scheduler.pendingEarliestBeginDate()
+      guard let self, self.demand == revision else { return }
+      self.knownPending = pending
+      try? self.submitOutstanding(retryDelay: min(seconds * 2, 300))
+    }
+  }
+
+  private func submitOutstanding(retryDelay: Int = 1) throws {
     guard let date = outstanding else { return }
     if knownPending.map({ $0 > date }) ?? true {
       do {
@@ -189,6 +210,7 @@ final class JournalBackgroundRefreshRun: Sendable {
         #endif
         record(0, .submissionFailed(code: code))
         Self.logger.error("Could not submit background refresh: \(String(describing: error))")
+        retrySubmission(after: retryDelay, error: error)
         throw error
       }
     }

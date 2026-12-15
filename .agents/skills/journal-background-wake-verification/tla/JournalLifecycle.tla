@@ -98,15 +98,18 @@ Drain ==
   /\ \E old \in draining : draining' = draining \ {old}
   /\ UNCHANGED <<phase, task, acks, startup, accepted, wake>>
 
-SuccessfulEligibleExit ==
-  /\ retry # None /\ Fault # "stuck"
-  /\ Exit /\ retry' = None
+RetrySubmission ==
+  /\ retry # None /\ ~revoked /\ Fault # "stuck"
+  /\ UNCHANGED <<owner, revoked>>
+  /\ Offer(retry)
+
+SuccessfulRetry == RetrySubmission /\ retry' = None
 
 Progress == StartupFails \/ Start \/ Advance \/ Complete
 Next == Exit \/ ConfirmAuthentication \/ Deliver \/ StartupFails \/ Start \/ Advance
-        \/ Complete \/ Expire \/ Revoke \/ Drain \/ InvalidConfiguration \/ Cancel
+        \/ Complete \/ Expire \/ Revoke \/ Drain \/ InvalidConfiguration \/ Cancel \/ RetrySubmission
 Spec == Init /\ [][Next]_vars /\ WF_vars(Progress) /\ WF_vars(Drain)
-        /\ WF_vars(SuccessfulEligibleExit)
+        /\ WF_vars(SuccessfulRetry)
 
 TypeOK ==
   /\ phase \in Active \cup {"idle", "cachedFailure"}

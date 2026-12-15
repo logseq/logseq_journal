@@ -989,6 +989,11 @@ type unlock_preparation =
   | Fetching_graph_key of graph_scope * effect_id
   | Fetching_user_keys of graph_scope * string * effect_id
 
+type sync_recovery =
+  | Pull_caught_up
+  | Outbox_written of Overlay.outbox_transition
+  | Batch_applied
+
 type graph_session =
   { saved_identity : graph_scope
   ; saved_snapshot : snapshot
@@ -1009,7 +1014,7 @@ type graph_session =
   ; saved_unlock_preparation : unlock_preparation
   ; saved_bootstrap : bootstrap
   ; saved_sync_view : Overlay.sync_view option
-  ; saved_socket_failure : string option
+  ; saved_sync_failure : (sync_recovery * string) option
   ; saved_pending_sync_inspection : graph_scope option
   ; saved_pending_outbox_transition : outbox_transition_request option
   ; saved_submission_owner : submission_owner option
@@ -1071,7 +1076,7 @@ type t =
   ; unlock_preparation : unlock_preparation
   ; bootstrap : bootstrap
   ; sync_view : Overlay.sync_view option
-  ; socket_failure : string option
+  ; sync_failure : (sync_recovery * string) option
   ; pending_sync_inspection : graph_scope option
   ; pending_outbox_transition : outbox_transition_request option
   ; submission_owner : submission_owner option
@@ -1162,7 +1167,7 @@ let initialize config =
     ; unlock_preparation = No_unlock_preparation
     ; bootstrap = No_bootstrap
     ; sync_view = None
-    ; socket_failure = None
+    ; sync_failure = None
     ; pending_sync_inspection = None
     ; pending_outbox_transition = None
     ; pull_owner = None
@@ -1233,10 +1238,10 @@ let set_snapshot core (snapshot : snapshot) =
     then None
     else core.diagnostic_remote_cursor
   in
-  let socket_failure =
-    if snapshot.startup.failure = Some During_catalog then core.socket_failure else None
+  let sync_failure =
+    if snapshot.startup.failure = None then None else core.sync_failure
   in
-  { core with public_state = { snapshot; diagnostics }; diagnostic_remote_cursor; socket_failure }
+  { core with public_state = { snapshot; diagnostics }; diagnostic_remote_cursor; sync_failure }
 ;;
 
 let network_allowed core =
@@ -1286,7 +1291,7 @@ let local_unavailable core reason message =
   {next;effects=[publish next]}
 ;;
 
-let fail ?(socket = false) core stage message =
+let fail ?recovery core stage message =
   let startup =
     { core.public_state.snapshot.startup with
       failure = Some stage
@@ -1311,7 +1316,7 @@ let fail ?(socket = false) core stage message =
   let core =
     { core with
       pending_effects = []
-    ; socket_failure = (if socket then Some message else None)
+    ; sync_failure = Option.map (fun action -> action, message) recovery
     ; pull_owner = None
     ; pull_wanted = None; force_pull_pending = false
     ; pull_retry_delay = 1.
@@ -1354,16 +1359,33 @@ let connection_is_current core (scope : connection_scope) =
   && scope.connection_generation = core.connection_generation
 ;;
 
-(* The public failure stage is shared with catalog refresh. Keep the socket
-   error with its graph so a successful pull can retire only its own failure. *)
-let fail_socket core message =
+(* The public stages are shared with startup. Keep a real catalog retry
+   visible across later sync errors and only clear an owned error when the
+   corresponding operation succeeds on the same graph. *)
+let fail_sync core recovery stage message =
   let snapshot = core.public_state.snapshot in
-  match snapshot.startup.failure, core.socket_failure with
-  | Some During_catalog, None ->
-    (* A later socket error must not turn a pending catalog retry into a
-       failure that a pull can clear. Still retire the failed sync work. *)
-    fail core During_catalog (Option.value snapshot.last_error ~default:message)
-  | _ -> fail ~socket:true core During_catalog message
+  match snapshot.startup.failure, core.sync_failure with
+  | Some existing, None ->
+    fail core existing (Option.value snapshot.last_error ~default:message)
+  | Some existing, Some ((Outbox_written _ | Batch_applied) as pending, error)
+    when recovery = Pull_caught_up -> fail ~recovery:pending core existing error
+  | _ -> fail ~recovery core stage message
+;;
+
+let fail_socket core message = fail_sync core Pull_caught_up During_catalog message
+
+let recovered core action =
+  let snapshot = core.public_state.snapshot in
+  match core.sync_failure with
+  | Some (pending, message) when pending = action && snapshot.startup.local_access = Local_available ->
+    let last_error = if snapshot.last_error = Some message then None else snapshot.last_error in
+    let unlock = match snapshot.unlock with
+      | Unlock_failed (Retry_preparation error) when error = message -> Unlock_inactive
+      | other -> other
+    in
+    set_snapshot core
+      { snapshot with startup = { snapshot.startup with failure = None }; last_error; unlock }
+  | _ -> core
 ;;
 
 let request_kind : type a. a runner_request -> a request_kind = function
@@ -1564,7 +1586,7 @@ let reset_graph_operations core =
   ; unlock_preparation = No_unlock_preparation
   ; bootstrap = No_bootstrap
   ; sync_view = None
-  ; socket_failure = None
+  ; sync_failure = None
   ; pending_sync_inspection = None
   ; pending_outbox_transition = None
   ; submission_owner = None
@@ -2213,18 +2235,10 @@ let record_pull_catch_up core connection cursor =
   | Some owner
     when owner.pull_connection = connection
          && not (pull_target_pending core connection.graph cursor) ->
-    let snapshot = core.public_state.snapshot in
-    (match core.execution, core.socket_failure with
-     | Background lease, _ ->
+    let core = recovered core Pull_caught_up in
+    (match core.execution with
+     | Background lease ->
        { core with execution = Background { lease with caught_up_on = Some connection } }
-     | Foreground, Some message when snapshot.startup.local_access = Local_available ->
-       let last_error = if snapshot.last_error = Some message then None else snapshot.last_error in
-       let unlock = match snapshot.unlock with
-         | Unlock_failed (Retry_preparation error) when error = message -> Unlock_inactive
-         | other -> other
-       in
-       set_snapshot core
-         { snapshot with startup = { snapshot.startup with failure = None }; last_error; unlock }
      | _ -> core)
   | _ -> core
 ;;
@@ -2267,6 +2281,7 @@ let outbox_transition_applied core (result : outbox_transition_result) =
     || result.request.transition <> result.commit.transition
   then unchanged core
   else (
+    let core = recovered core (Outbox_written result.commit.transition) in
     let transition_batch_id =
       match result.commit.transition with
       | Overlay.Retry_group _ -> None
@@ -2664,6 +2679,7 @@ let authoritative_applied core (result : authoritative_commit_result) =
     not (pending_authoritative_matches core result.request)
   then unchanged core
   else (
+    let core = recovered core Batch_applied in
     let applied_server_t = result.commit.checkpoint in
     let receipt_mutation_id (receipt : Overlay.mutation_receipt) =
       match receipt with
@@ -3537,6 +3553,15 @@ let step_graph core event =
       then {next=core;effects=[publish core]}
       else request_catalog_reconciliation ~coalesce:true core
     | Online_recovery_requested scope when not (timeline_scope_is_current core scope) -> unchanged core
+    | Online_recovery_requested scope when core.execution = Suspended ->
+      (* A headless retry may only reopen the failed local mirror. Do not
+         authorize downloads, persist selection, or start foreground work. *)
+      let snapshot = core.public_state.snapshot in
+      if snapshot.startup.local_access = Local_unavailable Local_restore_failed
+         && snapshot.startup.failure = Some During_local_restore
+         && snapshot.local_deletion = None
+      then select_graph_transition (network_phase core Local_only) ~persist:false scope.graph_id
+      else unchanged core
     | Online_recovery_requested _ ->
       let core=network_phase core Online_by_user in
       if not core.public_state.snapshot.startup.authenticated then {next=core;effects=[publish core]} else
@@ -3625,8 +3650,9 @@ let step_graph core event =
        | _ -> unchanged core)
     | Authoritative_batch_failed { request; message }
       when pending_authoritative_matches core request ->
-      fail { core with active_authoritative_batch = None; queued_authoritative_batch = None }
-        (if core.public_state.snapshot.startup.restoring_local then During_local_restore else During_bootstrap) message
+      if core.public_state.snapshot.startup.restoring_local
+      then fail core During_local_restore message
+      else fail_sync core Batch_applied During_bootstrap message
     | Graph_attachment_failed error
       when scoped_error_is_current core error ->
       fail core (if core.public_state.snapshot.startup.restoring_local then During_local_restore else During_bootstrap) error.message
@@ -3677,14 +3703,14 @@ let step_graph core event =
            | Some _ | None -> []
          in
          let failed =
-           fail
+           fail_sync
              { core with
                websocket_live = false
              ; submission_owner = None
              ; pending_outbox_transition = None
              ; connection_generation = core.connection_generation + 1
              }
-             During_catalog
+             (Outbox_written request.transition) During_catalog
              message
          in
          { failed with effects = close @ failed.effects }
@@ -4437,7 +4463,7 @@ let freeze_session identity core =
   ; saved_unlock_preparation = core.unlock_preparation
   ; saved_bootstrap = core.bootstrap
   ; saved_sync_view = core.sync_view
-  ; saved_socket_failure = core.socket_failure
+  ; saved_sync_failure = core.sync_failure
   ; saved_pending_sync_inspection = core.pending_sync_inspection
   ; saved_pending_outbox_transition = core.pending_outbox_transition
   ; saved_submission_owner = core.submission_owner
@@ -4481,7 +4507,7 @@ let restore_session core session =
   ; unlock_preparation = session.saved_unlock_preparation
   ; bootstrap = session.saved_bootstrap
   ; sync_view = session.saved_sync_view
-  ; socket_failure = session.saved_socket_failure
+  ; sync_failure = session.saved_sync_failure
   ; pending_sync_inspection = session.saved_pending_sync_inspection
   ; pending_outbox_transition = session.saved_pending_outbox_transition
   ; submission_owner = session.saved_submission_owner
