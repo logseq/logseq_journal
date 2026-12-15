@@ -261,6 +261,11 @@ struct JournalHost: View {
       catch { if !Task.isCancelled { setup = .failure(error) } }
     }
     .onChange(of: scenePhase, initial: true) { previous, phase in
+      #if os(iOS)
+      if previous == .background && phase != .background {
+        Task { await JournalIOSApplicationDelegate.backgroundRefresh.observePendingWakeOnReturn() }
+      }
+      #endif
       if phase == .background {
         lifecycle(backgrounded: true)
         #if os(iOS)

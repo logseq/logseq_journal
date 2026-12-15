@@ -87,6 +87,16 @@ private func backgroundWakeDecision(seconds: Int32) -> JournalBackgroundRefresh.
       detail = error
     case .registrationFailed: code = -12
     case .noWake: code = -13
+    case .pendingOnReturn(let seconds):
+      code = seconds == nil ? -15 : -14
+      detail = seconds ?? 0
+      device = .processInfo
+    case .keptPending(let seconds):
+      code = -16
+      detail = seconds
+    case .previousWakeDateMissing: code = -17
+    case .refreshDenied: code = -18
+    case .refreshRestricted: code = -19
     case .outcome(let reason, let seconds):
       code = reason
       detail = seconds

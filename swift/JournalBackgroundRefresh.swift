@@ -76,6 +76,9 @@ final class JournalBackgroundRefreshRun: Sendable {
     case invalidConfiguration, startupUnavailable, deliveryRejected
     case outcome(reason: Int32, delay: Int32)
     case submitted(earliestInSeconds: Int32), submissionFailed(code: Int32), registrationFailed, noWake
+    case pendingOnReturn(earliestInSeconds: Int32?), keptPending(earliestInSeconds: Int32)
+    case previousWakeDateMissing
+    case refreshDenied, refreshRestricted
   }
 
   typealias Record = @MainActor @Sendable (UInt64, Event) -> Void
@@ -157,6 +160,36 @@ final class JournalBackgroundRefreshRun: Sendable {
     record(0, event)
   }
 
+  private func secondsUntil(_ date: Date) -> Int32 {
+    Int32(clamping: Int64(date.timeIntervalSinceNow.rounded(.up)))
+  }
+
+  /// Observe the last request without changing demand or the scheduler's cached date.
+  func observePendingWakeOnReturn() async {
+    #if os(iOS)
+    switch UIApplication.shared.backgroundRefreshStatus {
+    case .denied: record(0, .refreshDenied)
+    case .restricted: record(0, .refreshRestricted)
+    case .available: break
+    @unknown default: break
+    }
+    #endif
+    guard knownPending != nil else { return }
+    let revision = demand
+    let pending = await scheduler.pendingEarliestBeginDate()
+    guard demand == revision, !Task.isCancelled else { return }
+    record(0, .pendingOnReturn(earliestInSeconds: pending.map(secondsUntil)))
+  }
+
+  private func observePendingDate(_ pending: Date?) {
+    if let pending, let outstanding, pending <= outstanding {
+      record(0, .keptPending(earliestInSeconds: secondsUntil(pending)))
+    } else if pending == nil && knownPending != nil {
+      record(0, .previousWakeDateMissing)
+    }
+    knownPending = pending
+  }
+
   private func reconcile(
     earliestBeginDate: Date, beforeAcknowledging: Bool = false
   ) async throws {
@@ -167,7 +200,7 @@ final class JournalBackgroundRefreshRun: Sendable {
     let pendingDate = await scheduler.pendingEarliestBeginDate()
     try Task.checkCancellation()
     guard demand == latest else { return }
-    knownPending = pendingDate
+    observePendingDate(pendingDate)
     do {
       try submitOutstanding(retryDelay: beforeAcknowledging ? nil : 1)
     } catch where beforeAcknowledging && canRetry(error) {
@@ -196,7 +229,7 @@ final class JournalBackgroundRefreshRun: Sendable {
       guard self?.demand == revision else { return }
       let pending = await scheduler.pendingEarliestBeginDate()
       guard let self, self.demand == revision else { return }
-      self.knownPending = pending
+      self.observePendingDate(pending)
       try? self.submitOutstanding(retryDelay: min(seconds * 2, 300))
     }
   }

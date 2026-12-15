@@ -33,6 +33,7 @@ import Synchronization
   @MainActor static func main() async throws {
     try await boundedExecutors()
     try await reconcilesPendingRequest()
+    try await describesUndeliveredWake()
     try await retainsFailedSubmission()
     try await retriesWithoutAnotherDelivery()
     acknowledgesFirstTerminalSignal()
@@ -101,6 +102,35 @@ import Synchronization
     refresh.confirmAuthentication(generation: refresh.cancellationGeneration)
     try await refresh.request(earliestBeginDate: earliest)
     precondition(scheduler.pending == earliest, "New eligible demand failed to schedule")
+  }
+
+  @MainActor static func describesUndeliveredWake() async throws {
+    let scheduler = Scheduler()
+    var events: [JournalBackgroundRefresh.Event] = []
+    let refresh = JournalBackgroundRefresh(scheduler: scheduler, execute: { _ in
+      preconditionFailure("No system delivery")
+    }, record: { id, event in
+      precondition(id == 0)
+      events.append(event)
+    })
+    let earlier = Date(timeIntervalSinceNow: -600)
+    try await refresh.request(earliestBeginDate: earlier)
+    events.removeAll()
+    await refresh.observePendingWakeOnReturn()
+    let later = Date(timeIntervalSinceNow: 600)
+    try await refresh.request(earliestBeginDate: later)
+    guard events.count == 2, case .pendingOnReturn(.some(let remaining)) = events[0],
+          case .keptPending(let kept) = events[1], remaining < 0, kept < 0,
+          scheduler.submissions == [earlier] else {
+      preconditionFailure("Reusing an eligible request must be visible without delaying it")
+    }
+
+    scheduler.cancel()
+    events.removeAll()
+    await refresh.observePendingWakeOnReturn()
+    precondition(events == [.pendingOnReturn(earliestInSeconds: nil)] && scheduler.pending == nil)
+    try await refresh.request(earliestBeginDate: later)
+    precondition(events.count == 3 && events[1] == .previousWakeDateMissing && scheduler.pending == later)
   }
 
   @MainActor static func retainsFailedSubmission() async throws {

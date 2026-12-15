@@ -138,6 +138,12 @@ let background_event task_id code detail executor_start_ms main_delay_ms power_m
   | -11 -> Some (Submission_failed detail)
   | -12 -> Some Registration_failed
   | -13 -> Some No_wake
+  | -14 -> Some (Pending_on_return (Some detail, device))
+  | -15 -> Some (Pending_on_return (None, device))
+  | -16 -> Some (Kept_pending detail)
+  | -17 -> Some Previous_wake_date_missing
+  | -18 -> Some Refresh_denied
+  | -19 -> Some Refresh_restricted
   | code ->
     List.find_opt (fun reason -> reason_code reason = code)
       [ Completed; Foreground_active; Authentication_required; Unlock_required

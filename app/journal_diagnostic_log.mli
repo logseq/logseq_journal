@@ -17,6 +17,11 @@ type background_event =
   | Startup_unavailable
   | Delivery_rejected
   | Submitted of int
+  | Pending_on_return of int option * device_state
+  | Kept_pending of int
+  | Previous_wake_date_missing
+  | Refresh_denied
+  | Refresh_restricted
   | Submission_failed of int
   | Registration_failed
   | No_wake

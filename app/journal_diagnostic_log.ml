@@ -20,6 +20,11 @@ type background_event =
   | Startup_unavailable
   | Delivery_rejected
   | Submitted of int
+  | Pending_on_return of int option * device_state
+  | Kept_pending of int
+  | Previous_wake_date_missing
+  | Refresh_denied
+  | Refresh_restricted
   | Submission_failed of int
   | Registration_failed
   | No_wake
@@ -121,6 +126,11 @@ let progress_message = function
     Printf.sprintf "last stage: %s · Journal deadline in %dms" stage remaining
 ;;
 
+let pending_time seconds =
+  if seconds > 0 then Printf.sprintf "earliest in %ds" seconds
+  else Printf.sprintf "earliest start passed %ds ago" (-seconds)
+;;
+
 let background_message = function
   | Triggered device -> Logs.Info, "Triggered · " ^ device_state device
   | Revoked -> Logs.Warning, "Cancelled: revoked"
@@ -142,6 +152,18 @@ let background_message = function
   | Delivery_rejected -> Logs.Error, "Failed: delivery rejected"
   | Submitted seconds ->
     Logs.Info, Printf.sprintf "Wake request submitted · earliest in %ds" seconds
+  | Pending_on_return (seconds, device) ->
+    let status = match seconds with
+      | Some seconds -> "wake request pending · " ^ pending_time seconds
+      | None -> "iOS returned no pending wake date"
+    in
+    Logs.Info, "Foreground return: " ^ status ^ " · " ^ device_state device
+  | Kept_pending seconds ->
+    Logs.Info, "Kept pending wake request · " ^ pending_time seconds
+  | Previous_wake_date_missing ->
+    Logs.Info, "Before submission: iOS returned no pending date for the previous wake request"
+  | Refresh_denied -> Logs.Warning, "Foreground return: Background App Refresh disabled"
+  | Refresh_restricted -> Logs.Warning, "Foreground return: Background App Refresh restricted"
   | Submission_failed code ->
     let reason =
       match code with
