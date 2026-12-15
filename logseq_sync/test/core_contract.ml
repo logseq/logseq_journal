@@ -5377,7 +5377,10 @@ let foreground_catch_up_recovers_background_eligibility () =
   in
   check_recovery catalog_failure (Some During_catalog) (Some "catalog offline");
   check_recovery (protocol_failure catalog_failure.next) (Some During_catalog) (Some "catalog offline");
-  check_recovery (protocol_failure resident.next) None None
+  let failed = protocol_failure resident.next in
+  let reconciled = Core.step failed.next (Core.Account_authenticated { user_id = Some connection.graph.account.user_id }) in
+  check_pending reconciled.next;
+  check_recovery failed None None
 ;;
 
 let reconnect_background_shutdown_and_scope_fence () =

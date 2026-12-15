@@ -7,6 +7,7 @@ import Synchronization
   nonisolated var submissions: [Date] { state.withLock { $0.submissions } }
   enum SubmissionError: Error { case denied }
   var deny = false
+  var rejectFirst = false
   var attempts = 0
   var lookup: (@MainActor () async -> Void)?
 
@@ -18,7 +19,7 @@ import Synchronization
 
   func submit(earliestBeginDate: Date) throws {
     attempts += 1
-    if deny { throw SubmissionError.denied }
+    if deny || (rejectFirst && attempts == 1) { throw SubmissionError.denied }
     state.withLock {
       $0.pending = earliestBeginDate
       $0.submissions.append(earliestBeginDate)
@@ -115,7 +116,7 @@ import Synchronization
       refresh.receive(installExpirationHandler: { if mode == "expiration" { $0() } },
         acknowledge: { results.continuation.yield($0) })
       let result = await completions.next()
-      precondition(result == (mode != "expiration") && scheduler.attempts == 1)
+      precondition(result == (mode != "expiration"))
       precondition(refresh.submissionFailure?.date == date)
       precondition(refresh.submissionFailure?.error as? Scheduler.SubmissionError == .denied)
       if mode == "revocation" {
@@ -287,6 +288,7 @@ import Synchronization
       return await completions.next(isolation: #isolation)!
     }
 
+    scheduler.rejectFirst = true
     let first = await deliver(retryAt: retry)
     precondition(!first.success && first.submissions == [retry], "Retry must submit before acknowledging failure")
 

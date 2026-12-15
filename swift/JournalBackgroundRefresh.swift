@@ -158,7 +158,7 @@ final class JournalBackgroundRefreshRun: Sendable {
   }
 
   private func reconcile(
-    earliestBeginDate: Date, completing completion: (TaskContext, Bool, Event)? = nil
+    earliestBeginDate: Date, beforeAcknowledging: Bool = false
   ) async throws {
     try Task.checkCancellation()
     let latest = UUID()
@@ -168,18 +168,26 @@ final class JournalBackgroundRefreshRun: Sendable {
     try Task.checkCancellation()
     guard demand == latest else { return }
     knownPending = pendingDate
-    if let (context, success, event) = completion {
-      context.complete(success, event) { try? submitOutstanding() }
-    } else {
+    do {
+      try submitOutstanding(retryDelay: beforeAcknowledging ? nil : 1)
+    } catch where beforeAcknowledging && canRetry(error) {
+      // iOS may suspend us at acknowledgement. Give one transient failure
+      // a bounded retry while expiration or revocation can still win.
+      try await Task.sleep(for: .milliseconds(100))
+      guard demand == latest else { return }
       try submitOutstanding()
     }
   }
 
-  private func retrySubmission(after seconds: Int, error: any Error) {
+  private func canRetry(_ error: any Error) -> Bool {
     #if os(iOS)
     if let error = error as? BGTaskScheduler.Error,
-       error.code == .notPermitted || error.code == .unavailable { return }
+       error.code == .notPermitted || error.code == .unavailable { return false }
     #endif
+    return true
+  }
+
+  private func retrySubmission(after seconds: Int) {
     // A rejected request cannot wake us. While the process can still run,
     // retry the same date, yielding to any newer lifecycle decision.
     let revision = demand
@@ -193,7 +201,7 @@ final class JournalBackgroundRefreshRun: Sendable {
     }
   }
 
-  private func submitOutstanding(retryDelay: Int = 1) throws {
+  private func submitOutstanding(retryDelay: Int? = 1) throws {
     guard let date = outstanding else { return }
     if knownPending.map({ $0 > date }) ?? true {
       do {
@@ -210,7 +218,7 @@ final class JournalBackgroundRefreshRun: Sendable {
         #endif
         record(0, .submissionFailed(code: code))
         Self.logger.error("Could not submit background refresh: \(String(describing: error))")
-        retrySubmission(after: retryDelay, error: error)
+        if let retryDelay, canRetry(error) { retrySubmission(after: retryDelay) }
         throw error
       }
     }
@@ -307,7 +315,7 @@ final class JournalBackgroundRefreshRun: Sendable {
       }
       switch nextWake {
       case .at(let nextDate):
-        try? await self?.reconcile(earliestBeginDate: nextDate, completing: (context, success, event))
+        try? await self?.reconcile(earliestBeginDate: nextDate, beforeAcknowledging: true)
         context.complete(success, event)
       case .cancel:
         context.complete(success, event) {

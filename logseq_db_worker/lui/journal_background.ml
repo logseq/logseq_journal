@@ -112,6 +112,8 @@ let recommended_next_wake t =
     else match startup.local_access with
     | Local_unavailable Local_restore_failed when startup.failure = Some During_local_restore ->
       After_seconds 300
+    | Local_unavailable Local_catalog_unavailable when startup.failure = Some During_catalog ->
+      After_seconds 300
     | Local_unavailable (No_local_account | Local_catalog_unavailable | Local_mirror_unavailable) -> No_wake
     | Local_available when snapshot.selected_graph <> None -> normal_wake
     | _ when startup.authenticated || startup.account_generation = 0 -> normal_wake
@@ -254,6 +256,8 @@ let verification_error = function
     let field name = List.assoc_opt name fields in
     (match field "category", field "source", field "reason" with
      | Some (`String ("storage" | "unavailable")), _, _ -> Storage_unavailable
+     | Some (`String "invalidToken"), Some (`String "tokenValidation"),
+       Some (`String "signingKeyMissing") -> Worker_unavailable
      | Some (`String "invalidToken"), Some (`String ("token" | "jwks")),
        Some (`String ("responseShape" | "responseTooLarge")) -> Worker_unavailable
      | Some (`String ("invalidToken" | "invalidGrant")), _, _ -> Authentication_required

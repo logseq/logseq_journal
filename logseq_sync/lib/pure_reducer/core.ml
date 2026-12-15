@@ -1645,10 +1645,11 @@ let authenticate_new_account core user_id =
   { next; effects = [ publish next; Run request ] }
 ;;
 
-let clear_reconciliation_failure (snapshot : snapshot) =
-  match snapshot.startup.failure with
-  | Some (During_local_restore | During_e2ee | During_bootstrap) -> snapshot
-  | None | Some _ ->
+let clear_reconciliation_failure core =
+  let snapshot = core.public_state.snapshot in
+  match core.sync_failure, snapshot.startup.failure with
+  | Some _, _ | _, Some (During_local_restore | During_e2ee | During_bootstrap) -> snapshot
+  | None, _ ->
     { snapshot with
       startup = { snapshot.startup with failure = None }
     ; last_error = None
@@ -1669,7 +1670,7 @@ let request_catalog_reconciliation ?(coalesce = false) core =
        && List.exists (fun (Pending_effect ticket) -> ticket.scope = effect_scope_of_account scope) fetches
     then unchanged core
     else
-      let snapshot = clear_reconciliation_failure core.public_state.snapshot in
+      let snapshot = clear_reconciliation_failure core in
       let startup = { snapshot.startup with catalog_loading = true } in
       let core = if coalesce then { core with pending_effects = other_pending } else core in
       let core = set_snapshot core { snapshot with startup } in
@@ -1681,7 +1682,7 @@ let request_catalog_reconciliation ?(coalesce = false) core =
 let authenticate core user_id =
   match core.user_id with
   | Some current_user_id when String.equal current_user_id user_id ->
-    let snapshot = clear_reconciliation_failure core.public_state.snapshot in
+    let snapshot = clear_reconciliation_failure core in
     let startup = { snapshot.startup with authenticated = true } in
     let core = set_snapshot core { snapshot with startup } in
     if core.catalog_cache_loading
@@ -2925,7 +2926,7 @@ let catalog_refreshed core catalog =
     (match graph_in_catalog catalog selected_graph with
      | None -> clear_selected_graph_for_catalog core catalog
      | Some graph ->
-       let snapshot = clear_reconciliation_failure core.public_state.snapshot in
+       let snapshot = clear_reconciliation_failure core in
        let startup =
          { snapshot.startup with catalog_loading = false; awaiting_selection = false }
        in
