@@ -1356,7 +1356,15 @@ let connection_is_current core (scope : connection_scope) =
 
 (* The public failure stage is shared with catalog refresh. Keep the socket
    error with its graph so a successful pull can retire only its own failure. *)
-let fail_socket core message = fail ~socket:true core During_catalog message
+let fail_socket core message =
+  let snapshot = core.public_state.snapshot in
+  match snapshot.startup.failure, core.socket_failure with
+  | Some During_catalog, None ->
+    (* A later socket error must not turn a pending catalog retry into a
+       failure that a pull can clear. Still retire the failed sync work. *)
+    fail core During_catalog (Option.value snapshot.last_error ~default:message)
+  | _ -> fail ~socket:true core During_catalog message
+;;
 
 let request_kind : type a. a runner_request -> a request_kind = function
   | Load_catalog _ -> Load_catalog_kind

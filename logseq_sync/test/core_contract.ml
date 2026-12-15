@@ -5337,7 +5337,7 @@ let foreground_catch_up_recovers_background_eligibility () =
   let opened, connection, sync = pull_fixture () in
   let resident = Core.step opened.next (Core.Resident_graphs_changed [ connection.graph.graph_id ]) in
   let error = Protocol.decode_server_message "{" |> Result.get_error in
-  let protocol_failure = Core.step resident.next (Core.Websocket_protocol_error (connection, error)) in
+  let protocol_failure core = Core.step core (Core.Websocket_protocol_error (connection, error)) in
   let refresh = Core.step resident.next (Core.Catalog_refresh_requested (startup_scope resident.next)) in
   let catalog_failure =
     List.find_map (function
@@ -5376,7 +5376,8 @@ let foreground_catch_up_recovers_background_eligibility () =
     check_background applied.next
   in
   check_recovery catalog_failure (Some During_catalog) (Some "catalog offline");
-  check_recovery protocol_failure None None
+  check_recovery (protocol_failure catalog_failure.next) (Some During_catalog) (Some "catalog offline");
+  check_recovery (protocol_failure resident.next) None None
 ;;
 
 let reconnect_background_shutdown_and_scope_fence () =
