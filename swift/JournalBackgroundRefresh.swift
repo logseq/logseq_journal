@@ -130,6 +130,7 @@ final class JournalBackgroundRefreshRun: Sendable {
   private var submissionRetry: Task<Void, Never>?
   private var outstanding: Date?
   private var knownPending: Date?
+  private var lastSubmission = UUID()
   private(set) var submissionFailure: (date: Date, error: any Error)?
   private(set) var cancellationGeneration = UUID()
   static let normalInterval: TimeInterval = 600
@@ -174,12 +175,12 @@ final class JournalBackgroundRefreshRun: Sendable {
     @unknown default: break
     }
     #endif
-    // An in-flight reconciliation can submit under the same demand revision.
-    // Let it report the scheduler state instead of racing its lookup.
-    guard knownPending != nil, outstanding == nil else { return }
+    guard knownPending != nil else { return }
+    // A replacement can succeed under the same demand while this lookup is suspended.
     let revision = demand
+    let submission = lastSubmission
     let pending = await scheduler.pendingEarliestBeginDate()
-    guard demand == revision, !Task.isCancelled else { return }
+    guard demand == revision, lastSubmission == submission, !Task.isCancelled else { return }
     record(0, .pendingOnReturn(earliestInSeconds: pending.map(secondsUntil)))
   }
 
@@ -241,6 +242,7 @@ final class JournalBackgroundRefreshRun: Sendable {
     if knownPending.map({ $0 > date }) ?? true {
       do {
         try scheduler.submit(earliestBeginDate: date)
+        lastSubmission = UUID()
         knownPending = date
         let delay = max(0, date.timeIntervalSinceNow).rounded(.up)
         record(0, .submitted(earliestInSeconds: Int32(clamping: Int64(delay))))
