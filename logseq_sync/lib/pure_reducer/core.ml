@@ -2276,13 +2276,27 @@ let pull_no_progress core (connection : connection_scope) =
     })
 ;;
 
+let recover_outbox core transition =
+  match core.sync_failure, transition with
+  | Some ((Outbox_written (Overlay.Submit_group failed) as pending), message),
+    Overlay.Submit_group committed ->
+    (* Replanning can combine new edits with the failed group or split
+       it across writes. Retire only mutations in this durable commit. *)
+    let module Mutations = Set.Make (Logseq_db_types.Graph_types.Uuid) in
+    let written = Mutations.of_list committed in
+    let remaining = List.filter (fun id -> not (Mutations.mem id written)) failed in
+    if remaining = [] then recovered core pending
+    else { core with sync_failure = Some (Outbox_written (Submit_group remaining), message) }
+  | _ -> recovered core (Outbox_written transition)
+;;
+
 let outbox_transition_applied core (result : outbox_transition_result) =
   if
     not (pending_outbox_matches core result.request)
     || result.request.transition <> result.commit.transition
   then unchanged core
   else (
-    let core = recovered core (Outbox_written result.commit.transition) in
+    let core = recover_outbox core result.commit.transition in
     let transition_batch_id =
       match result.commit.transition with
       | Overlay.Retry_group _ -> None

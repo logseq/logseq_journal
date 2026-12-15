@@ -7402,7 +7402,7 @@ let scenarios = scenarios @ [
   Alcotest.test_case "snapshot metadata keeps safe field cause" `Quick snapshot_metadata_keeps_safe_field_cause]
 ;;
 
-let submission_operation_batches operations expected_lengths () =
+let submission_operation_batches ?(retry_first = false) operations expected_lengths () =
   let descriptors =
     List.mapi (fun index operation ->
       { Overlay.mutation_id =
@@ -7421,11 +7421,32 @@ let submission_operation_batches operations expected_lengths () =
   in
   let sync ordinal submissions = recovery_sync () ordinal submissions in
   let core, connection = restore_recovery_core (sync 0 []) in
-  let inspecting = Core.step core Core.Local_outbox_changed in
-  let first_event = Core.Sync_inspected
-    { scope = connection.graph; sync = sync 1 descriptors } in
-  let first = Core.step inspecting.next first_event in
-  ignore (check_replay "operation batch" inspecting.next first_event first);
+  let inspect core sync =
+    let inspecting = Core.step core Core.Local_outbox_changed in
+    let event = Core.Sync_inspected { scope = connection.graph; sync } in
+    let result = Core.step inspecting.next event in
+    ignore (check_replay "operation batch" inspecting.next event result);
+    result
+  in
+  let first, connection, ordinal =
+    if not retry_first then inspect core (sync 1 descriptors), connection, 1
+    else (
+      let planned = inspect core (sync 1 [List.hd descriptors]) in
+      let failed = Core.step planned.next (Core.Outbox_transition_failed
+        { request = recovery_request planned.effects; message = "outbox unavailable" }) in
+      let retired = Core.step failed.next (Core.Websocket_retired connection) in
+      let suspended = Core.step retired.next (Core.Foreground_changed
+        { foreground = false; lifecycle_generation = 1L }) in
+      let queued = inspect suspended.next (sync 2 descriptors) in
+      let resumed = Core.step queued.next (Core.Foreground_changed
+        { foreground = true; lifecycle_generation = 2L }) in
+      let fresh = recovery_connection resumed.effects in
+      let opened = Core.step resumed.next (Core.Websocket_opened fresh) in
+      let retry = pull_response opened.next fresh ~after:0 0 in
+      Alcotest.(check bool) "pull alone leaves the failed write pending" true
+        ((Core.state retry.next).snapshot.startup.failure = Some During_catalog);
+      retry, fresh, 2)
+  in
   let rec drain (planned : Core.transition) ordinal checkpoint remaining = function
     | [] ->
       Alcotest.(check int) "no stranded mutations" 0 (List.length remaining);
@@ -7450,6 +7471,8 @@ let submission_operation_batches operations expected_lengths () =
         (List.map (fun (item : Overlay.submission_descriptor) -> {item with state}) expected @ rest) in
       let submitted = Core.step planned.next
         (recovery_commit request (view (Overlay.Submitted batch_id) (ordinal + 1)) (Some batch)) in
+      Alcotest.(check bool) "committed edits have no outstanding write failure" true
+        ((Core.state submitted.next).snapshot.startup.failure = None);
       let through = checkpoint + count in
       let acknowledged = Core.step submitted.next
         (Core.Websocket_message (connection, Protocol.Server.Tx_batch_ok
@@ -7468,12 +7491,14 @@ let submission_operation_batches operations expected_lengths () =
         (recovery_sync () ~checkpoint:through (ordinal + 3) rest) in
       drain applied (ordinal + 4) through rest counts
   in
-  drain first 1 0 descriptors expected_lengths
+  drain first ordinal 0 descriptors expected_lengths
 ;;
 
 let scenarios = scenarios @
   let open Overlay in
   let normal = Append_journal_operation and delete = Delete_blocks_operation in
+  Alcotest.test_case "retried outbox group can include another edit" `Quick
+    (submission_operation_batches ~retry_first:true [normal; normal] [2]) ::
   List.map (fun (name, operations, groups) ->
     Alcotest.test_case name `Quick (submission_operation_batches operations groups))
     [ "delete first stays singleton", [delete; normal; normal], [1; 2]
