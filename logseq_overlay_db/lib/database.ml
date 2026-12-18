@@ -7684,7 +7684,8 @@ let is_scheduled_result context (root : Graph.block) =
     let* page_class = entity_of_ident database "logseq.class/Page" in
     Some
       (live_tag_entity database task_class task
-       && one database task "logseq.property/scheduled" <> None
+       && Option.is_some
+            (Option.bind (one database task "logseq.property/scheduled") int_of_value)
        && one database task "block/parent" = Some (Datascript.Ref page)
        && live_tag_entity database page_class page
        && one database page "block/name" = Some (Datascript.String "schedule")

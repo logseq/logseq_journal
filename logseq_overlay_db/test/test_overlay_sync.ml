@@ -1627,6 +1627,8 @@ let insert_bot_follow_up_with_status ~reopen database =
     ; add "block/name" (J.String (String.lowercase_ascii name))
     ] in
   let task = T.mutation_uuid 7808 in
+  let placeholder_task = T.mutation_uuid 7815 in
+  let placeholder_result = T.mutation_uuid 7816 in
   let result uuid author link_id =
     let add = T.status_add (T.status_lookup uuid) in
     let link = T.status_add (J.String ("link-" ^ author)) in
@@ -1656,10 +1658,31 @@ let insert_bot_follow_up_with_status ~reopen database =
        ; T.status_add (J.String "task") "block/page" (J.String "schedule")
        ; T.status_add (J.String "task") "block/tags" (J.Keyword "logseq.class/Task")
        ; T.status_add (J.String "task") "logseq.property/scheduled" (J.Int 1793552400000)
+       ; T.status_add (J.String "placeholder-task") "block/uuid" (J.Uuid (Graph.Uuid.to_string placeholder_task))
+       ; T.status_add (J.String "placeholder-task") "block/title" (J.String "Placeholder schedule")
+       ; T.status_add (J.String "placeholder-task") "block/order" (J.String "a1")
+       ; T.status_add (J.String "placeholder-task") "block/parent" (J.String "schedule")
+       ; T.status_add (J.String "placeholder-task") "block/page" (J.String "schedule")
+       ; T.status_add (J.String "placeholder-task") "block/tags" (J.Keyword "logseq.class/Task")
+       ; T.status_add (J.String "placeholder-task") "logseq.property/scheduled" (J.Keyword "logseq.property/empty-placeholder")
        ; T.status_add (T.status_lookup T.page_uuid) "block/journal-day" (J.Int 20261101)
        ]
      @ result T.authoritative_block_uuid "bot" 7813
-     @ result T.reference_source_uuid "other" 7814);
+     @ result T.reference_source_uuid "other" 7814
+     @ [ T.status_add (J.String "placeholder-result") "block/uuid" (J.Uuid (Graph.Uuid.to_string placeholder_result))
+       ; T.status_add (J.String "placeholder-result") "block/title" (J.String "Placeholder review complete")
+       ; T.status_add (J.String "placeholder-result") "block/parent" (T.status_lookup T.page_uuid)
+       ; T.status_add (J.String "placeholder-result") "block/page" (T.status_lookup T.page_uuid)
+       ; T.status_add (J.String "placeholder-result") "block/order" (J.String "a1")
+       ; T.status_add (J.String "placeholder-result") "logseq.property/created-by-ref" (J.String "bot")
+       ; T.status_add (J.String "link-placeholder") "block/uuid" (J.Uuid (Graph.Uuid.to_string (T.mutation_uuid 7817)))
+       ; T.status_add (J.String "link-placeholder") "block/parent" (J.String "placeholder-result")
+       ; T.status_add (J.String "link-placeholder") "block/page" (T.status_lookup T.page_uuid)
+       ; T.status_add (J.String "link-placeholder") "block/order" (J.String "a0")
+       ; T.status_add (J.String "link-placeholder") "block/title" (J.String ("Scheduled task: [[" ^ Graph.Uuid.to_string placeholder_task ^ "]]"))
+       ; T.status_add (J.String "link-placeholder") "block/refs" (J.String "placeholder-task")
+       ; T.status_add (J.String "link-placeholder") "logseq.property/created-by-ref" (J.String "bot")
+       ]);
   ignore (T.commit_mutation database ~expected:(T.empty_precondition ~behavior) ~behavior
     (Append_journal {mutation_id=T.mutation_uuid 7804;page;title="2026-11-02";journal_day=20261102;
       root={uuid=root;title="Review request";task_status=None;bot_page=Some bot;children=Rrbvec.empty}}));
@@ -1669,6 +1692,7 @@ let insert_bot_follow_up_with_status ~reopen database =
     ; root, T.mutation_uuid 7807, Some (T.status_uuid 3), Some (T.status_uuid 3)
     ; T.authoritative_block_uuid, T.mutation_uuid 7811, None, Some T.builtin_todo_uuid
     ; T.reference_source_uuid, T.mutation_uuid 7812, None, None
+    ; placeholder_result, T.mutation_uuid 7818, None, None
     ] in
   List.iter (fun (root, child, initial_task_status, _) ->
     let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
@@ -5745,7 +5769,7 @@ let () =
         "complete protected transaction accepts server-reordered datoms"
         ~remote_day:false ~reorder_wire:reverse_transit_operations;
       atomic_append_with_reopen "accepted Bot capture settles after clearing its default TODO" ~remote_day:false ~clear_follow_up:true;
-      with_reopened_overlay "inserted Bot follow-ups preserve initial task status" insert_bot_follow_up_with_status;
+      with_reopened_overlay "inserted Bot follow-ups require numeric schedules and preserve initial status" insert_bot_follow_up_with_status;
       atomic_append_with_reopen "queued append adopts remote day and follows its tail" ~remote_day:true;
       T.database_case "journal catalog keeps submitted page shadow" submitted_append_page_shadow_stays_in_journal_index;
       Alcotest.test_case "retired Capture keeps queued content" `Quick retired_capture_keeps_queued_content]
