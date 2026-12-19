@@ -123,7 +123,7 @@ jobs:
           test "$(opam exec -- dune --version)" = "3.24.2"
           opam exec -- melc --version | grep -Fq "Melange 7.0.1-55"
           test "$(opam exec -- js_of_ocaml --version)" = "6.5.0"
-          packages="$(opam list --installed --short --columns=name,version | awk '{print $1 "=" $2}')"
+          packages="$(opam list --color=never --installed --short --columns=name,version | awk '{print $1 "=" $2}')"
           for package in \
             "ocaml=5.5.2" \
             "ocaml-base-compiler=5.5.2" \

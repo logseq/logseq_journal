@@ -24,7 +24,7 @@ opam exec --switch=. -- ocamlc -version   # 5.5.2
 opam exec --switch=. -- dune --version    # 3.24.2
 opam exec --switch=. -- js_of_ocaml --version # 6.5.0 when locked in
 opam exec --switch=. -- melc --version | grep -F 'Melange 7.0.1-55' # when locked in
-opam list --switch=. --installed --short --columns=name,version | grep -E '^(ocaml-base-compiler|ocaml-compiler|dune|dune-build-info|dune-configurator|melange|js_of_ocaml|js_of_ocaml-compiler) '
+opam list --color=never --switch=. --installed --short --columns=name,version | grep -E '^(ocaml-base-compiler|ocaml-compiler|dune|dune-build-info|dune-configurator|melange|js_of_ocaml|js_of_ocaml-compiler) '
 opam exec --switch=. -- dune build @all app/native_embed.exe.o -j2
 test_venv="$(mktemp -d)"
 python3 -m venv "$test_venv"

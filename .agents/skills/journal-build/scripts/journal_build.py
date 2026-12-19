@@ -197,7 +197,7 @@ class Build:
                 continue
             metadata = self.prefix / ".opam-switch/packages" / package / "opam"
             actual = current_pins.get(name, "")
-            installed_source = self.opam("show", "--just-file", "--field=url.src", metadata).strip('"')
+            installed_source = self.opam("show", "--just-file", "--field=url.src", "--color=never", metadata).strip('"')
             # Raw source metadata may omit url; the pin belongs to switch state.
             # When recorded, installed provenance must still agree with that state.
             if installed_source and installed_source != actual:
