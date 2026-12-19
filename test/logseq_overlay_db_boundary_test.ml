@@ -98,7 +98,7 @@ let test_package_metadata root =
   require_text
     root
     "logseq_overlay_db.opam"
-    [ "name: \"logseq_overlay_db\""
+    [ "version: \"0.1.0\""
     ; "\"logseq_db_types\" {= \"0.1.0\"}"
     ; "\"logseq_db_storage\" {= \"0.1.0\"}"
     ; "\"eio\" {= \"1.2\"}"
