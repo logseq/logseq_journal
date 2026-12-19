@@ -7662,38 +7662,6 @@ let dependency_shadows_for database (record:outbox_record) =
   dependency_shadows_for_snapshot ?append_page (snapshot_of_database database) record.mutation
 ;;
 
-let is_scheduled_result context (root : Graph.block) =
-  let database = Option.get context.read_snapshot.authoritative_database in
-  let ( let* ) = Option.bind in
-  let matches =
-    let* result = entity_of_uuid database root.uuid in
-    let* bot = Option.bind (one database result created_by_ref) reference_of_value in
-    let* uuid =
-      authoritative_child_entity_facts context.read_snapshot root.uuid
-      |> Seq.find_map (fun (_, child, entity) ->
-        if one database entity created_by_ref <> Some (Datascript.Ref bot) then None
-        else
-          let* record = read_block context child in
-          List.find_opt (fun uuid ->
-            record.block.title = "Scheduled task: [[" ^ Graph.Uuid.to_string uuid ^ "]]")
-            record.block.refs)
-    in
-    let* task = entity_of_uuid database uuid in
-    let* page = Option.bind (one database task "block/page") reference_of_value in
-    let* task_class = entity_of_ident database task_class_ident in
-    let* page_class = entity_of_ident database "logseq.class/Page" in
-    Some
-      (live_tag_entity database task_class task
-       && Option.is_some
-            (Option.bind (one database task "logseq.property/scheduled") int_of_value)
-       && one database task "block/parent" = Some (Datascript.Ref page)
-       && live_tag_entity database page_class page
-       && one database page "block/name" = Some (Datascript.String "schedule")
-       && one database page "block/parent" = Some (Datascript.Ref bot))
-  in
-  Option.value matches ~default:false
-;;
-
 let bot_follow_ups context mutation =
   let database = Option.get context.read_snapshot.authoritative_database in
   let is_bot_root (value : Types.block_record) =
@@ -7702,8 +7670,7 @@ let bot_follow_ups context mutation =
       && not (List.exists (fun (property : Graph.property_summary) ->
         property.ident = "logseq.property.node/display-type" && property.values <> [])
           root.properties)
-      && (if root.bot_authored then is_scheduled_result context root
-          else List.exists (bot_page_exists database) root.refs)
+      && (root.bot_authored || List.exists (bot_page_exists database) root.refs)
       && Option.exists (fun (page : Types.page_record) ->
         match page.page.kind with Graph.Journal_page _ -> not page.page.recycled | _ -> false)
            (read_page context root.page)
