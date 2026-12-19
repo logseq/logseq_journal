@@ -11,7 +11,7 @@ depends: [
   "qcheck-core" {>= "0.91"}
   "stm_spec" {= "dev"}
   "ocaml" {>= "5.5"}
-  "dune" {= "3.23.1"}
+  "dune" {= "3.24.2"}
   "ppx_deriving_yojson" {>= "3.9.1"}
   "yojson" {= "3.0.0"}
 ]

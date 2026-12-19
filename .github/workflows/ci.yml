@@ -26,10 +26,10 @@ jobs:
     timeout-minutes: 60
     env:
       CI_SQLITE_PROFILE: ${{ inputs.sqlite-profile || 'brew' }}
-      CI_COMPILER: ocaml-base-compiler.5.5.0
+      CI_COMPILER: ocaml-base-compiler.5.5.2
       # This commit binds compiler source checksums, patches, build commands and
       # every repository package recipe. Update deliberately with the toolchain.
-      CI_OPAM_REPOSITORY: git+https://github.com/ocaml/opam-repository.git#922f67e068446a8d8e809a40251a259bd0549552
+      CI_OPAM_REPOSITORY: git+https://github.com/ocaml/opam-repository.git#6c50f9270a074f48c7cde54da9b9125bfdcc5d8a
       CI_OPAM_VERSION: 2.6.1
       HOMEBREW_NO_AUTO_UPDATE: 1
       OPAMJOBS: 3
@@ -115,6 +115,27 @@ jobs:
         run: python3 .agents/skills/journal-build/scripts/prepare_ci_dependencies.py --check-native-cache
       - name: Install locked dependencies
         run: opam install . --deps-only --with-test --locked --ignore-pin-depends --yes
+      - name: Verify pinned toolchain
+        shell: bash
+        run: |
+          test "$(opam --version)" = "2.6.1"
+          test "$(opam exec -- ocamlc -version)" = "5.5.2"
+          test "$(opam exec -- dune --version)" = "3.24.2"
+          opam exec -- melc --version | grep -Fq "Melange 7.0.1-55"
+          test "$(opam exec -- js_of_ocaml --version)" = "6.5.0"
+          packages="$(opam list --installed --short --columns=name,version | awk '{print $1 "=" $2}')"
+          for package in \
+            "ocaml=5.5.2" \
+            "ocaml-base-compiler=5.5.2" \
+            "ocaml-compiler=5.5.2" \
+            "dune=3.24.2" \
+            "dune-build-info=3.24.2" \
+            "dune-configurator=3.24.2" \
+            "melange=7.0.1-55" \
+            "js_of_ocaml=6.5.0" \
+            "js_of_ocaml-compiler=6.5.0"; do
+            printf '%s\n' "$packages" | grep -Fxq "$package"
+          done
       - name: Restore content-addressed Dune build artifacts
         id: dune-cache
         uses: actions/cache/restore@v4
