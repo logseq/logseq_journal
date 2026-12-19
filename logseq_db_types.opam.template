@@ -1,0 +1,3 @@
+pin-depends: [
+  ["stm_spec.dev" "git+https://github.com/logseq/stm_spec.git#4b22db3dee2ffd2a473db2d1904f6f3042887d0f"]
+]

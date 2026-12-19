@@ -1,43 +1,5 @@
 # Cache, recovery and CI measurement
 
-## Pinned toolchain
-
-The maintained build and CI toolchain is fixed; do not upgrade any component independently.
-Any change requires explicit coordinated approval across the affected Logseq projects.
-
-- OCaml 5.5.2 (`ocaml-base-compiler.5.5.2`, `ocaml-compiler.5.5.2`)
-- opam CLI 2.6.1
-- Dune 3.24.2 (`dune`; `dune-build-info` and `dune-configurator` 3.24.2 where the locked closure uses them)
-- Melange 7.0.1-55 where the locked closure uses it
-- js_of_ocaml 6.5.0 and `js_of_ocaml-compiler` 6.5.0 where the locked closure uses them (`js_of_ocaml-ppx` 6.5.0 where a JS target uses the PPX)
-
-The six package manifests pin Dune `(= 3.24.2)`; the six `.opam.locked` files bind the exact compiler, Dune, Melange, js_of_ocaml and companion package versions. CI pins the compiler, opam-repository commit and expected opam CLI, installs only locked dependencies, and verifies the actual tools before building. The cache family key includes the compiler, opam-repository commit, tool versions and lock hashes, so it rotates when this contract changes.
-
-Concrete setup and checks in a fresh prepared switch:
-
-```sh
-test "$(opam --version)" = "2.6.1"
-opam switch create . ocaml-base-compiler.5.5.2 -y
-opam install --switch=. dune.3.24.2 -y
-opam install . --deps-only --with-test --locked --ignore-pin-depends -y --switch=.
-opam exec --switch=. -- ocamlc -version   # 5.5.2
-opam exec --switch=. -- dune --version    # 3.24.2
-opam exec --switch=. -- js_of_ocaml --version # 6.5.0 when locked in
-opam exec --switch=. -- melc --version | grep -F 'Melange 7.0.1-55' # when locked in
-opam list --color=never --switch=. --installed --short --columns=name,version | grep -E '^(ocaml-base-compiler|ocaml-compiler|dune|dune-build-info|dune-configurator|melange|js_of_ocaml|js_of_ocaml-compiler) '
-opam exec --switch=. -- dune build @all app/native_embed.exe.o -j2
-test_venv="$(mktemp -d)"
-python3 -m venv "$test_venv"
-"$test_venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: 'cryptography==46.0.5'
-PATH="$test_venv/bin:$PATH" opam exec --switch=. -- dune runtest --force -j2
-```
-
-To change the stack, update the six manifest/lock pin sets, `CI_COMPILER`,
-`CI_OPAM_REPOSITORY` and the tool verification checks together, refresh CI and
-Dune caches (the family key changes), update this documentation, and rerun the
-full build and test suite. Do not float to latest or keep an old lane.
-
-
 
 Identity includes source, actual dependency ABI inputs, toolchain/SDK, flags and target. Identical inputs reuse incremental state; changed inputs select another namespace. Native runs preserve a Dune process trace for actual compile/link observations. Every run leaves external phase logs and `run-*/manifest.json`. The cache has a nonblocking lock; native Dune builds also hold the switch read lock. A busy lock belongs to its active owner: coordinate or wait. Preserve existing output/rollback apps and choose a new `--app-dir`; nothing is cleared automatically.
 

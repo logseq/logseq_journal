@@ -1,11 +1,5 @@
 # Targets and prerequisites
 
-## Pinned toolchain
-
-Follow the fixed toolchain, concrete setup/check commands, companion pins and
-upgrade approval rules in [Pinned toolchain](cache-and-ci.md#pinned-toolchain).
-Do not upgrade components independently; update manifests, locks, CI, docs and
-cache keys together and rerun the full build and tests.
 
 All targets are arm64 with deployment target >=26.0. Choose an external `--cache-dir` and local LUI `platform/apple` package. Production LUI must be clean at its locked Git pin, including untracked files.
 
