@@ -8,11 +8,11 @@ license: "MIT"
 homepage: "https://github.com/logseq/logseq_journal"
 bug-reports: "https://github.com/logseq/logseq_journal/issues"
 depends: [
+  "dune" {>= "3.17"}
   "qcheck-core" {>= "0.91"}
   "stm_spec" {= "dev"}
   "rrbvec" {= "dev"}
   "ocaml" {= "5.5.2"}
-  "dune" {>= "3.17" & = "3.24.2"}
   "logseq_db_types" {= "0.1.0"}
   "logseq_db_storage" {= "0.1.0"}
   "datascript_ocaml" {= "dev"}
