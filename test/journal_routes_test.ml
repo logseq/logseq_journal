@@ -6172,6 +6172,95 @@ let test_insertion_recovery_budgets_follow_stages () =
 ;;
 let () = test_insertion_recovery_budgets_follow_stages ()
 
+let test_insertion_repeated_reconfirmation_share_backoff () =
+  let module F=Child_chain_fixture in let module C=F.C in
+  let check scenario =
+    let fixture=F.make() in
+    let wire=F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage fixture.initial 0) |> Result.get_ok) in
+    let expected=[0.5;1.;2.;4.;5.;5.;5.;5.;5.;5.;5.;5.] in
+    let fault message state action =
+      let confirmed,parent=F.confirm fixture state action in
+      let event,subject=match scenario with
+        | `Parent_read ->
+          (match parent with
+           | C.Read_parent(round,_)->C.Read_failed(round,message),confirmed
+           | _->fail "parent-read recovery lost canonical read")
+        | `Acknowledgement ->
+          let applied,ack=F.applied fixture confirmed parent in
+          (match ack with
+           | C.Acknowledge(index,round,_,_)->
+             C.Acknowledgement_finished(index,round,Error message),applied
+           | _->fail "ACK recovery lost its acknowledgement") in
+      let {C.next;effects}=C.transition subject event in
+      event,next,effects in
+    let rec drive remaining previous state action =
+      let event,failed,effects=fault "Persistent re-confirmation failure" state action in
+      match effects with
+      | [C.Schedule_recovery token; C.Wait _] ->
+        let remaining=match remaining with
+          | delay::rest->
+            require(token.delay=delay && token.delay>0. && token.delay<=5.
+              && token.mutation_id=fixture.command.mutation_id)
+              "re-confirmation recovery delay schedule or cap changed";
+            rest
+          | []->fail "re-confirmation recovery created an extra timer" in
+        let {C.next=duplicate;effects=duplicate_effects}=C.transition failed event in
+        require(duplicate==failed &&
+          (match duplicate_effects with [C.Wait _]->true|_->false))
+          "duplicate re-confirmation failure while armed created another timer";
+        Option.iter(fun old ->
+          let same,ignored=C.resume_recovery failed old in
+          require(same==failed && ignored=C.Ignore)
+            "obsolete recovery timer restarted a blocked re-confirmation") previous;
+        let retrying,next_action=C.resume_recovery failed token in
+        require((match next_action with C.Write(0,_)->true|_->false))
+          "recovery timer did not request the next write round";
+        let same,ignored=C.resume_recovery retrying token in
+        require(same==retrying && ignored=C.Ignore) "recovery timer fired twice";
+        drive remaining (Some token) retrying next_action
+      | [C.Wait message] ->
+        require(remaining=[]) "re-confirmation recovery did not exhaust its bounded budget";
+        require(C.paused failed<>None && C.recovery_status failed=C.Paused message)
+          "exhausted re-confirmation recovery did not pause";
+        let {C.next=duplicate;effects=duplicate_effects}=C.transition failed event in
+        require(duplicate==failed &&
+          (match duplicate_effects with [C.Wait actual]->actual=message|_->false))
+          "duplicate re-confirmation failure while paused created another timer";
+        let old=Option.get previous in
+        let same,ignored=C.resume_recovery failed old in
+        require(same==failed && ignored=C.Ignore) "obsolete recovery timer escaped pause";
+        let {C.next=resumed;effects=resumed_effects}=C.transition failed Retry_requested in
+        let retry_action=match resumed_effects with
+          | [action]->action
+          | _->fail "paused retry emitted multiple instructions" in
+        require(C.paused resumed=None && C.recovery_status resumed=C.Idle
+          && (match retry_action with C.Write(0,_)->true|_->false))
+          "manual retry did not start a fresh bounded round";
+        let same,ignored=C.resume_recovery resumed old in
+        require(same==resumed && ignored=C.Ignore) "stale recovery timer survived manual retry";
+        let _,_,actual=F.write fixture resumed retry_action in
+        require(actual=wire) "manual retry replaced the original immutable intent";
+        let _,retried_failed,effects=fault "Post-retry re-confirmation failure" resumed retry_action in
+        let token=match effects with
+          | [C.Schedule_recovery token; C.Wait _]->token
+          | _->fail "manual retry did not reset the recovery budget" in
+        require(token.delay=0.5 && token.mutation_id=fixture.command.mutation_id)
+          "manual retry kept exhausted backoff";
+        let retrying,next_action=C.resume_recovery retried_failed token in
+        let confirmed,parent=F.confirm fixture retrying next_action in
+        let _,done_=F.flush_prefix fixture confirmed parent in
+        require(done_=C.Complete) "re-confirmation recovery did not settle after manual retry"
+      | _->fail "unexpected re-confirmation recovery instruction" in
+    let _,failed,effects=fault "Persistent re-confirmation failure" fixture.initial fixture.action in
+    let initial_action=match effects with
+      | [C.Write(0,_) as next_action]->next_action
+      | _->fail "re-confirmation recovery did not perform its immediate retry" in
+    drive expected None failed initial_action in
+  check `Parent_read;
+  check `Acknowledgement
+;;
+let () = test_insertion_repeated_reconfirmation_share_backoff ()
+
 module Source_recovery_cases = struct
   module M = Journal_worker_coordination_host.Pure_source_recovery
   module W = Journal_worker_coordination.Worker_api

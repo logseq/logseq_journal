@@ -450,7 +450,8 @@ module Insertion_machine = struct
     | None,Some recovery->Scheduled recovery
     | None,None->Idle
   let paused t = t.paused
-  let successful t = {t with paused=None;recovery=None;automatic_recoveries=0;backoff=0}
+  let successful t = {t with paused=None;recovery=None}
+  let progressed t = {(successful t) with automatic_recoveries=0;backoff=0}
   let choice_matches task_state resolved = match task_state,resolved with
     | Journal_model.No_status,None | Default_status,Some _ -> true
     | Status value,Some id -> String.lowercase_ascii value=Graph.Uuid.to_string id
@@ -611,7 +612,7 @@ module Insertion_machine = struct
     else
       let previous=stage t (Rrbvec.length t.stages-1) in
       let next=fresh ~creation:false (status_plan t summary) t.desired in
-      writing (successful {(canonical_state t summary) with stages=Rrbvec.of_list [previous;next];
+      writing (progressed {(canonical_state t summary) with stages=Rrbvec.of_list [previous;next];
         failure=None;applied=None}) 1
   let retry t = match t.phase with
     | Writing index->writing t index
@@ -731,7 +732,7 @@ module Insertion_machine = struct
     | Acknowledging expected,Some presentation when expected=index && round=t.round ->
       (match result with
        | Error message->recover t message
-       | Ok ()->settle_from (replace_stage (successful t) index {(stage t index)with acknowledged=true}) presentation (index+1))
+       | Ok ()->settle_from (replace_stage (progressed t) index {(stage t index)with acknowledged=true}) presentation (index+1))
     | _->t,Ignore
 
   let rebind_acknowledgement t ~index ~round ~intent ~presentation =
