@@ -769,9 +769,10 @@ let checksum_snapshot_fixture root ~e2ee ~empty ~duplicates ~title =
 ;;
 
 let checksum_vectors_preserve_snapshot_semantics () =
+  let title = "café é 🚀" in
   let behavior = "snapshot checksum independent vectors" in
   List.iter
-    (fun (e2ee, empty, digest) ->
+    (fun (e2ee, empty, title, digest) ->
        List.iter
          (fun duplicates ->
             List.iter
@@ -783,7 +784,7 @@ let checksum_vectors_preserve_snapshot_semantics () =
                        ~e2ee
                        ~empty
                        ~duplicates
-                       ~title:"café é 🚀"
+                       ~title
                    in
                    let support = Filename.concat root "target" in
                    Unix.mkdir support 0o700;
@@ -822,10 +823,11 @@ let checksum_vectors_preserve_snapshot_semantics () =
                         | _ -> Alcotest.fail "activation did not persist a checksum")))
               [ false; true ])
          [ false; true ])
-    [ false, false, "644f8bcb33ecbfff"
-    ; true, false, "aaf8f63fd3b0dd97"
-    ; false, true, "0000000000000000"
-    ; true, true, "0000000000000000"
+    [ false, false, title, "644f8bcb33ecbfff"
+    ; false, false, "\u{feff}" ^ title, "8c92246c06866a3e"
+    ; true, false, title, "aaf8f63fd3b0dd97"
+    ; false, true, title, "0000000000000000"
+    ; true, true, title, "0000000000000000"
     ]
 ;;
 

@@ -11,23 +11,21 @@ let djb_offset = 5381l
 let field_separator = 31
 
 let fold_utf16 f state value =
-  let decoder = Uutf.decoder ~encoding:`UTF_8 (`String value) in
-  let rec loop state =
-    match Uutf.decode decoder with
-    | `Uchar uchar ->
-      let scalar = Uchar.to_int uchar in
-      if scalar <= 0xffff
-      then loop (f state scalar)
-      else (
-        let adjusted = scalar - 0x10000 in
-        let high = 0xd800 + (adjusted lsr 10) in
-        let low = 0xdc00 + (adjusted land 0x3ff) in
-        loop (f (f state high) low))
-    | `End -> state
-    | `Malformed _ -> invalid_arg "checksum input contains invalid UTF-8"
-    | `Await -> assert false
-  in
-  loop state
+  (* A field is already text. The stream decoder consumes its leading U+FEFF. *)
+  Uutf.String.fold_utf_8
+    (fun state _ -> function
+       | `Malformed _ -> invalid_arg "checksum input contains invalid UTF-8"
+       | `Uchar uchar ->
+         let scalar = Uchar.to_int uchar in
+         if scalar <= 0xffff
+         then f state scalar
+         else (
+           let adjusted = scalar - 0x10000 in
+           let high = 0xd800 + (adjusted lsr 10) in
+           let low = 0xdc00 + (adjusted land 0x3ff) in
+           f (f state high) low))
+    state
+    value
 ;;
 
 let hash_code (fnv, djb) code =
