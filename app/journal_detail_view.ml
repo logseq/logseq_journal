@@ -20,6 +20,7 @@ type props =
   ; render_title : string -> Journal_model.Title.t
   ; status_name : Journal_model.task_state -> string
   ; platform : string
+  ; composer_open : bool
   }
 
 type action =
@@ -205,7 +206,8 @@ end
 
 let view
       { content = presentation; scope; enabled; copy_enabled; copy_feedback
-      ; import_request; import_completion; render_title; status_name; platform }
+      ; import_request; import_completion; render_title; status_name; platform
+      ; composer_open }
       ~render_media ~on_scroll_completed ~on_action
   =
   let detail = match presentation with Ready detail -> Some detail | _ -> None in
@@ -376,7 +378,9 @@ let view
        ~platform
        ~on_scroll_down:(bind Jump_bottom)
        ~scroll_visible:
-         (Option.fold ~none:false ~some:(fun detail -> not (Journal_detail.at_bottom detail)) detail)
+         (Option.fold ~none:false ~some:(fun detail -> not (Journal_detail.at_bottom detail)) detail
+          && not composer_open)
+       ~capture_available:(not composer_open)
        ~capture_enabled:actions_enabled
        ~on_capture:(bind Append)
        ~copy_enabled

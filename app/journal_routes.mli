@@ -56,7 +56,7 @@ type input_event =
       }
   | Preview_child_failed of { command : Journal_graph_projection.create_child; message : string }
   | Reject_child of { command : Journal_graph_projection.create_child; message : string }
-  | Await_child_confirmation of string
+  | Await_child_confirmation of { block_id : string; message : string }
   | Retain_child_chain of
       Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t
   | Commit_delete of string

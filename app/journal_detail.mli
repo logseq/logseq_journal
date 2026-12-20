@@ -35,6 +35,7 @@ type input_event =
   | Append_failed of string * string
   | Admit_child of child_admission
   | Retry_child
+  | Reuse_child_draft
   | Edit_child_source of string
   | Edit_child of Journal_view.Event.Payload.text_edit
   (** A current editor may continue editing the next draft during submission. *)
@@ -136,6 +137,11 @@ val child_capture : t -> Journal_capture.t option
 
 (** Update the owned draft only while editable; an admitted child remains frozen. *)
 val map_child_capture : t -> f:(Journal_capture.t -> Journal_capture.t) -> t
+
+(** Whether the owned draft is a locked recovery without its original request
+    and may be explicitly reused for a new attempt. The current text and
+    attachments are preserved. *)
+val can_reuse_child_draft : t -> bool
 
 (** Staged imports for this exact child completion, before retiring its draft. *)
 val child_attachment_imports
@@ -329,8 +335,12 @@ module Pure_observation : sig
 
 end
 
-val await_child_confirmation : t -> block_id:string -> t
-val await_retained_confirmation : retained_composer -> block_id:string -> retained_composer
+val await_child_confirmation : t -> block_id:string -> message:string -> t
+val await_retained_confirmation
+  :  retained_composer
+  -> block_id:string
+  -> message:string
+  -> retained_composer
 
 val pending_submission : t -> (Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t) option
 val retained_pending_submission : retained_composer -> (Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t) option

@@ -681,12 +681,12 @@ let apply_child_failure t ~block_id ~message =
     (Journal_detail.step detail (Append_failed (block_id, message))).next)
 ;;
 
-let await_child_confirmation t ~block_id =
+let await_child_confirmation t ~block_id ~message =
   let drafts=Drafts.map(fun draft->
-    let composer=Journal_detail.await_retained_confirmation draft.composer ~block_id in
+    let composer=Journal_detail.await_retained_confirmation draft.composer ~block_id ~message in
     if composer==draft.composer then draft else {draft with composer})t.drafts in
   let t=if drafts==t.drafts then t else {t with drafts}in
-  map_details t ~f:(fun detail->Journal_detail.await_child_confirmation detail ~block_id)
+  map_details t ~f:(fun detail->Journal_detail.await_child_confirmation detail ~block_id ~message)
 ;;
 
 let accept_path t path =
@@ -1351,7 +1351,7 @@ type input_event =
       }
   | Preview_child_failed of { command : Journal_graph_projection.create_child; message : string }
   | Reject_child of { command : Journal_graph_projection.create_child; message : string }
-  | Await_child_confirmation of string
+  | Await_child_confirmation of { block_id : string; message : string }
   | Retain_child_chain of
       Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t
   | Commit_delete of string
@@ -1431,7 +1431,8 @@ let step t =
     keep (preview_child_created t ~command ~child ~parent ~error)
   | Preview_child_failed { command; message } -> keep (preview_child_failure t ~command ~message)
   | Reject_child { command; message } -> keep (release_rejected_child t ~command ~message)
-  | Await_child_confirmation block_id -> keep (await_child_confirmation t ~block_id)
+  | Await_child_confirmation { block_id; message } ->
+    keep (await_child_confirmation t ~block_id ~message)
   | Retain_child_chain (command, chain) -> keep (retain_child_chain t ~command chain)
   | Commit_delete block_id ->
     let next, files = commit_delete t ~block_id in

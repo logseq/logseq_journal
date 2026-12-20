@@ -247,6 +247,89 @@ let recovery_has_total_byte_budget () =
       pages None 1))
 ;;
 
+
+module Checkpoint = Logseq_db_types.Sync_checkpoint
+let checkpoint_cursor n =
+  Logseq_db_types.Server_cursor.of_int64 n |> Result.get_ok
+;;
+let checkpoint ~cursor ~checksum =
+  Checkpoint.create
+    ~graph_id:(Logseq_db_types.Graph_types.Uuid.of_string
+      "a1000000-0000-4000-a000-000000000081" |> Result.get_ok)
+    ~schema:Logseq_db_types.Graph_types.{ major = 1; minor = 0 }
+    ~applied_server_t:(checkpoint_cursor cursor) ~checksum |> Result.get_ok
+;;
+let remove_if_exists path =
+  if Sys.file_exists path then Sys.remove path
+;;
+let wal_checkpoint_reads_without_sidecars () =
+  let module Store = Logseq_db_storage.Sync_checkpoint_store in
+  let path = Filename.temp_file "sync-checkpoint-wal-" ".sqlite" in
+  let wal = path ^ "-wal" and shm = path ^ "-shm" in
+  let cleanup () = List.iter remove_if_exists [path; wal; shm] in
+  Fun.protect ~finally:cleanup (fun () ->
+    let expected = checkpoint ~cursor:1L ~checksum:"0123456789abcdef" in
+    let db = Sqlite3.db_open path in
+    Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA journal_mode=WAL");
+    ok (Store.initialize_database db expected);
+    Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA wal_checkpoint(TRUNCATE)");
+    if not (Sqlite3.db_close db) then failwith "fixture close failed";
+    remove_if_exists wal;
+    remove_if_exists shm;
+    let actual = match Store.read_path path with
+      | Ok value -> value
+      | Error message -> Alcotest.fail ("WAL read failed: " ^ message) in
+    Alcotest.(check bool) "WAL checkpoint matches" true
+      (Logseq_db_types.Sync_checkpoint.equal expected actual);
+    let again = match Store.read_path path with
+      | Ok value -> value
+      | Error message -> Alcotest.fail ("repeat WAL read failed: " ^ message) in
+    Alcotest.(check bool) "checkpoint remains readable and unchanged" true
+      (Logseq_db_types.Sync_checkpoint.equal expected again);
+    let missing = path ^ ".absent" in
+    remove_if_exists missing;
+    Alcotest.(check bool) "absent path stays an error without creation" true
+      (Result.is_error (Store.read_path missing) && not (Sys.file_exists missing)))
+;;
+let wal_checkpoint_keeps_current_wal_content_and_user_data () =
+  let module Store = Logseq_db_storage.Sync_checkpoint_store in
+  let path = Filename.temp_file "sync-checkpoint-wal-live-" ".sqlite" in
+  let wal = path ^ "-wal" and shm = path ^ "-shm" in
+  let cleanup () = List.iter remove_if_exists [path; wal; shm] in
+  Fun.protect ~finally:cleanup (fun () ->
+    let base = checkpoint ~cursor:1L ~checksum:"0123456789abcdef" in
+    let latest = checkpoint ~cursor:7L ~checksum:"fedcba9876543210" in
+    let db = Sqlite3.db_open path in
+    Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+      Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA journal_mode=WAL");
+      Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA wal_autocheckpoint=0");
+      ok (Store.initialize_database db base);
+      Sqlite3.Rc.check (Sqlite3.exec db "CREATE TABLE user_data(value TEXT)");
+      Sqlite3.Rc.check (Sqlite3.exec db "INSERT INTO user_data VALUES('kept')");
+      Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA wal_checkpoint(TRUNCATE)");
+      ok (Store.update_database db latest);
+      Alcotest.(check bool) "fixture update is in WAL" true (Sys.file_exists wal);
+      let actual = match Store.read_path path with
+        | Ok value -> value
+        | Error message -> Alcotest.fail ("live WAL read failed: " ^ message) in
+      Alcotest.(check bool) "current committed WAL content is visible" true
+        (Logseq_db_types.Sync_checkpoint.equal latest actual);
+      Alcotest.(check bool) "WAL frame remains while owner is active" true
+        (Sys.file_exists wal);
+      let reader = Sqlite3.db_open ~mode:`NO_CREATE path in
+      Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close reader)) (fun () ->
+        Sqlite3.Rc.check (Sqlite3.exec reader "PRAGMA query_only = ON");
+        let reread = ok (Store.read_database reader) in
+        Alcotest.(check bool) "logical checkpoint remains unchanged" true
+          (Logseq_db_types.Sync_checkpoint.equal latest reread);
+        let statement = Sqlite3.prepare reader "SELECT value FROM user_data" in
+        Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize statement)) (fun () ->
+          Alcotest.(check bool) "user row still present" true
+            (Sqlite3.step statement = Sqlite3.Rc.ROW);
+          Alcotest.(check string) "user data unchanged" "kept"
+            (Sqlite3.column_text statement 0)))))
+;;
+
 let () =
   Alcotest.run
     "durable mutation intent bytes"
@@ -260,6 +343,10 @@ let () =
             "recovery total byte budget"
             `Quick
             recovery_has_total_byte_budget
+        ; Alcotest.test_case "WAL checkpoint reads existing database without creation"
+            `Quick wal_checkpoint_reads_without_sidecars
+        ; Alcotest.test_case "WAL checkpoint keeps live WAL content and user data"
+            `Quick wal_checkpoint_keeps_current_wal_content_and_user_data
         ] )
     ]
 ;;

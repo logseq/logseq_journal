@@ -39,6 +39,7 @@ type input_event =
   | Clear_attachments
   | Save_requested of save
   | Retry_requested
+  | Reuse_interrupted
   | Lock_for_retry
   | Release_rejected_attempt
       (** Only after a known-not-applied outcome was consumed and acknowledged. *)
@@ -124,6 +125,13 @@ val shared_draft : t -> (string * Journal_time.t) option
 val with_shared_draft : t -> id:string -> time:Journal_time.t -> t
 val task_state : t -> Journal_model.task_state
 val can_save : t -> bool
+
+(** Whether this is a locked draft recovered without its original mutation
+    request. Its text and attachments are preserved, but only an explicit
+    [Reuse_interrupted] may start a new attempt; it cannot be retried or edited
+    in place before that choice. *)
+val can_reuse_interrupted : t -> bool
+
 val completed_by : t -> Journal_model.t -> bool
 val retry_identity_locked : t -> bool
 val pending_command : t -> Journal_graph_projection.capture option

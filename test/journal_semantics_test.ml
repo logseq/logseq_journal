@@ -1513,7 +1513,8 @@ let test_tags_choose_block_presentation () =
       { content = Ready detail; scope = "tagged-block"; enabled = true; copy_enabled = false
       ; copy_feedback = None; import_request = Journal_asset_import.file_request ~id:1
       ; import_completion = None; render_title = Journal_model.Title.render
-      ; status_name = (fun state -> Journal_model.status_name state); platform = "test" }
+      ; status_name = (fun state -> Journal_model.status_name state); platform = "test"
+      ; composer_open = false }
       ~render_media:(fun ~known_images:_ ~title:_ ~root:_ child -> child)
       ~on_scroll_completed:(Ui.Event.Handler.create ignore) ~on_action:ignore
       |> V.Body.Private.to_widget in
@@ -3475,7 +3476,7 @@ let test_local_error_views_have_no_retry () =
   check "local Detail" (Journal_detail_view.view
     {content=Failed "Synthetic local read failed";scope="synthetic-detail";enabled=true;copy_enabled=false;
      copy_feedback=None;import_request=Journal_asset_import.file_request ~id:1;import_completion=None;
-     render_title=(fun source->Journal_model.Title.render source);status_name=(fun _->"");platform="test"}
+     render_title=(fun source->Journal_model.Title.render source);status_name=(fun _->"");platform="test";composer_open=false}
     ~render_media:(fun ~known_images:_ ~title:_ ~root:_ body->body)
     ~on_scroll_completed:(Ui.Event.Handler.create ignore) ~on_action:noop |> V.Body.Private.to_widget);
   check "local status catalog" (Journal_status_view.view

@@ -141,6 +141,14 @@ type output =
   ; responses : response list
   }
 
+(** Recovery state of a retained child or capture chain. [None] means no chain
+    currently owns that command. [Scheduled] carries the active timer token;
+    [Paused] requires the explicit same-identity retry action. *)
+val child_recovery_status : t -> command:Journal_graph_projection.create_child ->
+  Journal_graph_mutation_confirmation.Pure_insertion.recovery_status option
+val capture_recovery_status : t -> command:Journal_graph_projection.capture ->
+  Journal_graph_mutation_confirmation.Pure_insertion.recovery_status option
+
 (** The host supplies the pure coordinator's current session/owner eligibility
     check for buffered Tree DTOs. Its default rejects execution provenance; tests
     can supply an explicit pure coordinator snapshot. *)

@@ -6632,9 +6632,24 @@ let test_child_error_continuations_retire () =
         (Result.is_error(Runtime.worker_intent runtime previous session));
     let output=if output.requests<>[]then output else
       let pending=Production_runtime.take_insertion_recoveries runtime in
-      Alcotest.(check int) "one delayed continuation only"1(Rrbvec.length pending);
-      let root,recovery=Rrbvec.nth pending 0 in
-      Production_runtime.resume_insertion_recovery runtime ~root recovery in
+      match Rrbvec.length pending with
+      |1->
+        let root,recovery=Rrbvec.nth pending 0 in
+        Production_runtime.resume_insertion_recovery runtime ~root recovery
+      |_->Alcotest.(check int) "exhausted recovery arms no further timer"0(Rrbvec.length pending);
+        let command,_=Rrbvec.nth (Production_runtime.retained_child_chains runtime) 0 in
+        Alcotest.(check bool) "exhausted child enters actionable pause" true
+          (match Production_runtime.child_recovery_status runtime ~command with
+           |Some(Journal_graph_mutation_confirmation.Pure_insertion.Paused message)->message<>""
+           |_->false);
+        let resumed=Production_runtime.submit runtime
+          (Journal_graph_request.Create_child command) in
+        Alcotest.(check bool) "manual retry resumes the same retained child" true
+          (match Production_runtime.child_recovery_status runtime ~command with
+           |Some Journal_graph_mutation_confirmation.Pure_insertion.Idle
+           |Some(Journal_graph_mutation_confirmation.Pure_insertion.Scheduled _)->true
+           |_->false);
+        resumed in
     request:=only "next original continuation"output.requests;
     Alcotest.(check bool) "public error transition issued its actual continuation"true
       (Result.is_ok(Runtime.worker_intent runtime !request session));

@@ -1459,6 +1459,19 @@ let capture_chain t ~(command:Projection.capture) =
         && Child.matches_capture value.chain command->Some value.chain
     | _->None)
 ;;
+let child_recovery_status t ~(command:Journal_graph_projection.create_child) =
+  Hashtbl.to_seq_values t.pending |> Seq.find_map(fun pending->match pending.operation with
+    | Child_chain value when Child.matches_child value.chain command->
+      Some(Child.recovery_status value.chain)
+    | _->None)
+;;
+let capture_recovery_status t ~(command:Projection.capture) =
+  Hashtbl.to_seq_values t.pending |> Seq.find_map(fun pending->match pending.operation with
+    | Capture_chain value when value.command.mutation_id=command.mutation_id
+        && Child.matches_capture value.chain command->
+      Some(Child.recovery_status value.chain)
+    | _->None)
+;;
 let submit ?capture_chain:retained ?child_chain:retained_child t request =
   (match request,retained with
    | Journal_graph_request.Capture{command;_},Some chain
