@@ -1,5 +1,7 @@
 # Journal repository guidance
 
+For OCaml Unicode, text encoding, offsets, casing, escaping, hashing or truncation, load [ocaml-unicode](.agents/skills/ocaml-unicode/SKILL.md) before editing or reviewing.
+
 - Follow [UX guidelines](docs/ux-guidelines.md). Prefer native bonsai-ui/SwiftUI layout, scrolling and animation. Custom coordination through per-row geometry, shared geometry state or repeated scrolling scans needs an explained native API limitation and explicit approval.
 - Protect existing work. Keep temporary evidence, reports, screenshots and generated hosts in the task's external evidence directory; reusable formal tests belong in existing test directories.
 - Do not edit OCaml under `spec/` without an explicit request to change its `.mli` contracts, or any Dune file without an explicit request. If a spec blocks development, report the contract issue, suggested change and rationale. Do not edit OCaml in bonsai_flutter.
