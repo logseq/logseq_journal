@@ -425,7 +425,8 @@ let respond r (Runtime.Read request) produce =
   | Ok (W.Answered (Ok value)) ->
     check (Runtime.receive_read r ~request_id:request.request_id (request.outcome value))
       "runtime must retain the typed terminal owner"
-  | Ok (W.Answered (Error _)) -> Runtime.reject r ~request_id:request.request_id
+  | Ok (W.Answered (Error error)) ->
+    ignore (Runtime.reject r ~request_id:request.request_id ~error : bool)
   | _ -> failwith "invalid typed fixture completion"
 ;;
 
@@ -1323,7 +1324,10 @@ let runtime_dependency_failure rejected () =
     | _ -> assert false
   in
   if rejected
-  then Runtime.reject r ~request_id:(request_id request)
+  then
+    ignore
+      (Runtime.reject r ~request_id:(request_id request)
+         ~error:(W.Service_failed "Synthetic dependency failure") : bool)
   else
     respond r request ((fun (Read.Read_query(budget,query))->let module F=Read.For_worker in F.answer budget query (Error(Read.Service_failed (("storage")^": "^("unavailable"))))));
   check
@@ -1563,6 +1567,123 @@ let opaque_cursor_properties () =
   done
 ;;
 
+let stale_assets_retains_other_staged_batches () =
+  let s, ins = refresh P.empty in
+  let s, ins = P.step s (Roots_loaded (read Favorites ins, [ uuid 1 ], Some cursor)) in
+  let first_assets = read Favorites ins in
+  check
+    (first_assets.query = Assets { roots = [ uuid 1 ]; cursor = None })
+    "first root batch reads from a fresh cursor";
+  let s, ins = P.step s (Assets_loaded (first_assets, [ asset 2 ], None)) in
+  let consumer1, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted consumer1) in
+  let next_roots = read Favorites ins in
+  let s, ins = P.step s (Roots_loaded (next_roots, [ uuid 2 ], None)) in
+  let second_assets = read Favorites ins in
+  check
+    (second_assets.query = Assets { roots = [ uuid 2 ]; cursor = None })
+    "second root batch reads independently";
+  let s, ins = P.step s (Assets_loaded (second_assets, [ asset 3 ], Some cursor)) in
+  let consumer2, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted consumer2) in
+  let continuation = read Favorites ins in
+  check
+    (continuation.query = Assets { roots = [ uuid 2 ]; cursor = Some cursor })
+    "second root batch has its own continuation";
+  let s, ins = P.step s (Retry_stale_assets continuation) in
+  check
+    (List.mem (P.Release consumer2) ins && not (List.mem (P.Release consumer1) ins))
+    "stale retry releases only the current batch staged demand";
+  let retry = read Favorites ins in
+  check
+    (retry.query = Assets { roots = [ uuid 2 ]; cursor = None })
+    "stale retry restarts only the current batch from a fresh cursor";
+  let late_state, late_effects = P.step s (Assets_loaded (continuation, [ asset 9 ], None)) in
+  check
+    (late_effects = [] && P.progress late_state Favorites = Enumerating)
+    "late result for the retired continuation is fenced";
+  let _, late_retry = P.step s (Retry_stale_assets continuation) in
+  check (late_retry = []) "late retry for the retired continuation is fenced";
+  let s, ins = P.step s (Assets_loaded (retry, [], None)) in
+  check
+    (ins = [] && P.progress s Favorites = Complete)
+    "retried batch completes without dropping the earlier staged batch";
+  check ((P.offline s Favorites).total = 1) "earlier staged batch remains committed"
+;;
+
+let stale_assets_bounded_repeat_and_scan_reset () =
+  let s, ins = refresh P.empty in
+  let s, ins = P.step s (Roots_loaded (read Favorites ins, [ uuid 1 ], None)) in
+  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 2 ], Some cursor)) in
+  let first, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted first) in
+  let first_cont = read Favorites ins in
+  check (P.can_retry_stale_assets s first_cont) "owned stale continuation is retryable";
+  let s, ins = P.step s (Retry_stale_assets first_cont) in
+  check (List.mem (P.Release first) ins) "first stale retry releases staged demand";
+  let retry = read Favorites ins in
+  let s, ins = P.step s (Assets_loaded (retry, [ asset 3 ], Some cursor)) in
+  let second, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted second) in
+  let second_cont = read Favorites ins in
+  check
+    (not (P.can_retry_stale_assets s second_cont))
+    "retry budget survives intermediate successful pages";
+  let failed, ins = P.step s (Retry_stale_assets second_cont) in
+  check
+    (P.progress failed Favorites = Failed && ins = [ P.Release second ])
+    "second stale failure exhausts the per-scan budget visibly";
+  let s, ins = P.step failed Resync in
+  let s, ins = P.step s (Roots_loaded (read Favorites ins, [ uuid 1 ], None)) in
+  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 4 ], Some cursor)) in
+  let third, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted third) in
+  let third_cont = read Favorites ins in
+  check
+    (P.can_retry_stale_assets s third_cont)
+    "independent resync scan resets the stale retry budget";
+  let s, ins = P.step s (Retry_stale_assets third_cont) in
+  check (List.mem (P.Release third) ins) "resynced scan retries once";
+  let retry = read Favorites ins in
+  let s, ins = P.step s (Assets_loaded (retry, [ asset 5 ], None)) in
+  let fourth, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted fourth) in
+  check
+    (ins = [] && P.progress s Favorites = Complete)
+    "retrying resynced scan completes";
+  let s, ins = P.step s (Roots_changed [ uuid 1 ]) in
+  let partial = read Favorites ins in
+  check
+    (partial.query = Assets { roots = [ uuid 1 ]; cursor = None })
+    "finished scan starts an independent partial scan";
+  let s, ins = P.step s (Assets_loaded (partial, [ asset 6 ], Some cursor)) in
+  let fifth, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted fifth) in
+  let fifth_cont = read Favorites ins in
+  check
+    (P.can_retry_stale_assets s fifth_cont)
+    "new partial scan receives a fresh stale retry budget";
+  let _, ins = P.step s (Retry_stale_assets fifth_cont) in
+  check (List.mem (P.Release fifth) ins) "new partial scan retries stale once"
+;;
+
+let stale_assets_ordinary_failure () =
+  let s, ins = refresh P.empty in
+  let s, ins = P.step s (Roots_loaded (read Favorites ins, [ uuid 1 ], None)) in
+  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 2 ], Some cursor)) in
+  let consumer, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted consumer) in
+  let continuation = read Favorites ins in
+  check (P.can_retry_stale_assets s continuation) "ordinary failure setup is retryable";
+  let s, ins = P.step s (Read_failed continuation) in
+  check
+    (P.progress s Favorites = Failed && ins = [ P.Release consumer ])
+    "ordinary asset read failure remains failed without retrying";
+  check
+    (not (List.exists (function P.Read _ -> true | _ -> false) ins))
+    "ordinary asset read failure issues no fresh cursor read"
+;;
+
 let generated_machine_contract () =
   let module Contract = P.Contract in
   for seed = 1 to 200 do
@@ -1597,6 +1718,9 @@ let () =
          incr failed;
          Printf.printf "FAIL %s: %s\n%!" name (Printexc.to_string exn))
     [ "deferred read identity and resource-independent final page", deferred_read_identity
+    ; "stale asset retry preserves earlier staged batches and fences late results", stale_assets_retains_other_staged_batches
+    ; "stale asset retry budget survives success and resets on independent scans", stale_assets_bounded_repeat_and_scan_reset
+    ; "ordinary asset continuation failure stays failed", stale_assets_ordinary_failure
     ; "repeated and cyclic opaque More", repeated_cursor_fails
     ; "opaque cursor 200 seeded traces and shrinking", opaque_cursor_properties
     ; "state-dependent asset policy contract", generated_machine_contract

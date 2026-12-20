@@ -1032,6 +1032,12 @@ let run_favorites_native_visibility
   let asset_change_release = Atomic.make false in
   let asset_more_entered = Atomic.make false in
   let asset_more_release = Atomic.make false in
+  let asset_stale_failures = Atomic.make 0 in
+  let asset_fresh_after_stale = Atomic.make 0 in
+  let asset_stale_recovered = Atomic.make false in
+  let asset_stale_target = Atomic.make None in
+  let asset_stale_cursor = "offline-stale-target" in
+  let asset_stale_retry_cursor = "offline-stale-target-retry" in
   let offline_demand = Atomic.make None in
   let media_listings=Atomic.make 0 in
   let coordination_registration=Atomic.make None in
@@ -1204,7 +1210,10 @@ let run_favorites_native_visibility
          | _->());
         (match request with
          | Service.Coordination_query{read=Read.Read_query(_,Read.Assets{recursive=true;after=cursor;_});_}
-           when Atomic.get asset_change_armed ->
+           when Atomic.get asset_change_armed
+             && (match asset_change with
+                 | Some (`Stale | `Stale_exhausted) -> false
+                 | _ -> true) ->
            (match cursor with
             | None ->
               Atomic.set asset_change_entered true;
@@ -1556,6 +1565,66 @@ let run_favorites_native_visibility
               when recursive && Atomic.get asset_change_armed && asset_change = Some `Failure ->
               let _ = roots,cursor in
               (Error(fixture_error ("FixtureReadFailure") ("Synthetic offline listing failed")))
+            | Read.Assets { roots; recursive=true; after; _ }
+              when Atomic.get asset_change_armed
+                   && (asset_change = Some `Stale || asset_change = Some `Stale_exhausted) ->
+              let module A = Logseq_db_types.Asset_descriptor in
+              let descriptor n =
+                A.create ~uuid:(uuid n) ~source:(Managed None)
+                  ~current_checksum:None ~size:None ~dimensions:None
+                |> Result.get_ok
+              in
+              let roots_key = String.concat "," (List.map G.Uuid.to_string roots) in
+              let target () = Atomic.get asset_stale_target in
+              let listing items next_cursor =
+                Ok
+                  (F.asset_listing ~generation:("g") ~projection_revision:("p")
+                     ~items
+                     ~next:
+                       (next
+                          (Option.map
+                             (fun value -> G.Cursor.of_string value |> Result.get_ok)
+                             next_cursor)))
+              in
+              let cursor_is expected =
+                match cursor with
+                | Some value -> G.Cursor.to_string value = expected
+                | None -> false
+              in
+              (match after with
+               | None when target () = None ->
+                 Atomic.set asset_stale_target (Some roots_key);
+                 listing [ descriptor 99000 ] (Some asset_stale_cursor)
+               | None when target () = Some roots_key ->
+                 let retry = Atomic.get asset_stale_failures > 0 in
+                 if retry then Atomic.incr asset_fresh_after_stale;
+                 listing [ descriptor 99000 ]
+                   (Some
+                      (if retry
+                       then asset_stale_retry_cursor
+                       else asset_stale_cursor))
+               | Some _
+                 when target () = Some roots_key
+                      && cursor_is asset_stale_cursor ->
+                 Atomic.incr asset_stale_failures;
+                 Error
+                   (Read.Stale_read
+                      "The read continuation is no longer current.")
+               | Some _
+                 when target () = Some roots_key
+                      && cursor_is asset_stale_retry_cursor ->
+                 if
+                   asset_change = Some `Stale
+                   && Atomic.get asset_fresh_after_stale = 1
+                 then (
+                   Atomic.set asset_stale_recovered true;
+                   listing [ descriptor 99001 ] None)
+                 else (
+                   Atomic.incr asset_stale_failures;
+                   Error
+                     (Read.Stale_read
+                        "The read continuation is no longer current."))
+               | _ -> listing [] None)
             | Read.Assets { recursive=true;after=None;_ }
               when Atomic.get asset_change_armed && asset_change=Some `More ->
               let module A=Logseq_db_types.Asset_descriptor in
@@ -2226,8 +2295,76 @@ let run_favorites_native_visibility
          Atomic.set asset_change_armed true;
          Atomic.set publish_block true;
          ignore(W.send(Option.get !client)Service.Get_graph_state);
+         let settle timeout predicate =
+           let deadline = Unix.gettimeofday () +. timeout in
+           while (not (predicate ())) && Unix.gettimeofday () < deadline do
+             hooks.pump () |> consume; Unix.sleepf 0.001
+           done;
+           predicate ()
+         in
+         let report_stale scenario =
+           Printf.printf
+             "offline stale diagnostic scenario=%s stale_failures=%d fresh_after_stale=%d recovered=%b ack=%b error_info=%b\n%!"
+             scenario
+             (Atomic.get asset_stale_failures)
+             (Atomic.get asset_fresh_after_stale)
+             (Atomic.get asset_stale_recovered)
+             (Atomic.get changes_acknowledged)
+             (Option.is_some (find "accessibility-label" "Error info"))
+         in
          if asset_change=Some `Unconfigured then
            wait "unconfigured Asset does not block Changes" (fun()->Atomic.get changes_acknowledged)
+         else if asset_change=Some `Stale then (
+           wait "stale asset continuation observed" (fun() ->
+             Atomic.get asset_stale_failures >= 1);
+           ignore
+             (settle 2.0 (fun() ->
+                Atomic.get asset_fresh_after_stale >= 1
+                && Atomic.get asset_stale_recovered
+                && Atomic.get changes_acknowledged));
+           for _=1 to 20 do hooks.pump () |> consume;Unix.sleepf 0.001 done;
+           report_stale "recovered";
+           Alcotest.(check int) "one stale continuation reported" 1
+             (Atomic.get asset_stale_failures);
+           Alcotest.(check int) "fresh cursor retried after the stale continuation" 1
+             (Atomic.get asset_fresh_after_stale);
+           Alcotest.(check bool) "stale continuation recovered on its fresh cursor" true
+             (Atomic.get asset_stale_recovered);
+           Alcotest.(check bool) "handled stale retry completes Changes ACK" true
+             (Atomic.get changes_acknowledged);
+           Alcotest.(check bool) "handled stale retry leaves no active Error info" true
+             (Option.is_none (find "accessibility-label" "Error info"));
+           dispatch (Lui_protocol.Press (Option.get (find "text" "Diagnostics")));
+           wait "handled retry has no visible offline read error" (fun() ->
+             Option.is_some (find "text" "Attachment transfers")
+             && Option.is_none
+                  (find "text" "The read continuation is no longer current."));
+           dispatch
+             (Lui_protocol.Press
+                (Option.get
+                   (find "accessibility-identifier" "journal-diagnostics-close"))))
+         else if asset_change=Some `Stale_exhausted then (
+           wait "stale asset continuation observed" (fun() ->
+             Atomic.get asset_stale_failures >= 1);
+           ignore
+             (settle 2.0 (fun() ->
+                Atomic.get asset_stale_failures >= 2
+                && Atomic.get asset_fresh_after_stale >= 1));
+           for _=1 to 100 do hooks.pump () |> consume;Unix.sleepf 0.001 done;
+           report_stale "exhausted";
+           Alcotest.(check int) "exhausted stale reports two failures" 2
+             (Atomic.get asset_stale_failures);
+           Alcotest.(check int) "exhaustion consumes one fresh-cursor retry" 1
+             (Atomic.get asset_fresh_after_stale);
+           wait "exhausted stale exposes active Error info" (fun() ->
+             Option.is_some (find "accessibility-label" "Error info"));
+           dispatch (Lui_protocol.Press (Option.get (find "text" "Diagnostics")));
+           wait "exhausted stale error remains visible in Diagnostics" (fun() ->
+             Option.is_some
+               (find "text" "The read continuation is no longer current."));
+           dispatch
+             (Lui_protocol.Press (Option.get
+                (find "accessibility-identifier" "journal-diagnostics-close"))))
          else (
            wait "actual offline listing is held" (fun()->Atomic.get asset_change_entered);
            for _=1 to 100 do hooks.pump() |> consume;Unix.sleepf 0.001 done;
@@ -9954,6 +10091,10 @@ let () =
             (fun ()->run_favorites_native_visibility ~asset_change:`Held ());
           Alcotest.test_case "failed offline DTO retains window across delivery" `Quick
             (fun ()->run_favorites_native_visibility ~asset_change:`Failure ());
+          Alcotest.test_case "owned stale asset continuation retries once from fresh cursor" `Quick
+            (fun ()->run_favorites_native_visibility ~asset_change:`Stale ());
+          Alcotest.test_case "exhausted stale retry remains visible" `Quick
+            (fun ()->run_favorites_native_visibility ~asset_change:`Stale_exhausted ());
           Alcotest.test_case "demand deferred More retains original cause" `Quick
             (fun ()->run_favorites_native_visibility ~asset_change:`More ());
           Alcotest.test_case "unconfigured offline owner does not block" `Quick

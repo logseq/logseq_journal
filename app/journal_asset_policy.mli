@@ -71,6 +71,7 @@ type 'cursor event =
   | Roots_loaded of 'cursor ticket * Graph.Uuid.t list * 'cursor option
   | Assets_loaded of 'cursor ticket * Asset.t list * 'cursor option
   | Read_failed of 'cursor ticket
+  | Retry_stale_assets of 'cursor ticket
   | Demand_accepted of string
   | Backpressure of string
   | Capacity_available
@@ -146,6 +147,11 @@ val progress : 'cursor t -> reason -> progress
 val page_size : int
 val roots : 'cursor t -> reason -> Graph.Uuid.t Seq.t
 val read_dependencies : 'cursor t -> 'cursor read_dependency list
+
+(** Whether [ticket] is the current Assets continuation that may restart once
+    from a fresh cursor. A dirty scan restarts from its retained root boundary
+    instead of consuming that retry budget. *)
+val can_retry_stale_assets : 'cursor t -> 'cursor ticket -> bool
 
 type offline =
   { enumeration : progress
