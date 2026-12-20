@@ -1025,7 +1025,14 @@ let receive_read t ~request_id (Read_result { read_id; query; value }) =
       true
 ;;
 
-let reject t ~request_id =
+let is_stale_cursor_error = function
+  | Worker.Stale_read _ -> true
+  | Worker.Db_error error ->
+    Logseq_db_worker.Error.code error = Logseq_db_worker.Error.Stale_read_cursor
+  | _ -> false
+;;
+
+let reject t ~request_id ~error =
   forget_request t ~request_id;
   let key = Graph.Uuid.to_string request_id in
   match Hashtbl.find_opt t.pending key with
@@ -1038,10 +1045,17 @@ let reject t ~request_id =
       degrade t);
     Hashtbl.remove t.dependencies key;
     Hashtbl.remove t.requests key;
-    pump t
+    pump t;
+    false
   | Some ticket ->
     Hashtbl.remove t.pending key;
-    dispatch t (Read_failed ticket)
+    if is_stale_cursor_error error && Policy.can_retry_stale_assets t.policy ticket
+    then (
+      dispatch t (Policy.Retry_stale_assets ticket);
+      true)
+    else (
+      dispatch t (Policy.Read_failed ticket);
+      false)
 ;;
 
 let demand_backpressured ?ticket t consumer =

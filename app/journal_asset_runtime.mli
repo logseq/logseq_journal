@@ -71,7 +71,17 @@ val shutdown : t -> unit
 val notice : t -> Worker.asset_notice -> unit
 
 val pump : t -> unit
-val reject : t -> request_id:Logseq_db_types.Graph_types.Uuid.t -> unit
+
+(** Retire an owned request after [error]. A stale cursor on an owned Assets
+    continuation restarts the scan once from a fresh cursor and returns [true]
+    when that retry was accepted. Ordinary failures and an exhausted stale
+    retry retire ownership and return [false]. *)
+val reject
+  :  t
+  -> request_id:Logseq_db_types.Graph_types.Uuid.t
+  -> error:Worker.error
+  -> bool
+
 val idle : t -> bool
 
 

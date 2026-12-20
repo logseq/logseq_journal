@@ -86,6 +86,7 @@ type 'cursor event =
   | Roots_loaded of 'cursor ticket * Graph.Uuid.t list * 'cursor option
   | Assets_loaded of 'cursor ticket * Asset.t list * 'cursor option
   | Read_failed of 'cursor ticket
+  | Retry_stale_assets of 'cursor ticket
   | Demand_accepted of string
   | Backpressure of string
   | Capacity_available
@@ -191,6 +192,7 @@ type 'cursor scan =
   ; changed_roots : Uuids.t
   ; index_dirty : bool
   ; known_roots : Uuids.t
+  ; stale_assets_retried : bool
   }
 
 type visible =
@@ -329,6 +331,7 @@ let finish state scan =
       ; staged_batches = Batches.empty
       ; replacing = Names.empty
       ; phase = Finished
+      ; stale_assets_retried = false
       ; known_roots =
           (match scan.mode with
            | Full -> batch_roots batches
@@ -378,6 +381,15 @@ let fail state scan =
   with_scan state { scan with staged = Names.empty; phase = Broken }, releases scan.staged
 ;;
 
+let can_retry_stale_assets state ticket =
+  match current state ticket with
+  | Some scan ->
+    (match ticket.query with
+     | Assets { cursor = Some _; _ } -> scan.dirty || not scan.stale_assets_retried
+     | _ -> false)
+  | None -> false
+;;
+
 let scope_releases state =
   let consumers =
     List.fold_left
@@ -398,6 +410,18 @@ let discard_staged scan =
   , releases scan.staged )
 ;;
 
+let discard_staged_batch scan roots =
+  let key = batch_key roots in
+  match Batches.find_opt key scan.staged_batches with
+  | None -> scan, []
+  | Some batch ->
+    ( { scan with
+        staged = Names.diff scan.staged batch.consumers
+      ; staged_batches = Batches.remove key scan.staged_batches
+      }
+    , releases batch.consumers )
+;;
+
 let restart state scan =
   let scan, cleanup = discard_staged scan in
   let scan =
@@ -409,6 +433,7 @@ let restart state scan =
     ; mode = Full
     ; changed_roots = Uuids.empty
     ; index_dirty = false
+    ; stale_assets_retried = false
     }
   in
   let state, instructions =
@@ -443,6 +468,7 @@ let partial state scan roots =
       ; mode = Partial (queries, 0)
       ; changed_roots = Uuids.empty
       ; root_next = None
+      ; stale_assets_retried = false
       }
     in
     let state, instructions = continue_roots state scan in
@@ -459,6 +485,7 @@ let index state scan =
       ; root_next = None
       ; index_dirty = false
       ; replacing = Names.empty
+      ; stale_assets_retried = false
       }
       scan.root_query
   in
@@ -535,6 +562,7 @@ let indexed state scan roots =
     ; mode = Partial (Rrbvec.append kept_queries (chunks added Rrbvec.empty), 0)
     ; root_next = None
     ; known_roots = roots
+    ; stale_assets_retried = false
     }
   in
   continue_scan_roots state scan
@@ -617,6 +645,7 @@ let step_policy state = function
                (match List.find_opt (fun scan -> scan.reason = reason) prior with
                 | None -> Uuids.empty
                 | Some scan -> scan.known_roots)
+           ; stale_assets_retried = false
            }
          in
          let state, next = continue state scan query in
@@ -766,6 +795,18 @@ let step_policy state = function
     (match current state ticket with
      | None -> state, []
      | Some scan -> if scan.dirty then restart state scan else fail state scan)
+  | Retry_stale_assets ticket ->
+    (match current state ticket with
+     | None -> state, []
+     | Some scan when scan.dirty -> restart state scan
+     | Some scan ->
+       (match ticket.query with
+        | Assets { roots; cursor = Some _ } when not scan.stale_assets_retried ->
+          let scan, cleanup = discard_staged_batch scan roots in
+          let scan = { scan with stale_assets_retried = true } in
+          let state, instructions = issue state scan (Assets { roots; cursor = None }) in
+          state, cleanup @ instructions
+        | _ -> fail state scan))
   | Demand_accepted consumer ->
     (match
        List.find_opt
@@ -1026,7 +1067,8 @@ let affected_reasons state event =
          | Roots_changed roots ->
            List.exists (fun root -> Uuids.mem root scan.known_roots) roots
          | Index_changed reason -> scan.enabled && scan.reason = reason
-         | Roots_loaded(ticket,_,_) | Assets_loaded(ticket,_,_) | Read_failed ticket ->
+         | Roots_loaded(ticket,_,_) | Assets_loaded(ticket,_,_) | Read_failed ticket
+         | Retry_stale_assets ticket ->
            (match scan.phase with Reading expected -> expected = ticket | _ -> false)
          | Demand_accepted consumer | Backpressure consumer ->
            (match scan.phase with Awaiting p | Pressured p -> p.consumer = consumer | _ -> false)
@@ -1079,6 +1121,7 @@ module Make (Cursor : sig type t end) = struct
     | Roots_loaded _ -> "Roots_loaded"
     | Assets_loaded _ -> "Assets_loaded"
     | Read_failed _ -> "Read_failed"
+    | Retry_stale_assets _ -> "Retry_stale_assets"
     | Demand_accepted _ -> "Demand_accepted"
     | Backpressure _ -> "Backpressure"
     | Capacity_available -> "Capacity_available"
@@ -1142,7 +1185,7 @@ module Make (Cursor : sig type t end) = struct
         Option.is_some (current state ticket)
         && List.length assets <= page_size
         && (match ticket.query with Assets _ -> true | Recent_roots _ | Favorite_roots _ -> false)
-      | Read_failed ticket -> Option.is_some (current state ticket)
+      | Read_failed ticket | Retry_stale_assets ticket -> Option.is_some (current state ticket)
       | Demand_accepted consumer | Backpressure consumer ->
         Option.is_some (scan_for_consumer state consumer)
         || Option.is_some (visible_owner state consumer)
@@ -1268,6 +1311,35 @@ module Make (Cursor : sig type t end) = struct
             (match current state ticket with
              | Some { dirty = false; _ } -> progress next ticket.reason = Failed && only_release effects
              | _ -> true)
+          | Retry_stale_assets ticket ->
+            (match current state ticket with
+             | None -> unchanged ()
+             | Some scan when scan.dirty -> true
+             | Some scan when can_retry_stale_assets state ticket ->
+               let roots =
+                 match ticket.query with
+                 | Assets { roots; cursor = Some _ } -> roots
+                 | _ -> assert false
+               in
+               let _, cleanup = discard_staged_batch scan roots in
+               (match List.rev effects with
+                | Read next_ticket :: reversed_releases ->
+                  List.rev reversed_releases = cleanup
+                  && next_ticket.reason = ticket.reason
+                  && next_ticket.graph_generation = ticket.graph_generation
+                  && (match ticket.query, next_ticket.query with
+                      | Assets { roots; _ }, Assets { roots = next_roots; cursor = None } ->
+                        roots = next_roots
+                      | _ -> false)
+                | _ -> false)
+               && (match
+                     List.find_opt
+                       (fun (other : Cursor.t scan) -> other.reason = ticket.reason)
+                       next.scans
+                   with
+                   | Some next_scan -> next_scan.stale_assets_retried
+                   | None -> false)
+             | Some _ -> progress next ticket.reason = Failed && only_release effects)
           | Demand_accepted consumer ->
             not (List.exists (fun dependency -> dependency.after_demand = Some consumer) (read_dependencies next))
           | Backpressure consumer ->
@@ -1346,6 +1418,9 @@ module Make (Cursor : sig type t end) = struct
                   (list_size (int_range 0 2) sample_asset)
             in
             [ complete; complete; return (Read_failed ticket) ]
+            @ (match ticket.query with
+               | Assets { cursor = Some _; _ } -> [ return (Retry_stale_assets ticket) ]
+               | _ -> [])
           | Awaiting pending | Pressured pending -> feedback pending.consumer
           | Finished | Broken -> []
         in

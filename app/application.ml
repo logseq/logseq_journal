@@ -5246,7 +5246,9 @@ let start
     | _->false);
   let apply_asset_read ~request_id ~result ~f =
     Effect.bind (Effect.of_thunk(fun()->
-      let consumed,application=Journal_graph_runtime.with_external_read (!graph_runtime_cell) ~request_id ~f in
+      let (consumed,handled_retry),application=
+        Journal_graph_runtime.with_external_read (!graph_runtime_cell) ~request_id ~f in
+      let result=if handled_retry then Ok () else result in
       let result=match result,Journal_asset_runtime.projection_read_error (!asset_runtime_cell) with
         | Ok(),Some message->Error(Wc.Service_failed message)|_->result in
       let result=Hashtbl.fold(fun root (_:Journal_media_runtime.view) result->
@@ -5297,9 +5299,13 @@ let start
                    if shared then Journal_media_runtime.observe_query_result (!media_runtime_cell)
                      ~request_id:request.request_id request.query value)
                  else forget_projection_request request.request_id;
-                 consumed
-               | Error _->Journal_asset_runtime.reject (!asset_runtime_cell) ~request_id:request.request_id;
-                 Journal_media_runtime.forget_request (!media_runtime_cell) request.request_id;owned)));
+                 consumed,false
+               | Error error ->
+                 let handled_retry=
+                   Journal_asset_runtime.reject (!asset_runtime_cell)
+                     ~request_id:request.request_id ~error in
+                 Journal_media_runtime.forget_request (!media_runtime_cell) request.request_id;
+                 owned,handled_retry)));
          true)
     | _->false);
   let asset_settings = ref initial_asset_settings in
@@ -6416,7 +6422,7 @@ let start
              Journal_asset_runtime.notice (!asset_runtime_cell) notice;true) in
            if current() then (
              let delivery=match Journal_asset_runtime.notice_reads (!asset_runtime_cell) notice with
-               |[request_id]->apply_asset_read ~request_id ~result:(Ok()) ~f:apply
+               |[request_id]->apply_asset_read ~request_id ~result:(Ok()) ~f:(fun()->apply(),false)
                |[]->Effect.of_thunk(fun()->ignore(apply():bool))
                |_->assert false in
              Effect.run delivery))updates;
