@@ -5237,6 +5237,8 @@ module Child_chain_fixture = struct
     ; projection : W.projection
     ; binding : W.binding
     ; confirm : int -> W.durable_intent -> W.presentation -> W.mutation_progress
+    ; confirm_bad_parent : int -> W.durable_intent -> W.presentation -> W.mutation_progress
+    ; confirm_missing : int -> W.durable_intent -> W.presentation -> W.mutation_progress
     }
   let make ?(append=false) ?(task_state=Journal_model.No_status) () =
     let issuer,_,projection,session=Coordination_test_fixture.fixture
@@ -5282,7 +5284,38 @@ module Child_chain_fixture = struct
         ~page:(Some(Worker_pure_data.V2_present_page{page;revision="page-state:v1:1"})) ~items:[]
         ~scope_revision:"children-state:v1:1" ~generation:"generation:v1:1:1" ~projection_revision:after in
       W.Confirmed confirmation in
-    {initial;action;command;session;presentation;projection;binding=I.binding;confirm}
+    let receipt_of index intent =
+      let id=W.durable_intent_id intent in
+      let request_id=W.request_id id in
+      let after=Printf.sprintf "projection:v1:%d" (index+1) in
+      let packet = Logseq_db_worker_contract.Worker_pure_mutation.For_worker.commit
+        ~mutation_id:id ~status:Worker_pure_data.V2_applied
+        ~generation:"generation:v1:1:1" ~before:(Printf.sprintf "projection:v1:%d" index) ~after in
+      match I.reply session ~request_id
+        (match intent with W.Append_intent intent->W.Append intent|Mutation_intent intent->W.Mutate intent)
+        (Logseq_db_worker_lui.Logseq_db_worker_lui_service.Coordination_mutation_result
+          {request_id=id; outcome=Logseq_db_worker_contract.Worker_pure_mutation.Committed packet}) with
+      | Ok(W.Answered(Ok(W.Submission_committed proof))) -> request_id,after,proof
+      | _ -> failwith "Production mutation receipt was rejected" in
+    let confirm_bad_parent index intent presentation =
+      let request_id,after,receipt=receipt_of index intent in
+      let wrong_parent=uuid "70000000-0000-4000-a000-0000000000fe" in
+      let block:G.block={uuid=child;title=command.source;parent=wrong_parent;page=page.uuid;order="a";
+        created_at_ms=1L;updated_at_ms=1L;refs=[];tags=[];properties=[]; reactions = []; bot_authored = false } in
+      let value:Worker_pure_data.block_record={block;task_status=resolved_status;rendered_page_title=page.title;tag_titles=[]} in
+      let confirmation=Coordination_test_fixture.confirmed_summary issuer session presentation receipt request_id
+        ~lookup:(Worker_pure_data.V2_present_block{value;revision=Printf.sprintf "child-state:v1:%d" index})
+        ~page:(Some(Worker_pure_data.V2_present_page{page;revision="page-state:v1:1"})) ~items:[]
+        ~scope_revision:"children-state:v1:1" ~generation:"generation:v1:1:1" ~projection_revision:after in
+      W.Confirmed confirmation in
+    let confirm_missing index intent presentation =
+      let request_id,after,receipt=receipt_of index intent in
+      let confirmation=Coordination_test_fixture.confirmed_summary issuer session presentation receipt request_id
+        ~lookup:(Worker_pure_data.V2_missing_block{uuid=child;revision=Printf.sprintf "child-state:v1:%d" index})
+        ~page:None ~items:[] ~scope_revision:"children-state:v1:1"
+        ~generation:"generation:v1:1:1" ~projection_revision:after in
+      W.Confirmed confirmation in
+    {initial;action;command;session;presentation;projection;binding=I.binding;confirm;confirm_bad_parent;confirm_missing}
   let write fixture state = function
     | C.Write(index,round)->index,round,W.encode_durable_intent(C.stage_intent fixture.session(C.stage state index) |> Result.get_ok)
     | _->fail "expected a child write"
@@ -6139,6 +6172,95 @@ let test_insertion_recovery_budgets_follow_stages () =
 ;;
 let () = test_insertion_recovery_budgets_follow_stages ()
 
+let test_insertion_repeated_reconfirmation_share_backoff () =
+  let module F=Child_chain_fixture in let module C=F.C in
+  let check scenario =
+    let fixture=F.make() in
+    let wire=F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage fixture.initial 0) |> Result.get_ok) in
+    let expected=[0.5;1.;2.;4.;5.;5.;5.;5.;5.;5.;5.;5.] in
+    let fault message state action =
+      let confirmed,parent=F.confirm fixture state action in
+      let event,subject=match scenario with
+        | `Parent_read ->
+          (match parent with
+           | C.Read_parent(round,_)->C.Read_failed(round,message),confirmed
+           | _->fail "parent-read recovery lost canonical read")
+        | `Acknowledgement ->
+          let applied,ack=F.applied fixture confirmed parent in
+          (match ack with
+           | C.Acknowledge(index,round,_,_)->
+             C.Acknowledgement_finished(index,round,Error message),applied
+           | _->fail "ACK recovery lost its acknowledgement") in
+      let {C.next;effects}=C.transition subject event in
+      event,next,effects in
+    let rec drive remaining previous state action =
+      let event,failed,effects=fault "Persistent re-confirmation failure" state action in
+      match effects with
+      | [C.Schedule_recovery token; C.Wait _] ->
+        let remaining=match remaining with
+          | delay::rest->
+            require(token.delay=delay && token.delay>0. && token.delay<=5.
+              && token.mutation_id=fixture.command.mutation_id)
+              "re-confirmation recovery delay schedule or cap changed";
+            rest
+          | []->fail "re-confirmation recovery created an extra timer" in
+        let {C.next=duplicate;effects=duplicate_effects}=C.transition failed event in
+        require(duplicate==failed &&
+          (match duplicate_effects with [C.Wait _]->true|_->false))
+          "duplicate re-confirmation failure while armed created another timer";
+        Option.iter(fun old ->
+          let same,ignored=C.resume_recovery failed old in
+          require(same==failed && ignored=C.Ignore)
+            "obsolete recovery timer restarted a blocked re-confirmation") previous;
+        let retrying,next_action=C.resume_recovery failed token in
+        require((match next_action with C.Write(0,_)->true|_->false))
+          "recovery timer did not request the next write round";
+        let same,ignored=C.resume_recovery retrying token in
+        require(same==retrying && ignored=C.Ignore) "recovery timer fired twice";
+        drive remaining (Some token) retrying next_action
+      | [C.Wait message] ->
+        require(remaining=[]) "re-confirmation recovery did not exhaust its bounded budget";
+        require(C.paused failed<>None && C.recovery_status failed=C.Paused message)
+          "exhausted re-confirmation recovery did not pause";
+        let {C.next=duplicate;effects=duplicate_effects}=C.transition failed event in
+        require(duplicate==failed &&
+          (match duplicate_effects with [C.Wait actual]->actual=message|_->false))
+          "duplicate re-confirmation failure while paused created another timer";
+        let old=Option.get previous in
+        let same,ignored=C.resume_recovery failed old in
+        require(same==failed && ignored=C.Ignore) "obsolete recovery timer escaped pause";
+        let {C.next=resumed;effects=resumed_effects}=C.transition failed Retry_requested in
+        let retry_action=match resumed_effects with
+          | [action]->action
+          | _->fail "paused retry emitted multiple instructions" in
+        require(C.paused resumed=None && C.recovery_status resumed=C.Idle
+          && (match retry_action with C.Write(0,_)->true|_->false))
+          "manual retry did not start a fresh bounded round";
+        let same,ignored=C.resume_recovery resumed old in
+        require(same==resumed && ignored=C.Ignore) "stale recovery timer survived manual retry";
+        let _,_,actual=F.write fixture resumed retry_action in
+        require(actual=wire) "manual retry replaced the original immutable intent";
+        let _,retried_failed,effects=fault "Post-retry re-confirmation failure" resumed retry_action in
+        let token=match effects with
+          | [C.Schedule_recovery token; C.Wait _]->token
+          | _->fail "manual retry did not reset the recovery budget" in
+        require(token.delay=0.5 && token.mutation_id=fixture.command.mutation_id)
+          "manual retry kept exhausted backoff";
+        let retrying,next_action=C.resume_recovery retried_failed token in
+        let confirmed,parent=F.confirm fixture retrying next_action in
+        let _,done_=F.flush_prefix fixture confirmed parent in
+        require(done_=C.Complete) "re-confirmation recovery did not settle after manual retry"
+      | _->fail "unexpected re-confirmation recovery instruction" in
+    let _,failed,effects=fault "Persistent re-confirmation failure" fixture.initial fixture.action in
+    let initial_action=match effects with
+      | [C.Write(0,_) as next_action]->next_action
+      | _->fail "re-confirmation recovery did not perform its immediate retry" in
+    drive expected None failed initial_action in
+  check `Parent_read;
+  check `Acknowledgement
+;;
+let () = test_insertion_repeated_reconfirmation_share_backoff ()
+
 module Source_recovery_cases = struct
   module M = Journal_worker_coordination_host.Pure_source_recovery
   module W = Journal_worker_coordination.Worker_api
@@ -6315,41 +6437,291 @@ let ()=test_pending_capture_edits_keep_original_submission()
 
 let test_insertion_delayed_recovery_tokens () =
   let module F=Child_chain_fixture in let module C=F.C in
-  let fixture=F.make()in
-  let state,index,round,_=F.bind fixture fixture.initial fixture.action in
-  let state,action=C.receive state ~index ~round F.W.Outcome_unknown in
-  let state,index,round,_=F.bind fixture state action in
-  let schedule state index round =
-    let snapshot=Marshal.to_string state [] in
-    let {C.next;effects}=C.transition state (Mutation_progress (index,round,F.W.Outcome_unknown)) in
-    require(snapshot=Marshal.to_string state []) "scheduling recovery mutated its old snapshot";
+  let fixture=F.make() in
+  let bound,index,round,intent=F.bind fixture fixture.initial fixture.action in
+  let wire=F.W.encode_durable_intent intent in
+  let state,action=C.receive bound ~index ~round F.W.Outcome_unknown in
+  require (match action with C.Write(i,r)->i=index && r=Int64.succ round | _->false)
+    "first unknown did not perform one immediate same-identity retry";
+  let bound,index,round,next_intent=F.bind fixture state action in
+  require (F.W.encode_durable_intent next_intent=wire) "first retry changed the durable intent";
+  let delays=ref [] and previous=ref None and last_delay=ref 0. in
+  let paused_state=ref None and paused_message=ref None and paused_index=ref 0 and paused_round=ref 0L in
+  let expected=[0.5;1.;2.;4.;5.;5.;5.;5.;5.;5.;5.;5.] in
+  let rec drive bound index round =
+    let snapshot=Marshal.to_string bound [] in
+    let {C.next;effects}=C.transition bound (Mutation_progress (index,round,F.W.Outcome_unknown)) in
+    require(snapshot=Marshal.to_string bound []) "scheduling recovery mutated its old snapshot";
     match effects with
-    | [C.Schedule_recovery token; Wait _] -> next,token
-    | _ -> fail "exhausted immediate recovery did not schedule one timer before waiting" in
-  let state,recovery=schedule state index round in
-  let current=ref state and pending=ref recovery and previous=ref None and last_delay=ref 0. in
-  for _=0 to 10 do
-    let armed= !current and recovery= !pending in
-    require(recovery.delay>= !last_delay && recovery.delay<=30.) "recovery backoff is unbounded or decreasing";
-    last_delay:=recovery.delay;
-    let {C.effects;_}=C.transition armed (Mutation_progress (0,recovery.round,F.W.Outcome_unknown)) in
-    require((match effects with [C.Wait _] -> true | _ -> false))
-      "duplicate completion created a second recovery timer";
-    Option.iter(fun old->let same,ignored=C.resume_recovery armed old in
-      require(same==armed && ignored=C.Ignore) "obsolete timer restarted a later attempt")!previous;
-    let retrying,action=C.resume_recovery armed recovery in
-    let _,_,wire=F.write fixture retrying action in
-    require(wire=(F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage state 0) |> Result.get_ok))) "timer replaced the original durable payload";
-    let duplicate,ignored=C.resume_recovery retrying recovery in
-    require(duplicate==retrying && ignored=C.Ignore) "timer fired the same attempt twice";
-    let bound,index,round,_=F.bind fixture retrying action in
-    let failed,token=schedule bound index round in
-    previous:=Some recovery;current:=failed;pending:=token
-  done;
-  require(!last_delay=30.) "background recovery never reached its capped interval"
+    | [C.Schedule_recovery token; Wait _] ->
+      require(token.round=round && token.delay<=5. && token.delay>= !last_delay)
+        "recovery backoff exceeded its cap or decreased";
+      require(token.delay=List.nth expected (List.length !delays))
+        "recovery delay schedule changed";
+      last_delay:=token.delay; delays:=List.nth expected (List.length !delays)::!delays;
+      let duplicate,duplicate_effects =
+        let {C.next;effects}=C.transition next
+          (Mutation_progress (index,round,F.W.Outcome_unknown)) in next,effects in
+      require(duplicate=next &&
+        (match duplicate_effects with [C.Wait _]->true|_->false))
+        "duplicate unknown while armed changed state or created a second timer";
+      Option.iter(fun old ->
+        let same,ignored=C.resume_recovery next old in
+        require(same==next && ignored=C.Ignore) "obsolete timer restarted a later attempt") !previous;
+      let retrying,action=C.resume_recovery next token in
+      require((match action with C.Write(i,r)->i=index && r=Int64.succ round | _->false))
+        "timer resume did not request exactly the next write round";
+      let _,_,actual=F.write fixture retrying action in
+      require(actual=wire) "timer replaced the original durable payload identity";
+      let duplicate,ignored=C.resume_recovery retrying token in
+      require(duplicate==retrying && ignored=C.Ignore) "timer fired the same attempt twice";
+      let resumed,next_index,next_round,_=F.bind fixture retrying action in
+      require(next_index=index && next_round=Int64.succ round) "recovery changed stage or round";
+      previous:=Some token;
+      drive resumed next_index next_round
+    | [C.Wait message] ->
+      require(!last_delay=5.) "background recovery never reached its capped interval";
+      require(List.length !delays=12) "recovery did not exhaust its bounded automatic budget";
+      require(C.paused next<>None && C.recovery_status next=C.Paused(Option.get(C.paused next)))
+        "exhausted recovery did not enter pause";
+      paused_state:=Some next; paused_message:=Some message;
+      paused_index:=index; paused_round:=round
+    | _ -> fail "unexpected recovery instruction" in
+  drive bound index round;
+  let paused=Option.get !paused_state and message=Option.get !paused_message in
+  let index= !paused_index and round= !paused_round in
+  let {C.next=same;effects}=C.transition paused (Mutation_progress (index,round,F.W.Outcome_unknown)) in
+  require(same==paused && effects=[C.Wait message])
+    "duplicate unknown while paused changed state or restarted a timer";
+  Option.iter(fun old ->
+    let same,ignored=C.resume_recovery paused old in
+    require(same==paused && ignored=C.Ignore) "obsolete timer escaped pause") !previous;
+  let {C.next=resumed;effects=resumed_effects}=C.transition paused Retry_requested in
+  let action=match resumed_effects with [action]->action|_->fail "paused retry emitted multiple instructions" in
+  require(C.paused resumed=None && C.recovery_status resumed=C.Idle)
+    "manual retry did not leave pause";
+  require((match action with C.Write(i,r)->i=index && r=Int64.succ round | _->false))
+    "manual retry did not start a fresh bounded round";
+  let _,_,actual=F.write fixture resumed action in
+  require(actual=wire) "manual retry replaced the original immutable intent";
+  let confirmed,parent=F.confirm fixture resumed action in
+  let _,done_=F.flush_prefix fixture confirmed parent in
+  require(done_=C.Complete) "same-identity recovery after exhaustion did not settle";
+  let same,ignored=C.resume_recovery resumed (Option.get !previous) in
+  require(same==resumed && ignored=C.Ignore) "stale timer survived manual retry"
 ;;
 let ()=test_insertion_delayed_recovery_tokens()
 
+let test_insertion_wrong_or_missing_parent_recovers () =
+  let module F=Child_chain_fixture in let module C=F.C in
+  let summary_of_progress = function
+    | F.W.Confirmed confirmation ->
+      (match F.W.confirmation_primary confirmation with
+       | F.W.Confirmed_block summary -> summary
+       | _ -> fail "fixture confirmation did not read a block")
+    | _ -> fail "fixture confirmation was not Confirmed" in
+  let fixture=F.make() in
+  let bound,index,round,intent=F.bind fixture fixture.initial fixture.action in
+  let wire=F.W.encode_durable_intent intent in
+  let good_progress=fixture.confirm index intent fixture.presentation in
+  let good_summary=summary_of_progress good_progress in
+  let bad_progress=fixture.confirm_bad_parent index intent fixture.presentation in
+  let bad_summary=summary_of_progress bad_progress in
+  let {C.next=bad_state;effects=bad_effects}=
+    C.transition bound (Mutation_progress (index,round,bad_progress)) in
+  require((match bad_effects with
+    | [C.Schedule_recovery token; C.Wait _] ->
+      token.mutation_id=fixture.command.mutation_id && token.delay>0. && token.delay<=5.
+    | _ -> false)) "wrong-parent confirmation did not schedule actual recovery";
+  require(C.canonical bad_state=None) "wrong-parent canonical summary was accepted";
+  require((C.recovery_status bad_state=match bad_effects with
+    | [C.Schedule_recovery token; _] -> C.Scheduled token | _ -> C.Idle))
+    "wrong-parent recovery did not arm exactly one timer";
+  require(C.presentation bad_state=Some fixture.presentation) "child binding was discarded";
+  let token0=match bad_effects with [C.Schedule_recovery token;_]->token|_->assert false in
+  let previous=ref(Some token0) and paused=ref None and current_round=ref round and state=ref bad_state in
+  let iterations=ref 0 in
+  while Option.is_none !paused && !iterations<20 do
+    incr iterations;
+    let token=Option.get !previous in
+    let retrying,action=C.resume_recovery !state token in
+    require((match action with C.Read_child r->r=Int64.succ !current_round|_->false))
+      "wrong-parent timer did not request canonical reread";
+    current_round:=Int64.succ !current_round;
+    let {C.next;effects}=C.transition retrying (Child_read_finished(!current_round,bad_summary)) in
+    require(C.canonical next=None && C.presentation next=Some fixture.presentation)
+      "wrong-parent reread accepted a wrong or missing parent";
+    (match effects with
+     | [C.Schedule_recovery next_token; C.Wait _] ->
+       previous:=Some next_token; state:=next
+     | [C.Wait message] ->
+       require(C.paused next<>None && C.recovery_status next=C.Paused message)
+         "wrong-parent exhaustion did not pause";
+       paused:=Some next
+     | _ -> fail "wrong-parent reread emitted an acceptance or unrelated effect")
+  done;
+  let paused=Option.get !paused in
+  require(!iterations<20) "wrong-parent recovery did not exhaust its bound";
+  let message=Option.get(C.paused paused) in
+  require(message="The canonical child is absent or belongs to another parent.")
+    "wrong-parent pause lost its actionable reason";
+  let {C.next=duplicate;effects=dup_effects}=
+    C.transition paused (Child_read_finished(!current_round,bad_summary)) in
+  require(duplicate==paused && dup_effects=[C.Wait message])
+    "duplicate wrong-parent result changed pause state";
+  let {C.next=stale;effects=stale_effects}=
+    C.transition paused (Recovery_elapsed (Option.get !previous)) in
+  require(stale==paused && stale_effects=[C.Ignore]) "obsolete wrong-parent timer escaped pause";
+  let {C.next=resumed;effects=resumed_effects}=C.transition paused Retry_requested in
+  let action=match resumed_effects with [action]->action|_->fail "paused wrong-parent retry emitted multiple instructions" in
+  require(C.paused resumed=None && C.canonical resumed=None)
+    "manual retry did not clear the wrong-parent pause";
+  require((match action with C.Read_child r->r=Int64.succ !current_round|_->false))
+    "manual retry did not reread canonical child";
+  require(F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage resumed 0) |> Result.get_ok)=wire)
+    "manual retry replaced the frozen durable intent";
+  let {C.next=settled;effects=settle_effects}=
+    C.transition resumed (Child_read_finished(Int64.succ !current_round,good_summary)) in
+  require(C.canonical settled=Some good_summary && C.paused settled=None)
+    "exact canonical reread did not recover the child";
+  let action=match settle_effects with [action]->action|_->fail "exact reread did not continue" in
+  let _,done_=F.flush_prefix fixture settled action in
+  require(done_=C.Complete) "recovered wrong-parent child did not settle";
+  let missing=fixture.confirm_missing index intent fixture.presentation in
+  let {C.next=missing_state;effects=missing_effects}=
+    C.transition bound (Mutation_progress (index,round,missing)) in
+  require((match missing_effects with
+    | [C.Schedule_recovery token; C.Wait _] -> token.delay>0. && token.delay<=5.
+    | _ -> false)) "missing-parent confirmation did not schedule recovery";
+  require(C.canonical missing_state=None) "missing canonical child was accepted";
+  let {C.next=stale_mutation;effects=stale_effects}=C.transition missing_state
+      (Mutation_progress (index,round,missing)) in
+  require(stale_mutation==missing_state && stale_effects=[C.Ignore])
+    "duplicate confirmation advanced canonical recovery"
+;;
+let ()=test_insertion_wrong_or_missing_parent_recovers()
+
+let test_insertion_long_lock_latency_and_late_success () =
+  let module F=Child_chain_fixture in let module C=F.C in
+  let module D=Logseq_db_types.Failure_diagnostic in
+  let fixture=F.make() in
+  let bound,index,round,intent=F.bind fixture fixture.initial fixture.action in
+  let wire=F.W.encode_durable_intent intent in
+  let cause=D.of_source ~operation:"commitLocal" ~reason:"persistenceFailed" "database is locked" in
+  let busy=F.W.Outcome_unknown_with_cause cause in
+  let first=C.transition bound (Mutation_progress (index,round,busy)) in
+  let action=match first.effects with
+    | [C.Write(i,r)] when i=index && r=Int64.succ round -> C.Write(i,r)
+    | _ -> fail "first storage-busy outcome did not perform its immediate retry" in
+  let bound,index,round,intent=F.bind fixture first.next action in
+  require(F.W.encode_durable_intent intent=wire) "storage-busy retry changed intent identity";
+  let release=38.0 in
+  let attempts=ref 2 and elapsed=ref 0. and settled_after=ref None in
+  let state=ref bound and index=ref index and round=ref round in
+  while Option.is_none !settled_after && !attempts<20 do
+    let {C.next;effects}=C.transition !state (Mutation_progress (!index,!round,busy)) in
+    match effects with
+    | [C.Schedule_recovery token; C.Wait _] ->
+      incr attempts;
+      require(token.delay>0. && token.delay<=5.) "long-lock backoff exceeded safe cap";
+      let duplicate,duplicate_effects=
+        let {C.next;effects}=C.transition next (Mutation_progress (!index,!round,busy)) in next,effects in
+      require(duplicate=next && (match duplicate_effects with [C.Wait _]->true|_->false))
+        "long-lock duplicate unknown created a second timer";
+      let next_attempt= !elapsed+.token.delay in
+      let retrying,action=C.resume_recovery next token in
+      require((match action with C.Write(i,r)->i= !index && r=Int64.succ !round|_->false))
+        "storage-busy timer did not request its next attempt";
+      let _,_,actual=F.write fixture retrying action in
+      require(actual=wire) "long-lock retry replaced the original durable payload";
+      let resumed,next_index,next_round,_=F.bind fixture retrying action in
+      if next_attempt>=release then (
+        settled_after:=Some(next_attempt-.release);
+        let confirmed,parent=F.confirm fixture resumed action in
+        let _,done_=F.flush_prefix fixture confirmed parent in
+        require(done_=C.Complete) "late storage release did not settle once"
+      ) else (elapsed:=next_attempt;state:=resumed;index:=next_index;round:=next_round)
+    | _ -> fail "storage-busy recovery emitted unexpected instructions"
+  done;
+  let after=Option.get !settled_after in
+  require(after<10.) "late storage release left Saving beyond ten seconds";
+  require(after<=5.) "late storage release retained avoidable long backoff";
+  require(!attempts<=13) "long-lock recovery hammered storage"
+;;
+let ()=test_insertion_long_lock_latency_and_late_success()
+
+let test_insertion_runtime_wrong_parent_recovers () =
+  let module F=Child_chain_fixture in
+  let module R=Journal_graph_runtime in
+  let module W=Journal_worker_coordination.Worker_api in
+  let fixture=F.make () in
+  let runtime=R.create ~localtime:Unix.gmtime () in
+  let sampler=Journal_calendar.Sampler.create
+    ~clock:(fun()->Int64.to_float(Journal_time.instant_unix_ms fixture.command.creation_time)/.1000.)
+    ~localtime:Unix.gmtime () in
+  let calendar=Journal_calendar.Sampler.sample sampler |> Result.get_ok in
+  R.set_calendar runtime calendar;
+  let only output=match output.R.requests with [request]->request
+    |_->fail "expected one runtime request" in
+  let initial=R.submit ~child_chain:fixture.initial runtime
+      (Journal_graph_request.Create_child fixture.command) |> only in
+  let intent=R.worker_intent runtime initial fixture.session |> Result.get_ok in
+  require(Result.is_ok(R.bind_mutation runtime initial
+    ~presentation:fixture.presentation ~intent))
+    "wrong-parent runtime fixture did not bind its child";
+  let bad=fixture.confirm_bad_parent 0 intent fixture.presentation in
+  let bad_summary=match bad with
+    | W.Confirmed confirmation ->
+      (match W.confirmation_primary confirmation with
+       | W.Confirmed_block summary->summary
+       | _->fail "bad-parent confirmation lacked a block")
+    | _->fail "bad-parent confirmation was not Confirmed" in
+  let output=R.receive_mutation runtime initial bad in
+  require(output.requests=[] &&
+    List.exists(fun response->match response.R.payload with
+      | R.Child_waiting{command;_}->command=fixture.command
+      | _->false)output.responses)
+    "runtime wrong-parent confirmation did not wait without acceptance";
+  require(not(List.exists(fun response->match response.R.payload with
+    | R.Child_projection_ready _ | R.Child_projection_settled _
+    | R.Child_created _ -> true | _->false)output.responses))
+    "runtime accepted a wrong-parent child";
+  let recoveries=R.take_insertion_recoveries runtime in
+  require(Rrbvec.length recoveries=1) "runtime did not schedule wrong-parent recovery";
+  let root,token=Rrbvec.nth recoveries 0 in
+  require(token.mutation_id=fixture.command.mutation_id && token.delay>0. && token.delay<=5.)
+    "runtime wrong-parent recovery changed identity or cap";
+  require(R.child_recovery_status runtime ~command:fixture.command
+    = Some(F.C.Scheduled token))
+    "runtime did not expose its wrong-parent recovery timer";
+  let resumed=R.resume_insertion_recovery runtime ~root token in
+  let read=only resumed in
+  require(match R.worker_read runtime read with
+    | Some(R.Read{query=W.Block_summary _;_})->true
+    | _->false) "runtime wrong-parent timer did not reread canonical child";
+  require(Rrbvec.is_empty(R.take_insertion_recoveries runtime))
+    "runtime canonical reread armed a duplicate timer";
+  let stale=R.resume_insertion_recovery runtime ~root token in
+  require(stale.requests=[] && stale.responses=[])
+    "runtime stale timer restarted canonical read";
+  let output=R.receive_worker_read runtime ~request_id:read
+      (R.Query_result(W.Block_summary{block=(F.G.Uuid.of_string fixture.command.block_id |> Result.get_ok);after=None},bad_summary)) in
+  require(output.requests=[] &&
+    List.exists(fun response->match response.R.payload with
+      | R.Child_waiting{command;_}->command=fixture.command
+      | _->false)output.responses)
+    "runtime wrong canonical read did not keep waiting";
+  require(not(List.exists(fun response->match response.R.payload with
+    | R.Child_projection_ready _ | R.Child_projection_settled _
+    | R.Child_created _ -> true | _->false)output.responses))
+    "runtime accepted wrong canonical parent";
+  let recoveries=R.take_insertion_recoveries runtime in
+  require(Rrbvec.length recoveries=1) "runtime wrong canonical read did not recover";
+  let root2,token2=Rrbvec.nth recoveries 0 in
+  require(root2=root && token2.mutation_id=token.mutation_id && token2.delay=1.0)
+    "runtime wrong-parent reread lost backoff or identity"
+;;
+let ()=test_insertion_runtime_wrong_parent_recovers()
 let test_unknown_cause_remains_bound_to_child_stage () =
   let module F=Child_chain_fixture in let module C=F.C in
   let module D=Logseq_db_types.Failure_diagnostic in

@@ -14,12 +14,16 @@ type props =
   ; error : string option
   ; assets : assets option
   ; bots : (bot_page Rrbvec.t, string) result option
+  ; retry : bool
+  ; reuse_draft : bool
   }
 
 type action =
   | Edit of Ui.Event.Payload.text_edit
   | Toggle_task of bool
   | Save
+  | Retry
+  | Reuse_draft
   | Close
   | Select_bot of bot_page option
   | Reload_bots
@@ -40,7 +44,7 @@ let can_submit ~capture ~saving ~enabled =
   && Journal_capture.can_save capture
 ;;
 
-let content { kind; capture; saving; enabled; error; assets; bots } ~on_action =
+let content { kind; capture; saving; enabled; error; assets; bots; retry; reuse_draft } ~on_action =
   let scope = scope kind in
   let title = title kind in
   let ignored = Ui.Event.Handler.create (fun _ -> ()) in
@@ -161,6 +165,43 @@ let content { kind; capture; saving; enabled; error; assets; bots } ~on_action =
         |> V.with_test_id (Ui.Test_id.string (scope ^ "-bot"))
       ]
   in
+  let feedback =
+    let messages =
+      Option.to_list error
+      @ (Option.map (fun (page : bot_page) -> "Bot: " ^ page.title) selected_bot |> Option.to_list)
+      @ if List.length pending >= Journal_capture.attachment_limit then
+          [ "9 attachments maximum. Remove one to add another." ]
+        else []
+    in
+    let recovery_disabled = (not enabled) || saving in
+    let action_button ~id ~label action =
+      V.button
+        ~enabled:(not recovery_disabled)
+        ~on_press:
+          (Ui.Event.Handler.create ~name:"journal-action" (fun _ -> on_action action))
+        ~child:(V.text label)
+        ()
+      |> V.with_test_id (Ui.Test_id.string id)
+    in
+    let controls =
+      (if retry then
+         [ action_button ~id:(scope ^ "-retry") ~label:"Retry" Retry ]
+       else [])
+      @ if reuse_draft then
+          [ action_button
+              ~id:(scope ^ "-reuse-draft")
+              ~label:"Use as new draft"
+              Reuse_draft
+          ]
+        else []
+    in
+    let texts = List.map live_region_text messages in
+    match texts, controls with
+    | [], [] -> None
+    | texts, [] -> Some (V.column texts)
+    | texts, controls ->
+      Some (V.column (texts @ [ V.row ~spacing:8. controls ]))
+  in
   let composer =
     V.composer
       ~key:(Ui.Key.string (scope ^ "-composer"))
@@ -174,17 +215,7 @@ let content { kind; capture; saving; enabled; error; assets; bots } ~on_action =
       ~value:(Journal_capture.value capture)
       ~send_disabled:(not can_submit)
       ?attachments
-      ?feedback:
-        (let messages =
-           Option.to_list error
-           @ (Option.map (fun (page : bot_page) -> "Bot: " ^ page.title) selected_bot |> Option.to_list)
-           @ if List.length pending >= Journal_capture.attachment_limit then
-               [ "9 attachments maximum. Remove one to add another." ]
-             else []
-         in
-         match messages with
-         | [] -> None
-         | messages -> Some (V.column (List.map live_region_text messages)))
+      ?feedback
       ~actions:(attach @ [ task ] @ bot)
       ~on_edit:(Ui.Event.Handler.create ~name:"journal-dispatch" (function
         | Ui.Event.Payload.Text_edit edit -> on_action (Edit edit)

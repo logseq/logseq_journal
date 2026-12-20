@@ -1286,6 +1286,88 @@ let back_state state =
 
 let coordinated_error_message = Journal_worker_coordination_host.error_message
 ;;
+let automatic_retry_message = "Save not confirmed. Retrying automatically."
+let paused_retry_message = "Save not confirmed. Automatic retries stopped. Choose Retry."
+let unscheduled_retry_message = "Save not confirmed. Automatic retries are not scheduled. Choose Retry."
+let resuming_retry_message = "Save not confirmed. Resuming the original attempt."
+let confirmation_feedback_message status =
+  match status with
+  | Some (Journal_graph_mutation_confirmation.Pure_insertion.Scheduled _) ->
+    automatic_retry_message
+  | Some (Journal_graph_mutation_confirmation.Pure_insertion.Paused _) ->
+    paused_retry_message
+  | Some Journal_graph_mutation_confirmation.Pure_insertion.Idle | None ->
+    unscheduled_retry_message
+;;
+let resolve_waiting_response ~recovery_status (response : Journal_graph_runtime.response) =
+  match response.payload, recovery_status with
+  | Child_waiting _,
+    (Some (Journal_graph_mutation_confirmation.Pure_insertion.Scheduled _)) ->
+    response
+  | Child_waiting { command; _ }, status ->
+    { Journal_graph_runtime.payload =
+        Child_failed
+          { mutation_id = command.mutation_id
+          ; block_id = command.block_id
+          ; failure = Projection_failure (confirmation_feedback_message status)
+          }
+    }
+  | Capture_waiting _,
+    (Some (Journal_graph_mutation_confirmation.Pure_insertion.Scheduled _)) ->
+    response
+  | Capture_waiting { command; _ }, status ->
+    { Journal_graph_runtime.payload =
+        Mutation_failed
+          { kind = Capture_mutation
+          ; mutation_id = command.mutation_id
+          ; block_id = command.block_id
+          ; failure = Projection_failure (confirmation_feedback_message status)
+          }
+    }
+  | _ -> response
+;;
+let apply_child_composer_response routes (response : Journal_graph_runtime.response) =
+  match response.payload with
+  | Child_waiting { command; _ } ->
+    route_state routes
+      (Await_child_confirmation
+         { block_id = command.block_id; message = automatic_retry_message })
+  | Child_failed { block_id; failure; _ } ->
+    route_state routes (Child_failed { block_id; message = failure_source_message failure })
+  | _ -> routes
+;;
+let automatic_recovery_allowed chain =
+  match Journal_graph_mutation_confirmation.Pure_insertion.recovery_status chain with
+  | Journal_graph_mutation_confirmation.Pure_insertion.Paused _ -> false
+  | Journal_graph_mutation_confirmation.Pure_insertion.Idle
+  | Journal_graph_mutation_confirmation.Pure_insertion.Scheduled _ -> true
+;;
+let resumable_capture ~runtime capture =
+  match
+    Journal_capture.phase capture,
+    Journal_capture.pending_command capture,
+    Journal_capture.retained_chain capture
+  with
+  | Failed _, Some command, Some chain
+    when automatic_recovery_allowed chain
+         && Journal_graph_runtime.capture_chain runtime ~command = None ->
+    Some command
+  | Editing, _, _ | Saving, _, _ | Failed _, _, _ -> None
+;;
+let resumable_children ~runtime routes =
+  let module Mutations = Set.Make (String) in
+  let active =
+    Rrbvec.fold_left
+      (fun names ((command : Journal_graph_projection.create_child), _) ->
+         Mutations.add command.mutation_id names)
+      Mutations.empty
+      (Journal_graph_runtime.retained_child_chains runtime)
+  in
+  Journal_routes.pending_child_submissions routes
+  |> Rrbvec.filter (fun ((command : Journal_graph_projection.create_child), chain) ->
+       automatic_recovery_allowed chain
+       && not (Mutations.mem command.mutation_id active))
+;;
 let report_coordination_error state ~operation ~phase ?recovery error =
   let error=Journal_worker_coordination_host.diagnostic_error error in
   let latest=List.find_opt(fun (entry:worker_error_occurrence)->
@@ -1333,7 +1415,8 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
         state.direct_capture
     in
     {state with direct_capture;
-      capture_error=None;capture_error_owner=None}
+      capture_error=Some(Local_capture_failure automatic_retry_message);
+      capture_error_owner=Some Timeline_composer}
   | Capture_projection_settled{command;result;failure;insert_rejected;_}->
     if not(owns_capture state command) then state else
     (match failure with
@@ -1364,7 +1447,7 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
   | Child_waiting{command;message}->
     if Journal_routes.has_child_request state.routes command then
       let state=report_unknown_outcome state ~operation:"insertChild" ~message in
-      {state with routes=route_state state.routes (Await_child_confirmation command.block_id)}
+      {state with routes=apply_child_composer_response state.routes response}
     else state
   | Child_projection_settled{command;result;failure;insert_rejected;_}->
     if not(Journal_routes.has_child_request state.routes command) then state
@@ -1717,13 +1800,9 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
        ; timeline_notice = Some (Status_failed "Status changed elsewhere. Try again.")
        }
      | None | Some _ -> state)
-  | Child_failed { block_id; failure; mutation_id = _ } ->
+  | Child_failed { failure; _ } ->
     let state = record_failure_source state failure in
-    { state with
-      routes =
-        route_state state.routes (Child_failed
-          { block_id; message = failure_source_message failure })
-    }
+    { state with routes = apply_child_composer_response state.routes response }
   | Child_created { child; parent; timeline_entry_update } ->
     let imports = Journal_routes.child_attachment_imports state.routes ~child ~parent in
     let was_editing =
@@ -1893,6 +1972,7 @@ module Root_navigation_machine = struct
     | Capture_opened
     | Capture_closed
     | Capture_discarded
+    | Capture_reused
     | Capture_picker_requested of Journal_asset_import.source
     | Capture_asset_picked of Journal_asset_import.staged * int option
     | Capture_assets_picked of
@@ -2018,6 +2098,17 @@ module Root_navigation_machine = struct
            ; capture_picker_armed = false
            ; capture_pick_request = state.capture_pick_request + 1
            }
+         | None | Some _ -> state)
+      | Capture_reused ->
+        (match state.direct_capture with
+         | Some capture when Journal_capture.can_reuse_interrupted capture ->
+           let capture =
+             (Journal_capture.step capture Journal_capture.Reuse_interrupted).next
+           in
+           set_composer_error
+             { state with direct_capture = Some capture }
+             Timeline_composer
+             None
          | None | Some _ -> state)
       | Capture_picker_requested source ->
         { state with
@@ -2224,6 +2315,7 @@ module Root_navigation_machine = struct
     | Capture_opened -> "Capture_opened"
     | Capture_closed -> "Capture_closed"
     | Capture_discarded -> "Capture_discarded"
+    | Capture_reused -> "Capture_reused"
     | Capture_picker_requested _ -> "Capture_picker_requested"
     | Capture_asset_picked _ -> "Capture_asset_picked"
     | Capture_assets_picked _ -> "Capture_assets_picked"
@@ -2298,6 +2390,7 @@ module Root_navigation = struct
       | Select _ | Capture_opened | Capture_closed | Graph_replaced _
       | Account_cleared | Local_copy_deleted -> true
       | Capture_discarded -> Option.is_some state.direct_capture
+      | Capture_reused -> Option.exists Journal_capture.can_reuse_interrupted state.direct_capture
       | Capture_picker_requested _ ->
         current_composer_owner state = Some Timeline_composer
         && Option.exists Journal_capture.can_attach state.direct_capture
@@ -2360,6 +2453,19 @@ module Root_navigation = struct
            && not next.capture_picker_armed
            && next.capture_pick_request <> state.capture_pick_request
            && effects = cleanup (Journal_capture.pending_attachments capture)
+         | _ -> next == state && effects = [])
+      | Capture_reused ->
+        (match state.direct_capture with
+         | Some before when Journal_capture.can_reuse_interrupted before ->
+           (match next.direct_capture with
+            | Some after ->
+              effects = []
+              && next.modal = state.modal
+              && Journal_capture.source after = Journal_capture.source before
+              && Journal_capture.phase after = Journal_capture.Editing
+              && not (Journal_capture.retry_identity_locked after)
+              && Journal_capture.pending_command after = None
+            | None -> false)
          | _ -> next == state && effects = [])
       | Capture_picker_requested source ->
         next.capture_picker_armed && next.capture_pick_source = source
@@ -2492,9 +2598,14 @@ module Root_navigation = struct
           ; completed state.next_request_generation true
           ]
       in
+      let reuse =
+        if Option.exists Journal_capture.can_reuse_interrupted state.direct_capture
+        then [ Capture_reused ]
+        else []
+      in
       [ Select Journals; Select Favorites; Capture_opened; Capture_closed; Capture_discarded
       ; Capture_picker_requested Files; Account_cleared; Local_copy_deleted
-      ] @ replacements @ active_batches @ stale_batches @ feed_events
+      ] @ reuse @ replacements @ active_batches @ stale_batches @ feed_events
       |> List.filter (precond state)
       |> QCheck.oneof_list ~print:show_input_event
     ;;
@@ -2782,6 +2893,7 @@ type command =
   | Begin_online_recovery
   | Open_capture
   | Close_composer
+  | Capture_reuse_draft
   | Pick_capture_bot of Journal_composer_view.bot_page option
   | Reload_capture_bots
   | Capture_task_on
@@ -2813,6 +2925,7 @@ type command =
   | Request_local_cache_reset
   | Detail_retry
   | Detail_retry_child of int64
+  | Detail_reuse_draft of int64
   | Asset_settings of string
   | Retry_attachment_upload of int * Logseq_db_types.Graph_types.Uuid.t
   | Import_asset of string
@@ -3195,9 +3308,17 @@ let favorites_view
   content
 ;;
 
+module Detail_outline = struct
+  let scope routes =
+    Printf.sprintf
+      "detail-session:%s:%Ld:"
+      (Option.value (Journal_routes.active_entry_id routes) ~default:"root")
+      (Journal_routes.detail_request_generation routes)
+  ;;
+end
+
 type composer_assets =
   { request : Journal_asset_import.request
-  ; camera : bool
   ; completion : (string * string option) option
   ; on_attach : Journal_asset_import.source -> unit
   ; on_event : string -> unit
@@ -3205,27 +3326,96 @@ type composer_assets =
   }
 
 let composer_view
-      ~render ~kind ~capture ~saving ~enabled ~on_edit ~on_toggle ~on_save ~on_close
-      ~bots ~error ~assets
+      ~render ~props ~on_edit ~on_toggle ~on_save ~on_retry
+      ~on_reuse ~on_close ~assets
   =
-  let props : Journal_composer_view.props =
-    { kind; capture; saving; enabled; error; bots
-    ; assets = Option.map (fun (assets : composer_assets) ->
-        { Journal_composer_view.camera = assets.camera }) assets
-    }
-  in
   render props ~on_action:(function
     | Journal_composer_view.Edit edit ->
       Ui.Event.Handler.Private.invoke on_edit.native (Ui.Event.Payload.Text_edit edit)
     | Toggle_task selected ->
       Ui.Event.Handler.Private.invoke on_toggle (Ui.Event.Payload.Bool selected)
     | Save -> Ui.Event.Handler.Private.invoke on_save Ui.Event.Payload.Unit
+    | Retry -> Ui.Event.Handler.Private.invoke on_retry Ui.Event.Payload.Unit
+    | Reuse_draft -> Ui.Event.Handler.Private.invoke on_reuse Ui.Event.Payload.Unit
     | Close -> Option.iter (fun handler ->
         Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit) on_close
     | Select_bot page -> on_edit.send (Pick_capture_bot page)
     | Reload_bots -> on_edit.send Reload_capture_bots
     | Attach source -> Option.iter (fun assets -> assets.on_attach source) assets
     | Remove_attachment token -> Option.iter (fun assets -> assets.on_remove token) assets)
+;;
+
+let recovered_draft_message =
+  "Save interrupted. Cannot retry safely. Check graph; copy or reuse as new draft."
+;;
+
+let presentation_assets = Option.map (fun camera -> { Journal_composer_view.camera })
+
+let capture_composer_props ~enabled ~bots ~camera (state : Root_navigation.t) =
+  Option.map
+    (fun capture ->
+       let retry =
+         match Journal_capture.phase capture with
+         | Failed _ -> Option.is_some (snd (Journal_capture.retry capture))
+         | Editing | Saving -> false
+       in
+       let reuse_draft = Journal_capture.can_reuse_interrupted capture in
+       let error =
+         if reuse_draft
+         then Some recovered_draft_message
+         else
+           match Option.map capture_failure_message (composer_error state Timeline_composer) with
+           | Some message -> Some message
+           | None ->
+             (match Journal_capture.phase capture with
+              | Failed message -> Some message
+              | Editing | Saving -> None)
+       in
+       ({ Journal_composer_view.kind = Capture
+        ; capture
+        ; saving = Journal_capture.phase capture = Journal_capture.Saving
+        ; enabled
+        ; error
+        ; assets = presentation_assets camera
+        ; bots
+        ; retry
+        ; reuse_draft
+        } : Journal_composer_view.props))
+    state.direct_capture
+;;
+
+let append_composer_props ~enabled ~composer_error ~camera
+    (routes : Journal_routes.t) =
+  Option.bind (Journal_routes.detail routes) (fun detail ->
+    Option.map
+      (fun capture ->
+         let retry =
+           match Journal_detail.mode detail with
+           | Failed _ -> Option.is_some (snd (Journal_detail.retry detail))
+           | Reading | Saving_child -> false
+         in
+         let reuse_draft = Journal_detail.can_reuse_child_draft detail in
+         let error =
+           if reuse_draft
+           then Some recovered_draft_message
+           else
+             match Journal_detail.mode detail with
+             | Failed message -> Some message
+             | _ when Journal_detail.child_error detail <> None ->
+               Journal_detail.child_error detail
+             | _ -> composer_error
+         in
+         ({ Journal_composer_view.kind = Append
+          ; capture
+          ; saving = Journal_detail.mode detail = Journal_detail.Saving_child
+          ; enabled
+          ; error
+          ; assets = presentation_assets camera
+          ; bots = None
+          ; retry
+          ; reuse_draft
+          } : Journal_composer_view.props))
+      (Journal_detail.child_capture detail))
 ;;
 
 let composer_content =
@@ -3715,15 +3905,6 @@ module Cache_confirmation = struct
   ;;
 end
 
-module Detail_outline = struct
-  let scope routes =
-    Printf.sprintf
-      "detail-session:%s:%Ld:"
-      (Option.value (Journal_routes.active_entry_id routes) ~default:"root")
-      (Journal_routes.detail_request_generation routes)
-  ;;
-end
-
 let copy_feedback_text scope (feedback : detail_copy_feedback) =
   if feedback.copy_scope <> scope
   then None
@@ -3807,6 +3988,7 @@ let detail_page ~media_store ?(on_region = fun _ -> ()) ~state ~on_scroll_comple
         ~lookup:(fun id -> Reference_sources.find_opt id sources)
     ; status_name = task_status_name state
     ; platform = state.environment.platform
+    ; composer_open = state.modal = Append_sheet
     }
   in
   let local command = dispatch.send (Detail_action (scope, command)) in
@@ -5526,6 +5708,18 @@ let start
     | _->Journal_graph_transport.Not_ready in
   let schedule_insertion_recovery=ref(fun (_:Logseq_db_types.Graph_types.Uuid.t)
     (_:Journal_graph_mutation_confirmation.Pure_insertion.recovery)->())in
+  let decorate_waiting_response (response : Journal_graph_runtime.response) =
+    match response.payload with
+    | Child_waiting { command; _ } ->
+      resolve_waiting_response
+        ~recovery_status:(Journal_graph_runtime.child_recovery_status (!graph_runtime_cell) ~command)
+        response
+    | Capture_waiting { command; _ } ->
+      resolve_waiting_response
+        ~recovery_status:(Journal_graph_runtime.capture_recovery_status (!graph_runtime_cell) ~command)
+        response
+    | _ -> response
+  in
   let deliver_output (output : Journal_graph_runtime.output) =
     retain_business_chains output;
     List.iter
@@ -5555,6 +5749,7 @@ let start
         Journal_timeline.Store.publish_creators !timeline_store_cell updates;
         false
       | _ -> true) delivery.responses in
+    let responses = List.map decorate_waiting_response responses in
     { delivery with responses }
   in
   let retire_graph_scope () =
@@ -5799,28 +5994,38 @@ let start
       (match Option.bind(Coordination.projection view)Wc.selected with
        |Some presentation when Coordination.current_presentation ~owner view presentation->
          activate_runtime owner;
-         let capture=Option.bind (!state_ref).direct_capture(fun capture->
-           match Journal_capture.phase capture,Journal_capture.pending_command capture,Journal_capture.retained_chain capture with
-           |Failed _,Some command,Some _ when Journal_graph_runtime.capture_chain (!graph_runtime_cell) ~command=None->Some command
-           |_->None)in
+         let runtime= !graph_runtime_cell in
+         let capture=Option.bind (!state_ref).direct_capture(resumable_capture ~runtime)in
          let module Mutations=Set.Make(String)in
-         let active=Rrbvec.fold_left(fun names((command:Journal_graph_projection.create_child),_)->
-           Mutations.add command.mutation_id names)Mutations.empty
-             (Journal_graph_runtime.retained_child_chains (!graph_runtime_cell))in
-         let children=Journal_routes.pending_child_submissions (!state_ref).routes |> Rrbvec.filter(fun((command:Journal_graph_projection.create_child),_)->
-           not(Mutations.mem command.mutation_id active))in
+         let children=resumable_children ~runtime (!state_ref).routes in
          let candidates=Rrbvec.fold_left(fun names((command:Journal_graph_projection.create_child),_)->
            Mutations.add command.mutation_id names)Mutations.empty children in
          if capture<>None || not(Rrbvec.is_empty children)then
            Effect.run(set_state_and_effect(fun state->
+             let runtime= !graph_runtime_cell in
              let capture=Option.bind capture(fun command->Option.bind state.direct_capture(fun current->
-               if Journal_capture.pending_command current<>Some command then None else
-               let capture,request=Journal_capture.retry current in Option.map(fun request->capture,request)request))in
-             let children=Journal_routes.pending_child_submissions state.routes |> Rrbvec.filter(fun((current:Journal_graph_projection.create_child),_)->
+               match resumable_capture ~runtime current with
+               | Some current_command when current_command=command ->
+                 let capture,request=Journal_capture.retry current in
+                 Option.map(fun request->capture,request)request
+               | _ -> None))in
+             let children=resumable_children ~runtime state.routes |> Rrbvec.filter(fun((current:Journal_graph_projection.create_child),_)->
                Mutations.mem current.mutation_id candidates)in
-             let state=match capture with None->state|Some(capture,_)->{state with direct_capture=Some capture}in
+             let state=match capture with
+               | None->state
+               | Some(capture,_)->
+                 let capture_error,capture_error_owner=
+                   match state.capture_error_owner with
+                   | Some(Detail_composer _)->state.capture_error,state.capture_error_owner
+                   | Some Timeline_composer|None->
+                     Some(Local_capture_failure resuming_retry_message),Some Timeline_composer in
+                 {state with direct_capture=Some capture;capture_error;capture_error_owner}in
              let routes=Rrbvec.fold_left(fun routes((command:Journal_graph_projection.create_child),_)->
-               route_state routes (Await_child_confirmation command.Journal_graph_projection.block_id))state.routes children in
+               route_state routes
+                 (Await_child_confirmation
+                    { block_id = command.Journal_graph_projection.block_id
+                    ; message = resuming_retry_message
+                    }))state.routes children in
              let children_effect=Rrbvec.fold_left(fun accumulated(command,_)->
                Effect.bind accumulated ~f:(fun()->send(Journal_graph_request.Create_child command)))Effect.ignore children in
              {state with routes},Effect.many(children_effect::
@@ -8151,6 +8356,7 @@ let start
            && snapshot.pending_status = None ->
       set_state_and_effect (fun state -> load_capture_bots (step_root state Capture_opened))
     | Close_composer -> update (fun state -> step_root state Capture_closed)
+    | Capture_reuse_draft -> update (fun state -> step_root state Capture_reused)
     | Reload_capture_bots when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
       set_state_and_effect load_capture_bots
     | Pick_capture_bot page when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
@@ -8519,6 +8725,22 @@ let start
              ; next_local_sequence = Int64.succ state.next_local_sequence
              }
            , send request ))
+    | Detail_reuse_draft revision ->
+      with_live_detail_save revision (fun state entry_id detail ->
+         if not (Journal_detail.can_reuse_child_draft detail) then state, Effect.ignore
+         else
+           let detail =
+             (Journal_detail.step detail Journal_detail.Reuse_child_draft).next
+           in
+           let owner =
+             Detail_composer
+               (entry_id, Journal_routes.detail_request_generation state.routes)
+           in
+           ( set_composer_error
+               { state with routes = update_route_detail ~entry_id state.routes detail }
+               owner
+               None
+           , Effect.ignore ))
     | Detail_submit revision ->
       with_live_detail_save revision (fun state entry_id detail ->
         match state.calendar, Journal_detail.child_capture detail with
@@ -9351,6 +9573,7 @@ let start
   in
   let equal_detail_presentation left right =
     left.graph_state.generation = right.graph_state.generation
+    && (left.modal = Append_sheet) = (right.modal = Append_sheet)
     && Journal_routes.route left.routes = Journal_routes.route right.routes
     && Journal_routes.loading_indicator left.routes = Journal_routes.loading_indicator right.routes
     && Journal_routes.detail_request_generation left.routes
@@ -9420,7 +9643,7 @@ let start
       && Option.is_none state.pending_delete
       && Option.is_none state.pending_status
     in
-    let capture_assets ?owner state ~camera =
+    let capture_assets ?owner state =
       let owner =
         Option.value
           owner
@@ -9457,7 +9680,6 @@ let start
                      List.length (Journal_capture.pending_attachments capture))
                    (composer_capture state owner))
             ()
-      ; camera
       ; completion = state.import_completion
       ; on_attach = (fun source -> dispatch.send (Capture_attach source))
       ; on_event
@@ -9468,56 +9690,53 @@ let start
     in
     let append_composer state ~render =
       Option.bind (Journal_routes.detail state.routes) (fun detail ->
+        let scope = Detail_outline.scope state.routes in
+        let revision = Journal_detail.composer_revision detail in
         Option.map
-          (fun capture ->
+          (fun (props : Journal_composer_view.props) ->
              render
-               ~kind:Journal_composer_view.Append
-               ~capture
-               ~saving:(Journal_detail.mode detail = Journal_detail.Saving_child)
-               ~enabled:state.write_enabled
+               ~props
                ~on_edit:dispatch
                ~on_toggle:
                  (Ui.Event.Handler.create (function
                     | Ui.Event.Payload.Bool selected
                       when selected
-                           <> (Journal_capture.task_state capture
+                           <> (Journal_capture.task_state props.capture
                                <> Journal_model.No_status) ->
                       dispatch.send
                         (Detail_action
-                           ( Detail_outline.scope state.routes
-                           , Detail_task_intent (Journal_capture.source capture) ))
+                           ( scope
+                           , Detail_task_intent (Journal_capture.source props.capture) ))
                     | _ -> ()))
                ~on_save:
                  (bind_action
                     dispatch
-                   (Detail_action
-                       ( Detail_outline.scope state.routes
-                       , let revision = Journal_detail.composer_revision detail in
-                         match Journal_detail.mode detail with
-                         | Failed _ when snd(Journal_detail.retry detail)<>None ->
-                           Detail_retry_child revision
-                         | _ -> Detail_submit revision )))
-               ~bots:None
-               ~error:
-                 (match Journal_detail.mode detail with
-                  | Failed message -> Some message
-                  | _ when Journal_detail.child_error detail<>None -> Journal_detail.child_error detail
-                  | _ ->
-                    Option.map
-                      capture_failure_message
-                      (Option.bind (current_composer_owner state) (composer_error state)))
+                    (Detail_action
+                       ( scope
+                       , if props.retry
+                         then Detail_retry_child revision
+                         else Detail_submit revision )))
+               ~on_retry:
+                 (bind_action dispatch (Detail_action (scope, Detail_retry_child revision)))
+               ~on_reuse:
+                 (bind_action
+                    dispatch
+                    (Detail_action (scope, Detail_reuse_draft revision)))
                ~assets:
-                 (Some (capture_assets state ~camera:(state.environment.platform = "ios"))))
-          (Journal_detail.child_capture detail))
+                 (Some (capture_assets state)))
+          (append_composer_props
+             ~enabled:state.write_enabled
+             ~composer_error:
+               (Option.map capture_failure_message
+                  (Option.bind (current_composer_owner state) (composer_error state)))
+             ~camera:(Some (state.environment.platform = "ios"))
+             state.routes))
     in
     let capture_composer state ~render =
       Option.map
-        (fun capture ->
+        (fun (props : Journal_composer_view.props) ->
            render
-             ~kind:Journal_composer_view.Capture
-             ~capture
-             ~saving:(Journal_capture.phase capture = Journal_capture.Saving)
-             ~enabled:state.write_enabled
+             ~props
              ~on_edit:dispatch
              ~on_toggle:
                (Ui.Event.Handler.create (function
@@ -9526,17 +9745,15 @@ let start
                       (if selected then Capture_task_on else Capture_task_off)
                   | _ -> ()))
              ~on_save:(bind_action dispatch Capture_submit)
-             ~bots:(Option.bind state.capture_bot_menu (fun menu -> menu.choices))
-             ~error:
-               (match composer_error state Timeline_composer with
-                | Some failure -> Some (capture_failure_message failure)
-                | None ->
-                  (match Journal_capture.phase capture with
-                   | Failed message -> Some message
-                   | Editing | Saving -> None))
+             ~on_retry:(bind_action dispatch Capture_submit)
+             ~on_reuse:(bind_action dispatch Capture_reuse_draft)
              ~assets:
-               (Some (capture_assets state ~camera:(state.environment.platform = "ios"))))
-        state.direct_capture
+               (Some (capture_assets state)))
+        (capture_composer_props
+           ~enabled:state.write_enabled
+           ~bots:(Option.bind state.capture_bot_menu (fun menu -> menu.choices))
+           ~camera:(Some (state.environment.platform = "ios"))
+           state)
     in
     let floating_capture state =
       match state.modal with
@@ -9698,7 +9915,7 @@ let start
         | None -> V.empty ()
         | Some capture ->
           let assets =
-            capture_assets ~owner current ~camera:(current.environment.platform = "ios")
+            capture_assets ~owner current
           in
           Journal_asset_import.view
             ~key:(Ui.Key.string "journal-capture-asset-import")

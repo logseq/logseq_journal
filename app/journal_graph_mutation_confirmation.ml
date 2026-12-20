@@ -328,6 +328,10 @@ module Insertion_machine = struct
     }
   type phase = Writing of int | Canonical of int * bool | Parent | Applying | Acknowledging of int | Finished
   type recovery = {mutation_id:string;round:int64;delay:float}
+  type recovery_status = Idle | Scheduled of recovery | Paused of string
+  let maximum_recovery_delay = 5.0
+  let maximum_automatic_recoveries = 12
+  let recovery_delay backoff = min maximum_recovery_delay (0.5 *. (2. ** float_of_int backoff))
 
   type binding =
     { index : int
@@ -353,6 +357,8 @@ module Insertion_machine = struct
     ; read_recovered : bool
     ; recovery : recovery option
     ; backoff : int
+    ; paused : string option
+    ; automatic_recoveries : int
     }
   type config =
     | Create_child of
@@ -439,6 +445,13 @@ module Insertion_machine = struct
     if t.round=Int64.max_int then t,Wait "Child attempt counter exhausted."
     else let round=Int64.succ t.round in
       {t with phase=Writing index;round;recovery=None},Write(index,round)
+  let recovery_status t = match t.paused,t.recovery with
+    | Some message,_->Paused message
+    | None,Some recovery->Scheduled recovery
+    | None,None->Idle
+  let paused t = t.paused
+  let successful t = {t with paused=None;recovery=None}
+  let progressed t = {(successful t) with automatic_recoveries=0;backoff=0}
   let choice_matches task_state resolved = match task_state,resolved with
     | Journal_model.No_status,None | Default_status,Some _ -> true
     | Status value,Some id -> String.lowercase_ascii value=Graph.Uuid.to_string id
@@ -451,7 +464,8 @@ module Insertion_machine = struct
     if command.status_intent_revision<0L || not(choice_matches command.task_state resolved_status)
     then Error "The initial child payload does not match its admitted business command."
     else Ok({command;page;append_day;capture=None;desired;stages=Rrbvec.singleton value;phase=Writing 0;round=1L;
-      canonical=None;failure=None;current=None;applied=None;origin=None;read_recovered=false;recovery=None;backoff=0})
+      canonical=None;failure=None;current=None;applied=None;origin=None;read_recovered=false;recovery=None;backoff=0;
+      paused=None;automatic_recoveries=0})
   let start ~(command:Journal_graph_projection.create_child) ~page ~resolved_status ~(insert:Worker.mutation_command) =
     let valid=match insert with
       |Worker.Insert_blocks{parent;roots=[root];initial_task_status;_}->
@@ -570,17 +584,36 @@ module Insertion_machine = struct
   let canonical_state t (summary:Worker.block_summary) =
     let page=match summary.page with Some(Worker_pure_data.V2_present_page{page;_})->Some page|_->t.page in
     {t with canonical=Some summary;page}
-  let after_child t summary =
-    if not(exact_child t summary) then t,Wait "The canonical child is absent or belongs to another parent."
-    else if t.append_day<>None then {(canonical_state t summary) with phase=Applying},Present t.round
-    else {(canonical_state t summary) with phase=Parent},Read_parent(t.round,summary)
-  let next_choice t summary =
-    if not(exact_child t summary) then t,Wait "The saved child is no longer available in its parent."
+  let schedule_recovery t message =
+    match t.paused with
+    | Some paused->t,Wait paused
+    | None when t.recovery<>None->t,Wait message
+    | None when t.automatic_recoveries>=maximum_automatic_recoveries->
+      {t with paused=Some message;recovery=None},Wait message
+    | None->
+      let delay=recovery_delay t.backoff in
+      {t with recovery=Some{mutation_id=t.command.mutation_id;round=t.round;delay};
+        automatic_recoveries=t.automatic_recoveries+1;backoff=min 4(t.backoff+1)},Wait message
+  let canonical_mismatch t ~index message =
+    let t=match t.phase with
+      | Writing _->{t with phase=Canonical(index,false)}
+      | Canonical _|Parent|Applying|Acknowledging _|Finished->t in
+    schedule_recovery t message
+  let after_child t ~index summary =
+    if not(exact_child t summary) then
+      canonical_mismatch t ~index "The canonical child is absent or belongs to another parent."
+    else
+      let t=successful(canonical_state t summary) in
+      if t.append_day<>None then {t with phase=Applying},Present t.round
+      else {t with phase=Parent},Read_parent(t.round,summary)
+  let next_choice t ~index summary =
+    if not(exact_child t summary) then
+      canonical_mismatch t ~index "The saved child is no longer available in its parent."
     else
       let previous=stage t (Rrbvec.length t.stages-1) in
       let next=fresh ~creation:false (status_plan t summary) t.desired in
-      writing {(canonical_state t summary) with stages=Rrbvec.of_list [previous;next];
-        failure=None;applied=None} 1
+      writing (progressed {(canonical_state t summary) with stages=Rrbvec.of_list [previous;next];
+        failure=None;applied=None}) 1
   let retry t = match t.phase with
     | Writing index->writing t index
     | Finished ->t,Ignore
@@ -592,6 +625,7 @@ module Insertion_machine = struct
       let index=Rrbvec.length t.stages-1 in
       writing {t with applied=None} index
   let recover t message =
+    if t.paused<>None then t,Wait(Option.get t.paused) else
     let next=match t.phase with
       | Writing index ->
         let current=stage t index in
@@ -605,9 +639,7 @@ module Insertion_machine = struct
         if t.read_recovered then None else Some{t with read_recovered=true} in
     match next with
     |Some next->retry next
-    |None when t.recovery<>None->t,Wait message
-    |None->let delay=min 30.(0.5 *. (2. ** float_of_int t.backoff))in
-      {t with recovery=Some{mutation_id=t.command.mutation_id;round=t.round;delay};backoff=min 6(t.backoff+1)},Wait message
+    |None->schedule_recovery t message
   let resume_recovery t recovery =
     if t.recovery=Some recovery then retry t else t,Ignore
 
@@ -629,19 +661,22 @@ module Insertion_machine = struct
          then t,Wait "The original child commit proof changed; it has been retained."
          else let next=replace_stage t index {current with outcome=Some progress} in
          (match Worker.confirmation_primary confirmation with
-          | Worker.Confirmed_block summary when index<Rrbvec.length t.stages-1 ->
-            if exact_child next summary then after_child next summary
-            else next,Wait "The committed child is no longer available in its parent."
-          | Worker.Confirmed_block summary->after_child next summary
-          | _->next,Wait "The committed child is no longer available in its parent.")
+          | Worker.Confirmed_block summary when exact_child next summary ->
+            after_child (successful next) ~index summary
+          | Worker.Confirmed_block _ ->
+            canonical_mismatch next ~index "The canonical child is absent or belongs to another parent."
+          | _->
+            canonical_mismatch next ~index "The committed child is no longer available in its parent.")
        | Some _,Worker.Rejected _ when (match current.outcome with
            | Some(Worker.Confirmed _|Committed_pending_presentation _)->true|_->false) ->
          t,Wait "A committed child operation cannot become a rejection."
        | Some _,Worker.Rejected error ->
-         let next=replace_stage t index {current with outcome=Some progress} in
+         let next=successful(replace_stage t index {current with outcome=Some progress}) in
          if current.creation
          then {next with failure=Some error;phase=Applying},Present t.round
          else {next with failure=Some error;phase=Canonical(index,false)},Read_child t.round
+       | Some _,(Worker.Outcome_unknown|Outcome_unknown_with_cause _|Committed_pending_presentation _)
+         when t.paused<>None -> t,Wait(Option.get t.paused)
        | Some _,(Worker.Outcome_unknown|Outcome_unknown_with_cause _|Committed_pending_presentation _) ->
          let outcome=match current.outcome,progress with
            | (Some(Worker.Confirmed _|Committed_pending_presentation _) as known),_->known
@@ -657,8 +692,8 @@ module Insertion_machine = struct
     | _->t,Ignore
   let read_child t ~round summary =
     match t.phase with
-    | Canonical(_,true) when round=t.round -> next_choice t summary
-    | Canonical(_,false) when round=t.round -> after_child t summary
+    | Canonical(index,true) when round=t.round -> next_choice t ~index summary
+    | Canonical(index,false) when round=t.round -> after_child t ~index summary
     | _->t,Ignore
   let projection_ready t ~round = match t.phase with
     | Parent when t.round=round ->{t with phase=Applying},Present t.round
@@ -697,7 +732,7 @@ module Insertion_machine = struct
     | Acknowledging expected,Some presentation when expected=index && round=t.round ->
       (match result with
        | Error message->recover t message
-       | Ok ()->settle_from (replace_stage t index {(stage t index)with acknowledged=true}) presentation (index+1))
+       | Ok ()->settle_from (replace_stage (progressed t) index {(stage t index)with acknowledged=true}) presentation (index+1))
     | _->t,Ignore
 
   let rebind_acknowledgement t ~index ~round ~intent ~presentation =
@@ -736,7 +771,11 @@ module Insertion_machine = struct
       reply (fun error -> Binding_refused error) (bind_write t ~index ~round ~intent ~presentation)
     | Rebind_ack {index;round;intent;presentation} ->
       reply (fun error -> Binding_refused error) (rebind_acknowledgement t ~index ~round ~intent ~presentation)
-    | Retry_requested -> continue (retry t)
+    | Retry_requested ->
+      let t=match t.paused with
+        | Some _->{t with paused=None;recovery=None;automatic_recoveries=0;backoff=0}
+        | None->t in
+      continue (retry t)
     | Mutation_progress (index,round,progress) -> continue (receive t ~index ~round progress)
     | Write_interrupted (index,round,message) -> continue (interrupted t ~index ~round message)
     | Child_read_finished (round,summary) -> continue (read_child t ~round summary)
@@ -868,9 +907,11 @@ module Pure_insertion = struct
       | Complete -> settlement_is_authorized next
       | Ignore | Binding_refused _ | Retarget_refused _ -> next=before
       | Schedule_recovery token ->
-        next.recovery=Some token && before.recovery=None
+        next.recovery=Some token && before.recovery=None && before.paused=None && next.paused=None
         && token.mutation_id=before.command.mutation_id && token.round=next.round
-        && token.delay=min 30. (0.5 *. (2. ** float_of_int before.backoff))
+        && token.delay=recovery_delay before.backoff
+        && before.automatic_recoveries<maximum_automatic_recoveries
+        && next.automatic_recoveries=before.automatic_recoveries+1
       | Wait _ -> true
 
     let ordered_effects before next effects =
@@ -901,7 +942,11 @@ module Pure_insertion = struct
           readback=summary
         | Worker.Confirmed_block summary,[Present _] ->
           next.append_day<>None && next.canonical=Some summary
-        | _,[Wait _] -> next.round=before.round
+        | Worker.Confirmed_block summary,([Wait _]|[Schedule_recovery _;Wait _]) ->
+          not(exact_child before summary) && next.canonical=before.canonical
+          && next.phase<>Applying && next.phase<>Finished
+        | _,[Wait _] -> next.round=before.round && next.canonical=before.canonical
+        | _,[Schedule_recovery _;Wait _] -> next.round=before.round && next.canonical=before.canonical
         | _ -> false
 
     let progress_holds before next index progress effects =
@@ -909,6 +954,9 @@ module Pure_insertion = struct
       preserves_bound_intent old current && preserves_proof old current &&
       match stage_binding old,progress with
       | None,_ -> next=before && (match effects with [Wait _] -> true | _ -> false)
+      | Some _,(Worker.Outcome_unknown | Worker.Outcome_unknown_with_cause _
+               | Worker.Committed_pending_presentation _) when before.paused<>None ->
+        next=before && (match effects with [Wait _] -> true | _ -> false)
       | Some _,Worker.Rejected error when Option.is_none (commit_proof old.outcome) ->
         current.outcome=Some progress && next.failure=Some error
         && (if old.creation then effects=[Present before.round]
@@ -942,6 +990,9 @@ module Pure_insertion = struct
       else
         next.round>=before.round
         && Rrbvec.length next.stages>=1 && Rrbvec.length next.stages<=2
+        && (next.paused=None || (next.recovery=None && next.phase<>Finished))
+        && (next.paused=None || next.paused=before.paused || (before.paused=None
+              && (match effects with [Wait _] -> true | _ -> false)))
         && ordered_effects before next effects
         && List.for_all (instruction_holds before next) effects
         && match event with

@@ -2888,7 +2888,22 @@ let run_favorites_native_visibility
               let id, _ = Option.get bar in
               hooks.extension_event id "event" {|{"id":1,"payload":"capture"}|} |> consume;
               wait "Detail expands the shared Composer" (fun () ->
-                Option.is_some (find "accessibility-identifier" "journal-append-composer"))
+                Option.is_some (find "accessibility-identifier" "journal-append-composer"));
+              wait "Detail hides Capture and scroll controls behind the Composer" (fun () ->
+                Hashtbl.fold
+                  (fun _ values found ->
+                     match found, List.assoc_opt "_extension" values,
+                           List.assoc_opt "payload" values with
+                     | None, Some (`String "journal-chrome"), Some (`String payload) ->
+                       let json = Yojson.Safe.from_string payload in
+                       if Yojson.Safe.Util.member "mode" json = `String "detail-bottom-bar"
+                       then
+                         Some
+                           (Yojson.Safe.Util.member "captureAvailable" json = `Bool false
+                            && Yojson.Safe.Util.member "visible" json = `Bool false)
+                       else found
+                     | _ -> found)
+                  props None = Some true)
             in
             let send () =
               match find "accessibility-label" "Send" with
@@ -8722,6 +8737,851 @@ let test_worker_response_routing () =
   ()
 ;;
 
+let composer_test_block () =
+  let creation_time =
+    Journal_time.create ~instant_unix_ms:1_788_192_000_000L ~local_day:20260901
+      ~local_minute_of_day:0 |> Result.get_ok
+  in
+  Journal_model.create
+    ~id:"70000000-0000-4000-a000-000000000001"
+    ~page_id:"70000000-0000-4000-b000-000020260901"
+    ~journal_day:20260901 ~parent_id:None ~sibling_order:"a"
+    ~source:"Parent block" ~task_state:No_status ~child_count:0
+    ~creation_time ~revision:"r1"
+    ~last_mutation_id:"70000000-0000-4000-9000-000000000001"
+  |> Result.get_ok
+;;
+
+let composer_test_capture source =
+  Result.get_ok (Journal_capture.Test.initial { session_number = 20L; source })
+;;
+
+let composer_test_staged title =
+  let wire =
+    Printf.sprintf
+      {|{"action":"picked","selection":{"operation":"70000000-0000-4000-a000-%012x","asset":"70000000-0000-4000-a000-%012x","localMutation":"70000000-0000-4000-a000-%012x","metadataMutation":"70000000-0000-4000-a000-%012x","path":"/pure-fixture/%s.bin","title":%S,"type":"bin","sourceIdentity":%S}}|}
+      (String.length title + 1) (String.length title + 2) (String.length title + 3)
+      (String.length title + 4) title title title
+  in
+  match Journal_asset_import.decode_event wire with
+  | Ok (Journal_asset_import.Picked (staged, _)) -> staged
+  | _ -> failwith "synthetic composer attachment was rejected"
+;;
+
+let composer_test_locked_capture source =
+  composer_test_capture source
+  |> fun capture ->
+  (Journal_capture.Test.step capture (Add_attachment (composer_test_staged "Recovered attachment"))).next
+  |> fun capture -> (Journal_capture.Test.step capture Lock_for_retry).next
+  |> fun capture ->
+  (Journal_capture.Test.step capture (Fail "The previous save could not be confirmed.")).next
+;;
+
+let with_composer_render props f =
+  let ops = ref [] in
+  let actions = ref [] in
+  let backend : Lui_protocol.backend =
+    { backend_profile = Lui_protocol.profile IOS SwiftUIHost
+    ; apply_batch = (fun batch -> ops := !ops @ batch.Lui_protocol.ops; true)
+    }
+  in
+  let app =
+    Lui_app.create_with_extensions backend Journal_lui_native.registry () (fun () () -> ())
+      (fun _ _ _ ->
+         Journal_view.mount
+           (Journal_composer_view.content props ~on_action:(fun action ->
+              actions := action :: !actions)))
+  in
+  Fun.protect
+    ~finally:(fun () -> ignore (Lui_app.dispose app))
+    (fun () ->
+       Alcotest.(check bool) "composer content mounts" true (Lui_app.start app);
+       ignore (Lui_app.flush app);
+       let node_id identifier =
+         List.find_map
+           (function
+             | Lui_protocol.SetProp (id, AccessibilityIdentifier, StringValue value)
+               when value = identifier -> Some id
+             | _ -> None)
+           !ops
+       in
+       let enabled identifier =
+         match node_id identifier with
+         | None -> None
+         | Some id ->
+           List.find_map
+             (function
+               | Lui_protocol.SetProp (node, Enabled, BoolValue value) when node = id -> Some value
+               | _ -> None)
+             !ops
+       in
+       let strings =
+         List.filter_map
+           (function
+             | Lui_protocol.SetProp (_, _, StringValue text) -> Some text
+             | _ -> None)
+           !ops
+       in
+       let press identifier =
+         let id = Option.get (node_id identifier) in
+         ignore (Lui_app.dispatch_event app (Lui_protocol.Press id));
+         ignore (Lui_app.flush app)
+       in
+       f (node_id, enabled, strings, press, actions))
+;;
+
+let composer_creation_time () = Journal_model.creation_time (composer_test_block ())
+
+let test_capture_chain (command : Journal_graph_projection.capture) =
+  let module C = Journal_graph_mutation_confirmation.Pure_insertion in
+  let module G = Logseq_db_types.Graph_types in
+  let block_id = G.Uuid.of_string command.block_id |> Result.get_ok in
+  let root : Worker_pure_data.append_node =
+    { block_id; title = command.source; task_status = None
+    ; bot_page = None; children = Rrbvec.empty }
+  in
+  C.Test.initial (Capture { command; resolved_status = None; root }) |> Result.get_ok
+;;
+
+let test_append_chain (command : Journal_graph_projection.create_child) =
+  let module C = Journal_graph_mutation_confirmation.Pure_insertion in
+  let module W = Journal_worker_coordination.Worker_api in
+  let module G = Logseq_db_types.Graph_types in
+  let uuid value = G.Uuid.of_string value |> Result.get_ok in
+  let parent = uuid command.parent_block_id and child = uuid command.block_id in
+  let page : G.page =
+    { uuid = parent; name = "p"; title = "p"; kind = Ordinary_page
+    ; created_at_ms = 0L; updated_at_ms = 0L; recycled = false; tags = []; properties = []
+    }
+  in
+  let insert =
+    W.Insert_blocks
+      { parent
+      ; roots = [ Worker_pure_data.{ uuid = child; title = command.source; children = [] } ]
+      ; initial_task_status = None
+      ; preconditions =
+          { blocks = [ parent, command.expected_parent_revision ]
+          ; pages = []
+          ; scopes = [ Worker_pure_data.V2_children_scope parent, "scope" ]
+          }
+      }
+  in
+  C.Test.initial (Create_child { command; page; resolved_status = None; insert })
+  |> Result.get_ok
+;;
+
+let test_scheduled_chain chain =
+  let module C = Journal_graph_mutation_confirmation.Pure_insertion in
+  let first = C.Test.step chain (Write_interrupted (0, 1L, "interrupted")) in
+  let round =
+    match first.effects with
+    | [ C.Write (_, round) ] -> round
+    | _ -> failwith "test chain did not schedule its first write"
+  in
+  let second = C.Test.step first.next (Write_interrupted (0, round, "interrupted")) in
+  (match C.recovery_status second.next with
+   | C.Scheduled _ -> second.next
+   | _ -> failwith "test chain did not arm recovery")
+;;
+
+let test_paused_chain chain =
+  let module C = Journal_graph_mutation_confirmation.Pure_insertion in
+  let rec loop remaining state round =
+    if remaining = 0
+    then failwith "test chain did not reach paused recovery"
+    else
+      match C.recovery_status state with
+      | C.Paused _ -> state
+      | C.Idle ->
+        let transition = C.Test.step state (Write_interrupted (0, round, "interrupted")) in
+        let next_round =
+          match transition.effects with
+          | [ C.Write (_, round) ] -> round
+          | _ -> round
+        in
+        loop (remaining - 1) transition.next next_round
+      | C.Scheduled token ->
+        let transition = C.Test.step state (C.Recovery_elapsed token) in
+        let next_round =
+          match transition.effects with
+          | [ C.Write (_, round) ] -> round
+          | _ -> failwith "paused chain recovery did not resume its write"
+        in
+        loop (remaining - 1) transition.next next_round
+  in
+  loop 64 chain 1L
+;;
+
+let test_chain_for_case case chain =
+  let module C = Journal_graph_mutation_confirmation.Pure_insertion in
+  match case with
+  | `Scheduled -> test_scheduled_chain chain
+  | `Paused -> test_paused_chain chain
+  | `Idle -> chain
+  | `Missing -> ignore chain; assert false
+;;
+let test_retry_message = function
+  | `Scheduled -> "Save not confirmed. Retrying automatically."
+  | `Paused -> "Save not confirmed. Automatic retries stopped. Choose Retry."
+  | `Idle | `Missing ->
+    "Save not confirmed. Automatic retries are not scheduled. Choose Retry."
+;;
+
+let test_composer_cases : [ `Scheduled | `Paused | `Idle | `Missing ] list =
+  [ `Scheduled; `Paused; `Idle; `Missing ]
+;;
+
+let test_composer_recovery_controls () =
+  let root = composer_test_block () in
+  let initial_detail =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 21L; projection = { root; children = { blocks = []; continuation = None } } })
+  in
+  let creation_time = Journal_model.creation_time root in
+  let append_failed () =
+    let drafted =
+      (Journal_detail.Test.step initial_detail (Edit_child_source "Append failed draft")).next
+    in
+    let saving, request =
+      Journal_detail.admit_child drafted
+        ~mutation_id:"70000000-0000-4000-9000-000000000021"
+        ~calendar_generation:1L ~block_id:"70000000-0000-4000-a000-000000000021"
+        ~sibling_order:"a" ~creation_time
+    in
+    Alcotest.(check bool) "append admitted" true (Option.is_some request);
+    (Journal_detail.Test.step saving
+       (Append_failed ("70000000-0000-4000-a000-000000000021", "Append failed"))).next
+  in
+  let capture_failed () =
+    let saving, request =
+      Journal_capture.admit_save (composer_test_capture "Capture failed draft")
+        ~mutation_id:"70000000-0000-4000-9000-000000000022"
+        ~block_id:"70000000-0000-4000-a000-000000000022" ~sibling_order:"a"
+        ~calendar_generation:1L ~creation_time
+    in
+    Alcotest.(check bool) "capture admitted" true (Option.is_some request);
+    (Journal_capture.Test.step saving
+       (Fail_attempt
+          { mutation_id = "70000000-0000-4000-9000-000000000022"
+          ; block_id = "70000000-0000-4000-a000-000000000022"
+          ; message = "Capture failed"
+          })).next
+  in
+  let props kind capture ?error ?(retry = false) ?(reuse_draft = false) () =
+    { Journal_composer_view.kind = kind
+    ; capture
+    ; saving = Journal_capture.phase capture = Journal_capture.Saving
+    ; enabled = true
+    ; error
+    ; assets = None
+    ; bots = None
+    ; retry
+    ; reuse_draft
+    }
+  in
+  let failed_capture = capture_failed () in
+  with_composer_render
+    (props Capture failed_capture ~error:"Capture failed" ~retry:true ())
+    (fun (node_id, enabled, strings, press, actions) ->
+       Alcotest.(check bool) "Capture failed exposes Retry" true
+         (Option.is_some (node_id "journal-capture-retry"));
+       Alcotest.(check (option bool)) "Capture Retry is enabled" (Some true)
+         (enabled "journal-capture-retry");
+       Alcotest.(check bool) "Capture failed does not expose reuse" false
+         (Option.is_some (node_id "journal-capture-reuse-draft"));
+       Alcotest.(check bool) "Capture Retry label is visible" true (List.mem "Retry" strings);
+       press "journal-capture-retry";
+       Alcotest.(check bool) "Capture Retry emits Retry" true
+         (match !actions with [Journal_composer_view.Retry] -> true | _ -> false));
+  let failed_append = append_failed () in
+  let append_capture = Option.get (Journal_detail.child_capture failed_append) in
+  with_composer_render
+    (props Append append_capture ~error:"Append failed" ~retry:true ())
+    (fun (node_id, enabled, strings, press, actions) ->
+       Alcotest.(check bool) "Append failed exposes Retry" true
+         (Option.is_some (node_id "journal-append-retry"));
+       Alcotest.(check (option bool)) "Append Retry is enabled" (Some true)
+         (enabled "journal-append-retry");
+       Alcotest.(check bool) "Append failed does not expose reuse" false
+         (Option.is_some (node_id "journal-append-reuse-draft"));
+       Alcotest.(check bool) "Append Retry label is visible" true (List.mem "Retry" strings);
+       press "journal-append-retry";
+       Alcotest.(check bool) "Append Retry emits Retry" true
+         (match !actions with [Journal_composer_view.Retry] -> true | _ -> false));
+  with_composer_render
+    (props Capture (composer_test_capture "Waiting draft")
+       ~error:"Save not confirmed. Retrying automatically." ())
+    (fun (node_id, _, strings, _, _) ->
+       Alcotest.(check bool) "automatic recovery explains backoff" true
+         (List.mem "Save not confirmed. Retrying automatically." strings);
+       Alcotest.(check bool) "automatic recovery has no Retry control yet" false
+         (Option.is_some (node_id "journal-capture-retry")));
+  let restored_capture = composer_test_locked_capture "Restored capture draft" in
+  with_composer_render
+    (props Capture restored_capture
+       ~error:"Restored draft needs action." ~reuse_draft:true ())
+    (fun (node_id, enabled, strings, press, actions) ->
+       Alcotest.(check bool) "restored draft exposes no retry" false
+         (Option.is_some (node_id "journal-capture-retry"));
+       Alcotest.(check (option bool)) "restored draft reuse is enabled" (Some true)
+         (enabled "journal-capture-reuse-draft");
+       Alcotest.(check bool) "restored draft shows reuse instructions" true
+         (List.mem "Use as new draft" strings
+          && List.mem "Restored draft needs action." strings);
+       Alcotest.(check bool) "restored draft is not a destructive discard" false
+         (List.mem "Discard draft" strings
+          || Option.is_some (node_id "journal-capture-discard-draft"));
+       press "journal-capture-reuse-draft";
+       Alcotest.(check bool) "restored draft Reuse emits Reuse_draft" true
+         (match !actions with [Journal_composer_view.Reuse_draft] -> true | _ -> false))
+;;
+
+let test_recovered_composer_reuse () =
+  let source = "Recovered draft 中文" in
+  let locked = composer_test_locked_capture source in
+  Alcotest.(check bool) "loaded draft is reusable" true
+    (Journal_capture.can_reuse_interrupted locked);
+  Alcotest.(check bool) "loaded draft is locked" false (Journal_capture.can_save locked);
+  Alcotest.(check (option string)) "loaded draft does not replay unknown request" None
+    (Option.map (fun _ -> "request") (snd (Journal_capture.retry locked)));
+  let edited = (Journal_capture.Test.step locked (Replace_source "Changed")).next in
+  Alcotest.(check string) "locked draft text cannot be lost by edit" source
+    (Journal_capture.source edited);
+  let reused = (Journal_capture.Test.step locked Reuse_interrupted).next in
+  Alcotest.(check bool) "reused draft is editable" true (Journal_capture.can_save reused);
+  Alcotest.(check bool) "reused draft releases lock" false
+    (Journal_capture.retry_identity_locked reused);
+  Alcotest.(check string) "reused draft keeps text" source (Journal_capture.source reused);
+  Alcotest.(check int) "reused draft keeps attachments" 1
+    (List.length (Journal_capture.pending_attachments reused));
+  let creation_time = Journal_model.creation_time (composer_test_block ()) in
+  let saving, request =
+    Journal_capture.admit_save reused
+      ~mutation_id:"70000000-0000-4000-9000-000000000031"
+      ~block_id:"70000000-0000-4000-a000-000000000031" ~sibling_order:"a"
+      ~calendar_generation:1L ~creation_time
+  in
+  Alcotest.(check bool) "reused draft admits a new attempt explicitly" true
+    (Journal_capture.phase saving = Journal_capture.Saving && Option.is_some request);
+  (match request with
+   | Some (Journal_graph_request.Capture { command; _ }) ->
+     Alcotest.(check string) "new attempt keeps recovered text" source command.source
+   | _ -> Alcotest.fail "reused Capture did not admit");
+  let root = composer_test_block () in
+  let initial_detail =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 22L; projection = { root; children = { blocks = []; continuation = None } } })
+  in
+  let draft = Journal_detail.recover_composer ~parent:(Journal_model.id root) locked in
+  let restored = Journal_detail.restore_composer initial_detail draft in
+  Alcotest.(check bool) "restored append is locked" false
+    (Option.exists Journal_capture.can_save (Journal_detail.child_capture restored));
+  Alcotest.(check bool) "restored append offers explicit reuse" true
+    (Journal_detail.can_reuse_child_draft restored);
+  Alcotest.(check (option string)) "restored append does not retry unknown request" None
+    (Option.map (fun _ -> "request") (snd (Journal_detail.retry restored)));
+  let blocked = (Journal_detail.Test.step restored (Edit_child_source "Changed")).next in
+  Alcotest.(check string) "restored append edit cannot lose draft" source
+    (Option.get (Journal_detail.child_capture blocked) |> Journal_capture.source);
+  let reused_detail = (Journal_detail.Test.step restored Reuse_child_draft).next in
+  Alcotest.(check bool) "restored append reuse unlocks editing" true
+    (Journal_detail.mode reused_detail = Journal_detail.Reading
+     && Journal_detail.can_reuse_child_draft reused_detail = false
+     && Option.exists Journal_capture.can_save (Journal_detail.child_capture reused_detail));
+  Alcotest.(check string) "restored append reuse keeps text" source
+    (Option.get (Journal_detail.child_capture reused_detail) |> Journal_capture.source);
+  Alcotest.(check int) "restored append reuse keeps attachments" 1
+    (Option.get (Journal_detail.child_capture reused_detail)
+     |> Journal_capture.pending_attachments |> List.length);
+  let re_admitted, request =
+    Journal_detail.admit_child reused_detail
+      ~mutation_id:"70000000-0000-4000-9000-000000000032"
+      ~calendar_generation:1L ~block_id:"70000000-0000-4000-a000-000000000032"
+      ~sibling_order:"a" ~creation_time
+  in
+  Alcotest.(check bool) "restored append admits a new attempt explicitly" true
+    (Journal_detail.mode re_admitted = Journal_detail.Saving_child && Option.is_some request);
+  (match request with
+   | Some (Journal_graph_request.Create_child command) ->
+     Alcotest.(check string) "new append keeps recovered text" source command.source
+   | _ -> Alcotest.fail "reused Append did not admit");
+  let root_state = Root_state.create ~graph_generation:1 in
+  let awaiting = Root_state.step root_state (Capture_admitted locked) in
+  let reused_root = Root_state.step awaiting Capture_reused in
+  let direct = Option.get (Root_state.capture reused_root) in
+  Alcotest.(check bool) "Timeline recovered Capture reuses text" true
+    (Journal_capture.can_save direct
+     && Journal_capture.source direct = source
+     && not (Journal_capture.retry_identity_locked direct)
+     && List.length (Journal_capture.pending_attachments direct) = 1);
+  let interrupted, request =
+    (Journal_detail.Test.step initial_detail (Edit_child_source "Interrupted append")).next
+    |> fun drafted ->
+    Journal_detail.admit_child drafted
+      ~mutation_id:"70000000-0000-4000-9000-000000000033"
+      ~calendar_generation:1L ~block_id:"70000000-0000-4000-a000-000000000033"
+      ~sibling_order:"a" ~creation_time
+  in
+  let retained =
+    Option.get (Journal_detail.retain_composer interrupted)
+    |> Journal_detail.interrupt_retained_composer
+  in
+  let restored_interrupted =
+    Journal_detail.restore_composer initial_detail retained
+  in
+  Alcotest.(check bool) "interrupted retained append does not offer reuse" false
+    (Journal_detail.can_reuse_child_draft restored_interrupted);
+  Alcotest.(check (option string)) "interrupted retained append retries same request" (Some "same")
+    (Option.map (fun actual -> if actual = Option.get request then "same" else "changed")
+       (snd (Journal_detail.retry restored_interrupted)))
+;;
+
+let check_composer_action props identifier expected =
+  with_composer_render props (fun (node_id, enabled, _, press, actions) ->
+    Alcotest.(check bool) "production Retry control is visible" true
+      (Option.is_some (node_id identifier));
+    Alcotest.(check (option bool)) "production Retry control is enabled" (Some true)
+      (enabled identifier);
+    press identifier;
+    match !actions with
+    | [ actual ] -> Alcotest.(check bool) "production Retry action" true (actual = expected)
+    | _ -> Alcotest.fail "production Retry control emitted the wrong action")
+;;
+
+let test_composer_waiting_recovery () =
+  let module Insertion = Journal_graph_mutation_confirmation.Pure_insertion in
+  let technical_message =
+    Logseq_db_types.Failure_diagnostic.of_source ~operation:"commitLocal"
+      ~reason:"persistenceFailed" "SQLite database is locked"
+    |> Logseq_db_types.Failure_diagnostic.encode
+  in
+  List.iter
+    (fun case ->
+       let expected_message = test_retry_message case in
+       let expected_retry = case <> `Scheduled in
+       (* Capture waiting response through the production mapping and presenter. *)
+       let base = Root_state.create ~graph_generation:1 in
+       let edited =
+         Root_state.step base (Capture_edited "Production capture recovery")
+       in
+       let capture = Option.get (Root_state.capture edited) in
+       let saving, request =
+         Journal_capture.admit_save capture
+           ~mutation_id:"70000000-0000-4000-9000-000000000051"
+           ~block_id:"70000000-0000-4000-a000-000000000051" ~sibling_order:"a"
+           ~calendar_generation:1L ~creation_time:(composer_creation_time ())
+       in
+       let original = Option.get request in
+       let command =
+         match original with
+         | Journal_graph_request.Capture { command; _ } -> command
+         | _ -> Alcotest.fail "production Capture admission lost its command"
+       in
+       let base_chain = test_capture_chain command in
+       let chain =
+         if case = `Missing
+         then None
+         else Some (test_chain_for_case case base_chain)
+       in
+       let linked =
+         match chain with
+         | None -> saving
+         | Some chain ->
+           (Journal_capture.Test.step saving (Retain_capture_chain chain)).next
+       in
+       let admitted = Root_state.step edited (Capture_admitted linked) in
+       let status =
+         match chain with
+         | None -> None
+         | Some chain -> Some (Insertion.recovery_status chain)
+       in
+       let waiting =
+         { Journal_graph_runtime.payload =
+             Capture_waiting { command; message = technical_message }
+         }
+       in
+       let resolved = Application.resolve_waiting_response ~recovery_status:status waiting in
+       (match case, resolved.payload with
+        | `Scheduled, Capture_waiting _ -> ()
+        | (`Paused | `Idle | `Missing), Mutation_failed { failure = Projection_failure message; _ } ->
+          Alcotest.(check string) "unscheduled wait uses actionable feedback" expected_message message
+        | _ -> Alcotest.fail "waiting response recovery mapping lost its shape");
+       let state = Root_state.step admitted (Completed resolved) in
+       let failed = Option.get (Root_state.capture state) in
+       Alcotest.(check bool) "Capture pending command identity is retained" true
+         (Journal_capture.pending_command failed = Some command
+          && Journal_capture.retained_chain failed = chain);
+       let props =
+         Option.get
+           (Application.capture_composer_props ~enabled:true ~bots:None
+              ~camera:None state)
+       in
+       Alcotest.(check bool) "production Capture Retry visibility follows recovery" true
+         (props.retry = expected_retry && props.saving = not expected_retry
+          && props.error = Some expected_message
+          && props.reuse_draft = false);
+       if case = `Scheduled then (
+         Alcotest.(check bool) "diagnostic cause remains available" true
+           (List.exists
+              (fun (name, value) ->
+                 name = "Reason"
+                 && String.starts_with ~prefix:"The save could not be confirmed. commitLocal"
+                      value)
+              (Root_state.diagnostic_rows state));
+         with_composer_render props (fun (node_id, _, strings, _, _) ->
+           Alcotest.(check bool) "scheduled recovery explains automatic retry" true
+             (List.mem expected_message strings
+              && not (List.mem (test_retry_message `Idle) strings));
+           Alcotest.(check bool) "scheduled recovery has no Retry control yet" false
+             (Option.is_some (node_id "journal-capture-retry"))))
+       else (
+         Alcotest.(check bool) "unscheduled wait never promises automatic retry" false
+           (List.mem "Save not confirmed. Retrying automatically." [ expected_message ]);
+         with_composer_render props (fun (node_id, _, strings, _, _) ->
+           Alcotest.(check bool) "unscheduled Capture copy is actionable" true
+             (List.mem expected_message strings
+              && not (List.mem "Save not confirmed. Retrying automatically." strings));
+           Alcotest.(check bool) "unscheduled Capture exposes Retry" true
+             (Option.is_some (node_id "journal-capture-retry")));
+         check_composer_action props "journal-capture-retry" Journal_composer_view.Retry;
+         let retrying, retried = Journal_capture.retry failed in
+         Alcotest.(check bool) "Capture Retry preserves same pending identity" true
+           (retried = Some original
+            && Journal_capture.pending_command retrying = Some command
+            && Journal_capture.source retrying = Journal_capture.source failed
+            && Journal_capture.phase retrying = Journal_capture.Saving
+            && Journal_capture.retry_identity_locked retrying
+            && Journal_capture.retained_chain retrying = chain));
+       (* Append waiting response through the same production mapping and presenter. *)
+       let root = composer_test_block () in
+       let routes = Result.get_ok (Journal_routes.Test.initial ()) in
+       let target = Journal_routes.prepare_open routes ~block_id:(Journal_model.id root) in
+       let routes = (Journal_routes.Test.step routes (Open_detail (target, 1L))).next in
+       let routes =
+         (Journal_routes.Test.step routes
+            (Detail_loaded (1L, { root; children = { blocks = []; continuation = None } }))).next
+       in
+       let detail = Option.get (Journal_routes.detail routes) in
+       let drafted =
+         (Journal_detail.Test.step detail (Edit_child_source "Production append recovery")).next
+       in
+       let saving, request =
+         Journal_detail.admit_child drafted
+           ~mutation_id:"70000000-0000-4000-9000-000000000052"
+           ~calendar_generation:1L ~block_id:"70000000-0000-4000-a000-000000000052"
+           ~sibling_order:"a" ~creation_time:(composer_creation_time ())
+       in
+       let original = Option.get request in
+       let command =
+         match original with
+         | Journal_graph_request.Create_child command -> command
+         | _ -> Alcotest.fail "production Append admission lost its command"
+       in
+       let routes =
+         (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = saving })).next
+       in
+       let base_chain = test_append_chain command in
+       let chain =
+         if case = `Missing
+         then None
+         else Some (test_chain_for_case case base_chain)
+       in
+       let routes =
+         match chain with
+         | None -> routes
+         | Some chain ->
+           (Journal_routes.Test.step routes (Retain_child_chain (command, chain))).next
+       in
+       let status =
+         match chain with
+         | None -> None
+         | Some chain -> Some (Insertion.recovery_status chain)
+       in
+       let waiting =
+         { Journal_graph_runtime.payload = Child_waiting { command; message = "waiting" } }
+       in
+       let resolved = Application.resolve_waiting_response ~recovery_status:status waiting in
+       let routes = Application.apply_child_composer_response routes resolved in
+       let props =
+         Option.get
+           (Application.append_composer_props ~enabled:true ~composer_error:None
+              ~camera:None routes)
+       in
+       let detail = Option.get (Journal_routes.detail routes) in
+       Alcotest.(check bool) "Append pending request identity is retained" true
+         (Journal_detail.has_child_request detail command
+          && Journal_detail.child_chain detail ~command = chain);
+       Alcotest.(check bool) "production Append Retry visibility follows recovery" true
+         (props.retry = expected_retry && props.saving = not expected_retry
+          && props.error = Some expected_message
+          && props.reuse_draft = false);
+       if case = `Scheduled then (
+         with_composer_render props (fun (node_id, _, strings, _, _) ->
+           Alcotest.(check bool) "scheduled Append explains automatic retry" true
+             (List.mem expected_message strings
+              && not (List.mem (test_retry_message `Idle) strings));
+           Alcotest.(check bool) "scheduled Append has no Retry control yet" false
+             (Option.is_some (node_id "journal-append-retry"))))
+       else (
+         with_composer_render props (fun (node_id, _, strings, _, _) ->
+           Alcotest.(check bool) "unscheduled Append copy is actionable" true
+             (List.mem expected_message strings
+              && not (List.mem "Save not confirmed. Retrying automatically." strings));
+           Alcotest.(check bool) "unscheduled Append exposes Retry" true
+             (Option.is_some (node_id "journal-append-retry")));
+         check_composer_action props "journal-append-retry" Journal_composer_view.Retry;
+         let retrying, retried = Journal_detail.retry detail in
+         Alcotest.(check bool) "Append Retry preserves same pending identity" true
+           (retried = Some original
+            && Journal_detail.mode retrying = Journal_detail.Saving_child
+            && Journal_detail.has_child_request retrying command
+            && Journal_detail.child_chain retrying ~command = chain
+            && Option.exists
+                 (fun capture -> Journal_capture.source capture = command.source)
+                 (Journal_detail.child_capture retrying))))
+    test_composer_cases
+;;
+
+let test_paused_reopen_does_not_auto_resume () =
+  let module Insertion = Journal_graph_mutation_confirmation.Pure_insertion in
+  let root = composer_test_block () in
+  let initial_routes = Result.get_ok (Journal_routes.Test.initial ()) in
+  let target = Journal_routes.prepare_open initial_routes ~block_id:(Journal_model.id root) in
+  let opened = (Journal_routes.Test.step initial_routes (Open_detail (target, 1L))).next in
+  let loaded_routes =
+    (Journal_routes.Test.step opened
+       (Detail_loaded (1L, { root; children = { blocks = []; continuation = None } }))).next
+  in
+  let make_routes ~mutation_id ~block_id =
+    let detail = Option.get (Journal_routes.detail loaded_routes) in
+    let drafted =
+      (Journal_detail.Test.step detail
+         (Edit_child_source ("Recovery draft " ^ block_id))).next
+    in
+    let saving, request =
+      Journal_detail.admit_child drafted ~mutation_id ~calendar_generation:1L ~block_id
+        ~sibling_order:"a" ~creation_time:(composer_creation_time ())
+    in
+    let original = Option.get request in
+    let command =
+      match original with
+      | Journal_graph_request.Create_child command -> command
+      | _ -> Alcotest.fail "production Append admission lost its command"
+    in
+    let routes =
+      (Journal_routes.Test.step loaded_routes
+         (Update_detail { entry_id = None; detail = saving })).next
+    in
+    routes, command, original
+  in
+  let mark_failed routes ~block_id ~message =
+    (Journal_routes.Test.step routes (Child_failed { block_id; message })).next
+  in
+  let check_manual_append_retry ~block_id ~mutation_id ~paused =
+    let runtime = Journal_graph_runtime.create () in
+    let routes, command, original =
+      make_routes ~mutation_id ~block_id
+    in
+    let base_chain = test_append_chain command in
+    let chain =
+      if paused then test_paused_chain base_chain else test_scheduled_chain base_chain
+    in
+    let routes =
+      (Journal_routes.Test.step routes (Retain_child_chain (command, chain))).next
+    in
+    let routes = mark_failed routes ~block_id ~message:"Save interrupted." in
+    let candidates = Application.resumable_children ~runtime routes in
+    if paused then
+      Alcotest.(check int) "paused Append is excluded from automatic reopen resume" 0
+        (Rrbvec.length candidates)
+    else
+      Alcotest.(check bool) "non-paused Append remains eligible for automatic resume" true
+        (Rrbvec.length candidates = 1
+         && (let current, _ = Rrbvec.nth candidates 0 in current = command));
+    if paused then
+      let detail = Option.get (Journal_routes.detail routes) in
+      let retrying, retried = Journal_detail.retry detail in
+      Alcotest.(check bool) "manual paused Append Retry keeps same identity" true
+        (retried = Some original
+         && Journal_detail.mode retrying = Journal_detail.Saving_child
+         && Journal_detail.has_child_request retrying command);
+      let retained = Journal_detail.child_chain retrying ~command in
+      let output =
+        Journal_graph_runtime.submit ?child_chain:retained runtime original
+      in
+      Alcotest.(check bool) "manual paused Append Retry submits original chain" true
+        (output.requests <> []
+         && Journal_graph_runtime.child_recovery_status runtime ~command <> None);
+      match Journal_graph_runtime.child_recovery_status runtime ~command with
+      | Some (Insertion.Paused _) ->
+        Alcotest.fail "manual Append Retry left the chain paused"
+      | Some Insertion.Idle | Some (Insertion.Scheduled _) | None -> ()
+  in
+  let make_capture ~mutation_id ~block_id =
+    let base = Root_state.create ~graph_generation:1 in
+    let edited =
+      Root_state.step base (Capture_edited ("Recovery capture " ^ block_id))
+    in
+    let capture = Option.get (Root_state.capture edited) in
+    let saving, request =
+      Journal_capture.admit_save capture ~mutation_id ~block_id ~sibling_order:"a"
+        ~calendar_generation:1L ~creation_time:(composer_creation_time ())
+    in
+    let original = Option.get request in
+    let command =
+      match original with
+      | Journal_graph_request.Capture { command; _ } -> command
+      | _ -> Alcotest.fail "production Capture admission lost its command"
+    in
+    edited, saving, command, original
+  in
+  let check_capture ~paused =
+    let runtime = Journal_graph_runtime.create () in
+    let mutation_id = "70000000-0000-4000-9000-000000000061"
+    and block_id = "70000000-0000-4000-a000-000000000061" in
+    let edited, saving, command, original =
+      make_capture ~mutation_id ~block_id
+    in
+    let base_chain = test_capture_chain command in
+    let chain =
+      if paused then test_paused_chain base_chain else test_scheduled_chain base_chain
+    in
+    let linked = (Journal_capture.Test.step saving (Retain_capture_chain chain)).next in
+    let failed =
+      (Journal_capture.Test.step linked (Fail "Save was interrupted.")).next
+    in
+    let admitted = Root_state.step edited (Capture_admitted failed) in
+    let state =
+      if paused then
+        Root_state.step admitted
+          (Completed
+             (Application.resolve_waiting_response
+                ~recovery_status:(Some (Insertion.recovery_status chain))
+                { Journal_graph_runtime.payload =
+                    Capture_waiting { command; message = "waiting" }
+                }))
+      else admitted
+    in
+    let current = Option.get (Root_state.capture state) in
+    let resume = Application.resumable_capture ~runtime current in
+    if paused then
+      Alcotest.(check bool) "paused Capture is excluded from automatic reopen resume" true
+        (resume = None
+         && Journal_capture.pending_command current = Some command
+         && Journal_capture.retained_chain current = Some chain)
+    else
+      Alcotest.(check bool) "non-paused Capture remains eligible for automatic resume" true
+        (resume = Some command);
+    if paused then (
+      let retrying, retried = Journal_capture.retry current in
+      Alcotest.(check bool) "manual paused Capture Retry keeps same identity" true
+        (retried = Some original
+         && Journal_capture.pending_command retrying = Some command
+         && Journal_capture.retained_chain retrying = Some chain);
+      let output =
+        Journal_graph_runtime.submit
+          ?capture_chain:(Journal_capture.retained_chain retrying) runtime original
+      in
+      Alcotest.(check bool) "manual paused Capture Retry submits original chain" true
+        (output.requests <> []
+         && Journal_graph_runtime.capture_chain runtime ~command <> None);
+      match Journal_graph_runtime.capture_recovery_status runtime ~command with
+      | Some (Insertion.Paused _) ->
+        Alcotest.fail "manual Capture Retry left the chain paused"
+      | Some Insertion.Idle | Some (Insertion.Scheduled _) | None -> ())
+  in
+  check_capture ~paused:true;
+  check_capture ~paused:false;
+  check_manual_append_retry ~block_id:"70000000-0000-4000-a000-000000000062"
+    ~mutation_id:"70000000-0000-4000-9000-000000000062" ~paused:true;
+  check_manual_append_retry ~block_id:"70000000-0000-4000-a000-000000000064"
+    ~mutation_id:"70000000-0000-4000-9000-000000000064" ~paused:false
+;;
+
+let test_detail_composer_launcher_hidden () =
+  let root = composer_test_block () in
+  let detail =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 23L; projection = { root; children = { blocks = []; continuation = None } } })
+  in
+  let noop = Journal_view.Event.Handler.create (fun _ -> ()) in
+  let props ~platform composer_open : Journal_detail_view.props =
+    { content = Journal_detail_view.Ready detail
+    ; scope = "detail-launcher"
+    ; enabled = true
+    ; copy_enabled = true
+    ; copy_feedback = None
+    ; import_request = Journal_asset_import.staged_request ~id:0 ~source:Files ~max_selections:9 ()
+    ; import_completion = None
+    ; render_title = (fun title -> Journal_model.Title.render title)
+    ; status_name = (fun _ -> "No status")
+    ; platform
+    ; composer_open
+    }
+  in
+  let build ~platform composer_open _state =
+    Journal_detail_view.view (props ~platform composer_open)
+      ~render_media:(fun ~known_images:_ ~title:_ ~root:_ child -> child)
+      ~on_scroll_completed:noop ~on_action:(fun _ -> ())
+    |> Journal_view.View.Body.Private.to_widget
+  in
+  let bar payloads =
+    Hashtbl.fold
+      (fun _ json found ->
+         if Yojson.Safe.Util.member "mode" json = `String "detail-bottom-bar"
+         then Some json else found)
+      payloads None
+  in
+  with_chrome_payloads () (build ~platform:"ios" false) (fun _ payloads ->
+    let json = Option.get (bar payloads) in
+    let open Yojson.Safe.Util in
+    Alcotest.(check bool) "launcher is available before composer opens" true
+      (member "controls" json = `Bool true
+       && member "captureAvailable" json = `Bool true
+       && member "visible" json = `Bool true));
+  with_chrome_payloads () (build ~platform:"ios" true) (fun _ payloads ->
+    let json = Option.get (bar payloads) in
+    let open Yojson.Safe.Util in
+    Alcotest.(check bool) "launcher and scroll controls hide while composer open" true
+      (member "controls" json = `Bool true
+       && member "captureAvailable" json = `Bool false
+       && member "visible" json = `Bool false));
+  ignore (build ~platform:"ios" false ());
+  let ops_for ~platform composer_open =
+    let ops = ref [] in
+    let backend : Lui_protocol.backend =
+      { backend_profile = Lui_protocol.profile IOS SwiftUIHost
+      ; apply_batch = (fun batch -> ops := !ops @ batch.Lui_protocol.ops; true)
+      }
+    in
+    let app =
+      Lui_app.create_with_extensions backend Journal_lui_native.registry () (fun () () -> ())
+        (fun _ _ _ -> Journal_view.mount (build ~platform composer_open ()))
+    in
+    Fun.protect
+      ~finally:(fun () -> ignore (Lui_app.dispose app))
+      (fun () ->
+         Alcotest.(check bool) "detail view mounts" true (Lui_app.start app);
+         ignore (Lui_app.flush app);
+         !ops)
+  in
+  let has_launcher ops =
+    List.exists
+      (function
+        | Lui_protocol.SetProp (_, AccessibilityIdentifier, StringValue value)
+          when value = "journal-detail-capture-open" -> true
+        | _ -> false)
+      ops
+  in
+  Alcotest.(check bool) "fallback launcher present when closed" true
+    (has_launcher (ops_for ~platform:"macos" false));
+  Alcotest.(check bool) "fallback launcher hidden while composer open" false
+    (has_launcher (ops_for ~platform:"macos" true))
+;;
+
 let () =
   if Sys.getenv_opt "JOURNAL_UNLOCK_SYNTHETIC_HOST" = Some "1"
   then (
@@ -8729,7 +9589,19 @@ let () =
     Journal_bridge.register hooks)
   else Alcotest.run
     "application view"
-    [ ( "Worker admission owner", [
+    [ ( "Capture Composer recovery",
+        [ Alcotest.test_case "failed saves expose working Retry controls" `Quick
+            test_composer_recovery_controls
+        ; Alcotest.test_case "waiting recovery gates automatic copy and Retry visibility" `Quick
+            test_composer_waiting_recovery
+        ; Alcotest.test_case "paused reopen stays paused while manual Retry keeps identity" `Quick
+            test_paused_reopen_does_not_auto_resume
+        ; Alcotest.test_case "recovered drafts reuse text without replaying unknown requests" `Quick
+            test_recovered_composer_reuse
+        ; Alcotest.test_case "launcher hides while composer is open" `Quick
+            test_detail_composer_launcher_hidden
+        ] )
+    ; ( "Worker admission owner", [
       Alcotest.test_case "exclusive channel response routing" `Quick test_worker_response_routing])
     ; ( "Timeline filter dismissal", [
       Alcotest.test_case "late dismissal cannot close replacement" `Quick

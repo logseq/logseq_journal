@@ -91,6 +91,7 @@ type input_event =
   | Append_failed of string * string
   | Admit_child of child_admission
   | Retry_child
+  | Reuse_child_draft
   | Edit_child_source of string
   | Edit_child of Ui.Event.Payload.text_edit
   | Set_child_task of Journal_model.task_state
@@ -278,6 +279,10 @@ let bottom_scroll (t : t) = t.bottom_scroll
 let at_bottom (t : t) = t.at_bottom
 let child_capture (t : t) = t.child_capture
 let child_error (t : t) = t.child_error
+let can_reuse_child_draft (t : t) =
+  t.mode <> Saving_child
+  && t.pending = None
+  && Option.exists Journal_capture.can_reuse_interrupted t.child_capture
 let has_child_request (t:t) command = t.pending=Some(Journal_graph_request.Create_child command)
 let retained_has_child_request draft command = draft.draft_pending=Some(Journal_graph_request.Create_child command)
 
@@ -875,6 +880,23 @@ let step (t : t) = function
      | Failed _, Some request ->
        { next = { t with mode = Saving_child; child_error = None }; effects = [request] }
      | _ -> no_effect t)
+  | Reuse_child_draft ->
+    if not (can_reuse_child_draft t)
+    then no_effect t
+    else
+      let child_capture =
+        Option.map
+          (fun capture ->
+            (Journal_capture.step capture Journal_capture.Reuse_interrupted).next)
+          t.child_capture
+      in
+      no_effect
+        (invalidate_rows
+           { t with
+             mode = Reading
+           ; child_capture
+           ; child_error = None
+           })
   | Load_next ->
     (match next_automatic_load t with
      | None -> no_effect t
@@ -987,14 +1009,14 @@ let admit_child
   next, List.nth_opt effects 0
 ;;
 
-let await_child_confirmation (t:t) ~block_id =
+let await_child_confirmation (t:t) ~block_id ~message =
   if not(pending_child t.pending block_id)then t else
-    {t with mode=Saving_child;child_error=None;
+    {t with mode=Saving_child;child_error=Some message;
       child_capture=Option.map (fun state -> (Journal_capture.step state Await_confirmation).next) t.child_capture}
 ;;
-let await_retained_confirmation draft ~block_id =
+let await_retained_confirmation draft ~block_id ~message =
   if not(pending_child draft.draft_pending block_id)then draft else
-    {draft with draft_mode=Saving_child;draft_error=None;
+    {draft with draft_mode=Saving_child;draft_error=Some message;
       draft_capture=(Journal_capture.step draft.draft_capture Await_confirmation).next}
 ;;
 
@@ -1248,6 +1270,7 @@ let show_input_event = function
   | Append_failed _ -> "Append_failed"
   | Admit_child _ -> "Admit_child"
   | Retry_child -> "Retry_child"
+  | Reuse_child_draft -> "Reuse_child_draft"
   | Edit_child_source _ -> "Edit_child_source"
   | Edit_child _ -> "Edit_child"
   | Set_child_task _ -> "Set_child_task"
@@ -1297,6 +1320,7 @@ struct
     | Loaded (_, detail) -> List.length detail.children.blocks <= page_limit
     | Admit_child _ -> can_admit t
     | Retry_child -> can_retry t
+    | Reuse_child_draft -> can_reuse_child_draft t
     | Observe_visible_range _ | Observe_bottom _ | Request_bottom
     | Load_failed _ | Append_failed _
     | Edit_child_source _ | Edit_child _ | Set_child_task _ | Toggle_child_task _
@@ -1634,6 +1658,23 @@ struct
              && next.mode = Saving_child && next.child_error = None
              && next.child_capture == t.child_capture && same_outline t next
            | _ -> unchanged)
+        | Reuse_child_draft ->
+          if can_reuse_child_draft t
+          then
+            effects = []
+            && next.mode = Reading
+            && next.pending = None
+            && next.child_error = None
+            && Option.equal
+                 (fun before after ->
+                    Journal_capture.source before = Journal_capture.source after
+                    && Journal_capture.phase after = Journal_capture.Editing
+                    && not (Journal_capture.retry_identity_locked after)
+                    && not (after == before))
+                 t.child_capture
+                 next.child_capture
+            && same_outline t next
+          else unchanged
         | Edit_child_source source ->
           effects = []
           && (if can_change_text t
@@ -1772,6 +1813,7 @@ struct
           | Block { bot_reply = None; _ } | More _ -> None)
         current_rows.values
     in
+    let reuse = if can_reuse_child_draft t then [ return Reuse_child_draft ] else [] in
     let inputs =
       [ window
       ; map (generated_edit t) (int_bound 999_999)
@@ -1779,6 +1821,7 @@ struct
       ; return (Set_child_task Default_status)
       ; return (Toggle_child_task Default_status)
       ]
+      @ reuse
     in
     QCheck.make ~print:show_input_event (oneof (inputs @ fixed bot_toggles @ fixed reads @ completions @ composer))
 end

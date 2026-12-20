@@ -120,6 +120,7 @@ type input_event =
   | Clear_attachments
   | Save_requested of save
   | Retry_requested
+  | Reuse_interrupted
   | Lock_for_retry
   | Release_rejected_attempt
   | Begin_submission
@@ -226,6 +227,15 @@ let clear_empty_share t =
 
 let can_save t =
   t.phase = Editing && t.submitted_source=None && ((not (source_is_blank (source t))) || t.pending_attachments <> [])
+;;
+
+let can_reuse_interrupted t =
+  t.retry_identity_locked
+  && Option.is_none t.pending
+  && Option.is_none t.submitted_source
+  && match t.phase with
+     | Failed _ -> true
+     | Editing | Saving -> false
 ;;
 
 let replace_attempt t =
@@ -401,6 +411,14 @@ let step t event =
      | Failed _, Some request ->
        { next = { t with phase = Saving }; effects = [ Submit_capture request ] }
      | _ -> state t)
+  | Reuse_interrupted when can_reuse_interrupted t ->
+    state
+      { t with
+        phase = Editing
+      ; retry_identity_locked = false
+      ; retained_chain = None
+      }
+  | Reuse_interrupted -> state t
   | Lock_for_retry -> state { t with retry_identity_locked = true }
   | Release_rejected_attempt -> state (release_attempt t)
   | Begin_submission -> state (begin_attempt t)
@@ -446,6 +464,7 @@ let show_input_event = function
   | Clear_attachments -> "Clear_attachments"
   | Save_requested _ -> "Save_requested"
   | Retry_requested -> "Retry_requested"
+  | Reuse_interrupted -> "Reuse_interrupted"
   | Lock_for_retry -> "Lock_for_retry"
   | Release_rejected_attempt -> "Release_rejected_attempt"
   | Begin_submission -> "Begin_submission"
@@ -508,6 +527,7 @@ module Test : Stm_spec.TEST
     | Begin_submission -> can_save t
     | Await_confirmation | Finish_submission -> Option.is_some t.submitted_source
     | Lock_for_retry -> t.phase = Editing && not t.retry_identity_locked
+    | Reuse_interrupted -> can_reuse_interrupted t
     | Release_rejected_attempt -> t.retry_identity_locked
     | _ -> true
   ;;
@@ -672,6 +692,17 @@ module Test : Stm_spec.TEST
        | Failed _, Some request ->
          effects = [ Submit_capture request ] && same_state { before with phase = Saving } next
        | _ -> unchanged)
+    | Reuse_interrupted ->
+      if can_reuse_interrupted before
+      then
+        effects = []
+        && only
+             { before with
+               phase = Editing
+             ; retry_identity_locked = false
+             ; retained_chain = None
+             }
+      else unchanged
     | Lock_for_retry -> only { before with retry_identity_locked = true }
     | Release_rejected_attempt -> released before.pending_attachments before.bot_page
     | Begin_submission -> effects = [] && submitted before.pending
@@ -767,6 +798,7 @@ module Test : Stm_spec.TEST
         ; Save_requested save
         ; Begin_submission
         ; Lock_for_retry
+        ; Reuse_interrupted
         ; Release_rejected_attempt
         ; Await_confirmation
         ; Finish_submission

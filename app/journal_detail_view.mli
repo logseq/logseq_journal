@@ -16,6 +16,7 @@ type props =
   ; render_title : string -> Journal_model.Title.t
   ; status_name : Journal_model.task_state -> string
   ; platform : string
+  ; composer_open : bool
   }
 
 type action =

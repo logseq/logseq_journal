@@ -140,6 +140,7 @@ module Root_navigation : sig
     | Capture_opened
     | Capture_closed
     | Capture_discarded
+    | Capture_reused
     | Capture_picker_requested of Journal_asset_import.source
     | Capture_asset_picked of Journal_asset_import.staged * int option
     | Capture_assets_picked of
@@ -204,3 +205,50 @@ module Root_navigation : sig
      and type init_error = init_error
      and type transition = transition
 end
+
+(** Resolve a runtime waiting response using the owning chain's recovery
+    status. Scheduled recovery stays waiting; paused and unscheduled waits
+    become actionable same-identity failures. *)
+val resolve_waiting_response
+  :  recovery_status:
+       Journal_graph_mutation_confirmation.Pure_insertion.recovery_status option
+  -> Journal_graph_runtime.response
+  -> Journal_graph_runtime.response
+
+(** Apply the routes transition for a resolved child recovery response. *)
+val apply_child_composer_response
+  :  Journal_routes.t
+  -> Journal_graph_runtime.response
+  -> Journal_routes.t
+
+(** Failed Capture waiting for automatic recovery without a live runtime chain.
+    Paused chains are excluded. *)
+val resumable_capture
+  :  runtime:Journal_graph_runtime.t
+  -> Journal_capture.t
+  -> Journal_graph_projection.capture option
+
+(** Failed retained child submissions eligible for automatic recovery without a
+    live runtime chain. Paused chains are excluded. *)
+val resumable_children
+  :  runtime:Journal_graph_runtime.t
+  -> Journal_routes.t
+  -> ( Journal_graph_projection.create_child
+     * Journal_graph_mutation_confirmation.Pure_insertion.t )
+     Rrbvec.t
+
+(** Production Capture Composer props for the current recovery state. *)
+val capture_composer_props
+  :  enabled:bool
+  -> bots:(Journal_composer_view.bot_page Rrbvec.t, string) result option
+  -> camera:bool option
+  -> Root_navigation.t
+  -> Journal_composer_view.props option
+
+(** Production Append Composer props for the current recovery state. *)
+val append_composer_props
+  :  enabled:bool
+  -> composer_error:string option
+  -> camera:bool option
+  -> Journal_routes.t
+  -> Journal_composer_view.props option

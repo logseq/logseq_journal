@@ -184,10 +184,17 @@ let update_database db checkpoint =
 
 let read_path path =
   try
-    let db = Sqlite3.db_open ~mode:`READONLY path in
+    let db = Sqlite3.db_open ~mode:`NO_CREATE path in
     Fun.protect
-      ~finally:(fun () -> (if not (Sqlite3.db_close db) then Printf.eprintf "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n%!" ))
-      (fun () -> read_database db)
+      ~finally:(fun () ->
+        if not (Sqlite3.db_close db)
+        then
+          Printf.eprintf
+            "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n%!")
+      (fun () ->
+         match rc_result db (Sqlite3.exec db "PRAGMA query_only = ON") with
+         | Error _ as error -> error
+         | Ok () -> read_database db)
   with
   | exn -> Error (Printexc.to_string exn)
 ;;

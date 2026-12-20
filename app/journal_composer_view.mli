@@ -11,12 +11,16 @@ type props =
   ; error : string option
   ; assets : assets option
   ; bots : (bot_page Rrbvec.t, string) result option
+  ; retry : bool
+  ; reuse_draft : bool
   }
 
 type action =
   | Edit of Journal_view.Event.Payload.text_edit
   | Toggle_task of bool
   | Save
+  | Retry
+  | Reuse_draft
   | Close
   | Select_bot of bot_page option
   | Reload_bots

@@ -90,6 +90,7 @@ module Pure_insertion : sig
   type stage
   type t
   type recovery = private { mutation_id : string; round : int64; delay : float }
+  type recovery_status = Idle | Scheduled of recovery | Paused of string
 
   type config =
     | Create_child of
@@ -158,7 +159,16 @@ module Pure_insertion : sig
       rejection must reach the presentation and acknowledgement barrier before
       settlement. Each delayed retry emits one [Schedule_recovery] instruction
       before [Wait]. The host returns that token via [Recovery_elapsed] after
-      its timer. Tokens are process-local and replaced by a fresh retry round. *)
+      its timer. Tokens are process-local and replaced by a fresh retry round.
+      Delayed retries are bounded and capped at five seconds. Exhaustion enters
+      [Paused], leaves no timer armed, and keeps the same immutable intent for an
+      explicit [Retry_requested]. A wrong or missing canonical parent never
+      becomes accepted evidence: it enters canonical reread recovery instead. *)
+
+  (** Whether automatic recovery is idle, armed for a delay, or paused after
+      automatic attempts were exhausted. *)
+  val recovery_status : t -> recovery_status
+  val paused : t -> string option
 
   val command : t -> Journal_graph_projection.create_child
   val page : t -> Graph.page
