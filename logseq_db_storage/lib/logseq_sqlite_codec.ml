@@ -521,9 +521,10 @@ type transit_cache_entry =
   | Cached_value of Transit.value
   | Cached_tag of string
 
-type transit_reader = { mutable transit_cache : transit_cache_entry array }
+type transit_reader = { transit_cache : transit_cache_entry Dynarray.t }
 
 let transit_cache_digits = "0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ["
+let transit_cache_limit = let digits = String.length transit_cache_digits in digits * digits
 
 let transit_cache_index text =
   let digit char =
@@ -569,20 +570,22 @@ let transit_cacheable_token text =
 ;;
 
 let transit_remember reader entry =
-  reader.transit_cache <- Array.append reader.transit_cache [| entry |]
+  if Dynarray.length reader.transit_cache = transit_cache_limit
+  then Dynarray.clear reader.transit_cache;
+  Dynarray.add_last reader.transit_cache entry
 ;;
 
 let transit_cached reader text =
   let code = String.sub text 1 (String.length text - 1) in
   let index = transit_cache_index code in
-  if index < Array.length reader.transit_cache
-  then reader.transit_cache.(index)
+  if index < Dynarray.length reader.transit_cache
+  then Dynarray.get reader.transit_cache index
   else
     invalid_arg
       (Printf.sprintf
          "unknown Transit cache code %s at cache size %d"
          text
-         (Array.length reader.transit_cache))
+         (Dynarray.length reader.transit_cache))
 ;;
 
 let transit_primitive text = Transit.of_string (Yojson.Safe.to_string (`String text))
@@ -699,7 +702,7 @@ and transit_map_values = function
 
 let transit_of_string content =
   try
-    let reader = { transit_cache = [||] } in
+    let reader = { transit_cache = Dynarray.create () } in
     Ok (transit_of_yojson reader (Yojson.Safe.from_string content))
   with
   | Transit.Decode_error message -> Error (Malformed_transit message)
