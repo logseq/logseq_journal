@@ -2519,6 +2519,63 @@ let applied_receipt_survives_reopen () =
 
 module Codec = Logseq_db_storage.Logseq_sqlite_codec
 
+let transit_cache_uses_utf16_length_for_short_tokens () =
+  let module J = Transit_core.Json in
+  let decode content = Codec.decode_transit content |> Result.get_ok in
+  let check label content expected =
+    T.require (decode content = expected) "%s decoded the wrong cache entry" label
+  in
+  (* Exact Transit JS 0.8.874 writer("json") fixtures. *)
+  check
+    "keyword boundary"
+    {|["~:中","~:中","~:abc","^0"]|}
+    (J.Array [ J.Keyword "中"; J.Keyword "中"; J.Keyword "abc"; J.Keyword "abc" ]);
+  check
+    "keyword control"
+    {|["~:abc","^0"]|}
+    (J.Array [ J.Keyword "abc"; J.Keyword "abc" ]);
+  check
+    "symbol boundary"
+    {|["~$中","~$中","~$abc","^0"]|}
+    (J.Array [ J.Symbol "中"; J.Symbol "中"; J.Symbol "abc"; J.Symbol "abc" ]);
+  check
+    "map key boundary"
+    {|[["^ ","😀",1,"abcd",2],["^ ","^0",3]]|}
+    (J.Array
+       [ J.Map [ J.String "😀", J.Int 1; J.String "abcd", J.Int 2 ]
+       ; J.Map [ J.String "abcd", J.Int 3 ]
+       ]);
+  check
+    "map key CJK boundary"
+    {|[["^ ","中文",1],["^ ","abcd",2],["^ ","^0",3]]|}
+    (J.Array
+       [ J.Map [ J.String "中文", J.Int 1 ]
+       ; J.Map [ J.String "abcd", J.Int 2 ]
+       ; J.Map [ J.String "abcd", J.Int 3 ]
+       ]);
+  check
+    "non-BMP keyword counts UTF-16 units"
+    {|["~:😀","^0"]|}
+    (J.Array [ J.Keyword "😀"; J.Keyword "😀" ]);
+  check
+    "set tag"
+    {|[["~#set",[1]],["^0",[2]]]|}
+    (J.Array [ J.Set [ J.Int 1 ]; J.Set [ J.Int 2 ] ]);
+  check
+    "list tag"
+    {|[["~#list",[1]],["^0",[2]]]|}
+    (J.Array [ J.List [ J.Int 1 ]; J.List [ J.Int 2 ] ]);
+  (* Synthetic valid Transit fixture exercising the array tag length gate. *)
+  check
+    "synthetic array tag boundary"
+    {|[["~#中",[1]],["~#abc",[2]],["^0",[3]]]|}
+    (J.Array
+       [ J.Tagged ("中", J.Array [ J.Int 1 ])
+       ; J.Tagged ("abc", J.Array [ J.Int 2 ])
+       ; J.Tagged ("abc", J.Array [ J.Int 3 ])
+       ])
+;;
+
 let legacy_storage_payloads_roundtrip () =
   let root_content =
     {|{"~:schema":{"~:block/title":{"~:db/valueType":"~:db.type/string"}},"~:max-eid":42,"~:max-tx":536870913,"~:eavt":"10","~:aevt":"11","~:avet":"12","~:duplicate-datoms":[],"~:max-addr":21,"~:branching-factor":32,"~:ref-type":"~:weak","~:index-order-version":1}|}
@@ -3805,7 +3862,13 @@ let storage_open_preserves_codec_cause content expected_reason () =
 let () =
   Alcotest.run
     "logseq_overlay_db storage"
-    [ ( "storage error causes"
+    [ ( "transit codec cache"
+      , [ Alcotest.test_case
+            "short Unicode tokens use UTF-16 cache eligibility"
+            `Quick
+            transit_cache_uses_utf16_length_for_short_tokens
+        ] )
+    ; ( "storage error causes"
       , [ Alcotest.test_case "codec structural cause" `Quick codec_preserves_structural_cause
         ; Alcotest.test_case "rollback retains primary cause" `Quick storage_rollback_retains_primary
         ; Alcotest.test_case "related diagnostic validates and bounds input" `Quick related_diagnostic_validation

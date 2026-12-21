@@ -547,8 +547,23 @@ let transit_cache_reference text =
   String.length text > 1 && Char.equal text.[0] '^' && not (String.equal text "^ ")
 ;;
 
+let transit_utf16_length_exceeds_three text =
+  let rec loop index units =
+    if units > 3
+    then true
+    else if index >= String.length text
+    then false
+    else (
+      let decoded = String.get_utf_8_uchar text index in
+      let scalar = Uchar.utf_decode_uchar decoded in
+      let width = if Uchar.to_int scalar > 0xFFFF then 2 else 1 in
+      loop (index + Uchar.utf_decode_length decoded) (units + width))
+  in
+  loop 0 0
+;;
+
 let transit_cacheable_token text =
-  String.length text > 3
+  transit_utf16_length_exceeds_three text
   && Char.equal text.[0] '~'
   && (Char.equal text.[1] ':' || Char.equal text.[1] '$')
 ;;
@@ -592,7 +607,8 @@ let transit_map_key reader text =
     | Cached_tag tag -> Transit.String tag)
   else (
     let value = transit_primitive text in
-    if String.length text > 3 then transit_remember reader (Cached_value value);
+    if transit_utf16_length_exceeds_three text
+    then transit_remember reader (Cached_value value);
     value)
 ;;
 
@@ -608,7 +624,8 @@ let transit_array_head reader text =
     | Cached_value value -> Array_value value)
   else if String.length text > 2 && String.sub text 0 2 = "~#"
   then (
-    if String.length text > 3 then transit_remember reader (Cached_tag text);
+    if transit_utf16_length_exceeds_three text
+    then transit_remember reader (Cached_tag text);
     Array_tag text)
   else Array_value (transit_string_value reader text)
 ;;
