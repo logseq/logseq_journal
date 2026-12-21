@@ -2576,6 +2576,27 @@ let transit_cache_uses_utf16_length_for_short_tokens () =
        ])
 ;;
 
+let transit_cache_rolls_over_after_digit_alphabet_capacity () =
+  let module J = Transit_core.Json in
+  let keyword index = Printf.sprintf "k%04d" index in
+  let check label count tail expected_tail =
+    let token text = Printf.sprintf {|"%s"|} text in
+    let tokens =
+      List.init count (fun index -> token ("~:" ^ keyword index)) @ List.map token tail
+    in
+    let decoded = Codec.decode_transit ("[" ^ String.concat "," tokens ^ "]") |> Result.get_ok in
+    let expected =
+      J.Array
+        (List.init count (fun index -> J.Keyword (keyword index))
+         @ List.map (fun index -> J.Keyword (keyword index)) expected_tail)
+    in
+    T.require (decoded = expected) "%s decoded the wrong cache entries" label
+  in
+  check "exact capacity emits a literal" 1936 [ "~:k1935" ] [ 1935 ];
+  check "first rollover slot" 1937 [ "^0" ] [ 1936 ];
+  check "first two rollover slots" 1938 [ "^1"; "^0" ] [ 1937; 1936 ]
+;;
+
 let legacy_storage_payloads_roundtrip () =
   let root_content =
     {|{"~:schema":{"~:block/title":{"~:db/valueType":"~:db.type/string"}},"~:max-eid":42,"~:max-tx":536870913,"~:eavt":"10","~:aevt":"11","~:avet":"12","~:duplicate-datoms":[],"~:max-addr":21,"~:branching-factor":32,"~:ref-type":"~:weak","~:index-order-version":1}|}
@@ -3867,6 +3888,10 @@ let () =
             "short Unicode tokens use UTF-16 cache eligibility"
             `Quick
             transit_cache_uses_utf16_length_for_short_tokens
+        ; Alcotest.test_case
+            "cache rolls over after digit alphabet capacity"
+            `Quick
+            transit_cache_rolls_over_after_digit_alphabet_capacity
         ] )
     ; ( "storage error causes"
       , [ Alcotest.test_case "codec structural cause" `Quick codec_preserves_structural_cause
