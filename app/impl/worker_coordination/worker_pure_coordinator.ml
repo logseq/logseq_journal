@@ -2508,6 +2508,24 @@ let asset_updates ~previous facts =
   |> Rrbvec.map fst
 ;;
 
+let terminal_upload notice=match Worker.asset_notice_data notice with
+  | Logseq_db_worker_lui.Logseq_db_worker_lui_service.Upload_status
+      {status=(Uploaded|Cancelled);_}->true
+  | _->false
+;;
+let trim_session_assets values=
+  if List.length values<=256 then values else
+  let rec drop_oldest_terminal prefix=function
+    | []->None
+    | (notice,_) as value::rest->
+      (match drop_oldest_terminal(value::prefix)rest with
+       | Some remaining->Some remaining
+       | None when terminal_upload notice->Some(List.rev_append prefix rest)
+       | None->None) in
+  match drop_oldest_terminal[]values with
+  | Some remaining->List.take 256 remaining
+  | None->List.take 256 values
+;;
 let retain_asset_notice state notice sequence =
   let session=Worker.asset_notice_session notice in
   if validate_session state session<>Ok() then unchanged state else
@@ -2535,7 +2553,7 @@ let retain_asset_notice state notice sequence =
     let previous=Option.value(Graphs.find_opt graph state.facts.session_assets)~default:[]
       |> List.filter(fun(old,_)->Worker.equal_session session(Worker.asset_notice_session old)) in
     (match replace previous with None->unchanged state|Some values->
-      changed {state with facts={state.facts with session_assets=Graphs.add graph(List.take 256 values)state.facts.session_assets}}[])
+      changed {state with facts={state.facts with session_assets=Graphs.add graph(trim_session_assets values)state.facts.session_assets}}[])
 ;;
 
 let matching_host_attempt state id attempt =
