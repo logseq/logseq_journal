@@ -320,9 +320,11 @@ let burst_assets terminal () =
 let dirty_demand pressured () =
   let s, ins = refresh P.empty in
   let s, ins = P.step s (Roots_loaded (read Favorites ins, [ uuid 1 ], None)) in
-  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 2 ], Some cursor)) in
+  let old_assets = read Favorites ins in
+  let s, ins = P.step s (Assets_loaded (old_assets, [ asset 2 ], Some cursor)) in
   let consumer, _ = demand ins in
   let s, _ = if pressured then P.step s (Backpressure consumer) else s, [] in
+  let retired = P.completed_deferred_reads s Resync in
   let s, ins = changed s in
   check
     (List.exists
@@ -331,10 +333,38 @@ let dirty_demand pressured () =
          | _ -> false)
        ins)
     "invalidation releases superseded staged ownership";
-  let _, follow = if pressured then s, ins else P.step s (Demand_accepted consumer) in
   check
-    (read_count follow = 1 && first_root (read Favorites follow))
-    "old demand ack/backpressure cannot continue a global stale assets cursor"
+    (read_count ins = 1 && first_root (read Favorites ins))
+    "Resync while Awaiting must immediately issue one fresh root read without demand feedback";
+  check
+    (not
+       (List.exists
+          (function
+            | P.Demand _ -> true
+            | _ -> false)
+          ins))
+    "Resync must not emit or reuse the superseded demand";
+  check
+    (List.exists
+       (fun (d : _ P.read_dependency) -> d.after_demand = Some consumer)
+       retired
+     && not
+          (List.exists
+             (fun (d : _ P.read_dependency) -> d.after_demand = Some consumer)
+             (P.read_dependencies s)))
+    "Resync must retire the released demand's deferred dependency";
+  let late, late_ins = P.step s (Demand_accepted consumer) in
+  let late_backpressure, backpressure_ins = P.step s (Backpressure consumer) in
+  let late_source, source_ins = P.step s (Assets_loaded (old_assets, [ asset 9 ], None)) in
+  check
+    (late_ins = [] && backpressure_ins = [] && source_ins = []
+     && P.progress late Favorites = Enumerating
+     && P.progress late_backpressure Favorites = Enumerating
+     && P.progress late_source Favorites = Enumerating
+     && P.read_dependencies late = P.read_dependencies s
+     && P.read_dependencies late_backpressure = P.read_dependencies s
+     && P.read_dependencies late_source = P.read_dependencies s)
+    "late feedback or completion for the superseded owner cannot continue the scan"
 ;;
 
 let committed_and_finished () =
@@ -534,6 +564,30 @@ let completed_favorites () =
   let consumer, _ = demand ins in
   let s, _ = P.step s (Demand_accepted consumer) in
   s, consumer
+;;
+
+let awaiting_resync_preserves_committed () =
+  let s, committed = completed_favorites () in
+  let s, ins = P.step s (Roots_changed [ uuid 1 ]) in
+  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 3 ], None)) in
+  let staged, _ = demand ins in
+  let s, ins = changed s in
+  check
+    (List.mem (P.Release staged) ins
+     && not (List.mem (P.Release committed) ins)
+     && read_count ins = 1
+     && first_root (read Favorites ins))
+    "Resync while Awaiting must replace only staged demand and reread roots";
+  check ((P.offline s Favorites).total = 1)
+    "committed ownership must survive while replacement enumerates";
+  let s, ins = P.step s (Roots_loaded (read Favorites ins, [ uuid 1 ], None)) in
+  let s, ins = P.step s (Assets_loaded (read Favorites ins, [ asset 4 ], None)) in
+  let fresh, _ = demand ins in
+  let s, ins = P.step s (Demand_accepted fresh) in
+  check
+    (List.mem (P.Release committed) ins
+     && (P.offline s Favorites).total = 1)
+    "fresh enumeration releases replaced committed ownership on completion"
 ;;
 
 let unrelated_roots () =
@@ -1768,6 +1822,7 @@ let () =
     ; "F2 superseded read failure", burst_assets false
     ; "F2 awaiting dirty demand", dirty_demand false
     ; "F2 pressured dirty demand", dirty_demand true
+    ; "F2 awaiting resync preserves committed ownership", awaiting_resync_preserves_committed
     ; "F2 finished and committed ownership", committed_and_finished
     ; "F2 config scope and disabled recent", config_and_disabled
     ; "F2 adapter same-config request ownership", runtime_same_configuration
