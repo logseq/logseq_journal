@@ -166,7 +166,7 @@ let rec internal_source = function
 ;;
 
 let datetime_source ~localtime unix_ms =
-  let (tm : Unix.tm) = localtime (Int64.to_float unix_ms /. 1000.) in
+  let (tm : Unix.tm) = localtime (Journal_time.localtime_seconds unix_ms) in
   Printf.sprintf "%04d-%02d-%02d %02d:%02d"
     (tm.tm_year+1900) (tm.tm_mon+1) tm.tm_mday tm.tm_hour tm.tm_min
 ;;

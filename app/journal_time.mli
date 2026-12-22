@@ -6,6 +6,10 @@ val create
   -> local_minute_of_day:int
   -> (t, string) result
 
+val localtime_seconds : int64 -> float
+(** Use the same whole second for capturing and looking up local time.
+    Round down even for instants before the Unix epoch. *)
+
 val of_instant_unix_ms_with
   :  localtime:(float -> Unix.tm)
   -> instant_unix_ms:int64
