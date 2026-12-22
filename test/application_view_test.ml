@@ -720,6 +720,15 @@ let run_favorites_native_visibility
     | None -> None) in
   let durable_case=match durable_status with Some _->durable_status|None->durable_delete in
   let edit_pending=List.mem capture_case[Some `Edit_pending;Some `Reopen_pending]in
+  let multi_graph = capture_case = Some `Multigraph_shutdown in
+  let shutdown_capture =
+    List.mem capture_case [ Some `Shutdown_imports; Some `Shutdown_filter ]
+  in
+  let shutdown_detail =
+    List.mem detail_capture
+      [ Some "shutdown-imports"; Some "shutdown-reply"; Some "shutdown-refusal"; Some "shutdown-mixed";
+        Some "shutdown-resync" ]
+  in
   let delete_writes = Atomic.make 0 in
   let delete_release = Atomic.make false in
   let delete_notices = ref 0 in
@@ -820,12 +829,24 @@ let run_favorites_native_visibility
   let import_probed = Atomic.make false in
   let staged_paths = ref [] in
   let durable_paths = Atomic.make [] in
+  let resync_armed = Atomic.make false in
+  let resync_emitted = Atomic.make 0 in
+  let graph_info_queries = Atomic.make 0 in
   let detail_captures = Atomic.make [] in
   let child_attempts = Atomic.make 0 in
   let child_release =
     Atomic.make
       (not (List.mem detail_capture [ Some "duplicate"; Some "offscreen-attachments" ]))
   in
+  let child_reply_release =
+    Atomic.make (not (List.mem detail_capture [ Some "shutdown-reply"; Some "shutdown-mixed" ]))
+  in
+  let capture_reply_release = Atomic.make (not shutdown_capture) in
+  let multi_b_reply_release = Atomic.make (not multi_graph) in
+  let multi_host_requested = Atomic.make false in
+  let multi_selected_b = Atomic.make false in
+  let multi_b_admitted = Atomic.make false in
+  let multi_import_events = Atomic.make [] in
   let import_targets = Atomic.make [] in
   let scope : Service.asset_scope =
     { account =
@@ -895,7 +916,9 @@ let run_favorites_native_visibility
     { block =
         { uuid = List.nth roots n
         ; title =
-            (if n=0 && Atomic.get detail_observed_title then "Observed root updated"
+            (if multi_graph && Atomic.get multi_selected_b
+             then Printf.sprintf "Graph B timeline fixture %d" n
+             else if n=0 && Atomic.get detail_observed_title then "Observed root updated"
              else if n = 1 && Atomic.get updated_block
              then "Updated covered row"
              else Printf.sprintf "Timeline fixture %d" n)
@@ -999,7 +1022,14 @@ let run_favorites_native_visibility
         ; catalog = (if List.mem capture_case[Some `Closed_failed_import;Some `Reopen_pending]then
             [({graph_id=uuid 900;name="Unknown Import synthetic graph";
               schema={major=65;minor=33;exact=true};encrypted=false}:Service.graph)] else [])
-    ; resident_graphs=[];resident_scopes=[]
+            @ (if multi_graph then
+                 [({graph_id=uuid 900;name="Synthetic graph A";
+                    schema={major=65;minor=33;exact=true};encrypted=false}:Service.graph);
+                  ({graph_id=uuid 901;name="Synthetic graph B";
+                    schema={major=65;minor=33;exact=true};encrypted=false}:Service.graph)]
+               else [])
+    ; resident_graphs=(if multi_graph then [uuid 900] else [])
+    ; resident_scopes=(if multi_graph then [scope] else [])
         ; selected_graph = Some (uuid 900)
         ; applied_server_t = Some (server_cursor_of_int 0)
         ; unlock = Logseq_sync_pure_reducer.Core.Unlock_inactive
@@ -1069,8 +1099,11 @@ let run_favorites_native_visibility
         account_generation=1;graph_generation=generation;presentation_generation=presentation}}} in
     let owner:Service.timeline_scope={startup={account_generation=1;presentation_generation=presentation};
       graph_id=scope.graph_id;graph_generation=generation} in
-    let extra=durable_status=Some `Background_ack in
-    let selected_scope=if Atomic.get status_away then status_other_scope else scope in
+    let extra=durable_status=Some `Background_ack || (multi_graph && Atomic.get multi_b_admitted) in
+    let selected_scope =
+      if multi_graph then
+        (if Atomic.get multi_selected_b then status_other_scope else scope)
+      else if Atomic.get status_away then status_other_scope else scope in
     let owner=if extra then {owner with graph_id=selected_scope.graph_id;graph_generation=selected_scope.graph_generation}else owner in
     let extra_state={state with snapshot={state.snapshot with selected_graph=Some status_other_scope.graph_id;
       startup={state.snapshot.startup with graph_generation=2}}}in
@@ -1321,7 +1354,8 @@ let run_favorites_native_visibility
                         status_definitions)
                    statuses)
             | Read.Graph_info ->
-              (Ok(F.graph_info ~graph_uuid:(uuid 900) ~graph_name:("Fixture") ~schema:({ major = 65; minor = 33 }) ~admission_facts:([]) ~journal_title_format:(None) ~limits:({ response_budget_bytes = Worker_pure_data.maximum_response_bytes
+              Atomic.incr graph_info_queries;
+              (Ok(F.graph_info ~graph_uuid:(if multi_graph && Atomic.get multi_selected_b then uuid 901 else uuid 900) ~graph_name:("Fixture") ~schema:({ major = 65; minor = 33 }) ~admission_facts:([]) ~journal_title_format:(None) ~limits:({ response_budget_bytes = Worker_pure_data.maximum_response_bytes
                     ; outbox_max_records = 4096
                     ; outbox_max_bytes = 8388608
                     ; change_max_items = 4096
@@ -1684,6 +1718,9 @@ let run_favorites_native_visibility
           if original.input<>input || original.prepared<>Some prepared then Error "Source fixture rejected changed original proof" else (
             Atomic.incr source_acks;Atomic.set source_reviewed true;
             Ok(Service.Coordination_import_input_acknowledged{registration;owner;request_id}))
+        | Coordination_prepare_host_change _ when multi_graph ->
+          Atomic.set multi_host_requested true;
+          host_fixture context request
         | Coordination_prepare_host_change _ | Coordination_apply_host_change _ | Coordination_confirm_host_change _ ->host_fixture context request
         | Coordination_finalize_asset_demand _ | Coordination_finalize_observation _ | Coordination_quiesce_writers _ | Coordination_recover_import_inputs _ | Coordination_confirm_import_input _ | Coordination_acknowledge_import_input _ | Coordination_asset_demand _ | Coordination_release_asset_demand _ -> Error "Unused typed asset fixture command"
         | Register_coordination registration ->
@@ -1718,6 +1755,8 @@ let run_favorites_native_visibility
         | Coordination_recover_mutations _ | Coordination_acknowledge_mutation _ -> Error "Unused durable coordination fixture"
         | Service.Inspect_local_copy _ | Service.Delete_local_copy _ -> Error "Unused fixture local-copy query"
         | Service.Get_timeline_unread _ -> Ok (Service.Timeline_unread Rrbvec.empty)
+        | Service.Get_graph_state_at s when multi_graph ->
+          Ok (Service.Graph_state { generation = s.graph_generation; graph_id = Some s.graph_id; phase = Graph_open; error = None })
         | Service.Get_graph_state | Get_graph_state_at _ ->
           Option.iter(fun registration->W.Request_context.emit context
             ~topic:(Journal_worker_ids.Worker.Push_topic.of_int 7)
@@ -1774,10 +1813,12 @@ let run_favorites_native_visibility
                 {generation=Atomic.get graph_generation;graph_id=Some(uuid 900);
                  phase=Graph_open;error=None});
           let closed=capture_case=Some `Reopen_pending && Atomic.get host_closed in
-          let focused=if durable_status=Some `Background_ack && Atomic.get status_away then status_other_scope else scope in
+          let focused=
+            if multi_graph then (if Atomic.get multi_selected_b then status_other_scope else scope)
+            else if durable_status=Some `Background_ack && Atomic.get status_away then status_other_scope else scope in
           Ok
             (Service.Graph_state
-               { generation = (if durable_status=Some `Background_ack then focused.graph_generation else Option.value (Atomic.get reported_graph_generation)
+               { generation = (if durable_status=Some `Background_ack || multi_graph then focused.graph_generation else Option.value (Atomic.get reported_graph_generation)
                    ~default:(if closed then manager.snapshot.startup.graph_generation else Atomic.get graph_generation))
                ; graph_id = (if closed then None else Some focused.graph_id)
                ; phase = (if closed then Graph_closed else Graph_open)
@@ -1823,6 +1864,32 @@ let run_favorites_native_visibility
                      resident_graphs = []; resident_scopes = [];
                      startup = { manager.snapshot.startup with awaiting_selection = true } } });
           Ok Service.Client_command_completed
+        | Client_command (Configure_resident_graphs _) when multi_graph ->
+          Ok Service.Client_command_completed
+        | Client_command (Focus_resident_graph id) when multi_graph ->
+          let selected_scope =
+            if G.Uuid.equal id status_other_scope.graph_id then status_other_scope else scope in
+          let next =
+            { manager with snapshot = { manager.snapshot with
+                selected_graph = Some id;
+                resident_graphs = [ scope.graph_id; status_other_scope.graph_id ];
+                resident_scopes = [ scope; status_other_scope ];
+                startup = { manager.snapshot.startup with
+                    graph_generation = selected_scope.graph_generation } } } in
+          Atomic.set multi_selected_b (G.Uuid.equal id status_other_scope.graph_id);
+          Atomic.set multi_b_admitted true;
+          W.Request_context.emit context ~topic:Service.manager_topic
+            (Service.Client_state_changed next);
+          W.Request_context.emit context ~topic:Service.graph_state_topic
+            (Service.Graph_state_changed
+               { generation = selected_scope.graph_generation; graph_id = Some id;
+                 phase = Graph_open; error = None });
+          Option.iter (fun registration -> W.Request_context.emit context
+            ~topic:(Journal_worker_ids.Worker.Push_topic.of_int 7)
+            (Service.Coordination_updates [ Service.Coordination_snapshot
+                (coordination_baseline registration) ]))
+            (Atomic.get coordination_registration);
+          Ok Service.Client_command_completed
         | Client_command _ | Asset_command _ | Asset_command_at _ -> Ok Service.Client_command_completed
         | Acquire_asset_file _ | Acquire_imported_file _ -> Ok (Service.Asset_file None)
         | Coordination_import input
@@ -1830,18 +1897,34 @@ let run_favorites_native_visibility
           let graph_generation=input.owner.graph_generation and source=input.source in
           Atomic.set import_targets (Atomic.get import_targets @ [ source.target ]);
           Atomic.set imports_entered (Atomic.get imports_entered @ [ source.title ]);
+          if multi_graph then
+            Atomic.set multi_import_events
+              (Atomic.get multi_import_events @ [ G.Uuid.to_string input.owner.graph_id, source.title ]);
           if source.title = "First attachment" then
             while not (Atomic.get import_release) do
+              if
+                detail_capture = Some "shutdown-resync"
+                && Atomic.compare_and_set resync_armed true false
+              then (
+                W.Request_context.emit context
+                  ~topic:Service.invalidation_topic
+                  (Service.Graph_pushes
+                     [ scope
+                     , Worker_pure_data.Resync_required
+                         { generation = "g"; reason = "history gap" } ]);
+                Atomic.incr resync_emitted);
               Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
             done;
-          if source.title = "Second attachment" && detail_capture = Some "shutdown-imports" then (
+          if source.title = "Second attachment"
+             && (shutdown_detail || shutdown_capture || multi_graph) then (
             Atomic.set import_second_entered true;
             while not (Atomic.get import_second_release) do
               Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
             done);
           if source.title = "First attachment"
              && detail_capture <> Some "selection-error"
-             && detail_capture <> Some "shutdown-imports"
+             && not shutdown_detail
+             && not shutdown_capture && not multi_graph
             && ((not
                    (List.mem
                       detail_capture
@@ -1872,7 +1955,7 @@ let run_favorites_native_visibility
               (Service.Coordination_imported{registration=input.registration;owner=input.owner;request_id=input.request_id;result=Ok
                     { operation = source.operation
                     ; graph_generation
-                    ; scope={scope with graph_generation}
+                    ; scope={scope with graph_id = input.owner.graph_id; graph_generation}
                     ; target = source.target
                     ; asset
                     ; file_type = source.file_type
@@ -1929,7 +2012,7 @@ let run_favorites_native_visibility
                 ~binding:{user_id="fixture";managed_sync_origin="https://example.invalid"} in
               let recovered=Result.get_ok(Drafts.load store) in
               let locked=List.exists(fun(draft:Drafts.draft)->
-                draft.graph=G.Uuid.to_string scope.graph_id
+                draft.graph=G.Uuid.to_string source.owner.graph_id
                 && Journal_capture.retry_identity_locked draft.capture
                 && not(Journal_capture.can_save draft.capture))recovered in
               List.iter(fun(draft:Drafts.draft)->
@@ -1943,6 +2026,10 @@ let run_favorites_native_visibility
               Alcotest.(check bool) "canonical Web page differs from candidate" true (candidate<>captured.uuid);
               Atomic.set capture_page(Some captured);
               Atomic.set capture_root(Some{uuid=root.block_id;title=root.title;children=[]});
+              if multi_graph && Atomic.get multi_b_admitted then
+                while not (Atomic.get multi_b_reply_release) do
+                  Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
+                done;
               committed (mutation_id)
 
             |Wire.Mutation_intent intent->(match Wire.mutation_command intent with
@@ -1984,7 +2071,13 @@ let run_favorites_native_visibility
               while not (Atomic.get child_release) do
                 Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
               done;
-              if detail_capture = Some "failure" && Atomic.get child_attempts = 1
+              if List.mem detail_capture [ Some "shutdown-reply"; Some "shutdown-mixed" ] then (
+                Atomic.set detail_captures (Atomic.get detail_captures @ [ parent, root ]);
+                while not (Atomic.get child_reply_release) do
+                  Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
+                done;
+                committed (mutation_id))
+              else if detail_capture = Some "failure" && Atomic.get child_attempts = 1
               then
                 rejected (Invalid_request) ("Fixture child write failed")
               else (
@@ -1998,6 +2091,10 @@ let run_favorites_native_visibility
                 (G.Uuid.to_string page.uuid)
                 (G.Uuid.to_string parent);
               Atomic.set capture_root (Some root);
+              if shutdown_capture then
+                while not (Atomic.get capture_reply_release) do
+                  Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
+                done;
               committed (mutation_id)
             | _ -> rejected Unsupported_semantics "Unused fixture command")
             |Wire.Append_intent _->rejected Unsupported_semantics "Unused fixture Append"
@@ -2144,6 +2241,52 @@ let run_favorites_native_visibility
     done;
     Alcotest.(check bool) label true (predicate ())
   in
+  let prepare_to_terminate_packet () =
+    let packet = Bytes.make 32 '\000' in
+    Bytes.blit_string "LJP2" 0 packet 0 4;
+    Bytes.set_uint16_le packet 4 2;
+    Bytes.set_uint16_le packet 6 12;
+    packet
+  in
+  let prepare_detail_shutdown () =
+    Atomic.set import_second_release false;
+    hooks.platform_event (Bytes.to_string (prepare_to_terminate_packet ()));
+    ignore (hooks.pump () |> consume)
+  in
+  let open_detail_row () =
+    let detail_list =
+      Hashtbl.fold
+        (fun id values found ->
+           match found, List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
+           | None, Some (`String "journal-list"), Some (`String payload) ->
+             (try
+                if Yojson.Safe.Util.(Yojson.Safe.from_string payload |> member "style")
+                   = `String "detail"
+                then Some id else None
+              with _ -> None)
+           | found, _, _ -> found)
+        props None |> Option.get
+    in
+    let row_payload =
+      Yojson.Safe.to_string
+        (`Assoc
+            [ "key", `String "open"
+            ; "row", `String ("block:" ^ G.Uuid.to_string (uuid 2))
+            ])
+    in
+    let event =
+      Yojson.Safe.to_string
+        (`Assoc
+            [ "type", `String "row_event"
+            ; "payload", `String row_payload
+            ])
+    in
+    hooks.extension_event detail_list "event"
+      (Yojson.Safe.to_string
+         (`Assoc [ "id", `Int 1; "payload", `String event ]))
+    |> consume;
+    ignore (hooks.pump () |> consume)
+  in
   let load_all_favorites label =
     wait label (fun () -> Option.is_some (find "text" "Fixture 48"));
     if Option.is_none (find "text" "Fixture 64")
@@ -2194,6 +2337,9 @@ let run_favorites_native_visibility
       Atomic.set status_confirm_release true;
       Atomic.set status_more_release true;
       Atomic.set child_release true;
+      Atomic.set child_reply_release true;
+      Atomic.set capture_reply_release true;
+      Atomic.set multi_b_reply_release true;
       Atomic.set calendar_feed_release true;
       Atomic.set detail_wait_release true;
       Atomic.set import_release true;
@@ -3201,7 +3347,7 @@ let run_favorites_native_visibility
             if
               List.mem
                 scenario
-                [ "attachments"; "shutdown-imports"; "initial-status"; "attachment-only"; "offscreen-attachments"; "selection-error"; "picker-owner"; "retry-imports"; "attachment-limit"; "interrupted-imports" ]
+                [ "attachments"; "shutdown-imports"; "shutdown-reply"; "shutdown-refusal"; "shutdown-mixed"; "shutdown-resync"; "initial-status"; "attachment-only"; "offscreen-attachments"; "selection-error"; "picker-owner"; "retry-imports"; "attachment-limit"; "interrupted-imports" ]
             then (
               dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Files")));
               let adapter, request =
@@ -3370,6 +3516,43 @@ let run_favorites_native_visibility
                then "First attachment"
                else "Detail child 中文\nsecond line")
               child.title;
+            if scenario = "shutdown-reply" then (
+              prepare_detail_shutdown ();
+              Atomic.set child_reply_release true);
+            if scenario = "shutdown-mixed" then (
+              prepare_detail_shutdown ();
+              Alcotest.(check int)
+                "held Detail reply delays termination before ordinary read"
+                0 !termination_ready;
+              Alcotest.(check bool)
+                "held Detail reply delays host teardown before ordinary read"
+                false (Atomic.get host_closed);
+              open_detail_row ();
+              for _ = 1 to 20 do hooks.pump () |> consume done;
+              Alcotest.(check bool)
+                "ordinary Detail read during shutdown does not report a failure"
+                true (Option.is_none (find "text" "Unable to open block"));
+              Alcotest.(check int)
+                "ordinary read cancellation delays termination-ready"
+                0 !termination_ready;
+              Alcotest.(check bool)
+                "ordinary read cancellation keeps host open"
+                false (Atomic.get host_closed);
+              Alcotest.(check (list string))
+                "ordinary read cancellation admits no import"
+                [] (Atomic.get imports_entered);
+              Atomic.set child_reply_release true);
+            if scenario = "shutdown-refusal" then (
+              wait "first import reaches Worker" (fun () ->
+                Atomic.get imports_entered <> []);
+              prepare_detail_shutdown ();
+              Alcotest.(check int)
+                "Detail accepted batch delays termination while first import is held"
+                0 !termination_ready;
+              Alcotest.(check bool)
+                "Detail accepted batch delays host teardown while first import is held"
+                false (Atomic.get host_closed);
+              open_detail_row ());
             if !staged_paths <> []
             then (
               wait "first import reaches Worker" (fun () ->
@@ -3378,14 +3561,29 @@ let run_favorites_native_visibility
                 "second import waits for first terminal result"
                 [ "First attachment" ]
                 (Atomic.get imports_entered);
-              if scenario = "shutdown-imports" then (
-                Atomic.set import_second_release false;
-                let packet = Bytes.make 32 '\000' in
-                Bytes.blit_string "LJP2" 0 packet 0 4;
-                Bytes.set_uint16_le packet 4 2;
-                Bytes.set_uint16_le packet 6 12;
-                hooks.platform_event (Bytes.to_string packet);
-                for _ = 1 to 20 do hooks.pump () |> consume done;
+              if shutdown_detail then (
+                if scenario = "shutdown-imports" then (
+                  Atomic.set import_second_release false;
+                  hooks.platform_event (Bytes.to_string (prepare_to_terminate_packet ()));
+                  for _ = 1 to 20 do hooks.pump () |> consume done);
+                if scenario = "shutdown-resync" then (
+                  Atomic.set import_second_release false;
+                  hooks.platform_event (Bytes.to_string (prepare_to_terminate_packet ()));
+                  for _ = 1 to 20 do hooks.pump () |> consume done;
+                  let reads_before = Atomic.get graph_info_queries in
+                  Atomic.set resync_armed true;
+                  wait "public resync push delivered during termination" (fun () ->
+                    Atomic.get resync_emitted = 1);
+                  for _ = 1 to 40 do hooks.pump () |> consume done;
+                  Alcotest.(check int)
+                    "cancelled Graph_info read does not reach Worker"
+                    reads_before (Atomic.get graph_info_queries);
+                  Alcotest.(check bool)
+                    "resync push during termination keeps graph open"
+                    true (Option.is_none (find "accessibility-identifier" "logseq-graph-open-failed"));
+                  Alcotest.(check bool)
+                    "resync push during termination avoids terminal surface"
+                    true (Option.is_none (find "text" "Unable to open journal")));
                 Alcotest.(check int)
                   "accepted batch delays termination-ready while first import is held"
                   0 !termination_ready;
@@ -3403,7 +3601,7 @@ let run_favorites_native_visibility
                   "both accepted staged sources remain owned"
                   true (List.for_all Sys.file_exists !staged_paths));
               Atomic.set import_release true;
-              if scenario = "shutdown-imports" then (
+              if shutdown_detail then (
                 wait "last accepted import is in flight after first settles" (fun () ->
                   Atomic.get import_second_entered);
                 for _ = 1 to 20 do hooks.pump () |> consume done;
@@ -3428,7 +3626,7 @@ let run_favorites_native_visibility
                    | _ -> false);
                 Atomic.set import_second_release true);
               wait "both imports finish" (fun () -> Atomic.get imports_finished = 2);
-              if scenario = "shutdown-imports" then (
+              if shutdown_detail then (
                 wait "termination-ready follows accepted import drainage" (fun () ->
                   !termination_ready = 1);
                 wait "host change follows accepted import drainage" (fun () ->
@@ -3446,7 +3644,22 @@ let run_favorites_native_visibility
                   2 (Atomic.get imports_finished);
                 Alcotest.(check bool)
                   "successful accepted imports release both staged sources"
-                  true (List.for_all (fun path -> not (Sys.file_exists path)) !staged_paths));
+                  true (List.for_all (fun path -> not (Sys.file_exists path)) !staged_paths);
+                if List.mem scenario [ "shutdown-reply"; "shutdown-mixed" ] then (
+                  Alcotest.(check int)
+                    "exactly one mutation is sent for the accepted attachment save"
+                    1 (Atomic.get child_attempts);
+                  Alcotest.(check int)
+                    "committed child effect happens once"
+                    1 (List.length (Atomic.get detail_captures)));
+                if List.mem scenario [ "shutdown-refusal"; "shutdown-mixed"; "shutdown-resync" ] then
+                  Alcotest.(check bool)
+                    (if scenario = "shutdown-mixed"
+                     then "mixed read cancellation preserves both durable originals"
+                     else if scenario = "shutdown-resync"
+                     then "resync cancellation preserves both durable originals"
+                     else "Detail refusal preserves both durable originals")
+                    true (List.for_all Sys.file_exists (Atomic.get durable_paths)));
               if List.mem scenario ["retry-imports";"interrupted-imports"]
               then (
                 wait "failed import retains Details" (fun()->Option.is_some(find "accessibility-label" "Details"));
@@ -3538,7 +3751,7 @@ let run_favorites_native_visibility
                 Alcotest.(check bool) "local import error has no retry controls" true
                   (all "accessibility-label" "Retry imports" = []);
                 Alcotest.(check int) "no implicit Import replay creates another child" 1(Atomic.get child_attempts));
-              if not (List.mem scenario [ "retry-imports"; "interrupted-imports"; "selection-error"; "shutdown-imports" ]) then (
+              if not (List.mem scenario [ "retry-imports"; "interrupted-imports"; "selection-error"; "shutdown-imports"; "shutdown-reply"; "shutdown-refusal"; "shutdown-mixed"; "shutdown-resync" ]) then (
                 wait "failed import offers explicit discard" (fun () -> Option.is_some (find "accessibility-label" "Dismiss"));
                 dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Dismiss"))));
               if List.mem scenario ["retry-imports";"interrupted-imports"] then (
@@ -4983,6 +5196,160 @@ let run_favorites_native_visibility
              Alcotest.(check bool) "failed durable lock is visibly explained" true
                (Option.is_some (find "text" "Nothing was submitted. Draft storage: Is a directory"));
              raise Exit);
+           if multi_graph then (
+              wait "A first attachment import is in flight" (fun () ->
+                List.length (Atomic.get imports_entered) = 1
+                && Atomic.get imports_finished = 0);
+              dispatch (Lui_protocol.Press (Option.get (find "text" "Switch graph")));
+              let picker_id =
+                "graph-picker:" ^ G.Uuid.to_string status_other_scope.graph_id
+              in
+              wait "graph B row mounts in picker" (fun () ->
+                Option.is_some (find "accessibility-identifier" picker_id));
+              dispatch
+                (Lui_protocol.Press
+                   (Option.get (find "accessibility-identifier" picker_id)));
+              wait "graph B is selected" (fun () -> Atomic.get multi_selected_b);
+              let b_owner : Service.timeline_scope =
+                { startup = { account_generation = 1; presentation_generation = 1 }
+                ; graph_id = status_other_scope.graph_id
+                ; graph_generation = 2
+                }
+              in
+              ignore (W.send (Option.get !client) (Service.Get_graph_state_at b_owner));
+              wait "graph B timeline mounts" (fun () ->
+                Option.is_some (find "text" "Graph B timeline fixture 1"));
+              Hashtbl.to_seq props |> Seq.iter (fun (id, values) ->
+                match List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
+                | Some (`String "journal-chrome"), Some (`String text) ->
+                  (try
+                     if Yojson.Safe.Util.(Yojson.Safe.from_string text |> member "mode")
+                        = `String "bottom-bar"
+                     then
+                       hooks.extension_event id "event"
+                         (Yojson.Safe.to_string
+                            (`Assoc [ "id", `Int 1; "payload", `String "capture" ]))
+                       |> consume
+                   with _ -> ())
+                | _ -> ());
+              wait "B composer opens" (fun () ->
+                Option.is_some
+                  (find "accessibility-identifier" "journal-capture-composer"));
+              dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Files")));
+              let adapter =
+                Hashtbl.fold
+                  (fun id values found ->
+                     match
+                       List.assoc_opt "_extension" values, List.assoc_opt "payload" values
+                     with
+                     | Some (`String "journal-asset-import"), Some (`String payload) ->
+                       let request =
+                         Yojson.Safe.from_string payload
+                         |> Yojson.Safe.Util.member "request"
+                       in
+                       if
+                         Yojson.Safe.Util.(member "id" request |> to_int) > 0
+                         && Yojson.Safe.Util.member "staged" request = `Bool true
+                       then Some id
+                       else found
+                     | _ -> found)
+                  props None
+                |> Option.get
+              in
+              let request =
+                List.assoc "payload" (Hashtbl.find props adapter)
+                |> Yojson.Safe.Util.to_string |> Yojson.Safe.from_string
+                |> Yojson.Safe.Util.member "request"
+              in
+              let prior_staged = List.length !staged_paths in
+              let batch =
+                `Assoc
+                  [ "action", `String "picked-batch"
+                  ; "request", request
+                  ; "items", `List [ item 101 "First attachment"; item 102 "Second attachment" ]
+                  ]
+              in
+              hooks.extension_event adapter "event"
+                (Yojson.Safe.to_string
+                   (`Assoc
+                       [ "id", `Int 1
+                       ; "payload", `String (Yojson.Safe.to_string batch)
+                       ]))
+              |> consume;
+              let b_paths =
+                List.filteri (fun index _ -> index >= prior_staged) !staged_paths
+              in
+              wait "B stages both Composer attachments" (fun () ->
+                Option.is_some
+                  (find "accessibility-identifier"
+                     ("composer-attachment:" ^ G.Uuid.to_string (uuid 30102))));
+              dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Send")));
+              wait "B mutation reaches service while reply is held" (fun () ->
+                Atomic.get capture_append_writes = 2);
+              hooks.platform_event (Bytes.to_string (prepare_to_terminate_packet ()));
+              ignore (hooks.pump () |> consume);
+              Alcotest.(check int)
+                "B pending attachment save delays termination-ready"
+                0 !termination_ready;
+              Alcotest.(check bool)
+                "B pending attachment save delays host change"
+                false (Atomic.get multi_host_requested);
+              Alcotest.(check bool)
+                "B pending attachment save keeps host open"
+                false (Atomic.get host_closed);
+              Atomic.set import_second_release false;
+              Atomic.set import_release true;
+              wait "A second import enters while offscreen" (fun () ->
+                Atomic.get import_second_entered);
+              ignore (hooks.pump () |> consume);
+              Alcotest.(check bool)
+                "held A second import still delays host change"
+                false (Atomic.get multi_host_requested);
+              Atomic.set import_second_release true;
+              wait "A both imports finish offscreen" (fun () ->
+                Atomic.get imports_finished = 2);
+              wait "A offscreen imports release both A staged sources" (fun () ->
+                List.for_all (fun path -> not (Sys.file_exists path))
+                  (List.filteri (fun index _ -> index < prior_staged) !staged_paths));
+              ignore (hooks.pump () |> consume);
+              Alcotest.(check int)
+                "offscreen A completion cannot emit termination-ready while B reply is held"
+                0 !termination_ready;
+              Alcotest.(check bool)
+                "offscreen A completion cannot start host change while B reply is held"
+                false (Atomic.get multi_host_requested);
+              Alcotest.(check bool)
+                "offscreen A completion cannot close host while B reply is held"
+                false (Atomic.get host_closed);
+              Alcotest.(check int)
+                "no B import is admitted before reply release"
+                2 (List.length (Atomic.get imports_entered));
+              Alcotest.(check bool)
+                "B accepted staged sources remain owned while reply is held"
+                true (List.for_all Sys.file_exists b_paths);
+              Atomic.set multi_b_reply_release true;
+              wait "both B accepted imports finish after reply release" (fun () ->
+                Atomic.get imports_finished = 4);
+              wait "termination-ready follows both graphs' accepted imports" (fun () ->
+                !termination_ready = 1);
+              wait "host change follows both graphs' accepted imports" (fun () ->
+                Atomic.get host_closed);
+              settle_worker ();
+              Alcotest.(check int) "both graphs' accepted saves commit once each"
+                2 (Atomic.get capture_append_writes);
+              Alcotest.(check (list (pair string string)))
+                "both graphs import both accepted attachments in order"
+                [ G.Uuid.to_string (uuid 900), "First attachment"
+                ; G.Uuid.to_string (uuid 900), "Second attachment"
+                ; G.Uuid.to_string (uuid 901), "First attachment"
+                ; G.Uuid.to_string (uuid 901), "Second attachment"
+                ]
+                (Atomic.get multi_import_events);
+              wait "both graphs release all accepted staged sources" (fun () ->
+                List.for_all (fun path -> not (Sys.file_exists path)) !staged_paths);
+              Alcotest.(check int) "both graphs keep all durable originals"
+                4 (List.length (Atomic.get durable_paths));
+           ) else (
            (match capture_case with
             | Some (`Held|`Edit_pending|`Reopen_pending)->
               wait "Capture canonical read is held" (fun()->Atomic.get status_confirm_entered);
@@ -5032,7 +5399,14 @@ let run_favorites_native_visibility
                 Atomic.get imports_entered <> []);
               Alcotest.(check bool) "local recovery has no user Retry" true
                 (Option.is_none(find "text" "Retry"))
-            | None|Some (`Paged|`Closed_import|`Closed_failed_import)->());
+            | Some (`Shutdown_imports | `Shutdown_filter) ->
+              wait "Capture Append effect is committed while reply is held" (fun()->
+                Atomic.get capture_append_writes = 1);
+              Atomic.set import_second_release false;
+              hooks.platform_event (Bytes.to_string (prepare_to_terminate_packet ()));
+              ignore (hooks.pump () |> consume);
+              Atomic.set capture_reply_release true
+            | None|Some (`Paged|`Closed_import|`Closed_failed_import|`Multigraph_shutdown)->());
            (try wait "first attachment enters actual Worker handler" (fun () ->
              Atomic.get imports_entered <> []) with error->
              if capture_case=Some `Reopen_pending then (
@@ -5057,7 +5431,111 @@ let run_favorites_native_visibility
                    (Logseq_db_worker_contract.Worker_pure_mutation.append_parameters append).root.title="First attachment"|_->false)(Atomic.get typed_status_intents)));
            Alcotest.(check int) "canonical Capture was ACKed before imports" (if capture_case=Some `Ack_failed then 2 else 1)
              (Atomic.get typed_status_acks);
-           if List.mem capture_case [Some `Closed_import;Some `Closed_failed_import] then (
+           if shutdown_capture then (
+             Alcotest.(check int)
+               "Capture reply handoff delays termination-ready while first import is held"
+               0 !termination_ready;
+             Alcotest.(check bool)
+               "Capture reply handoff delays host teardown while first import is held"
+               false (Atomic.get host_closed);
+             Alcotest.(check (list string))
+               "Capture first accepted import is in flight once"
+               [ "First attachment" ]
+               (Atomic.get imports_entered);
+             Alcotest.(check bool)
+               "Capture stages both accepted sources while first import is held"
+               true (List.for_all Sys.file_exists !staged_paths);
+             if capture_case = Some `Shutdown_filter then (
+               let open Yojson.Safe.Util in
+               let chrome mode predicate =
+                 Hashtbl.fold (fun id values found ->
+                   match List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
+                   | Some (`String "journal-chrome"), Some (`String text) ->
+                     (try
+                        let json = Yojson.Safe.from_string text in
+                        if member "mode" json = `String mode && predicate json
+                        then Some (id, json) else found
+                      with _ -> found)
+                   | _ -> found) props None
+               in
+               let send (node, _) id payload =
+                 hooks.extension_event node "event"
+                   (Yojson.Safe.to_string (`Assoc [ "id", `Int id; "payload", `String payload ]))
+                 |> consume
+               in
+               let reads_before = Atomic.get calendar_feed_reads in
+               let trigger = Option.get (chrome "filter-trigger" (fun _ -> true)) in
+               send trigger 1 "open";
+               wait "filter overlay opens during shutdown" (fun () ->
+                 Option.is_some (chrome "filter-overlay" (fun json -> member "choices" json <> `Null)));
+               let sheet, sheet_json =
+                 Option.get (chrome "filter-overlay" (fun json -> member "choices" json <> `Null))
+               in
+               let epoch = to_int (member "sheetEpoch" sheet_json) in
+               send (sheet, sheet_json) epoch "fortnight";
+               ignore (hooks.pump () |> consume);
+               send (sheet, sheet_json) epoch "apply";
+               ignore (hooks.pump () |> consume);
+               wait "filter overlay closes after public change during shutdown" (fun () ->
+                 Option.is_none (chrome "filter-overlay" (fun json -> member "choices" json <> `Null)));
+               for _ = 1 to 40 do hooks.pump () |> consume done;
+               Alcotest.(check int)
+                 "filter change during termination does not reach Worker"
+                 reads_before (Atomic.get calendar_feed_reads);
+               Alcotest.(check bool)
+                 "filter change during termination keeps graph open"
+                 true (Option.is_none (find "accessibility-identifier" "logseq-graph-open-failed"));
+               Alcotest.(check bool)
+                 "filter change during termination avoids terminal surface"
+                 true (Option.is_none (find "text" "Unable to open journal"));
+               Alcotest.(check (list string))
+                 "filter change during termination admits no new import"
+                 [ "First attachment" ] (Atomic.get imports_entered);
+               Alcotest.(check int)
+                 "filter change during termination delays termination-ready"
+                 0 !termination_ready;
+               Alcotest.(check bool)
+                 "filter change during termination keeps host open"
+                 false (Atomic.get host_closed));
+             Atomic.set import_release true;
+             wait "Capture last accepted import is in flight after first settles" (fun () ->
+               Atomic.get import_second_entered);
+             Alcotest.(check int)
+               "inflight last Capture item delays termination-ready"
+               0 !termination_ready;
+             Alcotest.(check bool)
+               "inflight last Capture item delays host teardown"
+               false (Atomic.get host_closed);
+             Alcotest.(check int)
+               "Capture first settled while last item remains in flight"
+               1 (Atomic.get imports_finished);
+             Atomic.set import_second_release true;
+             wait "Capture both imports finish" (fun () ->
+               Atomic.get imports_finished = 2);
+             wait "Capture termination-ready follows accepted import drainage" (fun () ->
+               !termination_ready = 1);
+             wait "Capture host change follows accepted import drainage" (fun () ->
+               Atomic.get host_closed);
+             settle_worker ();
+             Alcotest.(check int)
+               "Capture termination-ready is emitted once after drainage"
+               1 !termination_ready;
+             Alcotest.(check int)
+               "Capture performs exactly one physical Append for the accepted save"
+               1 (Atomic.get capture_append_writes);
+             Alcotest.(check (list string))
+               "Capture imports both accepted attachments once in order"
+               [ "First attachment"; "Second attachment" ]
+               (Atomic.get imports_entered);
+             Alcotest.(check int)
+               "Capture both accepted imports settle once"
+               2 (Atomic.get imports_finished);
+             Alcotest.(check bool)
+               "Capture successful accepted imports release both staged sources"
+               true (List.for_all (fun path -> not (Sys.file_exists path)) !staged_paths);
+             Alcotest.(check bool) "Capture durable originals remain present" true
+               (List.for_all Sys.file_exists (Atomic.get durable_paths)))
+           else if List.mem capture_case [Some `Closed_import;Some `Closed_failed_import] then (
              let completed=capture_case=Some `Closed_failed_import in
              if completed then (Atomic.set import_release true;
                wait "Unknown import reaches visible retry feedback" (fun()->Atomic.get imports_finished=2
@@ -5125,6 +5603,7 @@ let run_favorites_native_visibility
            dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Dismiss")));
            wait "explicit discard releases failed retry bytes" (fun () ->
              List.for_all (fun path -> not (Sys.file_exists path)) !staged_paths)));
+         );
          if check_ios_capture
          then (
            let bar_id = Option.get (native_bar ()) |> fst in
@@ -5347,7 +5826,7 @@ let run_favorites_native_visibility
              (Option.is_some (find "accessibility-identifier" "journal-capture-open"));
          if check_draft then
            press_root "Capture";
-         if not(List.mem capture_case [Some `Closed_import;Some `Closed_failed_import]) then (
+         if not(List.mem capture_case [Some `Closed_import;Some `Closed_failed_import] || shutdown_capture || multi_graph) then (
          if check_visible
          then (
            Hashtbl.clear regions;
@@ -9972,6 +10451,91 @@ let test_paused_reopen_does_not_auto_resume () =
     ~mutation_id:"70000000-0000-4000-9000-000000000064" ~paused:false
 ;;
 
+let test_attachment_saving_ownership () =
+  let root1 = composer_test_block () in
+  let root2 =
+    Journal_model.create
+      ~id:"70000000-0000-4000-a000-000000000002"
+      ~page_id:(Journal_model.page_id root1)
+      ~journal_day:20260901 ~parent_id:None ~sibling_order:"b"
+      ~source:"Other parent" ~task_state:Journal_model.No_status ~child_count:0
+      ~creation_time:(Journal_model.creation_time root1) ~revision:"r1"
+      ~last_mutation_id:"70000000-0000-4000-9000-000000000003"
+    |> Result.get_ok
+  in
+  let load routes ~root ~generation =
+    let target = Journal_routes.prepare_open routes ~block_id:(Journal_model.id root) in
+    let routes = (Journal_routes.Test.step routes (Open_detail (target, generation))).next in
+    (Journal_routes.Test.step routes
+       (Detail_loaded
+          (generation, { root; children = { blocks = []; continuation = None } }))).next
+  in
+  let attach detail =
+    let detail =
+      (Journal_detail.Test.step detail (Edit_child_source "Attachment draft")).next
+    in
+    let capture = Option.get (Journal_detail.child_capture detail) in
+    let capture =
+      (Journal_capture.Test.step capture
+         (Add_attachment (composer_test_staged "Draft attachment"))).next
+    in
+    Journal_detail.map_child_capture detail ~f:(fun _ -> capture)
+  in
+  let admit detail ~mutation_id ~block_id =
+    let saving, request =
+      Journal_detail.admit_child detail ~mutation_id ~calendar_generation:1L ~block_id
+        ~sibling_order:"a" ~creation_time:(composer_creation_time ())
+    in
+    let command =
+      match Option.get request with
+      | Journal_graph_request.Create_child command -> command
+      | _ -> Alcotest.fail "child admission lost its command"
+    in
+    saving, command
+  in
+  let attached_routes =
+    let routes = load (Result.get_ok (Journal_routes.Test.initial ())) ~root:root1 ~generation:1L in
+    let detail = attach (Option.get (Journal_routes.detail routes)) in
+    let saving, command =
+      admit detail ~mutation_id:"70000000-0000-4000-9000-000000000071"
+        ~block_id:"70000000-0000-4000-a000-000000000071"
+    in
+    let routes = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = saving })).next in
+    routes, command
+  in
+  let routes, command = attached_routes in
+  Alcotest.(check bool) "saving attachment command is owned by its exact request" true
+    (Journal_routes.child_attachment_saving routes command);
+  let retained = (Journal_routes.Test.step routes Back).next in
+  Alcotest.(check bool) "retained offscreen draft still owns the exact attachment save" true
+    (Journal_routes.pending_attachments retained <> []
+     && Journal_routes.child_attachment_saving retained command);
+  let failed =
+    (Journal_routes.Test.step routes (Child_failed { block_id = command.block_id; message = "Interrupted." })).next
+  in
+  Alcotest.(check bool) "failed child attachment save is excluded" false
+    (Journal_routes.child_attachment_saving failed command);
+  let mixed =
+    let routes = load (Result.get_ok (Journal_routes.Test.initial ())) ~root:root1 ~generation:1L in
+    let detail = attach (Option.get (Journal_routes.detail routes)) in
+    let routes = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail })).next in
+    let routes = load routes ~root:root2 ~generation:2L in
+    let detail = Option.get (Journal_routes.detail routes) in
+    let detail = (Journal_detail.Test.step detail (Edit_child_source "Plain save")).next in
+    let saving, command =
+      admit detail ~mutation_id:"70000000-0000-4000-9000-000000000072"
+        ~block_id:"70000000-0000-4000-a000-000000000072"
+    in
+    let routes = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = saving })).next in
+    routes, command
+  in
+  let mixed_routes, plain_command = mixed in
+  Alcotest.(check bool) "unrelated attachment draft exists on the route state" true
+    (Journal_routes.pending_attachments mixed_routes <> []);
+  Alcotest.(check bool) "unrelated attachment draft does not associate with another save" false
+    (Journal_routes.child_attachment_saving mixed_routes plain_command)
+;;
+
 let test_detail_composer_launcher_hidden () =
   let root = composer_test_block () in
   let detail =
@@ -10072,6 +10636,8 @@ let () =
             test_recovered_composer_reuse
         ; Alcotest.test_case "launcher hides while composer is open" `Quick
             test_detail_composer_launcher_hidden
+        ; Alcotest.test_case "attachment ownership excludes unrelated drafts" `Quick
+            test_attachment_saving_ownership
         ] )
     ; ( "Worker admission owner", [
       Alcotest.test_case "exclusive channel response routing" `Quick test_worker_response_routing])
@@ -10360,6 +10926,10 @@ let () =
           ; "failure"
           ; "attachments"
           ; "shutdown-imports"
+          ; "shutdown-reply"
+          ; "shutdown-refusal"
+          ; "shutdown-mixed"
+          ; "shutdown-resync"
           ; "attachment-only"
           ; "offscreen-attachments"
           ; "selection-error"
@@ -10430,7 +11000,15 @@ let () =
           Alcotest.test_case "retired typed import retains unstaged source" `Quick
             (fun ()->run_favorites_native_visibility ~check_capture_imports:true ~capture_case:`Closed_import ());
           Alcotest.test_case "retired Unknown import retains failed batch source" `Quick
-            (fun ()->run_favorites_native_visibility ~check_capture_imports:true ~capture_case:`Closed_failed_import ())
+            (fun ()->run_favorites_native_visibility ~check_capture_imports:true ~capture_case:`Closed_failed_import ());
+          Alcotest.test_case "accepted attachment save drains both imports before shutdown" `Quick
+            (fun ()->run_favorites_native_visibility ~check_capture_imports:true ~capture_case:`Shutdown_imports ());
+            Alcotest.test_case "public filter change during shutdown preserves accepted imports" `Quick
+            (fun ()->run_favorites_native_visibility ~check_capture_imports:true ~capture_case:`Shutdown_filter ());
+          Alcotest.test_case "offscreen sibling completion preserves visible held attachment save" `Quick
+            (fun () ->
+              run_favorites_native_visibility ~check_capture_imports:true
+                ~capture_case:`Multigraph_shutdown ())
         ] )
     ; ( "offline asset coordination"
       , [ Alcotest.test_case "mounted catalog and asset scans use typed owner" `Quick

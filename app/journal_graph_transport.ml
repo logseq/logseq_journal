@@ -4,6 +4,7 @@ type send_result =
   | Not_ready
   | Stopping
   | Refused of Logseq_db_worker.Error.t
+  | Cancelled
 
 type delivery =
   { responses : Journal_graph_runtime.response list
@@ -16,6 +17,7 @@ let error_message = function
   | Not_ready -> Some "Worker is not ready"
   | Stopping -> Some "Worker is stopping"
   | Refused error -> Some(Logseq_db_worker.Error.message error)
+  | Cancelled -> None
 ;;
 
 let deliver ~runtime ~send (output : Journal_graph_runtime.output) =
@@ -45,13 +47,16 @@ let deliver ~runtime ~send (output : Journal_graph_runtime.output) =
     | request :: rest ->
       (match send request with
        | Accepted -> send_pending rest
+       | Cancelled ->
+         Journal_graph_runtime.abandon runtime request;
+         send_pending rest
        | (Full | Not_ready | Stopping | Refused _) as result ->
          let message = Option.get (error_message result) in
          let error=match result with
            |Refused error->error
            |_->let reason=match result with
              |Full->Journal_worker_coordination.Worker_api.Full
-             |Not_ready->Not_ready |Stopping->Stopping |Accepted|Refused _->assert false in
+             |Not_ready->Not_ready |Stopping->Stopping |Accepted|Cancelled|Refused _->assert false in
              Journal_worker_coordination_host.admission_diagnostic reason in
          if retire_unsent error message (request :: rest) then Some message else None)
   in

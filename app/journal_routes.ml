@@ -536,6 +536,16 @@ let child_consumed t command ~detail ~draft =
   found && accepted
 ;;
 let has_child_request t command = child_consumed t command ~detail:(fun _->true) ~draft:(fun _->true)
+let child_attachment_saving t command =
+  child_consumed t command
+    ~detail:(fun detail ->
+      Journal_detail.mode detail = Journal_detail.Saving_child
+      && Option.exists
+           (fun capture -> Journal_capture.pending_attachments capture <> [])
+           (Journal_detail.child_capture detail))
+    ~draft:(fun draft ->
+      Journal_detail.retained_saving draft
+      && Journal_capture.pending_attachments (Journal_detail.retained_capture draft) <> [])
 let preview_child_created t ~command ~child ~parent ~error =
   let drafts=Drafts.map(fun draft->
     let composer=Journal_detail.preview_retained_child draft.composer ~command ~child ~parent ~error in

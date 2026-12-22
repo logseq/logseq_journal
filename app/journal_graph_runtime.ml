@@ -872,33 +872,33 @@ let child_root t root =
   | Some ({operation=Capture_chain value;_} as pending) -> Some(pending,value.chain,value.projection)
   | _ -> None
 ;;
+let child_request_root = function
+  | Child_write {root;_} | Child_canonical {root;_} | Child_chain_parent {root;_}
+  | Child_ack {root;_} -> Some root
+  | _ -> None
+;;
+let snapshot_root t (request:Graph.Uuid.t) =
+  match Hashtbl.find_opt t.pending (Graph.Uuid.to_string request) with
+  | Some {operation=(Child_chain _|Capture_chain _);_} -> Some request
+  | Some pending -> child_request_root pending.operation
+  | None -> None
+;;
 let capture_snapshot t (request:Graph.Uuid.t) =
-  let root=match Hashtbl.find_opt t.pending(Graph.Uuid.to_string request) with
-    | Some{operation=Capture_chain _;_}->Some request
-    | Some{operation=(Child_write{root;_}|Child_ack{root;_});_}->Some root
-    | _->None in
-  Option.bind root(fun root->match Hashtbl.find_opt t.pending(Graph.Uuid.to_string root) with
-    | Some{operation=Capture_chain value;_}->Some(value.command,value.chain)
-    | _->None)
+  Option.bind (snapshot_root t request) (fun root ->
+    match Hashtbl.find_opt t.pending (Graph.Uuid.to_string root) with
+    | Some {operation=Capture_chain value;_} -> Some(value.command,value.chain)
+    | _ -> None)
 ;;
 let child_snapshot t (request:Graph.Uuid.t) =
-  let root=match Hashtbl.find_opt t.pending(Graph.Uuid.to_string request) with
-    | Some{operation=Child_chain _;_}->Some request
-    | Some{operation=(Child_write{root;_}|Child_ack{root;_});_}->Some root
-    | _->None in
-  Option.bind root(fun root->match Hashtbl.find_opt t.pending(Graph.Uuid.to_string root) with
-    | Some{operation=Child_chain value;_}->Some(Child.command value.chain,value.chain)
-    | _->None)
+  Option.bind (snapshot_root t request) (fun root ->
+    match Hashtbl.find_opt t.pending (Graph.Uuid.to_string root) with
+    | Some {operation=Child_chain value;_} -> Some(Child.command value.chain,value.chain)
+    | _ -> None)
 ;;
 let retained_child_chains t =
   Hashtbl.to_seq_values t.pending |> Seq.fold_left(fun retained pending->match pending.operation with
     | Child_chain value->Rrbvec.push_back retained (Child.command value.chain,value.chain)
     | _->retained)Rrbvec.empty
-;;
-let child_request_root = function
-  | Child_write {root;_} | Child_canonical {root;_} | Child_chain_parent {root;_}
-  | Child_ack {root;_} -> Some root
-  | _ -> None
 ;;
 let changed_child_chains t (output:output) =
   let module Roots=Set.Make(struct type t=Graph.Uuid.t let compare=Graph.Uuid.compare end) in

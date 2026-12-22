@@ -4,6 +4,7 @@ type send_result =
   | Not_ready
   | Stopping
   | Refused of Logseq_db_worker.Error.t
+  | Cancelled
 
 type delivery =
   { responses : Journal_graph_runtime.response list

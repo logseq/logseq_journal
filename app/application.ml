@@ -4550,11 +4550,20 @@ let start
   let owner_key (owner:Graph_service.timeline_scope) =
     Journal_ids.graph_page_key ~account:owner.startup.account_generation
       ~graph:owner.graph_id ~generation:owner.graph_generation in
+  let resident_key id generation =
+    Logseq_db_types.Graph_types.Uuid.to_string id ^ ":" ^ string_of_int generation
+  in
   let graph_handoff_owner=ref None in
   let coordination_owner_allowed=ref(fun (_:Graph_service.timeline_scope)->true) in
   let runtime_owner_is_live state owner=
     runtime_owner_is_live state owner && !coordination_owner_allowed owner in
   let model_key state = Option.map (fun owner -> owner_key owner) (timeline_scope state) in
+  let state_for_runtime key (owner:Graph_service.timeline_scope) =
+    if model_key !state_ref = Some key then Some !state_ref
+    else Graph_drafts.find_opt
+      (resident_key owner.graph_id owner.graph_generation)
+      !state_ref.resident_states
+  in
   let snapshot_cells () = List.map (fun (save,_) -> save ()) !graph_cells in
   let save_runtime () = Option.iter (fun key ->
     match Hashtbl.find_opt retired_runtimes key with
@@ -4710,6 +4719,14 @@ let start
   let coordination_stopped () = Rrbvec.fold_left(fun stopped host->
     stopped && Coordination.shutdown_state(Coordination_host.view host)=Coordination.Stopped)
     true(all_coordination_hosts()) in
+  let active_coordination_host () =
+    match current_owner(), !coordination_host with
+    | Some owner, Some (_, host)
+      when runtime_owner_is_live !state_ref owner
+           && Coordination.shutdown_state (Coordination_host.view host) = Coordination.Active ->
+      Some host
+    | _ -> None
+  in
   let ensure_coordination () =
     let scope=Option.bind !state_ref.manager (fun manager ->
       List.find_opt(fun (scope:Graph_service.asset_scope)->
@@ -5588,9 +5605,57 @@ let start
   in
   let refuse_coordination error=Journal_graph_transport.Refused
     (Coordination_host.diagnostic_error error) in
+  let attachment_chain_active chain =
+    match
+      Journal_graph_mutation_confirmation.Pure_insertion.recovery_status chain
+    with
+    | Journal_graph_mutation_confirmation.Pure_insertion.Scheduled _
+    | Journal_graph_mutation_confirmation.Pure_insertion.Paused _ -> false
+    | Journal_graph_mutation_confirmation.Pure_insertion.Idle -> true
+  in
+  let direct_capture_attachment_saving (state : state) command =
+    match state.direct_capture with
+    | Some capture ->
+      Journal_capture.phase capture = Journal_capture.Saving
+      && Journal_capture.pending_attachments capture <> []
+      && Journal_capture.pending_command capture = Some command
+    | None -> false
+  in
+  let previously_admitted_attachment_read request =
+    if not !termination_in_flight then false else
+    let runtime = !graph_runtime_cell in
+    let state = !state_ref in
+    match Journal_graph_runtime.child_snapshot runtime request with
+    | Some (command, chain) ->
+      attachment_chain_active chain
+      && Journal_routes.child_attachment_saving state.routes command
+    | None ->
+      (match Journal_graph_runtime.capture_snapshot runtime request with
+       | Some (command, chain) ->
+         attachment_chain_active chain
+         && direct_capture_attachment_saving state command
+       | None -> false)
+  in
   let send_coordinated_read request read =
-    match current_owner(),ensure_coordination() with
-    | Some owner,Ok host ->
+    let owner = current_owner () in
+    let coordination =
+      if !termination_in_flight then
+        if previously_admitted_attachment_read request then
+          match active_coordination_host () with
+          | Some host -> `Active host
+          | None -> `Error "Journal is closing."
+        else if
+          Option.exists (fun owner -> runtime_owner_is_live !state_ref owner) owner
+          && Option.is_some (active_coordination_host ())
+        then `Cancelled
+        else `Error "Journal is closing."
+      else
+        match ensure_coordination () with
+        | Ok host -> `Active host
+        | Error message -> `Error message
+    in
+    match owner,coordination with
+    | Some owner,`Active host ->
       let application=Journal_graph_runtime.application_for_request (!graph_runtime_cell) ~request_id:request in
       let watch : type a. Wc.session option -> a Coordination.ticket -> (a -> Journal_graph_runtime.worker_read_result) -> unit =
         fun expected_session ticket outcome ->
@@ -5679,7 +5744,8 @@ let start
           | Ok ticket->watch(Some(Wc.change_batch_session read.batch))ticket (fun ack->Journal_graph_runtime.Changes_acknowledged ack);Journal_graph_transport.Accepted
           | Error error->refuse_coordination error)
        )
-    | _,Error message->refuse_coordination(Wc.Service_failed message)
+    | _,`Cancelled->Journal_graph_transport.Cancelled
+    | _,`Error message->refuse_coordination(Wc.Service_failed message)
     | _->Journal_graph_transport.Not_ready in
   let coordinated_mutation_finished=ref(fun (_:Graph_service.timeline_scope)
     (_:Wc.Uuid.t) (_:(Wc.mutation_progress,string)result)->()) in
@@ -6401,6 +6467,32 @@ let start
     (not (Queue.is_empty !capture_import_queue_cell))
     || Hashtbl.length !capture_staged_items_cell > 0
   in
+  let state_has_pending_capture_imports (state : state) =
+    Option.is_some state.capture_imports
+  in
+  let runtime_has_pending_attachment_save (state : state) =
+    let runtime = !graph_runtime_cell in
+    Rrbvec.exists
+      (fun ((command : Journal_graph_projection.create_child), chain) ->
+         attachment_chain_active chain
+         && Journal_routes.child_attachment_saving state.routes command)
+      (Journal_graph_runtime.retained_child_chains runtime)
+    ||
+    match state.direct_capture with
+    | Some capture ->
+      Option.exists
+        (fun command ->
+           direct_capture_attachment_saving state command
+           && Option.exists attachment_chain_active
+                (Journal_graph_runtime.capture_chain runtime ~command))
+        (Journal_capture.pending_command capture)
+    | None -> false
+  in
+  let runtime_has_pending_capture_imports (state : state option) () =
+    capture_imports_queued_here ()
+    || Option.exists state_has_pending_capture_imports state
+    || Option.exists runtime_has_pending_attachment_save state
+  in
   let live_runtime_has_pending_capture_imports () =
     let current=snapshot_cells () and active= !active_runtime and previous= !processing_owner in
     Fun.protect ~finally:(fun()->
@@ -6410,14 +6502,17 @@ let start
         let active_live=Option.bind active(fun key->
           Option.bind(Hashtbl.find_opt runtime_owners key)(fun owner->
             if runtime_owner_is_live !state_ref owner then Some key else None)) in
-        let active_pending=Option.exists(fun _->capture_imports_queued_here())active_live in
-        active_pending
+        Option.exists (fun key ->
+          let state = Option.bind (Hashtbl.find_opt runtime_owners key) (fun owner ->
+            state_for_runtime key owner) in
+          runtime_has_pending_capture_imports state ()) active_live
         || (Hashtbl.to_seq runtime_owners |> Seq.exists(fun(key,owner)->
           not(Option.exists(fun active->active=key)active_live)
           && runtime_owner_is_live !state_ref owner
           && Option.exists(fun restore->
             List.iter(fun restore->restore())restore;
-            capture_imports_queued_here()) (Hashtbl.find_opt runtime_sessions key))))
+            let state = state_for_runtime key owner in
+            runtime_has_pending_capture_imports state ()) (Hashtbl.find_opt runtime_sessions key))))
   in
   let retire_absent_runtimes next =
     let restore=snapshot_cells () and active= !active_runtime and previous= !processing_owner in
@@ -6705,7 +6800,7 @@ let start
   let pending_termination_start=ref None in
   let termination_requires_host=ref false and termination_host_completed=ref false in
   let deletion_busy ()=local_deletion_active !state_ref || !state_ref.local_copy_deleting<>None in
-  let finish_termination () =
+  let finish_termination_now () =
     let imports_pending= !termination_in_flight && live_runtime_has_pending_capture_imports() in
     if !termination_in_flight && not imports_pending && not(deletion_busy()) then (
       let start= !pending_termination_start in pending_termination_start:=None;Option.iter(fun start->start())start);
@@ -6719,6 +6814,13 @@ let start
       termination_in_flight:=false;
       platform_request Journal_platform.termination_ready_request ~f:(fun _->Effect.ignore))
     else Effect.ignore in
+  let finish_termination_pending=ref false in
+  let finish_termination () = Effect.of_thunk(fun()->
+    if !termination_in_flight && not !finish_termination_pending then (
+      finish_termination_pending:=true;
+      Journal_pump.enqueue pump(fun()->
+        finish_termination_pending:=false;
+        if !running then Effect.run(finish_termination_now ())))) in
   coordination_lifecycle_changed:=(fun()->
     progress_legacy_host_joins();prune_retired_coordination_hosts();
     progress_copy_removal ();
@@ -7556,28 +7658,31 @@ let start
         | _ -> state, Effect.ignore)
   in
   let prev_capture_imports_key = graph_ref (fun () -> initial_state.capture_imports) in
+  let accepted_import_host generation =
+    if not !termination_in_flight then None else
+    match current_owner () with
+    | Some owner
+      when owner.graph_generation = generation
+           && !state_ref.graph_state.phase = Logseq_db_worker.Graph_open
+           && !state_ref.graph_state.graph_id = Some owner.graph_id ->
+      active_coordination_host ()
+    | _ -> None
+  in
   let rec drain_imports () =
     if Hashtbl.length (!capture_staged_items_cell) > 0 || Queue.is_empty (!capture_import_queue_cell)
     then Effect.ignore
     else (
       let generation, target, staged = Queue.take (!capture_import_queue_cell) in
       let operation = Journal_asset_import.staged_token staged in
+      let admitted_host = accepted_import_host generation in
       let failure =
         if
           (not !running)
-          || (not !state_ref.write_enabled)
           || !state_ref.graph_state.generation <> generation
+          || (not !state_ref.write_enabled)
+          || (!termination_in_flight && Option.is_none admitted_host)
         then Some "The destination is no longer ready for imports."
         else (
-          let admitted_host =
-            if !termination_in_flight then
-              match current_owner(), !coordination_host with
-              | Some owner, Some (_,host)
-                when runtime_owner_is_live !state_ref owner
-                  && Coordination.shutdown_state (Coordination_host.view host) = Coordination.Active ->
-                Some host
-              | _ -> None
-            else None in
           match send_coordinated_import ?admitted_host (Journal_asset_import.to_import staged ~target)
             (generation,operation,None) with
           |Ok()->
@@ -7606,7 +7711,10 @@ let start
                  import_completion = Some (operation, Some message)
                ; timeline_notice = Some (Import_failed message)
                }))
-          ~f:drain_imports)
+          ~f:(fun () ->
+            Effect.bind (drain_imports ()) ~f:(fun () ->
+              if !termination_in_flight then finish_termination ()
+              else Effect.ignore)))
   in
   drain_capture_imports := drain_imports;
   let capture_imports_callback batch =
@@ -7621,8 +7729,9 @@ let start
         ~f:(fun () ->
           match Logseq_db_types.Graph_types.Uuid.of_string batch.batch_target with
           | Error _ ->
-            run_cleanup (cleanup_files batch.batch_items);
-            Effect.ignore
+            Effect.of_thunk (fun () ->
+              run_cleanup (cleanup_files batch.batch_items);
+              Effect.run (finish_termination ()))
           | Ok target ->
             List.iter
               (fun staged ->
@@ -9142,9 +9251,6 @@ let start
        | None -> incr sync_error_timer_generation
        | Some sequence -> arm_sync_error_timer sequence));
     model)
-  in
-  let resident_key id generation =
-    Logseq_db_types.Graph_types.Uuid.to_string id ^ ":" ^ string_of_int generation
   in
   let graph_model root (owner:Graph_service.timeline_scope) =
     let key = resident_key owner.graph_id owner.graph_generation in
