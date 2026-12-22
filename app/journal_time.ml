@@ -12,8 +12,12 @@ let create ~instant_unix_ms ~local_day ~local_minute_of_day =
   else Ok { instant_unix_ms; local_day; local_minute_of_day }
 ;;
 
+let localtime_seconds instant_unix_ms =
+  Float.floor (Int64.to_float instant_unix_ms /. 1_000.)
+;;
+
 let of_instant_unix_ms_with ~localtime ~instant_unix_ms =
-  let seconds = Float.floor (Int64.to_float instant_unix_ms /. 1_000.) in
+  let seconds = localtime_seconds instant_unix_ms in
   try
     let converted = localtime seconds in
     let local_day =

@@ -1611,7 +1611,7 @@ let capture_times (context : context) facts blocks =
   | Error _ -> facts
   | Ok time_context ->
     let capture_time times millis =
-      let seconds = Int64.to_float millis /. 1_000. in
+      let seconds = Journal_time.localtime_seconds millis in
       if Times.mem seconds times then times else
         let value = try Ok (time_context.localtime seconds) with exn -> Error exn in
         Times.add seconds value times

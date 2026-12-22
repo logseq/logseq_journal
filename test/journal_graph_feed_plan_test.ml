@@ -82,17 +82,20 @@ let superseded_date_failure_is_silent () =
   Alcotest.(check bool) "contract accepts the silent completion" true
     (Test.postcond second input transition)
 
-let previews_are_isolated () =
+let reconcile_previews ~created_at_ms ~properties ~localtime =
   let _, _, _, session = Coordination_test_fixture.fixture 43L in
   let host : Feed.host_facts =
     { validate_session = (fun _ -> Ok ())
-    ; context = (fun () -> { today = None; time_context = Ok {localtime = Unix.gmtime} })
+    ; context = (fun () -> { today = None; time_context = Ok {localtime} })
     ; tag_titles = (fun _ -> [])
     ; retained_anchor = (fun ~page_id:_ -> None)
     } in
   let apply state command =
     let input = Feed.capture state ~host command in
     let transition = Test.step state input in
+    List.iter (function
+      | Feed.Publish (Failed {message;_}) -> Alcotest.fail message
+      | _ -> ()) transition.effects;
     Alcotest.(check bool) (Test.show_input_event input) true
       (Test.precond state input && Test.postcond state input transition);
     transition
@@ -107,8 +110,8 @@ let previews_are_isolated () =
     let uuid = Coordination_test_fixture.uuid ("a1000000-0000-4000-8000-00000000000" ^ suffix) in
     let block : Feed.Graph.block =
       { uuid; title = "Example " ^ suffix; parent = page_id; page = page_id; order = suffix
-      ; created_at_ms = 1_788_192_000_000L; updated_at_ms = 1_788_192_000_000L
-      ; refs = []; tags = []; properties = []; reactions = []; bot_authored = false } in
+      ; created_at_ms; updated_at_ms = created_at_ms
+      ; refs = []; tags = []; properties; reactions = []; bot_authored = false } in
     { value = {block; task_status = None; rendered_page_title = page.title; tag_titles = []}
     ; revision = suffix; depth = 0; parent = page_id }
   in
@@ -148,10 +151,31 @@ let previews_are_isolated () =
     Alcotest.(check (option int)) "forked snapshot still assembles both roots" (Some 2) (finish last first)
   | _ -> Alcotest.fail "expected concurrent sibling previews"
 
+let previews_are_isolated () =
+  reconcile_previews ~created_at_ms:1_788_192_000_000L ~properties:[] ~localtime:Unix.gmtime
+
+let subsecond_timeline_times () =
+  let created_at_ms = 1_788_192_000_789L in
+  let property : Feed.Graph.property_summary =
+    { ident = "user.property/when"
+    ; uuid = Coordination_test_fixture.uuid "a1000000-0000-4000-8000-000000000004"
+    ; title = "When"
+    ; schema = {property_type = Datetime; cardinality = Many; hidden = false; public = false}
+    ; values = [Datetime_value {unix_ms = -1L}]
+    ; values_truncated = false } in
+  let observed = ref [] in
+  let localtime seconds =
+    observed := seconds :: !observed;
+    Unix.gmtime seconds in
+  reconcile_previews ~created_at_ms ~properties:[property] ~localtime;
+  Alcotest.(check (list (float 0.))) "UTC seconds for a root and a pre-epoch property"
+    [-1.; 1_788_192_000.] (List.sort_uniq Float.compare !observed)
+
 let () =
   Alcotest.run "Timeline Feed STM"
     [ "catalog", [Alcotest.test_case "bounded retries and request ownership" `Quick catalog_ownership]
     ; "reconciliation", [Alcotest.test_case "ignore zero and cap oversized reads" `Quick reconciliation_limits]
     ; "supersession", [Alcotest.test_case "late oversized date read is retired" `Quick superseded_date_failure_is_silent]
+    ; "timestamps", [Alcotest.test_case "reconcile subsecond roots and properties" `Quick subsecond_timeline_times]
     ; "previews", [Alcotest.test_case "concurrent completions preserve both branches" `Quick previews_are_isolated]
     ]
