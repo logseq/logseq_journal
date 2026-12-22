@@ -219,6 +219,10 @@ val retain_drafts : interrupted:bool -> t -> retained_drafts
 val restore_drafts : t -> retained_drafts -> t
 
 val has_child_request : t -> Journal_graph_projection.create_child -> bool
+
+(** An accepted child save for this exact command whose matching composer still
+    owns pending attachments in [Saving_child] mode. *)
+val child_attachment_saving : t -> Journal_graph_projection.create_child -> bool
 val child_projection_applied : t -> command:Journal_graph_projection.create_child
   -> child:Journal_model.t -> parent:Journal_model.t -> error:string option -> bool
 val child_failure_applied : t -> command:Journal_graph_projection.create_child -> message:string -> bool
