@@ -5005,6 +5005,99 @@ let test_continuation_mismatch_preserves_invalid_input () =
         (name^": same-session programming mismatch must remain invalid input")) [6,65536;7,32768]) (continuation_cases())
 ;;
 
+let test_upload_retry_identity_survives_completed_upload_eviction () =
+  let module U=Logseq_db_worker_pure_reducer.Asset_upload in
+  let issuer,_,projection,session=fixture 10400L in
+  let module I=(val issuer:Worker_effect_authority.ISSUER) in
+  let state=ref(ready I.binding projection) in
+  let sequence=ref 0L in
+  let upload_id n=uuid(Printf.sprintf "99000000-0000-4000-8000-%012d" n) in
+  let notice n status=
+    I.asset_notice session(S.Upload_status{
+      operation=upload_id n;
+      asset=upload_id(1000+n);
+      target=graph;
+      title=Printf.sprintf "Synthetic upload %d" n;
+      status
+    }) |> Result.get_ok in
+  let bump ()=
+    sequence:=Int64.succ !sequence;
+    Id.Worker.Push_sequence.of_int64 !sequence in
+  let deliver notice sequence=
+    let transition=C.step !state(C.Asset_received(notice,sequence)) in
+    state:=transition.next;
+    notice in
+  let send n status=deliver(notice n status)(bump()) in
+  let session_notices ()=C.session_asset_notices(C.view !state)session in
+  let retained_upload operation=
+    List.find_opt(fun notice->match W.asset_notice_data notice with
+      |S.Upload_status value->W.Uuid.equal value.operation operation
+      |_->false)(session_notices()) in
+  let upload_status operation=
+    match retained_upload operation with
+    |Some notice->(match W.asset_notice_data notice with
+      |S.Upload_status value->Some value.status
+      |_->None)
+    |None->None in
+  let upload_operations ()=List.filter_map(fun notice->match W.asset_notice_data notice with
+    |S.Upload_status value->Some value.operation
+    |_->None)(session_notices()) in
+  let failed=upload_id 0 in
+  ignore(send 0 U.Preparing);
+  ignore(send 0 U.Sending);
+  let failed_notice=send 0(U.Failed_upload U.Network) in
+  check(List.length(session_notices())=1 && upload_status failed=Some(U.Failed_upload U.Network))
+    "latest upload state was not keyed per owned operation";
+  for n=1 to 255 do
+    ignore(send n U.Uploaded)
+  done;
+  check(List.length(session_notices())=256 && retained_upload failed<>None)
+    "failed upload was not retained at the 256-fact boundary";
+  ignore(send 256 U.Uploaded);
+  let retained=match retained_upload failed with
+    |Some notice->notice
+    |None->failwith "retained Network failure missing after completed upload history overflow" in
+  check(W.asset_notice_data retained=W.asset_notice_data failed_notice)
+    "completed upload history replaced the retained Network failure state";
+  check(upload_operations()=List.map upload_id(List.init 255(fun index->256-index)@[0]))
+    "eviction did not expire the oldest completed upload or preserve survivor order";
+  let upload=match W.upload_operation retained with
+    |Some upload->upload
+    |None->failwith "retained Network failure has no Retry_upload operation identity" in
+  let ticket,planned=C.request !state session(W.Retry_upload upload) |> Result.get_ok in
+  check(List.exists(function
+    |C.Send(_,owner,W.Retry_upload _)->W.equal_session owner session
+    |_->false)planned.effects)
+    "retained Network failure did not plan Retry_upload for its owned session";
+  (match I.request session ~request_id:(C.ticket_id ticket)(W.Retry_upload upload) with
+   |Ok(S.Asset_command_at(owner,S.Retry_upload operation))->
+     check(W.matches_scope session owner && W.Uuid.equal operation failed)
+       "Retry_upload did not reach its exact uploaded operation and scope"
+   |_->failwith "Retry_upload did not produce the scoped Service API effect");
+  let before=upload_operations() in
+  let stale=notice 0 U.Uploaded in
+  ignore(deliver stale(Id.Worker.Push_sequence.of_int64 2L));
+  check(upload_operations()=before && upload_status failed=Some(U.Failed_upload U.Network))
+    "stale upload sequence replaced newer retained state";
+  let capacity=I.asset_notice session S.Asset_capacity_available |> Result.get_ok in
+  ignore(deliver capacity(bump()));
+  check(List.length(session_notices())=256
+    && List.exists(fun notice->W.asset_notice_data notice=S.Asset_capacity_available)(session_notices())
+    && upload_status failed=Some(U.Failed_upload U.Network)
+    && upload_operations()=List.map upload_id(List.init 254(fun index->256-index)@[0]))
+    "capacity retention or completed-history eviction changed survivor order";
+  let next_issuer,_,next_projection,_=fixture ~graph_generation:8 10401L in
+  let module Next=(val next_issuer:Worker_effect_authority.ISSUER) in
+  let invalidated=C.step !state(C.Binding_invalidated I.binding) in
+  let released=C.step invalidated.next(C.Binding_release_completed(I.binding,Ok())) in
+  let bound=C.step released.next(C.Worker_bound Next.binding) in
+  state:=(C.step bound.next(C.Bootstrap_received(Next.binding,W.Ready next_projection))).next;
+  let next_session=(List.hd(W.residents next_projection)).session in
+  check(C.session_asset_notices(C.view !state)session=[]
+    && C.session_asset_notices(C.view !state)next_session=[])
+    "session replacement retained superseded capacity or upload facts"
+;;
+
 let () =
   if Array.mem "--sealed-rebind-only" Sys.argv then (test_binding_handover_retires_embedded_continuations();test_continuation_mismatch_preserves_invalid_input();exit 0);
   if Array.mem "--error-causes-only" Sys.argv then (test_observation_cleanup_admission_causes();exit 0);
@@ -5019,6 +5112,7 @@ let () =
   test_resource_return_finalization_properties ();
   test_asset_demand_notice_has_one_registered_owner ();
   test_asset_cleanup_ack_and_shutdown_retry ();
+  test_upload_retry_identity_survives_completed_upload_eviction ();
   test_asset_cleanup_round_properties ();
   test_unconfirmed_asset_registration_cleanup ();
   test_import_source_recovery_owner_cursor_and_ack ();
