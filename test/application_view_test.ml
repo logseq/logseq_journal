@@ -7756,11 +7756,22 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
   let during_delete=List.mem scenario [`During_delete;`Terminate_during_delete] in
   let retry_close=List.mem scenario [`Remove_retry;`Remove_retry_reopen;`Remove_retry_generation;`Remove_retry_sign_out;`Remove_retry_terminate;`Remove_retry_registration_failure] in
   let held_close=retry_close || List.mem scenario[`Remove_reopen;`Remove_select;`Remove_cancel;`Remove_failure;`Remove_sign_out] in
-  let resident_scenario=retry_close || List.mem scenario [`Remove_queued_sign_out] || List.mem scenario [`Current;`Remove;`Remove_current;`Remove_reopen;`Remove_select;`Remove_cancel;`Remove_failure;`Remove_sign_out;`Replace;`Sign_out;`Terminate;`Automatic_auth;`Automatic_direct;`Automatic_stop] in
+  let resident_scenario=retry_close || List.mem scenario [`Shutdown_aba;`Restart_resident;`Restart_clear;`Restart_generation;`Remove_queued_sign_out] || List.mem scenario [`Current;`Remove;`Remove_current;`Remove_reopen;`Remove_select;`Remove_cancel;`Remove_failure;`Remove_sign_out;`Replace;`Sign_out;`Terminate;`Automatic_auth;`Automatic_direct;`Automatic_stop] in
+  let draft_ownership=List.mem scenario [`Shutdown_aba;`Shutdown_single;`Restart_resident;`Restart_unresident;`Restart_clear;`Restart_generation] in
+  let restart_background=List.mem scenario [`Restart_resident;`Restart_generation] in
+  let seed_both=List.mem scenario [`Restart_resident;`Restart_unresident;`Restart_clear;`Restart_generation] in
+  let single_resident=List.mem scenario [`Shutdown_single;`Restart_unresident] in
+  let support_directory=if draft_ownership then (
+    let path=Filename.temp_file "journal-draft-ownership-" "" in
+    Unix.unlink path;Unix.mkdir path 0o700;path)
+    else "/tmp/journal-graph-picker-synthetic" in
   let module W = Logseq_db_worker_lui.Journal_worker in
   let uuid n = Logseq_db_types.Graph_types.Uuid.of_string
       (Printf.sprintf "94000000-0000-4000-8000-%012d" n) |> Result.get_ok in
   let first = uuid 1 and second = uuid 2 in
+  let first_draft_text="Recovered draft A for restart" in
+  let second_draft_text="Recovered draft B for restart" in
+  let typed_second_text="Typed draft B before shutdown" in
   let long_name = "Synthetic very long graph name — 工作笔记 and attachments across multiple lines" in
   let graph graph_id name : Service.graph =
     { graph_id; name; schema = { major = 65; minor = 33; exact = true }; encrypted = false } in
@@ -7770,8 +7781,8 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
   let manager : Service.state =
     { snapshot =
         { sync_phase = Current;
-          resident_graphs=(if reordered then [first] else if resident_scenario then [first;second;uuid 3] else if scenario=`Retry_local || scenario=`Retry_graph_phase then [first;second] else []);
-          resident_scopes=(if reordered then [resident_scope first 1] else if resident_scenario then [resident_scope first 1;resident_scope second 2;resident_scope (uuid 3) 3] else if scenario=`Retry_local || scenario=`Retry_graph_phase then [resident_scope first 1;resident_scope second 2] else []);
+          resident_graphs=(if reordered || single_resident then [first] else if resident_scenario then [first;second;uuid 3] else if scenario=`Retry_local || scenario=`Retry_graph_phase then [first;second] else []);
+          resident_scopes=(if reordered || single_resident then [resident_scope first 1] else if resident_scenario then [resident_scope first 1;resident_scope second 2;resident_scope (uuid 3) 3] else if scenario=`Retry_local || scenario=`Retry_graph_phase then [resident_scope first 1;resident_scope second 2] else []);
           catalog = [graph first "Current synthetic graph"; graph second long_name]
             @ (if resident_scenario then [graph (uuid 3) "Third synthetic graph";graph (uuid 4) "Fourth synthetic graph"] else [])
         ; selected_graph = (if restored_catalog then None else Some first); applied_server_t = Some (server_cursor_of_int 0)
@@ -7813,6 +7824,7 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
   let graph_read_worker = Atomic.make None in
   let graph_opens = Atomic.make 0 in
   let early_graph_observed=Atomic.make false in
+  let background_emit=Atomic.make false in
   let refresh_full=Atomic.make false and release_refresh=Atomic.make false in
   let root_renders = ref 0 in
   let client = ref None in
@@ -7969,6 +7981,8 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
             Atomic.set graph_read_cancelling true;
             Eio.Cancel.protect (fun () ->
               while not (Atomic.get release_graph_terminal) do Eio.Fiber.yield () done))
+        | Service.Get_graph_state_at scope when draft_ownership ->
+          Ok(Service.Graph_state{generation=scope.graph_generation;graph_id=Some scope.graph_id;phase=Graph_open;error=None})
         | Service.Get_graph_state_at scope when retry_close ->
           Ok(Service.Graph_state{generation=scope.graph_generation;graph_id=Some scope.graph_id;phase=Graph_open;error=None})
         | Service.Get_timeline_unread _ -> Ok (Service.Timeline_unread Rrbvec.empty)
@@ -8010,7 +8024,14 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
            | Refresh_catalog _ when scenario = `Refresh_failure || scenario = `Refresh_after_presence_failure ->
              publish { previous with snapshot = { previous.snapshot with
                last_error = Some "Synthetic catalog refresh failed. Try again." } }
-           | Configure_resident_graphs ids when reordered ->
+           | Configure_resident_graphs ids when restart_background && Atomic.exchange background_emit false ->
+            let generation=if scenario=`Restart_generation then 3 else 2 in
+            publish {previous with snapshot={previous.snapshot with resident_graphs=ids;
+              resident_scopes=[resident_scope first 1;resident_scope second generation]}};
+            W.Request_context.emit context ~topic:Service.graph_state_topic
+              (Service.Graph_states [resident_scope second generation,
+                {generation;graph_id=Some second;phase=Graph_open;error=None}])
+          | Configure_resident_graphs ids when reordered ->
              W.Request_context.emit context ~topic:Service.graph_state_topic
                (Service.Graph_states [resident_scope second 2,
                  {generation=2;graph_id=Some second;phase=Graph_open;error=None}]);
@@ -8025,9 +8046,22 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
              if Atomic.get host_applied<>1 then failwith "Replacement bypassed its old owner's permission";
              publish{previous with snapshot={previous.snapshot with resident_graphs=ids;
                resident_scopes=List.mapi(fun index id->resident_scope id (index+1))ids}}
-           | Select_graph id | Focus_resident_graph id ->
+           | Focus_resident_graph id when draft_ownership && not(List.mem id previous.snapshot.resident_graphs) ->
+            let generation=previous.snapshot.startup.graph_generation+1 in
+            let scope=resident_scope id generation in
+            publish {previous with snapshot={previous.snapshot with selected_graph=Some id;
+              resident_graphs=previous.snapshot.resident_graphs @ [id];
+              resident_scopes=previous.snapshot.resident_scopes @ [scope];
+              startup={previous.snapshot.startup with awaiting_selection=false;graph_generation=generation}}};
+            W.Request_context.emit context ~topic:Service.graph_state_topic
+              (Service.Graph_state_changed {generation;graph_id=Some id;phase=Graph_open;error=None})
+          | Select_graph id | Focus_resident_graph id ->
              let generation = if held_close then
                (List.find(fun(s:Service.asset_scope)->s.graph_id=id)previous.snapshot.resident_scopes).graph_generation
+               else if draft_ownership then
+               (match List.find_opt(fun(s:Service.asset_scope)->s.graph_id=id)previous.snapshot.resident_scopes with
+                |Some scope->scope.graph_generation
+                |None->previous.snapshot.startup.graph_generation + 1)
                else previous.snapshot.startup.graph_generation + 1 in
              publish { previous with snapshot = { previous.snapshot with selected_graph = Some id
                ; startup = { previous.snapshot.startup with awaiting_selection = false; graph_generation = generation } } };
@@ -8176,8 +8210,19 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
       consume (hooks.pump ()); Unix.sleepf 0.001
     done;
     Alcotest.(check bool) label true (predicate ()) in
+  let rec remove_support path =
+    if (Unix.lstat path).st_kind=Unix.S_DIR then (
+      Array.iter(fun name->remove_support(Filename.concat path name))(Sys.readdir path);
+      Unix.rmdir path) else Unix.unlink path in
+  let read_drafts () =
+    let module Drafts=Journal_platform.Draft_store in
+    let binding:Journal_platform.local_account_binding={user_id="synthetic";managed_sync_origin="https://example.invalid"} in
+    let store=Drafts.create ~directory:support_directory ~binding in
+    match Drafts.load store with
+    | Ok drafts->List.map(fun(draft:Drafts.draft)->draft.graph,Journal_capture.source draft.capture)drafts
+    | Error message->Alcotest.fail ("draft disk read failed: "^message) in
   let config = Logseq_db_worker.Config.create
-      ~application_support_directory:"/tmp/journal-graph-picker-synthetic"
+      ~application_support_directory:support_directory
       ~target:(Managed_sync { base_url = "https://example.invalid" })
       ~compatibility_profile:Logseq_65_33_or_newer
       ~response_budget_bytes:Worker_pure_data.maximum_response_bytes ~default_page_size:Worker_pure_data.default_page_size
@@ -8191,9 +8236,26 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
     Atomic.set release_automatic_inspection true;
     Atomic.set release_graph_read true;
     Atomic.set release_graph_terminal true;
-    ignore (hooks.dispose ()); Option.iter Logseq_db_worker_lui.Journal_worker_runtime.stop !client)
+    ignore (hooks.dispose ()); Option.iter Logseq_db_worker_lui.Journal_worker_runtime.stop !client;
+    if draft_ownership then remove_support support_directory)
     (fun () ->
+      if draft_ownership then (
+        let module Drafts=Journal_platform.Draft_store in
+        let binding:Journal_platform.local_account_binding={user_id="synthetic";managed_sync_origin="https://example.invalid"} in
+        let store=Drafts.create ~directory:support_directory ~binding in
+        let make graph source =
+          let capture=Result.get_ok(Journal_capture.Test.initial {session_number=1L;source}) in
+          Drafts.{graph=Logseq_db_types.Graph_types.Uuid.to_string graph;parent=None;capture} in
+        let drafts=[make first first_draft_text] @ (if seed_both then [make second second_draft_text] else []) in
+        match Drafts.save store drafts with
+        | Ok()->() | Error message->Alcotest.fail ("draft seed failed: "^message));
       consume (hooks.init 2 2 config);
+      if draft_ownership then (
+        let json=Yojson.Safe.to_string (`Assoc["userId",`String "synthetic";"managedSyncOrigin",`String "https://example.invalid"]) in
+        let bytes=Bytes.make (32+String.length json) '\000' in
+        Bytes.blit_string "LJP2" 0 bytes 0 4; Bytes.set_uint16_le bytes 4 2; Bytes.set_uint16_le bytes 6 21;
+        Bytes.set_int32_le bytes 24 (Int32.of_int(String.length json)); Bytes.blit_string json 0 bytes 32 (String.length json);
+        hooks.platform_response (Bytes.to_string bytes));
       if restored_catalog then (
         wait "cold launch opens the cached catalog without a selected graph" (fun () ->
           Option.is_some (find "accessibility-identifier" "graph-picker-list"));
@@ -8240,6 +8302,201 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
         Alcotest.(check bool) "failed local resident has no Retry" true
           (Option.is_none(find "accessibility-identifier" "graph-picker-retry"));
         Alcotest.(check bool) "failure retains second resident" true (List.mem second (Atomic.get current).snapshot.resident_graphs)
+      ) else if draft_ownership then (
+        let has_draft drafts graph text =
+          List.exists (fun (id, source) -> id=Logseq_db_types.Graph_types.Uuid.to_string graph && source=text) drafts in
+        let check_has label drafts graph text = Alcotest.(check bool) label true (has_draft drafts graph text) in
+        let check_missing label drafts graph text = Alcotest.(check bool) label false (has_draft drafts graph text) in
+        let wait_drafts label predicate =
+          wait label (fun () -> try predicate (read_drafts ()) with _ -> false) in
+        let page_key graph =
+          let manager=(Atomic.get current).snapshot in
+          Printf.sprintf "%d:%s:%d" manager.startup.account_generation
+            (Logseq_db_types.Graph_types.Uuid.to_string graph) manager.startup.graph_generation in
+        let current_page key =
+          Hashtbl.to_seq_values props |> Seq.exists (fun values ->
+            match List.assoc_opt "payload" values with
+            | Some (`String payload) ->
+              (try let open Yojson.Safe.Util in
+                 let json=Yojson.Safe.from_string payload in
+                 member "mode" json=`String "graph-pages" && member "pageID" json=`String key
+               with _ -> false)
+            | _ -> false) in
+        let ready () = wait "Timeline chrome mounts" (fun () -> Option.is_some (find "text" "Switch graph")) in
+        let focus_row graph =
+          wait "graph switch action mounts" (fun () -> Option.is_some (find "text" "Switch graph"));
+          if Option.is_none (find "accessibility-identifier" "graph-picker-list") then (
+            let selected=match (Atomic.get current).snapshot.selected_graph with
+              | Some id -> id | None -> Alcotest.fail "no selected graph for switch" in
+            let expected=page_key selected in
+            let page=Hashtbl.fold (fun id values found ->
+              match found with
+              | Some _ -> found
+              | None ->
+                (match List.assoc_opt "payload" values with
+                 | Some (`String payload) ->
+                   (try let open Yojson.Safe.Util in
+                      let json=Yojson.Safe.from_string payload in
+                      if member "mode" json=`String "graph-pages"
+                         && member "pageID" json=`String expected
+                      then Some (id, expected) else None
+                    with _ -> None)
+                 | _ -> None)) props None in
+            let page_id,source=match page with
+              | Some page -> page
+              | None -> Alcotest.fail "current graph-pages control is missing" in
+            let event=Yojson.Safe.to_string (`Assoc["action",`String "choose-graph";"source",`String source]) in
+            let values=Lui_protocol.String_map.(empty |> add "id" (Lui_protocol.IntValue 1)
+              |> add "payload" (Lui_protocol.StringValue event)) in
+            consume (hooks.dispatch (Lui_protocol.ExtensionEvent (page_id,"journal-chrome","event",values)));
+            wait "graph list mounts for switch" (fun () -> Option.is_some (find "accessibility-identifier" "graph-picker-list")));
+          press (node ("graph-picker:" ^ Logseq_db_types.Graph_types.Uuid.to_string graph));
+          wait "graph selection reaches manager" (fun () -> (Atomic.get current).snapshot.selected_graph=Some graph);
+          wait "selected graph page becomes current" (fun () -> current_page (page_key graph)) in
+        let dismiss_modal () =
+          let dismiss=match find "accessibility-identifier" "journal-capture-close" with
+            | Some id -> id | None -> Alcotest.fail "journal-capture-close control is missing" in
+          press dismiss;
+          wait "composer closes" (fun () -> Option.is_none (find "style-class" "composer-input")) in
+        let rec timeline_host_owner id =
+          match Hashtbl.find_opt props id with
+          | None -> None
+          | Some values ->
+            (match List.assoc_opt "payload" values with
+             | Some (`String payload) when String.contains payload 't' ->
+               (try let open Yojson.Safe.Util in
+                  let json=Yojson.Safe.from_string payload in
+                  if member "mode" json=`String "timeline-host" then
+                    match member "ownerID" json with `String owner->Some owner | _->None
+                  else match Hashtbl.find_opt page_parents id with Some parent->timeline_host_owner parent | None->None
+                with _ -> match Hashtbl.find_opt page_parents id with Some parent->timeline_host_owner parent | None->None)
+             | _ -> match Hashtbl.find_opt page_parents id with Some parent->timeline_host_owner parent | None->None) in
+        let capture_action () =
+          match (Atomic.get current).snapshot.selected_graph with
+          | None -> None
+          | Some graph ->
+            let owner=page_key graph in
+            Hashtbl.fold (fun id values found ->
+              match found with
+              | Some _ -> found
+              | None when List.assoc_opt "accessibility-label" values = Some (`String "Capture")
+                          && List.assoc_opt "press-enabled" values = Some (`Bool true)
+                          && timeline_host_owner id = Some owner -> Some id
+              | None -> None) props None in
+        let open_capture () =
+          wait "Capture action enabled" (fun () -> Option.is_some (capture_action ()));
+          press (Option.get (capture_action ()));
+          wait "composer opens" (fun () -> Option.is_some (find "style-class" "composer-input")) in
+        let shutdown () =
+          let packet=Bytes.make 32 '\000' in Bytes.blit_string "LJP2" 0 packet 0 4;
+          Bytes.set_uint16_le packet 4 2;Bytes.set_uint16_le packet 6 12;
+          hooks.platform_event (Bytes.to_string packet);
+          wait "cooperative shutdown completes" (fun () -> Atomic.get host_applied=1 && !termination_ready=1) in
+        let configure_generation () =
+          let opened=Atomic.get graph_opens in
+          Atomic.set background_emit true;
+          (match W.send (Option.get !client) (Service.Client_command (Configure_resident_graphs [first;second])) with
+           | W.Accepted _ -> () | _ -> Alcotest.fail "generation resident command refused");
+          wait "generation resident graph opens" (fun () -> Atomic.get graph_opens > opened) in
+        let edit text =
+          let editor=Option.get (find "style-class" "composer-input") in
+          consume (hooks.dispatch (Lui_protocol.TextChanged (editor,text))) in
+        let wait_text label text =
+          wait label (fun () -> Option.is_some (find "text" text)) in
+        if scenario=`Restart_resident then (
+          ready ();
+          wait "resident second graph opens" (fun () -> Atomic.get graph_opens >= 2);
+          wait_drafts "ordinary restart keeps recovered drafts before focus" (fun drafts ->
+            has_draft drafts first first_draft_text && has_draft drafts second second_draft_text);
+          let before=read_drafts () in
+          check_has "ordinary restart keeps recovered first draft before focus" before first first_draft_text;
+          check_has "ordinary restart keeps resident second draft before focus" before second second_draft_text;
+          focus_row second;
+          wait_drafts "ordinary restart keeps recovered drafts after focus" (fun drafts ->
+            has_draft drafts first first_draft_text && has_draft drafts second second_draft_text);
+          let after=read_drafts () in
+          check_has "ordinary restart keeps first draft after focus" after first first_draft_text;
+          check_has "ordinary restart keeps second draft after focus" after second second_draft_text;
+          open_capture ();
+          wait_text "second composer shows recovered draft on first focus" second_draft_text;
+          Alcotest.(check bool) "second composer does not show unrelated first draft" false (Option.is_some (find "text" first_draft_text))
+        ) else if scenario=`Restart_unresident then (
+          ready ();
+          let before=read_drafts () in
+          check_has "removed resident control keeps first recovered draft" before first first_draft_text;
+          check_has "removed resident control keeps second recovered draft" before second second_draft_text;
+          focus_row second;
+          wait_drafts "removed resident control keeps recovered drafts after focus" (fun drafts ->
+            has_draft drafts first first_draft_text && has_draft drafts second second_draft_text);
+          let after=read_drafts () in
+          check_has "removed resident control keeps first draft after focus" after first first_draft_text;
+          check_has "removed resident control keeps second draft after focus" after second second_draft_text;
+          open_capture ();
+          wait_text "removed resident control shows recovered second draft" second_draft_text;
+          Alcotest.(check bool) "removed resident control does not leak first draft" false (Option.is_some (find "text" first_draft_text))
+        ) else if scenario=`Restart_clear then (
+          ready ();
+          focus_row second;
+          open_capture ();
+          wait_text "recovered second draft is visible before explicit clear" second_draft_text;
+          edit "";
+          wait "explicit clear hides second draft text" (fun () -> Option.is_none (find "text" second_draft_text));
+          dismiss_modal ();
+          wait_drafts "explicit clear persists only first draft" (fun drafts ->
+            has_draft drafts first first_draft_text && not (has_draft drafts second second_draft_text));
+          let cleared=read_drafts () in
+          check_has "explicit clear keeps unrelated first draft" cleared first first_draft_text;
+          check_missing "explicit clear removes cleared second draft" cleared second second_draft_text;
+          focus_row first;
+          focus_row second;
+          open_capture ();
+          Alcotest.(check bool) "cleared second draft is not resurrected on return" false (Option.is_some (find "text" second_draft_text))
+        ) else if scenario=`Restart_generation then (
+          ready ();
+          configure_generation ();
+          wait_drafts "generation transition keeps recovered drafts" (fun drafts ->
+            has_draft drafts first first_draft_text && has_draft drafts second second_draft_text);
+          let before=read_drafts () in
+          check_has "generation transition keeps first recovered draft" before first first_draft_text;
+          check_has "generation transition keeps resident second draft" before second second_draft_text;
+          focus_row second;
+          wait_drafts "generation transition focus keeps drafts" (fun drafts ->
+            has_draft drafts first first_draft_text && has_draft drafts second second_draft_text);
+          let after=read_drafts () in
+          check_has "generation transition focus keeps first draft" after first first_draft_text;
+          check_has "generation transition focus keeps second draft" after second second_draft_text;
+          open_capture ();
+          wait_text "generation transition second composer shows recovered draft" second_draft_text
+        ) else if scenario=`Shutdown_aba then (
+          ready ();
+          focus_row second;
+          open_capture ();
+          edit typed_second_text;
+          wait_text "typed second draft is visible" typed_second_text;
+          dismiss_modal ();
+          focus_row first;
+          wait_drafts "A->B->A keeps drafts before shutdown" (fun drafts ->
+            has_draft drafts first first_draft_text && has_draft drafts second typed_second_text);
+          let before=read_drafts () in
+          check_has "A->B->A keeps first draft before shutdown" before first first_draft_text;
+          check_has "A->B->A keeps typed second draft before shutdown" before second typed_second_text;
+          shutdown ();
+          wait_drafts "cooperative shutdown persists drafts after A->B->A" (fun drafts ->
+            has_draft drafts first first_draft_text && has_draft drafts second typed_second_text);
+          let after=read_drafts () in
+          check_has "cooperative shutdown preserves selected first draft after A->B->A" after first first_draft_text;
+          check_has "cooperative shutdown preserves second draft after A->B->A" after second typed_second_text
+        ) else (
+          ready ();
+          let before=read_drafts () in
+          check_has "single graph keeps first draft before shutdown" before first first_draft_text;
+          shutdown ();
+          wait_drafts "single graph shutdown persists its draft" (fun drafts ->
+            has_draft drafts first first_draft_text && not (has_draft drafts second second_draft_text));
+          let after=read_drafts () in
+          check_has "single graph cooperative shutdown keeps first draft" after first first_draft_text;
+          check_missing "single graph shutdown has no unrelated draft" after second second_draft_text
+        )
       ) else (
       wait "Switch graph action mounts" (fun () -> Option.is_some (find "text" "Switch graph"));
 
@@ -8326,7 +8583,9 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
         for _ = 1 to 10 do range (); consume (hooks.pump ()) done;
         Alcotest.(check int) "same viewport reuses presence observations" 2 (Atomic.get inspections);
         Alcotest.(check int) "presence does not reconstruct the graph catalog" before !root_renders
-      | `Manager_startup | `Retry_local | `Retry_graph_phase | `Restored_catalog_refresh -> ()
+      | `Manager_startup | `Retry_local | `Retry_graph_phase | `Restored_catalog_refresh
+      | `Shutdown_aba | `Shutdown_single | `Restart_resident | `Restart_unresident
+      | `Restart_clear | `Restart_generation -> ()
       | `Automatic_auth | `Automatic_direct | `Automatic_stop ->
         let native = native_authentication in
         Atomic.set unregister_allowed false;
@@ -9882,7 +10141,19 @@ let () =
         Alcotest.test_case "noncurrent deletion keeps current Timeline interactive" `Quick (test_graph_picker_controls `During_delete);
         Alcotest.test_case "late inspection cannot overwrite deletion" `Quick (test_graph_picker_controls `Late_presence);
         Alcotest.test_case "restored catalog checks visible copies after same-account Refresh" `Quick
-          (test_graph_picker_controls `Restored_catalog_refresh)])
+          (test_graph_picker_controls `Restored_catalog_refresh);
+        Alcotest.test_case "ordinary restart preserves resident recovered drafts" `Quick
+          (test_graph_picker_controls `Restart_resident);
+        Alcotest.test_case "removed resident restart control preserves recovered drafts" `Quick
+          (test_graph_picker_controls `Restart_unresident);
+        Alcotest.test_case "cooperative shutdown preserves drafts after A to B to A" `Quick
+          (test_graph_picker_controls `Shutdown_aba);
+        Alcotest.test_case "single graph cooperative shutdown preserves draft" `Quick
+          (test_graph_picker_controls `Shutdown_single);
+        Alcotest.test_case "explicit clear removes only cleared graph draft" `Quick
+          (test_graph_picker_controls `Restart_clear);
+        Alcotest.test_case "resident generation transition preserves draft" `Quick
+          (test_graph_picker_controls `Restart_generation)])
     ; ( "relative date chrome", [
         Alcotest.test_case "calendar boundaries and date updates" `Quick test_timeline_relative_date_headers;
         Alcotest.test_case "empty Detail navigation title" `Quick test_detail_empty_navigation_title;
