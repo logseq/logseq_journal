@@ -7594,6 +7594,19 @@ let test_pending_auth_never_replays_older_identity ~newer_accepted () =
       (List.mem (Some "A") (after_newer !observed)))
 ;;
 
+let platform_packet_raw tag payload =
+  let bytes = Bytes.make (32 + String.length payload) '\000' in
+  Bytes.blit_string "LJP2" 0 bytes 0 4;
+  Bytes.set_uint16_le bytes 4 2;
+  Bytes.set_uint16_le bytes 6 tag;
+  Bytes.set_int32_le bytes 24 (Int32.of_int (String.length payload));
+  Bytes.blit_string payload 0 bytes 32 (String.length payload);
+  Bytes.to_string bytes
+;;
+
+let platform_packet tag json = platform_packet_raw tag (Yojson.Safe.to_string json)
+;;
+
 let test_native_authority_precedes_delayed_local_binding () =
   List.iter (fun (user, expected_restores) ->
     let requests = ref [] and local_commands = Atomic.make 0 in
@@ -7603,14 +7616,6 @@ let test_native_authority_precedes_delayed_local_binding () =
         ~on_platform_request:(fun bytes -> requests := Bytes.copy bytes :: !requests)
         ~on_auth_classified:(fun _ -> classified := true)
         ~on_local_account_command:(fun _ -> Atomic.incr local_commands) () in
-    let packet tag json =
-      let json = Yojson.Safe.to_string json in
-      let bytes = Bytes.make (32 + String.length json) '\000' in
-      Bytes.blit_string "LJP2" 0 bytes 0 4;
-      Bytes.set_uint16_le bytes 4 2; Bytes.set_uint16_le bytes 6 tag;
-      Bytes.set_int32_le bytes 24 (Int32.of_int (String.length json));
-      Bytes.blit_string json 0 bytes 32 (String.length json);
-      Bytes.to_string bytes in
     let support=Filename.temp_file "journal-account-drafts-" "" in
     Unix.unlink support;Unix.mkdir support 0o700;
     let module Drafts=Journal_platform.Draft_store in
@@ -7655,17 +7660,17 @@ let test_native_authority_precedes_delayed_local_binding () =
       while not(List.exists(fun bytes->Bytes.length bytes>=8 && Bytes.get_uint16_le bytes 6=30) !requests)
           && Unix.gettimeofday()<deadline && expected_restores=0 do ignore(hooks.pump());Unix.sleepf 0.001 done;
       if expected_restores=1 then for _=1 to 20 do ignore(hooks.pump());Unix.sleepf 0.001 done;
-      hooks.platform_event (packet 7 (`Assoc ["userId", (match user with None->`Null|Some user->`String user);
+      hooks.platform_event (platform_packet 7 (`Assoc ["userId", (match user with None->`Null|Some user->`String user);
         "startupScope",`Assoc["accountGeneration",`Int 1;"presentationGeneration",`Int 2]]));
       ignore(hooks.pump());
       Alcotest.(check bool) "current SDK authority reached host admission" true !classified;
-      hooks.platform_response (packet 21 (`Assoc ["userId",`String "stale-local-A";
+      hooks.platform_response (platform_packet 21 (`Assoc ["userId",`String "stale-local-A";
         "managedSyncOrigin",`String "https://example.invalid"]));
       for _=1 to 20 do ignore(hooks.pump());Unix.sleepf 0.001 done;
       Alcotest.(check int) "local restoration respects current SDK identity" expected_restores
         (Atomic.get local_commands);
       if expected_restores=1 then (
-        hooks.platform_event(packet 7 (`Assoc["userId",`Null;
+        hooks.platform_event(platform_packet 7 (`Assoc["userId",`Null;
           "startupScope",`Assoc["accountGeneration",`Int 1;"presentationGeneration",`Int 2]]));
         for _=1 to 20 do ignore(hooks.pump());Unix.sleepf 0.001 done;
         Alcotest.(check int) "revocation before opening a graph removes account drafts" 0
@@ -7674,6 +7679,288 @@ let test_native_authority_precedes_delayed_local_binding () =
           (Digest.to_hex(Digest.string "https://example.invalid\000stale-local-A")) in
         Alcotest.(check bool) "revocation removes private attachment directory without an open store" false
           (Sys.file_exists account)))) [Some "current-B",0;None,0;Some "stale-local-A",1]
+;;
+
+let test_foreground_resident_remount_reuses_local_lifetime () =
+  let module W = Logseq_db_worker_lui.Journal_worker in
+  let module Session = Logseq_db_worker_lui.Journal_worker_session in
+  let module G = Logseq_db_types.Graph_types in
+  let origin = "https://example.invalid" in
+  let graph_id =
+    G.Uuid.of_string "95000000-0000-4000-8000-000000000001" |> Result.get_ok
+  in
+  let binding = platform_packet 21
+    (`Assoc [ "userId", `String "fixture"; "managedSyncOrigin", `String origin ]) in
+  let foreground_resumed =
+    let payload = Bytes.make 16 '\000' in
+    Bytes.blit_string "LJP1" 0 payload 0 4;
+    Bytes.set_uint16_le payload 4 1;
+    Bytes.set_uint16_le payload 6 2;
+    Bytes.set_int64_le payload 8 1L;
+    platform_packet_raw 15 (Bytes.to_string payload)
+  in
+  let make_valid ?(scope_generation = 1) () =
+    let state = fixture_with_scope { Service.snapshot =
+      { sync_phase = Offline; catalog = []; selected_graph = Some graph_id
+      ; resident_graphs = []; resident_scopes = []; applied_server_t = None
+      ; timeline_presentation_pending = false
+      ; unlock = Logseq_sync_pure_reducer.Core.Unlock_inactive
+      ; startup = { authenticated = false; local_access = Service.Local_available
+        ; network_phase = Service.Local_only; catalog_loading = false
+        ; awaiting_selection = false; restoring_local = false; bootstrapping = false
+        ; awaiting_e2ee_password = false; failure = None
+        ; account_generation = 1; graph_generation = 1; presentation_generation = 2 }
+      ; last_error_attention = None; last_error = None; local_deletion = None }
+      ; diagnostics = { groups = [] } } in
+    let scope = List.hd state.Service.snapshot.resident_scopes in
+    { state with snapshot = { state.snapshot with resident_graphs = [ graph_id ]
+      ; resident_scopes = [ { scope with graph_generation = scope_generation } ] } }
+  in
+  let update_scope state (f : Service.asset_scope -> Service.asset_scope) =
+    let scope = f (List.hd state.Service.snapshot.resident_scopes) in
+    { state with snapshot = { state.Service.snapshot with resident_scopes = [ scope ] } }
+  in
+  let valid = make_valid () in
+  let cold = { valid with snapshot = { valid.Service.snapshot with
+    selected_graph = None; resident_graphs = []; resident_scopes = []
+    ; startup = { valid.snapshot.startup with local_access = Service.Local_pending
+      ; account_generation = 0; graph_generation = 0; presentation_generation = 0 } } } in
+  let scenarios =
+    [ "matching foreground resident", 1, `Matching
+    ; "failed ownership retains restore", 2, `Failed
+    ; "stale graph lifetime retains restore", 2, `Stale
+    ; "mismatched account retains restore", 2, `Mismatched_user
+    ; "mismatched origin retains restore", 2, `Mismatched_origin
+    ]
+  in
+  List.iter
+    (fun (label, expected_restores, scenario) ->
+       let restores = Atomic.make 0 and foreground_true = Atomic.make 0 in
+       let shutdown = Atomic.make false in
+       let invalid =
+         match scenario with
+         | `Matching -> None
+         | `Failed ->
+           Some { valid with
+             snapshot = { valid.snapshot with
+               startup = { valid.snapshot.startup with
+                 local_access = Service.Local_unavailable Local_restore_failed
+               ; failure = Some Service.During_local_restore } } }
+         | `Stale -> Some (make_valid ~scope_generation:0 ())
+         | `Mismatched_user ->
+           Some (update_scope valid (fun scope ->
+             { scope with account = { scope.account with user_id = "other-user" } }))
+         | `Mismatched_origin ->
+           Some (update_scope valid (fun scope ->
+             { scope with
+               account =
+                 { scope.account with
+                   managed_sync_origin = Uri.of_string "https://other.invalid" } }))
+       in
+       let expected_manager = Option.value invalid ~default:valid in
+       let support = Filename.temp_file "journal-resident-remount-" "" in
+       Unix.unlink support; Unix.mkdir support 0o700;
+       let rec remove path =
+         if (Unix.lstat path).st_kind = Unix.S_DIR then (
+           Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path);
+           Unix.rmdir path)
+         else Unix.unlink path
+       in
+       let config =
+         Logseq_db_worker.Config.create
+           ~application_support_directory:support
+           ~target:(Managed_sync { base_url = origin })
+           ~compatibility_profile:Logseq_65_33_or_newer
+           ~response_budget_bytes:Worker_pure_data.maximum_response_bytes
+           ~default_page_size:Worker_pure_data.default_page_size
+         |> Result.get_ok
+       in
+       let startup = Journal_startup.encode config |> Result.get_ok |> Bytes.to_string in
+       let publish context state =
+         W.Request_context.emit context ~topic:Service.manager_topic
+           (Service.Client_state_changed state)
+       in
+       let registration = Atomic.make None in
+       let releases = Atomic.make 0 in
+       let answered = Atomic.make 0 in
+       let query_entered = Atomic.make false in
+       let query_release = Atomic.make true in
+       let hold_query = Atomic.make false in
+       let service =
+         W.Service.create ~push_topic_count:9
+           ~concurrency:(Concurrent { max_in_flight = 16 })
+           ~init:(fun context _ ->
+             W.Session_context.emit context ~topic:Service.manager_topic
+               (Service.Client_state_changed cold);
+             Ok ())
+           ~handle:(fun context () request ->
+             match request with
+             | Service.Client_command (Set_foreground false) ->
+               Option.iter (publish context) invalid; Ok Service.Client_command_completed
+             | Service.Client_command (Set_foreground true) ->
+               ignore (Atomic.fetch_and_add foreground_true 1);
+               Ok Service.Client_command_completed
+             | Service.Client_command (Restore_local_account _) ->
+               ignore (Atomic.fetch_and_add restores 1); publish context valid;
+               Ok Service.Client_command_completed
+             | Service.Register_coordination id ->
+               Atomic.set registration (Some id);
+               Ok (Service.Coordination_registered
+                 (fixture_coordination expected_manager id))
+             | Service.Release_coordination id ->
+               ignore (Atomic.fetch_and_add releases 1);
+               (match Atomic.get registration with
+                | Some active when active = id -> Atomic.set registration None
+                | _ -> ());
+               Ok (Service.Coordination_released id)
+             | Service.Coordination_query source ->
+               let Read.Read_query (budget, query) = source.read in
+               let module F = Read.For_worker in
+               let answer : type a. a Read.query -> (a, Read.error) result =
+                 fun query ->
+                 match query with
+                 | Read.Graph_info ->
+                   Ok (F.graph_info ~graph_uuid:graph_id ~graph_name:"Fixture"
+                         ~schema:{ major = 65; minor = 33 } ~admission_facts:[]
+                         ~journal_title_format:None ~generation:"g"
+                         ~projection_revision:"p"
+                         ~limits:{ response_budget_bytes = Worker_pure_data.maximum_response_bytes
+                                 ; outbox_max_records = 4096; outbox_max_bytes = 8388608
+                                 ; change_max_items = 4096; change_max_bytes = 1048576
+                                 ; dispatcher_capacity = 256; wire_batch_max_bytes = 262144 })
+                 | Read.Timeline_read { query = timeline; _ } ->
+                   Ok (Ok (fixture_timeline_packet budget timeline ~items:[] ~next:None))
+                 | Read.Timeline_check receipts ->
+                   Ok (fixture_timeline_check budget receipts)
+                 | Read.Favorites _ ->
+                   Ok (F.favorites ~favorites_page:None ~generation:"g"
+                         ~projection_revision:"p" ~next:None ~items:[])
+                 | Read.Assets _ ->
+                   Ok (F.asset_listing ~generation:"g" ~projection_revision:"p"
+                         ~items:[] ~next:None)
+                 | _ -> Error (Read.Service_failed "Unused fixture query")
+               in
+               if Atomic.get hold_query
+                  && Atomic.compare_and_set query_entered false true
+               then
+                 while not (Atomic.get query_release) do
+                   Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
+                 done;
+               ignore (Atomic.fetch_and_add answered 1);
+               Ok (Service.Coordination_queried
+                     { registration = source.registration; owner = source.owner
+                     ; request_id = source.request_id
+                     ; answer = F.answer budget query (answer query) })
+             | Service.Get_graph_state | Service.Get_graph_state_at _ ->
+               Ok (Service.Graph_state
+                 { generation = 1; graph_id = Some graph_id
+                 ; phase = Logseq_db_worker.Graph_open; error = None })
+             | _ -> Ok Service.Client_command_completed)
+           ~shutdown:(fun () -> Atomic.set shutdown true) ()
+       in
+       let first = ref None and second = ref None and session_ref = ref None in
+       let binding_requests = ref 0 in
+       let make_hooks () =
+         let hooks =
+           Application.For_testing.app_with_service
+             ~on_platform_request:(fun bytes ->
+               if Bytes.length bytes >= 32 && Bytes.get_uint16_le bytes 6 = 20
+               then incr binding_requests)
+             service
+         in
+         ignore (hooks.init 2 2 startup); hooks
+       in
+       let pump_hooks (hooks : Journal_bridge.hooks) () = ignore (hooks.pump () : string) in
+       let await pump predicate =
+         let deadline = Unix.gettimeofday () +. 5. in
+         let rec loop () =
+           pump ();
+           if predicate () then ()
+           else if Unix.gettimeofday () >= deadline then
+             Alcotest.failf "timeout: %s" label
+           else (Domain.cpu_relax (); loop ())
+         in
+         loop ()
+       in
+       let lifetime () =
+         match Session.manager (Option.get !session_ref) with
+         | None -> Alcotest.fail "session has no manager snapshot"
+         | Some state ->
+           let snapshot = state.Service.snapshot in
+           ( snapshot.selected_graph
+           , snapshot.startup.account_generation, snapshot.startup.graph_generation
+           , List.map (fun (scope : Service.asset_scope) ->
+               scope.account.user_id, Uri.to_string scope.account.managed_sync_origin,
+               scope.graph_generation) snapshot.resident_scopes )
+       in
+       Fun.protect
+         ~finally:(fun () ->
+           Atomic.set query_release true;
+           Option.iter (fun (hooks : Journal_bridge.hooks) -> ignore (hooks.dispose () : string)) !second;
+           Option.iter (fun (hooks : Journal_bridge.hooks) -> ignore (hooks.dispose () : string)) !first;
+           Option.iter (fun session -> Session.release session Headless) !session_ref;
+           remove support)
+         (fun () ->
+            let hooks = make_hooks () in first := Some hooks;
+            await (pump_hooks hooks) (fun () -> !binding_requests >= 1);
+            hooks.platform_response binding;
+            await (pump_hooks hooks) (fun () -> Atomic.get restores = 1);
+            let session = Session.acquire Headless service config |> Result.get_ok in
+            session_ref := Some session;
+            Alcotest.(check bool) (label ^ " headless owner") true
+              (Session.has_headless_owner session);
+            await (pump_hooks hooks) (fun () -> Session.manager session = Some valid);
+            let before = lifetime () in
+            ignore (hooks.dispose () : string); first := None;
+            Alcotest.(check bool) "headless owner keeps session alive" true
+              (not (Atomic.get shutdown));
+            await (fun () -> Session.pump session)
+              (fun () -> Session.manager session = Some expected_manager);
+            Alcotest.(check int) "headless acquisition did not restore" 1
+              (Atomic.get restores);
+            binding_requests := 0;
+            Atomic.set registration None;
+            Atomic.set releases 0;
+            Atomic.set answered 0;
+            Atomic.set query_entered false;
+            Atomic.set hold_query (scenario = `Matching);
+            Atomic.set query_release (scenario <> `Matching);
+            let remount = make_hooks () in second := Some remount;
+            await (pump_hooks remount) (fun () -> !binding_requests >= 1);
+            await (pump_hooks remount) (fun () -> Atomic.get foreground_true = 1);
+            if scenario = `Matching then (
+              await (pump_hooks remount) (fun () -> Option.is_some (Atomic.get registration));
+              await (pump_hooks remount) (fun () -> Atomic.get query_entered));
+            let active_registration = Atomic.get registration in
+            remount.platform_response binding;
+            remount.platform_event foreground_resumed;
+            await (pump_hooks remount) (fun () ->
+              Atomic.get foreground_true = 2
+              && Atomic.get restores = expected_restores);
+            Alcotest.(check int) (label ^ " Restore_local_account count")
+              expected_restores (Atomic.get restores);
+            if scenario = `Matching then (
+              let answered_before = Atomic.get answered in
+              Atomic.set query_release true;
+              await (pump_hooks remount) (fun () ->
+                Atomic.get answered > answered_before || Atomic.get releases > 0);
+              Alcotest.(check int) "remount preserves live coordinator" 0 (Atomic.get releases);
+              Alcotest.(check bool) "remount keeps the same coordinator registration" true
+                (Atomic.get registration = active_registration);
+              Alcotest.(check bool) "held read completes after binding" true
+                (Atomic.get answered > answered_before);
+              Alcotest.(check int) "remount preserves live read completion" 0 (Atomic.get releases);
+              Alcotest.(check bool) "remount preserves selected graph, account, origin and lifetime"
+                true (before = lifetime ()))
+            else (
+              Option.iter
+                (fun _ ->
+                   await (pump_hooks remount) (fun () ->
+                     Atomic.get releases > 0 && Atomic.get registration = None);
+                   Alcotest.(check bool) "invalid ownership tears down the coordinator" true
+                     (Atomic.get registration = None))
+                active_registration)))
+    scenarios
 ;;
 
 let capture_unlock_logs run =
@@ -10828,7 +11115,8 @@ let () =
             (fun () -> test_pending_auth_never_replays_older_identity ~newer_accepted:true ())
         ; Alcotest.test_case "Full auth retains only latest identity" `Quick
             (fun () -> test_pending_auth_never_replays_older_identity ~newer_accepted:false ())
-        ; Alcotest.test_case "SDK authority supersedes delayed local cache" `Quick test_native_authority_precedes_delayed_local_binding ] )
+        ; Alcotest.test_case "SDK authority supersedes delayed local cache" `Quick test_native_authority_precedes_delayed_local_binding
+        ; Alcotest.test_case "foreground remount reuses live local resident and rejects invalid ownership" `Quick test_foreground_resident_remount_reuses_local_lifetime ] )
     ; ( "native online permission"
       , [ Alcotest.test_case "same-phase sign-in acknowledges every current intent" `Quick
             test_repeated_native_sign_in_intent_receives_permission ] )

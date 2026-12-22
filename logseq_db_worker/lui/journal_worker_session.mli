@@ -23,9 +23,32 @@ val lifecycle_generation : t -> int64
 val manager : t -> Service.state option
 val restore_headlessly : t -> string -> Journal_worker.send_result
 
-(** A UI attaching to a matching in-flight or successful restore preserves its
-    account generation. A failed restore allows the UI to request a fresh one. *)
-val restoring_headless_account : t -> string -> bool
+type local_account_reuse =
+  | Needs_restore
+  | Reuse_headless_restore
+  | Reuse_admitted_resident of Service.Unlock.graph_scope
+
+(** Decides whether the first foreground local-account binding can reuse the
+    session's existing local-account work instead of issuing a fresh
+    [Restore_local_account].
+
+    A matching background-initiated restore in flight or already accepted keeps
+    its existing reuse behavior. Otherwise the manager snapshot must already
+    admit the exact configured origin and user as the selected local graph,
+    with [Local_available], matching account and graph generations, and no
+    restore, bootstrap, selection, password, deletion, or local-restore failure
+    pending. That admitted-resident decision carries the matching admitted
+    scope so the caller can preserve its exact generations and active
+    coordinator. A nonfatal catalog/sync network failure with [Local_available]
+    remains reusable. A snapshot for another account or origin, an in-flight
+    restore for another user, unavailable access, an absent graph, or a restore
+    in progress returns [Needs_restore] or [Reuse_headless_restore] so the caller
+    keeps the ordinary path. *)
+val local_account_reuse
+  :  t
+  -> user_id:string
+  -> managed_sync_origin:string
+  -> local_account_reuse
 
 (** Replays the manager snapshot to a late subscriber. The returned function
     removes the subscriber, including its wakeup. Each live subscriber sees
