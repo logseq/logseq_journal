@@ -660,13 +660,13 @@ let step_policy state = function
          then state, instructions
          else (
            match scan.phase with
-           | Reading _ | Awaiting _ ->
+           | Reading _ ->
              let cleanup = releases scan.staged in
              let scan =
                { scan with dirty = true; root_next = None; staged = Names.empty }
              in
              with_scan state scan, instructions @ cleanup
-           | Pressured _ | Finished | Broken ->
+           | Awaiting _ | Pressured _ | Finished | Broken ->
              let state, next = restart state scan in
              state, instructions @ next))
       (state, [])
