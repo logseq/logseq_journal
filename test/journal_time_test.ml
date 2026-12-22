@@ -71,6 +71,46 @@ let test_midnight_negative_instant_and_leap_day () =
   require (Journal_calendar.local_day leap_day = 20240229) "leap day changed"
 ;;
 
+let test_negative_fractional_seconds_use_floor_for_utc_projection () =
+  let check seconds expected_ms expected_day expected_minute =
+    let calendar =
+      sampler ~seconds ~localtime:Unix.gmtime
+      |> Journal_calendar.Sampler.sample
+      |> require_ok
+    in
+    require
+      (Int64.equal (Journal_calendar.instant_unix_ms calendar) expected_ms
+       && Journal_calendar.local_day calendar = expected_day
+       && Journal_calendar.local_minute_of_day calendar = expected_minute)
+      "instant %g calendar projection changed"
+      seconds;
+    let from_calendar = Journal_time.of_calendar calendar |> Result.get_ok in
+    let stored =
+      Journal_time.of_instant_unix_ms_with
+        ~localtime:Unix.gmtime
+        ~instant_unix_ms:expected_ms
+      |> Result.get_ok
+    in
+    require
+      (Journal_time.equal from_calendar stored)
+      "instant %g calendar and stored projections differ"
+      seconds;
+    calendar
+  in
+  let negative_minute = check (-60.5) (-60_500L) 19691231 1438 in
+  let whole_minute = check (-60.) (-60_000L) 19691231 1439 in
+  require
+    (Journal_calendar.classify_change ~previous:negative_minute whole_minute
+     = Journal_calendar.Current_time_changed)
+    "negative fractional second changed the local projection";
+  let negative_midnight = check (-0.5) (-500L) 19691231 1439 in
+  let midnight = check 0. 0L 19700101 0 in
+  require
+    (Journal_calendar.classify_change ~previous:negative_midnight midnight
+     = Journal_calendar.Local_day_changed)
+    "negative fractional second did not cross local midnight"
+;;
+
 let new_york_2026 seconds =
   let gap = 1_772_953_200. in
   let fold = 1_793_514_600. in
@@ -158,6 +198,84 @@ let test_projection_fingerprint_is_stable_across_utc_midnight () =
     "UTC midnight changed an otherwise stable local projection"
 ;;
 
+let check_new_york_pair
+    ~label
+    ~first
+    ~second
+    ~expected_day
+    ~expected_minutes
+    ~expected_fingerprint_equal
+    ~expected_change
+  =
+  let seconds = ref first in
+  let sampler =
+    Journal_calendar.Sampler.create
+      ~clock:(fun () -> !seconds)
+      ~localtime:new_york_2026
+      ()
+  in
+  let before = Journal_calendar.Sampler.sample sampler |> require_ok in
+  seconds := second;
+  let after = Journal_calendar.Sampler.sample sampler |> require_ok in
+  require
+    (Journal_calendar.local_day before = expected_day
+     && Journal_calendar.local_day after = expected_day
+     && Journal_calendar.local_minute_of_day before = fst expected_minutes
+     && Journal_calendar.local_minute_of_day after = snd expected_minutes)
+    "%s fixture did not keep the expected local day and minutes"
+    label;
+  require
+    (Bool.equal
+       (Journal_calendar.equal_projection_fingerprint
+          (Journal_calendar.projection_fingerprint before)
+          (Journal_calendar.projection_fingerprint after))
+       expected_fingerprint_equal)
+    "%s fingerprint equality changed"
+    label;
+  require
+    (Journal_calendar.classify_change ~previous:before after = expected_change)
+    "%s classification changed"
+    label
+;;
+
+let test_same_local_day_dst_transition_changes_projection () =
+  check_new_york_pair
+    ~label:"spring gap same-day offset jump"
+    ~first:1_772_953_140.
+    ~second:1_772_953_200.
+    ~expected_day:20260308
+    ~expected_minutes:(119, 180)
+    ~expected_fingerprint_equal:false
+    ~expected_change:Journal_calendar.Local_projection_changed;
+  check_new_york_pair
+    ~label:"fall fold same-day offset jump"
+    ~first:1_793_511_000.
+    ~second:1_793_514_600.
+    ~expected_day:20261101
+    ~expected_minutes:(90, 90)
+    ~expected_fingerprint_equal:false
+    ~expected_change:Journal_calendar.Local_projection_changed
+;;
+
+let test_projection_fingerprint_is_stable_at_utc_midnight_near_dst () =
+  check_new_york_pair
+    ~label:"fall UTC midnight before DST transition"
+    ~first:1_793_490_600.
+    ~second:1_793_491_800.
+    ~expected_day:20261031
+    ~expected_minutes:(1190, 1210)
+    ~expected_fingerprint_equal:true
+    ~expected_change:Journal_calendar.Current_time_changed;
+  check_new_york_pair
+    ~label:"spring UTC midnight after DST transition"
+    ~first:1_773_013_800.
+    ~second:1_773_015_000.
+    ~expected_day:20260308
+    ~expected_minutes:(1190, 1210)
+    ~expected_fingerprint_equal:true
+    ~expected_change:Journal_calendar.Current_time_changed
+;;
+
 let test_sampling_failures_are_typed () =
   let raised =
     Journal_calendar.Sampler.create
@@ -203,9 +321,12 @@ let test_deterministic_journal_day_headings () =
 let () =
   test_sample_uses_one_clock_read_and_one_conversion_for_the_sampled_instant ();
   test_midnight_negative_instant_and_leap_day ();
+  test_negative_fractional_seconds_use_floor_for_utc_projection ();
   test_dst_gap_and_fold_use_local_converter ();
   test_generation_and_semantic_refresh_classification ();
   test_projection_fingerprint_is_stable_across_utc_midnight ();
+  test_projection_fingerprint_is_stable_at_utc_midnight_near_dst ();
+  test_same_local_day_dst_transition_changes_projection ();
   test_sampling_failures_are_typed ();
   test_deterministic_journal_day_headings ()
 ;;

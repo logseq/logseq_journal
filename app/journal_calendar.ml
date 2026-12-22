@@ -15,8 +15,7 @@ type civil_projection =
   }
 
 type local_projection =
-  { utc_day_delta : int
-  ; minute_of_day : int
+  { offset_minutes : int
   ; is_dst : bool
   }
 
@@ -68,9 +67,11 @@ let projection_of_tm tm =
 ;;
 
 let fingerprint_projection instant projection =
-  let utc_day = int_of_float (Float.floor (instant /. 86_400.)) in
-  { utc_day_delta = days_from_civil projection.day - utc_day
-  ; minute_of_day = projection.minute_of_day
+  let local_minute =
+    (days_from_civil projection.day * 1_440) + projection.minute_of_day
+  in
+  let utc_minute = int_of_float (Float.floor (instant /. 60.)) in
+  { offset_minutes = local_minute - utc_minute
   ; is_dst = projection.is_dst
   }
 ;;
@@ -107,8 +108,9 @@ module Sampler = struct
       else if Int64.equal t.next_generation Int64.max_int
       then Error (Invalid_instant "the local calendar generation is exhausted")
       else (
+        let floored_seconds = Float.floor seconds in
         let converted =
-          try Ok (t.localtime seconds) with
+          try Ok (t.localtime floored_seconds) with
           | exn -> Error (Local_time_failed (Printexc.to_string exn))
         in
         match converted with
@@ -117,16 +119,18 @@ module Sampler = struct
           (match projection_of_tm current with
            | Error _ as error -> error
            | Ok current_projection ->
-             let utc_day_start = Float.floor (seconds /. 86_400.) *. 86_400. in
+             let civil_day_start =
+               Float.of_int (days_from_civil current_projection.day) *. 86_400.
+             in
              let representative_instants =
                [ -7.; -6.; -5.; -4.; -3.; -2.; -1.; 0.; 1. ]
-               |> List.map (fun days -> utc_day_start +. (days *. 86_400.))
+               |> List.map (fun days -> civil_day_start +. (days *. 86_400.))
              in
              let rec fingerprint reversed = function
                | [] -> Ok (List.rev reversed)
                | instant :: rest ->
                  let projected =
-                   if Float.equal instant seconds
+                   if Float.equal instant floored_seconds
                    then Ok current_projection
                    else (
                      try projection_of_tm (t.localtime instant) with
@@ -141,7 +145,11 @@ module Sampler = struct
              in
              (match fingerprint [] representative_instants with
               | Error _ as error -> error
-              | Ok projection_fingerprint ->
+              | Ok representative_fingerprint ->
+                let projection_fingerprint =
+                  fingerprint_projection floored_seconds current_projection
+                  :: representative_fingerprint
+                in
                 let calendar =
                   { instant_unix_ms = Int64.of_float (Float.floor (seconds *. 1_000.))
                   ; local_day = current_projection.day
@@ -165,8 +173,7 @@ let equal_projection_fingerprint left right =
   List.length left = List.length right
   && List.for_all2
        (fun left right ->
-          left.utc_day_delta = right.utc_day_delta
-          && left.minute_of_day = right.minute_of_day
+          left.offset_minutes = right.offset_minutes
           && Bool.equal left.is_dst right.is_dst)
        left
        right
