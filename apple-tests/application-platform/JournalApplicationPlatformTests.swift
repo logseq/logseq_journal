@@ -7,7 +7,8 @@ import Foundation
 enum JournalCognitoSession { static let changed = Notification.Name("journal.tests.auth.changed") }
 struct JournalEnvironmentSample: Equatable, Codable {}
 @MainActor final class PlatformTestAuth: JournalAuthCapability {
-  func currentUserID() async throws -> String? { "fixture-user" }
+  var userID: String? = "fixture-user"
+  func currentUserID() async throws -> String? { userID }
   func freshIDToken() async throws -> String { "fixture-token" }
   var signOutFailure: Error?
   func signOut() async throws { if let signOutFailure { throw signOutFailure } }
@@ -25,6 +26,24 @@ struct JournalEnvironmentSample: Equatable, Codable {}
     precondition(retried)
     func packet(_ tag: UInt8) -> Data {
       var bytes = Data("LJP2".utf8); bytes.append(contentsOf: [2,0,tag,0]); bytes.append(Data(repeating:0,count:24)); return bytes
+    }
+    func waitForEvent(in runtime: JournalRuntime, after start: Int = 0,
+      where matches: (Data) -> Bool) async -> Data? {
+      for _ in 0..<1000 {
+        if let event = runtime.events.dropFirst(start).first(where: matches) { return event }
+        await Task.yield()
+      }
+      return nil
+    }
+    func identityMatches(_ event: Data, _ expected: String?) -> Bool {
+      guard event.count >= 8, event[6] == 7, event[7] == 0,
+        let object = try? JSONSerialization.jsonObject(with: event.dropFirst(32)),
+        let fields = object as? [String: Any],
+        let scope = fields["startupScope"] as? [String: Any],
+        scope["accountGeneration"] as? Int == 0,
+        scope["presentationGeneration"] as? Int == 0 else { return false }
+      if let expected { return fields["userId"] as? String == expected }
+      return fields["userId"] is NSNull
     }
     let faultAuth = PlatformTestAuth()
     faultAuth.signOutFailure = NSError(domain:"SECRET token path",code:1)
@@ -89,8 +108,8 @@ struct JournalEnvironmentSample: Equatable, Codable {}
     precondition(nextFinished && services.onlineAllowed)
     platform.disconnect()
     precondition(rejectedPromptly, "Same-scope retry hung on an event that was rejected")
-    func makePlatform() -> (JournalApplicationPlatform, JournalRuntime) {
-      let services = JournalPlatformServices(auth: PlatformTestAuth(), account: JournalAccountStore(
+    func makePlatform(auth: PlatformTestAuth = PlatformTestAuth()) -> (JournalApplicationPlatform, JournalRuntime) {
+      let services = JournalPlatformServices(auth: auth, account: JournalAccountStore(
         load: { nil }, save: { _ in JournalAccountSave(commit: {}, rollback: {}) }, clear: {}),
         managedSyncOrigin: "https://api.logseq.io")
       let runtime = JournalRuntime()
@@ -136,6 +155,49 @@ struct JournalEnvironmentSample: Equatable, Codable {}
     precondition(replacedRuntime.events.isEmpty && replacedRetry.accountIssue == nil,
       "Retry scheduled by an older startup scope cannot admit work into its replacement")
     replacedRetry.disconnect()
+
+    let signedOutAuth = PlatformTestAuth()
+    signedOutAuth.userID = nil
+    let (signedOutRetry, signedOutRuntime) = makePlatform(auth: signedOutAuth)
+    let localAccount = await signedOutRetry.request(packet(20))
+    precondition(localAccount?[6] == 21 && localAccount?[7] == 0
+      && signedOutRetry.authenticationRequired && signedOutRetry.localAccountAvailable == false
+      && signedOutRetry.accountIssue == nil,
+      "Absent local binding must settle as signed out without an issue")
+    precondition(signedOutRuntime.events.isEmpty,
+      "Signed-out binding lookup must not publish an identity event")
+    signedOutRetry.retryOnline()
+    let permissionRequest = await waitForEvent(in: signedOutRuntime) {
+      $0.count >= 8 && $0[6] == 34 && $0[7] == 0
+    }
+    guard let permissionRequest = permissionRequest else {
+      preconditionFailure("Signed-out Retry must request online permission for its startup scope")
+    }
+    precondition((try? JournalPlatformWire.startupScope(permissionRequest)) == .initial,
+      "Signed-out Retry must request online permission for its startup scope")
+    precondition(!signedOutRuntime.events.contains(where: { $0.count >= 8 && $0[6] == 7 && $0[7] == 0 }),
+      "Retry must not publish an identity event before permission is granted")
+    var signedOutPermission = permissionRequest
+    signedOutPermission[6] = 30
+    let grant = await signedOutRetry.request(signedOutPermission)
+    precondition(grant != nil, "Matching online permission must be accepted")
+    let signedOutEvent = await waitForEvent(in: signedOutRuntime) { identityMatches($0, nil) }
+    precondition(signedOutEvent != nil
+      && signedOutRetry.authenticationRequired && signedOutRetry.localAccountAvailable == false
+      && signedOutRetry.accountIssue == nil,
+      "Nil-user identity refresh must keep signed-out recovery available without an issue")
+
+    signedOutAuth.userID = "fixture-user"
+    let beforeRetry = signedOutRuntime.events.count
+    signedOutRetry.retryOnline()
+    let refreshedEvent = await waitForEvent(in: signedOutRuntime, after: beforeRetry) {
+      identityMatches($0, "fixture-user")
+    }
+    precondition(refreshedEvent != nil
+      && !signedOutRetry.authenticationRequired && signedOutRetry.accountIssue == nil,
+      "Retry with permission already granted must refresh identity and clear the recovery gate")
+    signedOutRetry.disconnect()
+    print("PASS: signed-out retry refreshes identity after grant")
     print("PASS: revoked retry terminates promptly; new presentation retry succeeds")
   }
 }
