@@ -6397,6 +6397,28 @@ let start
     Hashtbl.iter (fun _ batch->run_cleanup(cleanup_batches [batch])) (!capture_staged_items_cell);
     Hashtbl.clear (!capture_staged_items_cell))
   in
+  let capture_imports_queued_here () =
+    (not (Queue.is_empty !capture_import_queue_cell))
+    || Hashtbl.length !capture_staged_items_cell > 0
+  in
+  let live_runtime_has_pending_capture_imports () =
+    let current=snapshot_cells () and active= !active_runtime and previous= !processing_owner in
+    Fun.protect ~finally:(fun()->
+      List.iter(fun restore->restore())current;
+      active_runtime:=active;processing_owner:=previous)
+      (fun()->
+        let active_live=Option.bind active(fun key->
+          Option.bind(Hashtbl.find_opt runtime_owners key)(fun owner->
+            if runtime_owner_is_live !state_ref owner then Some key else None)) in
+        let active_pending=Option.exists(fun _->capture_imports_queued_here())active_live in
+        active_pending
+        || (Hashtbl.to_seq runtime_owners |> Seq.exists(fun(key,owner)->
+          not(Option.exists(fun active->active=key)active_live)
+          && runtime_owner_is_live !state_ref owner
+          && Option.exists(fun restore->
+            List.iter(fun restore->restore())restore;
+            capture_imports_queued_here()) (Hashtbl.find_opt runtime_sessions key))))
+  in
   let retire_absent_runtimes next =
     let restore=snapshot_cells () and active= !active_runtime and previous= !processing_owner in
     let retired=Hashtbl.to_seq runtime_owners |> List.of_seq
@@ -6684,13 +6706,14 @@ let start
   let termination_requires_host=ref false and termination_host_completed=ref false in
   let deletion_busy ()=local_deletion_active !state_ref || !state_ref.local_copy_deleting<>None in
   let finish_termination () =
-    if !termination_in_flight && not(deletion_busy()) then (
+    let imports_pending= !termination_in_flight && live_runtime_has_pending_capture_imports() in
+    if !termination_in_flight && not imports_pending && not(deletion_busy()) then (
       let start= !pending_termination_start in pending_termination_start:=None;Option.iter(fun start->start())start);
     let legacy_ready=not(deletion_busy()) && Hashtbl.length worker_owners=0
       && Rrbvec.length !retired_runtime_io=0
       && Option.fold ~none:true ~some:(fun manager->
         manager.Graph_service.startup.awaiting_selection || not manager.startup.authenticated)!state_ref.manager in
-    if !termination_in_flight && !pending_termination_start=None
+    if !termination_in_flight && not imports_pending && !pending_termination_start=None
       && (not !termination_requires_host || !termination_host_completed)
       && legacy_ready && coordination_stopped() then (
       termination_in_flight:=false;
@@ -6792,7 +6815,6 @@ let start
           (match Hashtbl.find_opt (!capture_staged_items_cell) operation with
            | None -> Effect.ignore
            | Some batch ->
-             Hashtbl.remove (!capture_staged_items_cell) operation;
              (match result with
               | Ok _ ->
                 run_cleanup (cleanup_batches [ batch ]);
@@ -6868,11 +6890,18 @@ let start
               ])
       in
       Effect.bind
-        (Effect.many [ capture_completion; completion ])
-        ~f:(fun () -> !drain_capture_imports ())
+        (Effect.bind
+           (Effect.many [ capture_completion; completion ])
+           ~f:(fun () ->
+             (match pending with
+              | Some (_,operation,_) -> Hashtbl.remove (!capture_staged_items_cell) operation
+              | None -> ());
+             !drain_capture_imports ()))
+        ~f:(fun () -> finish_termination ())
   in
-  let send_coordinated_import source pending =
-    match current_owner(),ensure_coordination() with
+  let send_coordinated_import ?admitted_host source pending =
+    let coordination=match admitted_host with Some host->Ok host|None->ensure_coordination() in
+    match current_owner(),coordination with
     |Some owner,Ok host->
       let session=Option.bind(Coordination.projection(Coordination_host.view host))(fun projection->
         List.find_map(fun resident->if resident.Wc.phase=Wc.Open && Wc.matches_scope resident.session owner
@@ -7540,7 +7569,16 @@ let start
           || !state_ref.graph_state.generation <> generation
         then Some "The destination is no longer ready for imports."
         else (
-          match send_coordinated_import (Journal_asset_import.to_import staged ~target)
+          let admitted_host =
+            if !termination_in_flight then
+              match current_owner(), !coordination_host with
+              | Some owner, Some (_,host)
+                when runtime_owner_is_live !state_ref owner
+                  && Coordination.shutdown_state (Coordination_host.view host) = Coordination.Active ->
+                Some host
+              | _ -> None
+            else None in
+          match send_coordinated_import ?admitted_host (Journal_asset_import.to_import staged ~target)
             (generation,operation,None) with
           |Ok()->
             Hashtbl.replace (!capture_staged_items_cell) operation
