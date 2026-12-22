@@ -31,8 +31,18 @@ only for link checks.
 LUI owns composer measurement, attachment preview/remove targets and the
 feedback slot above controls. Journal supplies descriptors and public events.
 The native picker and resource adapter stays mounted when the composer
-collapses. Collapse hides the draft. Discard clears it. An admitted save
-keeps its owner. Drafts still do not persist across application restarts.
+collapses. Collapse hides the draft. Discard clears a draft in Editing. An
+admitted save keeps its owner.
+
+Journal can restore drafts from the account's last completed checkpoint, even
+when the app starts offline with a saved account binding. Opening the draft
+store requires local storage and an open graph that matches the selected graph.
+
+If a checkpoint records an in-flight or unconfirmed save, Journal restores
+that draft locked. The earlier save may have completed. Check the graph before
+choosing **Use as new draft**. This keeps the text and attachments and lets
+you edit the draft again. You must submit the new draft explicitly. Journal
+never replays the interrupted save automatically.
 
 Discard also invalidates the picker request generation. The app releases a
 completion for the discarded draft so it cannot attach to a new draft.
