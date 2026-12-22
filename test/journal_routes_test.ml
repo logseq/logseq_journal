@@ -715,6 +715,144 @@ let test_detail_page_keeps_newer_point_content () =
   done
 ;;
 
+let test_detail_stale_first_page_does_not_restore_removed_child () =
+  let module D = Detail_machine in
+  let root = block ~id:(generated_block_id 401)
+      ~source:"root" ~revision:"root-1" ~child_count:3 ~order:"000000000001" () in
+  let root_id = Journal_model.id root in
+  let c1 = block ~id:(generated_block_id 402) ~parent_id:(Some root_id)
+      ~source:"committed deleted" ~revision:"c1" ~child_count:0 ~order:"000000000002" () in
+  let c2 = block ~id:(generated_block_id 403) ~parent_id:(Some root_id)
+      ~source:"surviving" ~revision:"c2" ~child_count:0 ~order:"000000000003" () in
+  let c3 = block ~id:(generated_block_id 404) ~parent_id:(Some root_id)
+      ~source:"new unrelated" ~revision:"c3" ~child_count:0 ~order:"000000000005" () in
+  let grandchild = block ~id:(generated_block_id 405)
+      ~parent_id:(Some (Journal_model.id c1)) ~source:"nested child" ~revision:"g1"
+      ~child_count:0 ~order:"000000000001" () in
+  let cursor token after : Journal_graph_projection.block_cursor =
+    { after_sibling_order = Journal_model.sibling_order after
+    ; after_block_id = Journal_model.id after
+    ; protocol_cursor =
+        Some
+          (Journal_graph_projection.Child_cursor
+             { after = Coordination_test_fixture.child_continuation token
+             ; maximum_items = 128
+             })
+    }
+  in
+  let cur1 = cursor "valid-cur1" c2 in
+  let cur2 = cursor "valid-cur2" c3 in
+  let initial =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 402L
+         ; projection = { root; children = { blocks = [ c1; c2 ]; continuation = Some cur1 } }
+         })
+  in
+  let c1_open, nested_requests = D.step initial (Load_more (Journal_model.id c1)) in
+  let nested_generation =
+    match nested_requests with
+    | [ Journal_graph_request.Load_detail { block_id; after = None; request_generation; _ } ]
+      when block_id = Journal_model.id c1 -> request_generation
+    | _ -> fail "nested branch did not emit one first-page request"
+  in
+  let c1_page_root =
+    block ~id:(Journal_model.id c1) ~parent_id:(Some root_id)
+      ~source:"committed deleted" ~revision:"c1-with-child" ~child_count:1
+      ~order:"000000000002" ()
+  in
+  let with_nested, _ =
+    D.step c1_open
+      (Loaded (nested_generation, { root = c1_page_root
+                                   ; children = { blocks = [ grandchild ]; continuation = None }
+                                   }))
+  in
+  require
+    (D.find_block with_nested ~block_id:(Journal_model.id grandchild) = Some grandchild)
+    "nested fixture did not materialize its descendant";
+  let pending, requests = D.step with_nested (Load_more root_id) in
+  let old_generation =
+    match requests with
+    | [ Journal_graph_request.Load_detail { block_id; after = Some actual; request_generation; _ } ] ->
+      require (block_id = root_id && actual = cur1) "continuation request lost the last-child cursor";
+      request_generation
+    | _ -> fail "expected one continuation request"
+  in
+  let failed, _ =
+    D.step pending (Load_failed (old_generation, true, "stale read cursor"))
+  in
+  require (D.continuation failed ~parent_id:root_id = None) "stale failure retained its continuation";
+  let retry, restarted = D.step failed (Load_more root_id) in
+  let generation =
+    match restarted with
+    | [ Journal_graph_request.Load_detail { block_id; after = None; request_generation; _ } ]
+      when block_id = root_id && request_generation <> old_generation -> request_generation
+    | _ -> fail "stale failure did not restart with one first-page request"
+  in
+  let removed =
+    D.remove_block retry ~block_id:(Journal_model.id c1)
+    |> function Some state -> state | None -> fail "removal did not find the materialized child"
+  in
+  require (D.find_block removed ~block_id:(Journal_model.id c1) = None)
+    "committed removal left the child visible before completion";
+  let c2_updated =
+    block ~id:(Journal_model.id c2) ~parent_id:(Some root_id)
+      ~source:"surviving point update" ~revision:"c2-updated" ~child_count:0
+      ~order:"000000000003" ()
+  in
+  let updated = D.apply_block removed c2_updated in
+  let check label continuation page_blocks expected_ids =
+    let has_continuation = Option.is_some continuation in
+    let expected_count = List.length expected_ids + if has_continuation then 1 else 0 in
+    let page_root =
+      block ~id:root_id ~source:"root snapshot" ~revision:"root-2"
+        ~child_count:(List.length page_blocks + if has_continuation then 1 else 0)
+        ~order:"000000000001" ()
+    in
+    let next, effects =
+      D.step updated
+        (Loaded (generation, { root = page_root
+                             ; children = { blocks = page_blocks; continuation }
+                             }))
+    in
+    let c1_id = Journal_model.id c1 in
+    let ids = List.map Journal_model.id (D.children next) in
+    let root_more =
+      List.filter_map
+        (function
+          | D.More { parent_id; loading; _ } when parent_id = root_id -> Some loading
+          | _ -> None)
+        (D.rows next)
+    in
+    let expect condition message =
+      if not condition then failwith (label ^ ": " ^ message)
+    in
+    expect (effects = []) "first-page completion emitted instructions";
+    expect (D.mode next = D.Reading) "first-page completion left reading mode";
+    expect (D.find_block next ~block_id:c1_id = None)
+      "late first page restored the removed child";
+    expect (D.find_block next ~block_id:(Journal_model.id grandchild) = None)
+      "late first page restored a removed nested descendant";
+    expect (ids = expected_ids)
+      "first-page membership lost retained/new children or duplicate suppression";
+    expect (not (List.mem c1_id ids))
+      "late first page restored the removed child to membership";
+    expect (D.find_block next ~block_id:(Journal_model.id c2) = Some c2_updated)
+      "first-page completion lost a surviving point update";
+    expect (D.continuation next ~parent_id:root_id = continuation)
+      "first-page completion lost the continuation";
+    expect (root_more = (if has_continuation then [ false ] else []))
+      "first-page completion exposed the wrong More row";
+    expect (Journal_model.child_count (D.root next) = expected_count)
+      "child count must match retained children plus continuation"
+  in
+  let c2_id = Journal_model.id c2 in
+  let c3_id = Journal_model.id c3 in
+  check "with continuation" (Some cur2) [ c1; c2; c3 ] [ c2_id; c3_id ];
+  check "end of list with new child" None [ c1; c2; c3 ] [ c2_id; c3_id ];
+  check "end of list with no new child" None [ c1; c2 ] [ c2_id ]
+;;
+
 let test_child_refresh_replaces_cursor_and_fences_pending_read () =
   let module D = Detail_machine in
   let root = block ~child_count:3 () in
@@ -6022,6 +6160,7 @@ let test_resident_focus_preserves_graph_drafts_and_saving () =
   require (R.capture (focus cleared 1)=None) "logout retained resident draft"
 let tests=tests @ ["resident focus keeps per-graph drafts and pending Capture",test_resident_focus_preserves_graph_drafts_and_saving]
 ;;
+let () = test_detail_stale_first_page_does_not_restore_removed_child ()
 let () = test_detail_page_keeps_newer_point_content ()
 let () = test_observed_absence_does_not_commit_user_deletion ()
 let () = test_detail_observation_binding_revocation_is_visible ()

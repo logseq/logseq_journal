@@ -912,6 +912,11 @@ let step (t : t) = function
     let current = branch t id in
     (match current.pending with
      | Some (expected, after) when generation = expected ->
+       let removed_since_dispatch block_id =
+         match current.pending_blocks with
+         | Some dispatched ->
+           Blocks.mem block_id dispatched && not (Blocks.mem block_id t.blocks)
+         | None -> false in
        let preserve value =
          let id=Journal_model.id value in
          let before=Option.bind current.pending_blocks(Blocks.find_opt id) in
@@ -919,7 +924,12 @@ let step (t : t) = function
          | Some now when before<>Some now->now
          | _->value in
        let page_root=preserve detail.root in
-       let blocks=add_blocks t.blocks (page_root::List.map preserve detail.children.blocks) in
+       let page_children =
+         List.filter
+           (fun block -> not (removed_since_dispatch (Journal_model.id block)))
+           detail.children.blocks
+       in
+       let blocks=add_blocks t.blocks (page_root::List.map preserve page_children) in
        let previous = if after = None then current.appended else current.children in
        let children =
          List.fold_left
@@ -927,7 +937,7 @@ let step (t : t) = function
               let id = Journal_model.id block in
               if List.mem id ids then ids else id :: ids)
            previous
-           detail.children.blocks
+           page_children
          |> List.sort_uniq (fun a b ->
            match Blocks.find_opt a blocks, Blocks.find_opt b blocks with
            | Some a_block, Some b_block ->
@@ -939,10 +949,11 @@ let step (t : t) = function
              if order = 0 then String.compare a b else order
            | _ -> String.compare a b)
        in
+       let continuation = detail.children.continuation in
        let next =
          { current with
            children
-         ; continuation = detail.children.continuation
+         ; continuation
          ; loaded = true
          ; pending = None
          ; pending_blocks = None
@@ -953,7 +964,7 @@ let step (t : t) = function
          Journal_model.with_child_count
            page_root
            ~child_count:
-             (max (List.length children) (Journal_model.child_count page_root))
+             (List.length children + if continuation <> None then 1 else 0)
          |> Result.get_ok
        in
        no_effect
@@ -1382,6 +1393,15 @@ struct
     let current = branch next id in
     let prior_members = if after = None then prior.appended else prior.children in
     let page_members = List.map Journal_model.id page.children.blocks in
+    let removed_member block_id =
+      match prior.pending_blocks with
+      | Some dispatched ->
+        Blocks.mem block_id dispatched && not (Blocks.mem block_id t.blocks)
+      | None -> false
+    in
+    let rejected_page_members, accepted_page_members =
+      List.partition removed_member page_members
+    in
     let members = children_of next ~parent_id:id in
     let order = List.map (fun block -> Journal_model.sibling_order block, Journal_model.id block) members in
     let preserves_point_update value =
@@ -1402,11 +1422,20 @@ struct
     && current.error = None
     && current.continuation = page.children.continuation
     && List.sort String.compare current.children
-       = List.sort_uniq String.compare (prior_members @ page_members)
+       = List.sort_uniq String.compare (prior_members @ accepted_page_members)
     && List.map Journal_model.id members = current.children
     && order = List.sort compare order
+    && List.for_all
+         (fun block_id ->
+            find_block next ~block_id = None
+            && not (List.mem block_id current.children))
+         rejected_page_members
     && List.for_all preserves_point_update (page.root :: page.children.blocks)
-    && Option.exists (fun block -> Journal_model.child_count block >= List.length members)
+    && Option.exists
+         (fun block ->
+            Journal_model.child_count block
+            = List.length members
+              + (if page.children.continuation <> None then 1 else 0))
          (find_block next ~block_id:id)
     && next.next_request = t.next_request
     && next.automatic_reads = t.automatic_reads
