@@ -814,6 +814,8 @@ let run_favorites_native_visibility
   let imports_entered = Atomic.make [] in
   let imports_finished = Atomic.make 0 in
   let import_release = Atomic.make false in
+  let import_second_entered = Atomic.make false in
+  let import_second_release = Atomic.make true in
   let import_probe = Atomic.make false in
   let import_probed = Atomic.make false in
   let staged_paths = ref [] in
@@ -1832,8 +1834,14 @@ let run_favorites_native_visibility
             while not (Atomic.get import_release) do
               Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
             done;
+          if source.title = "Second attachment" && detail_capture = Some "shutdown-imports" then (
+            Atomic.set import_second_entered true;
+            while not (Atomic.get import_second_release) do
+              Eio.Time.Mono.sleep (W.Request_context.clock context) 0.001
+            done);
           if source.title = "First attachment"
              && detail_capture <> Some "selection-error"
+             && detail_capture <> Some "shutdown-imports"
             && ((not
                    (List.mem
                       detail_capture
@@ -2189,6 +2197,7 @@ let run_favorites_native_visibility
       Atomic.set calendar_feed_release true;
       Atomic.set detail_wait_release true;
       Atomic.set import_release true;
+      Atomic.set import_second_release true;
       Atomic.set acquire_release true;
       ignore (hooks.dispose ());
       Option.iter Logseq_db_worker_lui.Journal_worker_runtime.stop !client;
@@ -3192,7 +3201,7 @@ let run_favorites_native_visibility
             if
               List.mem
                 scenario
-                [ "attachments"; "initial-status"; "attachment-only"; "offscreen-attachments"; "selection-error"; "picker-owner"; "retry-imports"; "attachment-limit"; "interrupted-imports" ]
+                [ "attachments"; "shutdown-imports"; "initial-status"; "attachment-only"; "offscreen-attachments"; "selection-error"; "picker-owner"; "retry-imports"; "attachment-limit"; "interrupted-imports" ]
             then (
               dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Files")));
               let adapter, request =
@@ -3369,8 +3378,75 @@ let run_favorites_native_visibility
                 "second import waits for first terminal result"
                 [ "First attachment" ]
                 (Atomic.get imports_entered);
+              if scenario = "shutdown-imports" then (
+                Atomic.set import_second_release false;
+                let packet = Bytes.make 32 '\000' in
+                Bytes.blit_string "LJP2" 0 packet 0 4;
+                Bytes.set_uint16_le packet 4 2;
+                Bytes.set_uint16_le packet 6 12;
+                hooks.platform_event (Bytes.to_string packet);
+                for _ = 1 to 20 do hooks.pump () |> consume done;
+                Alcotest.(check int)
+                  "accepted batch delays termination-ready while first import is held"
+                  0 !termination_ready;
+                Alcotest.(check bool)
+                  "accepted batch delays host teardown while first import is held"
+                  false (Atomic.get host_closed);
+                Alcotest.(check int)
+                  "held first import has not settled"
+                  0 (Atomic.get imports_finished);
+                Alcotest.(check (list string))
+                  "only accepted first import is in flight"
+                  [ "First attachment" ]
+                  (Atomic.get imports_entered);
+                Alcotest.(check bool)
+                  "both accepted staged sources remain owned"
+                  true (List.for_all Sys.file_exists !staged_paths));
               Atomic.set import_release true;
+              if scenario = "shutdown-imports" then (
+                wait "last accepted import is in flight after first settles" (fun () ->
+                  Atomic.get import_second_entered);
+                for _ = 1 to 20 do hooks.pump () |> consume done;
+                Alcotest.(check int)
+                  "inflight last item delays termination-ready"
+                  0 !termination_ready;
+                Alcotest.(check bool)
+                  "inflight last item delays host teardown"
+                  false (Atomic.get host_closed);
+                Alcotest.(check int)
+                  "first settled while last item remains in flight"
+                  1 (Atomic.get imports_finished);
+                Alcotest.(check (list string))
+                  "accepted batch order reaches both imports once"
+                  [ "First attachment"; "Second attachment" ]
+                  (Atomic.get imports_entered);
+                Alcotest.(check bool)
+                  "settled first source is cleaned while last staged source remains owned"
+                  true
+                  (match !staged_paths with
+                   | [ first; second ] -> not (Sys.file_exists first) && Sys.file_exists second
+                   | _ -> false);
+                Atomic.set import_second_release true);
               wait "both imports finish" (fun () -> Atomic.get imports_finished = 2);
+              if scenario = "shutdown-imports" then (
+                wait "termination-ready follows accepted import drainage" (fun () ->
+                  !termination_ready = 1);
+                wait "host change follows accepted import drainage" (fun () ->
+                  Atomic.get host_closed);
+                for _ = 1 to 10 do hooks.pump () |> consume done;
+                Alcotest.(check int)
+                  "termination-ready is emitted once after drainage"
+                  1 !termination_ready;
+                Alcotest.(check (list string))
+                  "each accepted import is requested once"
+                  [ "First attachment"; "Second attachment" ]
+                  (Atomic.get imports_entered);
+                Alcotest.(check int)
+                  "both accepted imports settle once"
+                  2 (Atomic.get imports_finished);
+                Alcotest.(check bool)
+                  "successful accepted imports release both staged sources"
+                  true (List.for_all (fun path -> not (Sys.file_exists path)) !staged_paths));
               if List.mem scenario ["retry-imports";"interrupted-imports"]
               then (
                 wait "failed import retains Details" (fun()->Option.is_some(find "accessibility-label" "Details"));
@@ -3462,7 +3538,7 @@ let run_favorites_native_visibility
                 Alcotest.(check bool) "local import error has no retry controls" true
                   (all "accessibility-label" "Retry imports" = []);
                 Alcotest.(check int) "no implicit Import replay creates another child" 1(Atomic.get child_attempts));
-              if not (List.mem scenario [ "retry-imports"; "interrupted-imports"; "selection-error" ]) then (
+              if not (List.mem scenario [ "retry-imports"; "interrupted-imports"; "selection-error"; "shutdown-imports" ]) then (
                 wait "failed import offers explicit discard" (fun () -> Option.is_some (find "accessibility-label" "Dismiss"));
                 dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" "Dismiss"))));
               if List.mem scenario ["retry-imports";"interrupted-imports"] then (
@@ -10283,6 +10359,7 @@ let () =
           ; "duplicate"
           ; "failure"
           ; "attachments"
+          ; "shutdown-imports"
           ; "attachment-only"
           ; "offscreen-attachments"
           ; "selection-error"
