@@ -1173,7 +1173,7 @@ let test_liveness ~reply () =
       let t =
         runner
           ~websocket_liveness:
-            (Runner.Ping_pong { interval_seconds = 0.02; timeout_seconds = 0.03 })
+            (Runner.Ping_pong { interval_seconds = 0.05; timeout_seconds = 0.5 })
           ~environment
           ~sw
           ~support
@@ -1185,37 +1185,90 @@ let test_liveness ~reply () =
       let scope = Core.{ graph; connection_generation = 1 } in
       Runner.submit t (websocket_start origin);
       let clock = Eio.Stdenv.clock environment in
+      let termination =
+        Alcotest.testable
+          (fun formatter reason ->
+             Format.pp_print_string
+               formatter
+               (match reason with
+                | Core.Local_close -> "Local_close"
+                | Core.Recoverable_close { message; attention } ->
+                  Printf.sprintf
+                    "Recoverable_close(message=%s, attention=%s)"
+                    (Option.value message ~default:"none")
+                    (match attention with
+                     | Core.Transient_connection -> "Transient_connection"
+                     | Core.Requires_attention -> "Requires_attention")
+                | Core.Authentication_failure message ->
+                  Printf.sprintf "Authentication_failure(%s)" message
+                | Core.Protocol_failure message ->
+                  Printf.sprintf "Protocol_failure(%s)" message))
+          ( = )
+      in
+      let frames_observed () =
+        let path = Filename.concat support "frame-count" in
+        if Sys.file_exists path
+        then Option.value (int_of_string_opt (read_file path)) ~default:0
+        else 0
+      in
+      let closures () =
+        List.filter_map
+          (function
+            | Core.Websocket_closed (_, reason) -> Some reason
+            | _ -> None)
+          !posted
+      in
+      let closed () = closures () <> [] in
       wait clock (fun () ->
         List.exists
           (function
             | Core.Websocket_opened _ -> true
             | _ -> false)
           !posted);
-      Eio.Time.sleep clock 0.15;
-      let closed () =
-        List.exists
-          (function
-            | Core.Websocket_closed _ -> true
-            | _ -> false)
-          !posted
-      in
-      Alcotest.(check bool) "correlated Pong determines liveness" (not reply) (closed ());
       if reply
       then (
-        Runner.submit t (websocket_close scope);
-        wait clock closed);
-      Runner.shutdown t)
+        wait clock (fun () -> frames_observed () >= 2 || closed ());
+        Alcotest.(check (list termination))
+          "matching Pong keeps connection open until peer observes two Pings"
+          []
+          (closures ());
+        Runner.submit t (websocket_close scope));
+      wait clock closed;
+      Runner.shutdown t;
+      Alcotest.(check (list termination))
+        (if reply
+         then "intentional Close terminates locally exactly once"
+         else "silent peer terminates once with recoverable transient Pong deadline expiry")
+        (if reply
+         then [ Core.Local_close ]
+         else
+           [ Core.Recoverable_close
+               { message = Some "WebSocket Pong deadline expired"
+               ; attention = Core.Transient_connection
+               }
+           ])
+        (closures ()))
   in
   check_retired report;
   let frames =
     Yojson.Basic.Util.(report |> to_list |> List.hd |> member "frames" |> to_list)
   in
-  Alcotest.(check bool)
-    "peer observes protocol Ping"
-    true
-    (List.exists
-       (fun frame -> Yojson.Basic.Util.(frame |> member "opcode" |> to_int) = 9)
-       frames)
+  let pings =
+    List.filter
+      (fun frame -> Yojson.Basic.Util.(frame |> member "opcode" |> to_int) = 9)
+      frames
+  in
+  if reply
+  then
+    Alcotest.(check bool)
+      "peer observes at least two protocol Pings"
+      true
+      (List.length pings >= 2)
+  else
+    Alcotest.(check bool)
+      "peer observes protocol Ping"
+      true
+      (pings <> [])
 ;;
 
 let test_control_output () =
