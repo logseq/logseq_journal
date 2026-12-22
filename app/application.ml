@@ -777,6 +777,50 @@ let rec clear_account_drafts ~discard state =
   }
 ;;
 
+let capture_has_draft capture =
+  Journal_capture.source capture <> ""
+  || Option.is_some (Journal_capture.bot_page capture)
+  || Option.is_some (Journal_capture.shared_draft capture)
+  || Journal_capture.pending_attachments capture <> []
+  || Journal_capture.retry_identity_locked capture
+;;
+
+let interrupted_capture capture =
+  match Journal_capture.phase capture with
+  | Saving ->
+    let message = "Graph closed. Your original save is retained." in
+    (Journal_capture.step capture (Fail message)).next
+  | Editing | Failed _ -> capture
+;;
+
+let interrupted_graph_draft state =
+  { capture_draft = Option.map interrupted_capture state.direct_capture
+  ; append_drafts = Journal_routes.retain_drafts ~interrupted:true state.routes
+  }
+;;
+
+let retire_resident_graph_drafts state graph_id keep_key =
+  let resident_states, latest =
+    Graph_drafts.fold (fun key saved (kept, latest) ->
+      if key <> keep_key && saved.draft_graph = Some graph_id then
+        kept,
+        (match latest with
+         | Some previous when previous.graph_state.generation >= saved.graph_state.generation ->
+           latest
+         | _ -> Some saved)
+      else Graph_drafts.add key saved kept, latest)
+      state.resident_states (Graph_drafts.empty, None) in
+  match latest with
+  | None -> state
+  | Some saved ->
+    let graph_key = Logseq_db_types.Graph_types.Uuid.to_string graph_id in
+    { state with
+      resident_states
+    ; graph_drafts =
+        Graph_drafts.add graph_key (interrupted_graph_draft saved) state.graph_drafts
+    }
+;;
+
 let switch_draft_graph ~discard state graph_id =
   let graph_drafts =
     match state.draft_graph with
@@ -2265,15 +2309,20 @@ module Root_navigation_machine = struct
       | Completed response -> apply_worker_response ~discard ~record_feed_loaded state response
       | Graph_focused { generation; graph_id } ->
         let key id generation=Logseq_db_types.Graph_types.Uuid.to_string id ^ ":" ^ string_of_int generation in
+        let graph_key=Logseq_db_types.Graph_types.Uuid.to_string graph_id in
         let states=match state.graph_state.graph_id with
           | None -> state.resident_states
           | Some id -> Graph_drafts.add (key id state.graph_state.generation)
-              {state with resident_states=Graph_drafts.empty;graph_preview=None} state.resident_states in
-        let retained=match Graph_drafts.find_opt (key graph_id generation) states with
-          | Some retained -> retained
-          | None -> let fresh=replace_graph ~discard {root_startup_state with graph_drafts=state.graph_drafts} generation (Some graph_id) in
-            {fresh with graph_state={fresh.graph_state with graph_id=Some graph_id}} in
-        {retained with startup_presentation=state.startup_presentation;resident_states=states;calendar=state.calendar;environment=state.environment;
+              {state with resident_states=Graph_drafts.empty;graph_drafts=Graph_drafts.empty;graph_preview=None} state.resident_states in
+        let target_key=key graph_id generation in
+        let state=retire_resident_graph_drafts {state with resident_states=states} graph_id target_key in
+        let resident_states,retained=match Graph_drafts.find_opt target_key state.resident_states with
+          | Some retained->Graph_drafts.remove target_key state.resident_states,retained
+          | None ->
+            let fresh=replace_graph ~discard {root_startup_state with graph_drafts=state.graph_drafts} generation (Some graph_id) in
+            state.resident_states,{fresh with graph_state={fresh.graph_state with graph_id=Some graph_id}} in
+        let graph_drafts=Graph_drafts.remove graph_key state.graph_drafts in
+        {retained with startup_presentation=state.startup_presentation;resident_states;graph_drafts;calendar=state.calendar;environment=state.environment;
           manager=state.manager;account_user_id=state.account_user_id;
           graph_catalog=state.graph_catalog;local_copies=state.local_copies;
           local_copy_check=state.local_copy_check;local_copy_deleting=state.local_copy_deleting;
@@ -4373,13 +4422,8 @@ let prune_resident_models state =
   let retained,drafts=Graph_drafts.fold(fun key saved (retained,drafts)->
     match timeline_scope saved with
     | Some owner when not(runtime_owner_is_live state owner) ->
-      let capture_draft=Option.map(fun capture->match Journal_capture.phase capture with
-        | Saving ->
-          let message = "Graph closed. Your original save is retained." in
-          (Journal_capture.step capture (Fail message)).next
-        | Editing | Failed _ -> capture) saved.direct_capture in
       retained,Graph_drafts.add (Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id)
-        {capture_draft;append_drafts=Journal_routes.retain_drafts ~interrupted:true saved.routes} drafts
+        (interrupted_graph_draft saved) drafts
     | _ -> Graph_drafts.add key saved retained,drafts)
     state.resident_states (Graph_drafts.empty,state.graph_drafts) in
   {state with resident_states=retained;graph_drafts=drafts}
@@ -9069,7 +9113,13 @@ let start
     if model_key root=Some(owner_key owner) then root else
     let saved=match Graph_drafts.find_opt key root.resident_states with
       | Some saved -> saved
-      | None -> step_root initial_state (Graph_focused {generation=owner.graph_generation;graph_id=owner.graph_id}) in
+      | None ->
+        let graph_key=Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id in
+        let graph_drafts=match Graph_drafts.find_opt graph_key root.graph_drafts with
+          | Some draft->Graph_drafts.singleton graph_key draft
+          | None->Graph_drafts.empty in
+        step_root {initial_state with graph_drafts}
+          (Graph_focused {generation=owner.graph_generation;graph_id=owner.graph_id}) in
     let manager=match saved.manager,root.manager with
       | Some saved,Some shared -> Some {saved with catalog=shared.catalog;resident_graphs=shared.resident_graphs;resident_scopes=shared.resident_scopes;
           startup={saved.startup with authenticated=shared.startup.authenticated;account_generation=shared.startup.account_generation}}
@@ -9198,12 +9248,16 @@ let start
     | Graph_update (owner,_) when not(runtime_owner_is_live model owner) -> model
     | Graph_update (owner,transition) ->
       let visible=model_key model=Some(owner_key owner) in
+      let key_owner=resident_key owner.graph_id owner.graph_generation in
+      let model=if visible then model
+        else retire_resident_graph_drafts model owner.graph_id key_owner in
       let working=graph_model model owner in
       let next=process_transition ~visible working transition in
       if not visible then record_changes working next;
       let model=if visible then next
         else let key = resident_key owner.graph_id owner.graph_generation in
-          {model with resident_states=Graph_drafts.add key {next with resident_states=Graph_drafts.empty} model.resident_states;
+          {model with resident_states=Graph_drafts.add key {next with resident_states=Graph_drafts.empty;graph_drafts=Graph_drafts.empty} model.resident_states;
+            graph_drafts=Graph_drafts.remove (Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id) model.graph_drafts;
             graph_preview_revision=(if model.graph_preview=Some(Logseq_db_types.Graph_types.Uuid.to_string owner.graph_id)
               then model.graph_preview_revision+1 else model.graph_preview_revision)} in
       Option.iter activate_runtime (timeline_scope model);state_ref:=model;model
@@ -9239,37 +9293,57 @@ let start
       Graph_drafts.add draft.graph value grouped)Graph_drafts.empty drafts in
     let recovered=Graph_drafts.map(fun(capture_draft,append)->
       {capture_draft;append_drafts=Journal_routes.recover_captures append})grouped in
-    let graph_drafts=Graph_drafts.union(fun _ existing _->Some existing)state.graph_drafts recovered in
+    let prior=state.graph_drafts in
+    let graph_drafts=Graph_drafts.union(fun _ existing _->Some existing)prior recovered in
     let state={state with graph_drafts} in
-    match state.graph_state.graph_id with
-    |None->state
-    |Some graph_id->
-      let key=Logseq_db_types.Graph_types.Uuid.to_string graph_id in
-      match Graph_drafts.find_opt key graph_drafts with
+    let state=match state.graph_state.graph_id with
       |None->state
-      |Some recovered->
-        {state with draft_graph=Some graph_id;
-          direct_capture=(match state.direct_capture with Some _ as existing->existing|None->recovered.capture_draft);
-          routes=route_state state.routes (Restore_drafts recovered.append_drafts);
-          graph_drafts=Graph_drafts.remove key graph_drafts} in
+      |Some graph_id->
+        let key=Logseq_db_types.Graph_types.Uuid.to_string graph_id in
+        match Graph_drafts.find_opt key state.graph_drafts with
+        |None->state
+        |Some recovered->
+          {state with draft_graph=Some graph_id;
+            direct_capture=(match state.direct_capture with Some _ as existing->existing|None->recovered.capture_draft);
+            routes=route_state state.routes (Restore_drafts recovered.append_drafts);
+            graph_drafts=Graph_drafts.remove key state.graph_drafts} in
+    let resident_states,graph_drafts=
+      Graph_drafts.fold(fun resident_key resident (resident_states,graph_drafts)->
+        match resident.draft_graph with
+        | None->Graph_drafts.add resident_key resident resident_states,graph_drafts
+        | Some graph_id->
+          let graph_key=Logseq_db_types.Graph_types.Uuid.to_string graph_id in
+          match Graph_drafts.find_opt graph_key graph_drafts with
+          | Some recovered when not(Graph_drafts.mem graph_key prior)->
+            let resident=
+              {resident with
+                direct_capture=(match resident.direct_capture with Some _ as existing->existing|None->recovered.capture_draft);
+                routes=route_state resident.routes (Restore_drafts recovered.append_drafts)} in
+            Graph_drafts.add resident_key resident resident_states,Graph_drafts.remove graph_key graph_drafts
+          | _->Graph_drafts.add resident_key resident resident_states,graph_drafts)
+        state.resident_states (Graph_drafts.empty,state.graph_drafts) in
+    {state with resident_states;graph_drafts} in
   let draft_snapshot state =
-    let add state saved = match state.graph_state.graph_id with
+    let model_draft model=
+      {capture_draft=model.direct_capture;
+       append_drafts=Journal_routes.retain_drafts ~interrupted:false model.routes} in
+    let saved=Graph_drafts.fold(fun _ resident saved->
+      match resident.draft_graph with
       |None->saved
-      |Some graph_id->Graph_drafts.add(Logseq_db_types.Graph_types.Uuid.to_string graph_id)
-        {capture_draft=state.direct_capture;append_drafts=Journal_routes.retain_drafts ~interrupted:false state.routes}saved in
-    let saved=Graph_drafts.fold(fun _ resident saved->add resident saved)state.resident_states state.graph_drafts
-      |> add state in
+      |Some graph_id->Graph_drafts.add(Logseq_db_types.Graph_types.Uuid.to_string graph_id)(model_draft resident)saved)
+      state.resident_states state.graph_drafts in
+    let saved=match state.draft_graph with
+      |None->saved
+      |Some graph_id->Graph_drafts.add(Logseq_db_types.Graph_types.Uuid.to_string graph_id)(model_draft state)saved in
     Graph_drafts.fold(fun graph draft items->
       let items=match draft.capture_draft with None->items
         |Some capture->Draft_store.{graph;parent=None;capture}::items in
       List.fold_left(fun items (parent,capture)->Draft_store.{graph;parent=Some parent;capture}::items)
         items(Journal_routes.recovery_captures draft.append_drafts))saved []
-    |> List.filter(fun(draft:Draft_store.draft)->Journal_capture.source draft.capture<>""
-      || Option.is_some (Journal_capture.bot_page draft.capture)
-      || Option.is_some (Journal_capture.shared_draft draft.capture)
-      || Journal_capture.pending_attachments draft.capture<>[] || Journal_capture.retry_identity_locked draft.capture) in
+    |> List.filter(fun(draft:Draft_store.draft)->capture_has_draft draft.capture) in
   let same_draft_state left right =
     left.graph_state.graph_id=right.graph_state.graph_id
+    && left.draft_graph=right.draft_graph
     && left.direct_capture==right.direct_capture && left.routes==right.routes
     && left.graph_drafts==right.graph_drafts && left.resident_states==right.resident_states in
   let checkpoint_drafts state =
