@@ -129,3 +129,28 @@ delayed focus, cancellation, stale fade IDs, external selection, catalog names
 and retired graph/account scopes. This small native presentation owner is
 outside the OCaml reducer; catalog-to-native name transport is covered once at
 the real Application renderer in `application_view_test.ml`.
+
+## Detail keyboard append regression
+
+`JournalDetailKeyboardAppendTests.testSecondKeyboardTextAppendAtRevealedBottomStaysResponsive`
+exercises two text-only appends at the revealed Detail bottom with the software
+keyboard visible. It asserts both sends settle without stuck `Saving`, each new
+row is hit-testable inside the app frame, and a fresh relaunch shows both rows
+exactly once plus the eight unchanged `camera.jpg` rows. The regression lives at
+the native UI boundary because the reducer and graph runtime complete both
+writes while SwiftUI layout does not settle with the keyboard open.
+
+Build the disposable host and an encrypted offline fixture following
+`../warm-start/README.md`. Use synthetic data only. The fixture has one journal
+page and one timeline root with four text children titled `camera.jpg`. Each
+text child holds one `#Asset` grandchild block whose content references a real
+portrait 1536x2048 JPEG asset staged through the production asset cache under
+the graph support directory. This yields eight `camera.jpg` Detail rows and
+no personal media. Copy the descriptor to the host Documents as
+`detail-nested.json` and its support directory as `detail-nested-support`. The
+timeline root identifier is `block:80000000-0000-4000-a000-000000000001` and
+its Detail row identifier is
+`detail-block:80000000-0000-4000-a000-000000000001`. Run with the owned
+Simulator's hardware keyboard disabled so the software keyboard stays visible
+for both sends. The test inserts two disposable ASCII rows into that fixture
+only.

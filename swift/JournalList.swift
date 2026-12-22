@@ -1168,7 +1168,7 @@ extension EnvironmentValues {
         .frame(maxWidth: .infinity, alignment: .leading)
         .id(row.key)
         .listRowInsets(properties?.style == "detail"
-          ? EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20) : nil)
+          ? EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0) : nil)
         .listRowSeparator(separatorVisibility(row.separator))
         .accessibilityIdentifier(row.test_id ?? row.key)
         .allowsHitTesting(row.hidden != true)
@@ -1335,8 +1335,16 @@ extension EnvironmentValues {
       })
     }
 
+    private var hasExpansionRows: Bool {
+      properties?.sections.contains { section in
+        section.rows.contains { row in
+          row.expansion_owner != nil || row.expanded != nil || row.isDisclosure
+        }
+      } ?? false
+    }
+
     private func scrollContainer() -> AnyView {
-      if style == .detail {
+      if style == .detail && hasExpansionRows {
         return AnyView(ScrollView {
           LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(properties?.sections ?? []) { section in
