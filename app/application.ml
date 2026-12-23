@@ -4458,7 +4458,7 @@ let start
   : app_context
   =
   let client = Worker_session.client session in
-  let reuse_headless_restore = ref true in
+  let reuse_initial_local_account = ref true in
   let filter_preferences = ref filter_preferences in
   let graph_filter_key id =
     String.lowercase_ascii (Logseq_db_types.Graph_types.Uuid.to_string id) in
@@ -4716,6 +4716,26 @@ let start
   let import_failure_transition state batch=import_failure_transition ~allow_discard:allow_import_source_discard state batch in
   let shutdown_coordination () =
     Rrbvec.iter(fun host->ignore(Coordination_host.shutdown host))(all_coordination_hosts()) in
+  let preserves_active_coordination
+        (binding : Journal_platform.local_account_binding)
+        (decision : Worker_session.local_account_reuse) =
+    match decision, !coordination_host, !state_ref.manager with
+    | Worker_session.Reuse_admitted_resident scope,
+      Some ((origin, user, host_account_generation), host),
+      Some manager ->
+      let account_generation = scope.account.account_generation in
+      Coordination.shutdown_state (Coordination_host.view host) = Coordination.Active
+      && Rrbvec.is_empty !retired_coordination_hosts
+      && String.equal user binding.user_id
+      && Uri.equal (Uri.of_string origin) (Uri.of_string binding.managed_sync_origin)
+      && host_account_generation = account_generation
+      && manager.Graph_service.startup.account_generation = account_generation
+      && manager.Graph_service.startup.graph_generation = scope.graph_generation
+      && manager.Graph_service.selected_graph = Some scope.graph_id
+    | Worker_session.Reuse_admitted_resident _, None, _ ->
+      Rrbvec.is_empty !retired_coordination_hosts
+    | _ -> false
+  in
   let coordination_stopped () = Rrbvec.fold_left(fun stopped host->
     stopped && Coordination.shutdown_state(Coordination_host.view host)=Coordination.Stopped)
     true(all_coordination_hosts()) in
@@ -7375,13 +7395,25 @@ let start
       then Effect.bind (set_state (fun state -> {state with
         account_user_id=timeline_account_id binding.user_id;startup_presentation=
         step_startup_presentation state.startup_presentation (Account(ticket,Local))}))
-        ~f:(fun () -> cancel_copy();shutdown_coordination();
+        ~f:(fun () ->
+          let reuse = !reuse_initial_local_account in
+          reuse_initial_local_account := false;
+          let decision =
+            if reuse then
+              Worker_session.local_account_reuse session
+                ~user_id:binding.user_id
+                ~managed_sync_origin:binding.managed_sync_origin
+            else Worker_session.Needs_restore
+          in
+          if not (preserves_active_coordination binding decision) then (
+            cancel_copy();
+            shutdown_coordination());
           coordination_account := Some (Some binding.user_id);
-          let reuse = !reuse_headless_restore in
-          reuse_headless_restore := false;
-          if reuse && Worker_session.restoring_headless_account session binding.user_id
-          then Effect.ignore
-          else send_manager (Graph_service.Restore_local_account {user_id=binding.user_id}))
+          match decision with
+          | Worker_session.Needs_restore ->
+            send_manager (Graph_service.Restore_local_account {user_id=binding.user_id})
+          | Worker_session.Reuse_headless_restore
+          | Worker_session.Reuse_admitted_resident _ -> Effect.ignore)
       else unavailable ()
   in
   let revoked_online_scope = ref None in

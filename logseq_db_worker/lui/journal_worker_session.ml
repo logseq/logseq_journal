@@ -39,14 +39,70 @@ let client t = t.client
 let has_headless_owner t = t.headless
 let foreground t = t.foreground
 let lifecycle_generation t = t.lifecycle_generation
-let restoring_headless_account t user =
-  Option.exists (fun restore -> restore.user_id = user) t.headless_restore
+type local_account_reuse =
+  | Needs_restore
+  | Reuse_headless_restore
+  | Reuse_admitted_resident of Service.Unlock.graph_scope
 ;;
 
 let manager t =
   match t.manager_event with
   | Some (Worker.Push { payload = Service.Client_state_changed state; _ }) -> Some state
   | _ -> None
+;;
+
+let admitted_resident t ~user_id ~managed_sync_origin =
+  match manager t with
+  | None -> None
+  | Some { snapshot; _ } ->
+    let startup = snapshot.Service.startup in
+    let acceptable_failure =
+      match startup.failure with
+      | None | Some Service.During_catalog -> true
+      | Some (Service.During_authentication
+              | Service.During_local_restore
+              | Service.During_bootstrap
+              | Service.During_e2ee) -> false
+    in
+    let scope = Option.bind snapshot.selected_graph (fun graph_id ->
+      if startup.local_access = Service.Local_available
+         && acceptable_failure
+         && not startup.restoring_local
+         && not startup.bootstrapping
+         && not startup.awaiting_selection
+         && not startup.awaiting_e2ee_password
+         && snapshot.local_deletion = None
+         && (snapshot.resident_graphs = [] || List.mem graph_id snapshot.resident_graphs)
+      then
+        List.find_opt
+          (fun (scope : Service.Unlock.graph_scope) ->
+             Logseq_db_types.Graph_types.Uuid.equal scope.graph_id graph_id
+             && scope.graph_generation = startup.graph_generation
+             && scope.account.account_generation = startup.account_generation
+             && String.equal scope.account.user_id user_id
+             && Uri.equal scope.account.managed_sync_origin (Uri.of_string managed_sync_origin))
+          snapshot.resident_scopes
+      else None)
+    in
+    scope
+;;
+let local_account_reuse t ~user_id ~managed_sync_origin =
+  let origin_matches =
+    match t.config.Logseq_db_worker.Config.target with
+    | Logseq_db_worker.Config.Managed_sync { base_url } ->
+      Uri.equal (Uri.of_string base_url) (Uri.of_string managed_sync_origin)
+  in
+  if not origin_matches then Needs_restore
+  else
+    match t.headless_restore with
+    | Some restore when not (String.equal restore.user_id user_id) -> Needs_restore
+    | headless_restore ->
+      (match admitted_resident t ~user_id ~managed_sync_origin with
+       | Some scope -> Reuse_admitted_resident scope
+       | None ->
+         match headless_restore with
+         | Some _ -> Reuse_headless_restore
+         | None -> Needs_restore)
 ;;
 
 let send t request =
