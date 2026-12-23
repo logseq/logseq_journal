@@ -4483,6 +4483,10 @@ let start
          (try ignore (Journal_filter_date.resolve_days (time (applied filters)) ~today:(Journal_calendar.local_day calendar)); filters
           with Invalid_argument reason -> invalid reason))
     | Some _ -> invalid "Expected a text record" in
+  let reset_timeline timeline ~today =
+    let timeline = advance_timeline timeline Cancel_scroll in
+    advance_timeline timeline (Reset { today })
+  in
   let restore_filters ~switched state =
     match state.graph_state.graph_id, state.calendar with
     | Some id, Some calendar when switched || not state.filters_restored ->
@@ -4493,7 +4497,7 @@ let start
         then restored
         else
           { restored with feed_loaded = false; feed_refresh = None
-          ; timeline = initial_timeline ~today:(Journal_calendar.local_day calendar)
+          ; timeline = reset_timeline state.timeline ~today:(Journal_calendar.local_day calendar)
           ; timeline_structure_revision = state.timeline_structure_revision + 1
           ; presented_feed_context = None } in
       let warning = match List.assoc_opt (graph_filter_key id) !filter_preferences with
@@ -7554,7 +7558,7 @@ let start
           else
             { state with
               timeline =
-                advance_timeline (initial_timeline ~today:context.local_day)
+                advance_timeline (reset_timeline state.timeline ~today:context.local_day)
                   (Begin_request { generation; request })
             ; feed_loaded = false
             ; presented_feed_context = None
@@ -8754,7 +8758,7 @@ let start
                let next = { state with modal; filters; filter_error = None } in
                if applied filters = applied state.filters then next else
                { next with feed_loaded = false; feed_refresh = None
-               ; timeline = initial_timeline ~today
+               ; timeline = reset_timeline state.timeline ~today
                ; timeline_structure_revision = state.timeline_structure_revision + 1
                ; presented_feed_context = None })
         | _, _, { effects = [Submitted (Error error)]; _ } ->
