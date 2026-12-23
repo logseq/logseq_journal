@@ -16,6 +16,6 @@ Choose checks from the actual diff and applicable repository rules. Bind evidenc
 | Build scripts, packaging or helpers | Relevant existing helper tests from journal-build, plus target builds for affected behavior. A path move also needs caller/import and Dune resource checks. |
 | Production OCaml/Swift or dependency/build inputs | Full source build and regression on final inputs (`dune build @all app/native_embed.exe.o`, `dune runtest --force` in the prepared locked environment), plus affected native/GUI acceptance. Cache reuse never waives these checks. |
 
-Check decision documents with `spec-dev-tool check --all`; distinguish pre-existing failures from new ones without changing unrelated documents. Record unavailable prerequisites and unexecuted checks explicitly. A pending CI run is pending evidence; publishing/rerunning CI requires its own authorization.
+Distinguish pre-existing failures from new ones without changing unrelated documents. Record unavailable prerequisites and unexecuted checks explicitly. A pending CI run is pending evidence. Publishing or rerunning CI requires its own authorization.
 
 For substantial changes, arrange independent read-only review with journal-code-review. Provide the request, exact final revision/diff, scope and available raw evidence; report findings, fixes and any remaining gaps. Review of a local diff must identify both HEAD and diff digest. Simulator, probe and device evidence have different acceptance limits; use [GUI evidence](../../testing-ios-simulator/references/gui-evidence.md) when needed.

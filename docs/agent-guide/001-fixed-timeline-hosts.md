@@ -79,7 +79,7 @@ All generated hosts, logs, artifacts and reports stay in evidence/fixed-timeline
 ## Question
 
 No user decision remains for the approved host structure.
-The Planning Documents helper and spec-dev-tool executable were unavailable at planning time; naming follows this skill's numbered implementation-plan convention and the plan will be checked with repository tooling if it becomes available.
+The Planning Documents helper was unavailable at planning time. This plan follows the skill's numbered implementation-plan convention.
 Publishing a PR or a new TestFlight remains outside this stage's authorization.
 
 ---

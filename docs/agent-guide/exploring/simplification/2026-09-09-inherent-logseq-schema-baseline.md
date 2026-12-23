@@ -129,7 +129,7 @@ needed to remove the schema-profile duplication.
 - No Dune file, OCaml file under `spec/`, or `bonsai_flutter` source file changes.
 - Focused config/protocol/admission and startup tests pass, followed by
   `dune build @all`, `dune runtest`, Flutter host-adapter tests,
-  `flutter analyze`, `git diff --check`, and `spec-dev-tool check --all`.
+  `flutter analyze`, and `git diff --check`.
 
 ## Risks
 
