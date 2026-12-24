@@ -3465,6 +3465,49 @@ let test_native_sync_entry_is_bound_and_scoped () =
         "unknown native event triggered sync")) [false; true]
 ;;
 
+let test_startup_menu_follows_initial_busy () =
+  let check label ~initial ~choose_graph =
+    let view =
+      Journal_manager_view.view
+        (Journal_manager_view.Busy
+           { loading = false
+           ; initial
+           ; active = true
+           ; value = None
+           ; message = ""
+           ; choose_graph
+           })
+        ~on_action:ignore
+      |> V.Body.Private.to_widget
+    in
+    with_mounted view (fun _ ops ->
+      let current = ops () in
+      let menu =
+        mounted_nodes current Lui_protocol.AccessibilityIdentifier
+          (Lui_protocol.StringValue "journal-startup-menu")
+        <> []
+        || mounted_nodes current Lui_protocol.AccessibilityLabel
+             (Lui_protocol.StringValue "Account menu")
+           <> []
+      in
+      require (menu = not initial) "%s: startup menu presence changed" label;
+      require
+        (current_text current "Choose another graph" = choose_graph)
+        "%s: Choose another graph label changed" label;
+      let choose =
+        mounted_nodes current Lui_protocol.AccessibilityIdentifier
+          (Lui_protocol.StringValue "graph-picker-choose")
+      in
+      require
+        (List.length choose = if choose_graph then 1 else 0)
+        "%s: Choose another graph control changed" label)
+  in
+  check "cold loading" ~initial:true ~choose_graph:false;
+  check "cold loading recovery" ~initial:true ~choose_graph:true;
+  check "warm loading" ~initial:false ~choose_graph:false;
+  check "warm loading recovery" ~initial:false ~choose_graph:true
+;;
+
 let test_local_error_views_have_no_retry () =
   let noop _=() in
   let check label view = with_mounted view (fun _ ops ->
@@ -3488,7 +3531,8 @@ let test_local_error_views_have_no_retry () =
 ;;
 
 let tests =
-  [ "local error views have no Retry", test_local_error_views_have_no_retry
+  [ "startup menu follows initial busy", test_startup_menu_follows_initial_busy
+  ; "local error views have no Retry", test_local_error_views_have_no_retry
   ; "native sync entry binding", test_native_sync_entry_is_bound_and_scoped
   ; ( "Database status identity preserves complete detail"
     , test_status_property_identity_preserved )
