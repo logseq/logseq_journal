@@ -3865,8 +3865,9 @@ let test_favorite_dependency_limit () =
          read
          ((query_sample (fun (Read.Read_query(budget,query))->let module F=Read.For_worker in let value=Ok(F.favorites ~favorites_page:(Some favorites_page_uuid) ~generation:("generation-1") ~projection_revision:("revision-1") ~items:([]) ~next:(Option.map(fun cursor->F.continuation ~owner:(F.read_budget_owner budget) ~budget ~key:(Read.query_key budget query) ~cursor)(None))) in match query with |Read.Favorites _->F.answer budget query value |_->failwith "Synthetic sample query family mismatch"))))
   in
+  (* The Favorites page occupies one dependency slot. *)
+  let full_pages_before_limit = (4096 - 1) / 200 in
   let rec drain batch requests =
-    if batch > 20 then Alcotest.fail "Favorite dependencies exceeded 4096 without failure";
     let read = only "bounded membership page" requests in
     let items =
       List.init 200 (fun offset ->
@@ -3895,15 +3896,16 @@ let test_favorite_dependency_limit () =
            read
            ((children_sample ~parent:(favorites_page_uuid) ~scope_revision:("members-1") ~items:(items) ~next:(next_cursor))))
     in
-    if
-      List.exists
-        (fun result ->
-           match result.Runtime.payload with
-           | Rejected _ -> true
-           | _ -> false)
-        out.responses
-    then Alcotest.(check int) "failure stops discovery" 0 (List.length out.requests)
-    else drain (batch + 1) out.requests
+    match out.responses with
+    | [ { Runtime.payload = Rejected (Projection_failure _) } ] ->
+      Alcotest.(check int)
+        "dependency limit is reached only after every full page below 4096 references"
+        full_pages_before_limit
+        batch;
+      Alcotest.(check int) "failure stops discovery" 0 (List.length out.requests)
+    | [] when batch < full_pages_before_limit -> drain (batch + 1) out.requests
+    | [] -> Alcotest.fail "Expected rejection when the next page exceeds 4096 dependencies"
+    | _ -> Alcotest.fail "Unexpected response during Favorite dependency discovery"
   in
   drain 0 output.requests
 ;;
