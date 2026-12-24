@@ -63,6 +63,16 @@ val handoff : view -> Worker.handoff_id -> Worker.handoff_state option
 val asset_notices : view -> Worker.asset_demand -> Worker.asset_notice list
 val session_asset_notices : view -> Worker.session -> Worker.asset_notice list
 
+(** Exact matching failed upload operation retained for this live session. A
+    non-committed [Failed_upload] whose operation/asset/target/title match the
+    immutable import is resumed through [Worker.Retry_upload] rather than a
+    cached import receipt; a completed or uncertain upload never matches. *)
+val retryable_failed_upload
+  :  view
+  -> Worker.session
+  -> Logseq_db_types.Asset_import.t
+  -> Worker.upload_operation option
+
 (** Exact consumer facts and session-level capacity/upload facts are separate;
     upload state is keyed by its checked operation ID. Polling either outlet does
     not acknowledge/release the other; latest-fact retention is bounded. *)

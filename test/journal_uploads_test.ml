@@ -26,6 +26,7 @@ let notice n status =
     ; target = uuid 2
     ; title = "Image"
     ; status
+    ; local_committed = false
     }
 ;;
 

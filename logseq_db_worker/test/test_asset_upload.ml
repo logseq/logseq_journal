@@ -42,6 +42,7 @@ let config size : I.config =
   ; target = uuid 4
   ; local_mutation = uuid 5
   ; metadata_mutation = uuid 6
+  ; journal_day = None
   }
 ;;
 
@@ -69,6 +70,23 @@ let durable_size_boundary () =
   let encoded = I.Pure_codec.encode uploading in
   Alcotest.(check bool) "exact ceiling survives recovery" true
     (I.Pure_codec.decode encoded = Ok uploading);
+  let contains text part =
+    let length = String.length text and part_length = String.length part in
+    let rec loop index =
+      index + part_length <= length
+      && (String.sub text index part_length = part || loop (index + 1))
+    in
+    loop 0
+  in
+  Alcotest.(check bool) "canonical block checkpoint includes journal_day" true
+    (contains encoded "\"journal_day\":null");
+  let legacy =
+    String.split_on_char ',' encoded
+    |> List.filter (fun field -> not (String.starts_with ~prefix:"\"journal_day\":" field))
+    |> String.concat ","
+  in
+  Alcotest.(check bool) "obsolete checkpoint without journal_day is rejected" true
+    (Result.is_error (I.Pure_codec.decode legacy));
   Alcotest.(check bool) "prepare rejects ceiling plus one" true
     (Result.is_error (Checkpoint_test.initial (config (Int64.succ maximum))));
   let oversized =
@@ -126,7 +144,22 @@ let recovered_checkpoint_round_trip () =
   check_path Uploading [ Remote_stored; Metadata_pending; Complete ];
   check_path
     Prepared
-    [ Local_committed; Uploading; Remote_stored; Metadata_pending; Complete ]
+    [ Local_committed; Uploading; Remote_stored; Metadata_pending; Complete ];
+  let anchor =
+    Option.get (Logseq_db_types.Journal_title.journal_page_anchor ~day:20260809)
+  in
+  let journal =
+    get
+      (I.initial
+         { (config 4L) with
+           target = anchor
+         ; journal_day = Some 20260809
+         })
+  in
+  round_trip (get (I.advance journal Local_committed));
+  Alcotest.(check bool) "journal upload requires its canonical day anchor" true
+    (Result.is_error
+       (I.initial { (config 4L) with journal_day = Some 20260809 }))
 ;;
 
 let one = function
@@ -324,6 +357,25 @@ let failures () =
      | _ -> false)
 ;;
 
+let failed_insert_retry_resumes_same_work () =
+  let t, e = started () in
+  let t, e = persisted t e in
+  let insert = one e in
+  let original_ticket = ticket insert in
+  let t, e = complete t insert (Failed (Persistence_failed "local persistence uncertain")) in
+  Alcotest.(check int) "failed insert issues no immediate duplicate" 0 (List.length e);
+  let t, restore_effects = step t (Restore intent) in
+  Alcotest.(check int) "restore on failed task is a no-op" 0 (List.length restore_effects);
+  let _, retry_effects = step t Retry in
+  Alcotest.(check bool) "retry resumes the same precommit insert" true
+    (match one retry_effects with
+     | U.Apply_local (next_ticket, next_intent) ->
+       next_ticket.U.operation = original_ticket.U.operation
+       && next_ticket.scope = original_ticket.scope
+       && I.Pure_codec.encode next_intent = I.Pure_codec.encode intent
+     | _ -> false)
+;;
+
 let duplicate () =
   let t, put = to_put () in
   let t, e = complete t put Put_succeeded in
@@ -472,6 +524,7 @@ let () =
           ; "prepared recovery", recover_prepared
           ; "cancel fences", cancel_fences
           ; "persistence failure", failures
+          ; "failed insert retry resumes", failed_insert_retry_resumes_same_work
           ; "duplicate completion", duplicate
           ; "deleted entity recovery", cancellation_recovery
           ; "paused recovery", paused_recovery

@@ -86,9 +86,17 @@ let identity_with_page_component ~page_component = function
          asset.version.file_type
          asset.size
          (Option.fold ~none:"append" ~some:Graph.Uuid.to_string asset.replace_reference))
-  | Append_journal {mutation_id;page;title;journal_day;root} ->
-    Printf.sprintf "append:%s:%s:%d:%S:%s" (Graph.Uuid.to_string mutation_id)
-      (Graph.Uuid.to_string page) journal_day title (append_identity ~page_component root)
+  | Append_journal {mutation_id;page;title;journal_day;root;asset} ->
+    let base =
+      Printf.sprintf "append:%s:%s:%d:%S:%s" (Graph.Uuid.to_string mutation_id)
+        (Graph.Uuid.to_string page) journal_day title (append_identity ~page_component root)
+    in
+    (match asset with
+     | None -> base
+     | Some asset ->
+       Printf.sprintf "%s:asset:%s:%s:%Ld:%s" base asset.version.checksum
+         asset.version.file_type asset.size
+         (Option.fold ~none:"append" ~some:Graph.Uuid.to_string asset.replace_reference))
   | Delete_blocks { mutation_id; root } ->
     Outliner.Delete_blocks.identity ~mutation_id ~root
   | Create_journal_page { mutation_id; page; title; journal_day } ->
@@ -114,13 +122,6 @@ let retired_append_fingerprint ~tag_by_block mutation =
     Option.fold ~none:"" ~some:(fun tag -> "bot:" ^ Graph.Uuid.to_string tag ^ ":")
       (tag_by_block node.uuid))
   |> hash_identity
-;;
-
-let valid_day day =
-  let year=day/10000 and month=day/100 mod 100 and date=day mod 100 in
-  let leap=year mod 400=0 || (year mod 4=0 && year mod 100<>0) in
-  let maximum=match month with 2->if leap then 29 else 28|4|6|9|11->30|_->31 in
-  year>=1 && year<=9999 && month>=1 && month<=12 && date>=1 && date<=maximum
 ;;
 
 module Append_ids=Set.Make(String)
@@ -153,9 +154,19 @@ let validate = function
         Persistence_json.legacy_status_names
     then Ok ()
     else Error "invalid legacy status identity"
-  | Types.Append_journal {root;page;journal_day;_} ->
-    if not(valid_day journal_day) then Error "Append requires a valid Gregorian journal day"
-    else validate_append_tree ~page root
+  | Types.Append_journal {root;page;journal_day;asset;_} ->
+    if not(Logseq_db_types.Journal_title.valid_journal_day journal_day) then Error "Append requires a valid Gregorian journal day"
+    else (
+      match validate_append_tree ~page root with
+      | Error _ as error -> error
+      | Ok () ->
+        (match asset with
+         | Some asset
+           when Rrbvec.length root.children <> 0 || Option.is_some root.task_status
+                || Option.is_some root.bot_page || Option.is_some asset.replace_reference
+                || asset.size < 0L || asset.size > 209715200L ->
+           Error "Journal asset append requires one unattached root block"
+         | None | Some _ -> Ok ()))
   | Types.Insert_blocks { tree; asset; initial_task_status; _ } ->
     (match asset with
      | Some asset when tree.children <> [] || asset.size < 0L || asset.size > 209715200L

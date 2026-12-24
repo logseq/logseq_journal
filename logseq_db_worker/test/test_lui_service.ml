@@ -307,7 +307,7 @@ let test_discarded_asset_result_keeps_actual_lease_owner () =
     "imported acquisition lost its exact lease owner";
   let source:Logseq_db_types.Asset_import.t={operation;asset=asset_uuid 98;replace_reference=None;
     target=asset_uuid 97;local_mutation=asset_uuid 96;metadata_mutation=asset_uuid 95;
-    source_file="/synthetic/source";title="source";file_type="text/plain"} in
+    source_file="/synthetic/source";title="source";file_type="text/plain"; journal_day=None } in
   let asset=Logseq_db_types.Asset_descriptor.create ~uuid:source.asset ~source:(Managed None)
     ~current_checksum:None ~size:None ~dimensions:None |> Result.get_ok in
   let receipt:Logseq_db_worker.import_receipt={operation;graph_generation=scope.graph_generation;
@@ -412,6 +412,7 @@ let test_uploads_do_not_erase_downloads () =
           ; target = asset_uuid 3
           ; title = "Fixture upload"
           ; status
+          ; local_committed = false
           } )
   in
   let result =
@@ -1757,7 +1758,7 @@ let test_asset_failure_rows () =
     {consumer="PRIVATE_SYNTHETIC_PAYLOAD";asset=uuid;descriptor=notice_descriptor uuid;
      availability=A.Failed{failure;attempts=2;retry_scheduled=retry}} in
   let upload failure = Service.Upload_status{operation=uuid;asset=uuid;target=uuid;
-    title="PRIVATE_SYNTHETIC_PAYLOAD";status=U.Failed_upload failure} in
+    title="PRIVATE_SYNTHETIC_PAYLOAD";status=U.Failed_upload failure;local_committed=false} in
   let cases=List.map(fun(failure,reason)->download failure,"assetDownload",reason)
     A.[Network,"networkFailed";Not_found,"notFound";Checksum_mismatch,"checksumMismatch";
        Authentication,"authenticationFailed";Locked,"locked";Storage_full,"storageFull";

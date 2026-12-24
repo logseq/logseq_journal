@@ -33,7 +33,10 @@ type input_event =
       point update since dispatch survives that completion. *)
   | Load_failed of int64 * bool * string
   | Append_failed of string * string
+  | Asset_failed of { operation : string; message : string; definitive : bool }
   | Admit_child of child_admission
+  | Admit_asset_child
+  | Asset_committed of string
   | Retry_child
   | Reuse_child_draft
   | Edit_child_source of string
@@ -150,7 +153,17 @@ val child_attachment_imports
   -> parent:Journal_model.t
   -> (string * Journal_asset_import.staged list) option
 
-val retry : t -> t * Journal_graph_request.t option
+(** Complete asset import intent for an asset-only child submission under this
+    Detail root. It is present while Saving or Failed and absent on completion. *)
+val asset_import : t -> Logseq_db_types.Asset_import.t option
+
+val can_retry : t -> bool
+
+type retry =
+  | Retry_request of Journal_graph_request.t
+  | Retry_import of Logseq_db_types.Asset_import.t
+
+val retry_attempt : t -> t * retry option
 
 val admit_child
   :  t
@@ -160,6 +173,13 @@ val admit_child
   -> sibling_order:string
   -> creation_time:Journal_time.t
   -> t * Journal_graph_request.t option
+(** An asset-only draft (blank Unicode text, one attachment, no status/Bot)
+    admits no [Create_child]; it freezes the asset import under the Detail root
+    and returns no graph request. *)
+
+(** Freeze an asset-only Detail draft under this root without allocating a
+    wrapper block, mutation or sibling order. *)
+val admit_asset_child : t -> t * Journal_graph_request.t option * Logseq_db_types.Asset_import.t option
 
 val apply_block : t -> Journal_model.t -> t
 val reconcile_children : t -> Journal_graph_projection.detail -> t
@@ -183,6 +203,14 @@ val recover_composer : parent:string -> Journal_capture.t -> retained_composer
 
 val retained_attachments : retained_composer -> Journal_asset_import.staged list
 val retained_capture : retained_composer -> Journal_capture.t
+val retained_asset_import : retained_composer -> Logseq_db_types.Asset_import.t option
+val fail_retained_asset
+  :  retained_composer
+  -> operation:string
+  -> message:string
+  -> definitive:bool
+  -> retained_composer
+val complete_retained_asset : retained_composer -> asset:string -> retained_composer option
 val retained_saving : retained_composer -> bool
 
 val map_retained_capture

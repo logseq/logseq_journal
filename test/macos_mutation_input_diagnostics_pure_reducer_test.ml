@@ -1,3 +1,7 @@
+let detail_retry_request t =
+  let next, retry = Journal_detail.retry_attempt t in
+  next, match retry with Some (Journal_detail.Retry_request r) -> Some r | _ -> None
+
 module ID = Journal_ids
 module Ui = Journal_view
 
@@ -157,7 +161,7 @@ let test_detail_pipeline () =
   in
   equal [] effects "failure does not resubmit";
   equal "late" (detail_source failed) "failure preserves the newer editable draft";
-  let _, retried = Journal_detail.retry failed in
+  let _, retried = detail_retry_request failed in
   equal request retried "retry preserves admitted append identity and precondition"
 ;;
 

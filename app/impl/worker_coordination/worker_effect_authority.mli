@@ -597,6 +597,7 @@ val prepared_import_adoption:prepared_import_source -> import_source_proof
     target. Imported preview handles are adopted as owned leases, never leaked. *)
 type import_progress =
   | Import_rejected of error
+  | Import_failed of error
   | Import_unknown
   | Imported of imported
 

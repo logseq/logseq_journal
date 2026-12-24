@@ -3751,7 +3751,7 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                           }
                     })
                current
-           | Append_journal {root;_} ->
+           | Append_journal {root;asset;_} ->
              let page=List.hd record.effect_footprint.page_uuids in
              let node=match cache with
                | Some cache->cached_append_node cache record root uuid
@@ -3796,6 +3796,25 @@ let logical_block_at ?cache ?initial (snapshot : snapshot) uuid =
                      | None -> tags
                      | Some task -> task :: tags)
                   |> List.sort_uniq Graph.Uuid.compare
+                in
+                let properties, tags = match asset with
+                  | None -> properties, tags
+                  | Some asset ->
+                    let properties =
+                      properties
+                      |> set_property_values ?cache authoritative "logseq.property.asset/type"
+                           [Datascript.String asset.version.file_type]
+                      |> set_property_values ?cache authoritative "logseq.property.asset/checksum"
+                           [Datascript.String asset.version.checksum]
+                      |> set_property_values ?cache authoritative "logseq.property.asset/size"
+                           [Datascript.Int64 asset.size]
+                    in
+                    let tags = match entity_of_ident authoritative "logseq.class/Asset" with
+                      | None -> tags
+                      | Some entity -> (match uuid_of_entity authoritative entity with
+                          | None -> tags | Some asset_class -> asset_class :: tags)
+                    in
+                    properties, List.sort_uniq Graph.Uuid.compare tags
                 in
                 Some{inserted with block={inserted.block with properties; tags; refs};task_status=Option.map(fun id->Types.Status_uuid id)task_status})
            | Insert_blocks { parent; tree; asset; initial_task_status = selected_status; _ } ->
@@ -6482,6 +6501,16 @@ let asset_descriptor_at snapshot uuid =
                ~dimensions:None
              |> Result.map Option.some
              |> Result.map_error (fun message -> Types.Invalid_read_request message)
+           | Types.Append_journal { root; asset = Some asset; _ }
+             when Graph.Uuid.equal root.uuid uuid ->
+             Asset_descriptor.create
+               ~uuid
+               ~source:(Managed None)
+               ~current_checksum:(Some asset.version.checksum)
+               ~size:(Some asset.size)
+               ~dimensions:None
+             |> Result.map Option.some
+             |> Result.map_error (fun message -> Types.Invalid_read_request message)
            | Types.Publish_asset { block; version; _ } when Graph.Uuid.equal block uuid ->
              Result.bind current (function
                | Some descriptor when descriptor.current_checksum = Some version.checksum
@@ -6524,6 +6553,8 @@ let current_asset_version snapshot uuid =
          match record.mutation with
          | Types.Insert_blocks { tree; asset = Some asset; _ }
            when Graph.Uuid.equal tree.uuid uuid -> Some asset.version
+         | Types.Append_journal { root; asset = Some asset; _ }
+           when Graph.Uuid.equal root.uuid uuid -> Some asset.version
          | _ -> version))
     (authoritative_asset_version (Option.get snapshot.authoritative_database) uuid)
     effects
@@ -6574,7 +6605,7 @@ let rec local_operations
       ; Add (uuid_lookup block, "block/updated-at", Int64 (Int64.of_int now))
       ; Add (uuid_lookup block, "block/tx-id", Int64 (Int64.of_int next_tx))
       ]
-    | Types.Append_journal{mutation_id;page=_;title;journal_day;root}->
+    | Types.Append_journal{mutation_id;page=_;title;journal_day;root;asset}->
       let page=List.hd effect_footprint.page_uuids in
       let run mutation=local_operations ~append_create:false ~fingerprint:""
         ~intent_time_ms ~next_tx ~orders ~effect_footprint ~delete_artifacts:None mutation in
@@ -6602,6 +6633,16 @@ let rec local_operations
               else fields
             in
             Datascript.Add (node_ref, "block/refs", Ref_to (uuid_lookup page)) :: fields
+        in
+        let fields = match root_node, asset with
+          | true, Some asset ->
+            fields
+            @ [ Datascript.Add (node_ref, "block/tags", Ref_to (Ident "logseq.class/Asset"))
+              ; Add (node_ref, "logseq.property.asset/type", String asset.version.file_type)
+              ; Add (node_ref, "logseq.property.asset/checksum", String asset.version.checksum)
+              ; Add (node_ref, "logseq.property.asset/size", Int64 asset.size)
+              ]
+          | _ -> fields
         in
         let fields = match node.task_status with
           | None when bot_follow_up node.uuid ->
@@ -6767,7 +6808,7 @@ let rec local_operations
 
 let record_bot_follow_up (record : outbox_record) =
   match record.mutation with
-  | Types.Insert_blocks { asset = None; _ } | Append_journal _ -> record_changes_task_tag record
+  | Types.Insert_blocks { asset = None; _ } | Append_journal { asset = None; _ } -> record_changes_task_tag record
   | _ -> fun _ -> false
 ;;
 
@@ -7455,7 +7496,7 @@ let delete_artifacts database context ~now root =
 ;;
 
 let planned_effect database context ~now = function
-  | Types.Append_journal{page;root;journal_day;_}->
+  | Types.Append_journal{page;root;journal_day;asset;_}->
     let resolved=resolve_append_page context.read_snapshot ~candidate:page ~day:journal_day in
     let nodes=Overlay_planner.append_nodes root in
     let authoritative = authoritative_database database in
@@ -7468,6 +7509,13 @@ let planned_effect database context ~now = function
         |Some status when task_status_at context.read_snapshot status=None ->Some "Append status is missing or recycled."
         |Some _ when not has_task_class -> Some "Built-in Task class is missing or has no UUID."
         |_->None) nodes in
+    let invalid = match invalid, asset with
+      | Some _, _ -> invalid
+      | None, Some asset when Rrbvec.length root.children<>0
+          || Option.is_some root.task_status || Option.is_some root.bot_page
+          || Option.is_some asset.replace_reference
+          || asset.size<0L || asset.size>209715200L -> Some "Journal asset append requires one unattached root block"
+      | None, _ -> None in
     (match invalid,read_page context resolved with
      | Some message,_->Error(Types.Invalid_local_mutation message)
      | _,Some page when page.page.recycled || page.page.kind<>Graph.Journal_page{journal_day}->
@@ -8967,7 +9015,7 @@ let authoritative_satisfies_record database ~status_superseded (record : outbox_
   let changes_task_tag = record_changes_task_tag ~submitted:true record in
   let tag_satisfied = promised_task_tag_satisfied database changes_task_tag in
   match record.mutation with
-  | Types.Append_journal{root;journal_day;_}->
+  | Types.Append_journal{root;journal_day;asset;_}->
     let rec matches parent (node:Types.append_node)=match block_of_database database node.uuid with
       | Some value->(match parent with None->true|Some parent->value.block.parent=parent)
         && value.block.title=append_block_title node
@@ -8979,7 +9027,19 @@ let authoritative_satisfies_record database ~status_superseded (record : outbox_
         && promised_bot_page_satisfied node value
         && Rrbvec.for_all(matches(Some node.uuid))node.children
       | None->false in
-    matches None root && (match block_of_database database root.uuid with
+    let asset_satisfied = match asset with
+      | None -> true
+      | Some asset ->
+        asset.replace_reference=None
+        && (match entity_of_uuid database root.uuid, entity_of_ident database "logseq.class/Asset" with
+          | Some entity, Some asset_class ->
+            entity_has_ref database entity "block/tags" asset_class
+            && authoritative_asset_version database root.uuid = Some asset.version
+            && one database entity "logseq.property.asset/size" = Some (Datascript.Int64 asset.size)
+          | _ -> false)
+    in
+    matches None root && asset_satisfied
+    && (match block_of_database database root.uuid with
       | Some value->(match page_of_database database value.block.page with
         |Some page->not page.page.recycled && page.page.kind=Graph.Journal_page{journal_day}
           && value.block.parent=page.page.uuid|None->false)
@@ -10786,7 +10846,7 @@ let logical_snapshot_satisfies_record snapshot (record : outbox_record) =
   let changes_task_tag = record_changes_task_tag record in
   let tag_satisfied = promised_task_tag_satisfied database changes_task_tag in
   match record.mutation with
-  | Types.Append_journal{root;journal_day;_}->
+  | Types.Append_journal{root;journal_day;asset;_}->
     let rec matches parent (node:Types.append_node)=match logical_block_at snapshot node.uuid with
       | Some value->(match parent with None->true|Some parent->value.block.parent=parent)
         && value.block.title=append_block_title node
@@ -10797,7 +10857,16 @@ let logical_snapshot_satisfies_record snapshot (record : outbox_record) =
         && promised_bot_page_satisfied node value
         && Rrbvec.for_all(matches(Some node.uuid))node.children
       | None->false in
-    matches None root && (match logical_block_at snapshot root.uuid with
+    let asset_satisfied = match asset with
+      | None -> true
+      | Some asset ->
+        asset.replace_reference=None
+        && current_asset_version snapshot root.uuid = Some asset.version
+        && (match asset_descriptor_at snapshot root.uuid with
+          | Ok (Some descriptor) -> descriptor.size = Some asset.size
+          | _ -> false)
+    in
+    matches None root && asset_satisfied && (match logical_block_at snapshot root.uuid with
       | Some value->(match logical_page_at snapshot value.block.page with
         |Some page->not page.page.recycled && page.page.kind=Graph.Journal_page{journal_day}
           && value.block.parent=page.page.uuid|None->false)

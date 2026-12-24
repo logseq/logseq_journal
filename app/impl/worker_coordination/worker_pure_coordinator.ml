@@ -399,7 +399,7 @@ let import_progress facts intent =
 
 let import_source_unsettled facts id saved=not saved.source_adopted && match saved.progress with
   |Some Worker.Import_unknown->true
-  |Some(Worker.Imported _ | Import_rejected _)->false
+  |Some(Worker.Imported _ | Import_rejected _ | Import_failed _)->false
   |None->Slots.exists(fun _ (Entry slot)->slot.result=None && match slot.ticket.query with
     |Operation(Worker.Import intent)->Worker.Uuid.equal(Worker.asset_import_intent_id intent)id
     |_->false)facts.entries
@@ -455,6 +455,42 @@ let session_asset_notices facts session =
     Option.value(Graphs.find_opt(Worker.graph_id session)facts.session_assets)~default:[]
     |> List.map fst
     |> List.filter(fun notice->Worker.equal_session session(Worker.asset_notice_session notice))
+
+let retryable_failed_upload facts session (source : Logseq_db_types.Asset_import.t) =
+  if not(current_session facts session) then None else
+  session_asset_notices facts session
+  |> List.find_map (fun notice ->
+    match Worker.asset_notice_data notice with
+    | Logseq_db_worker_lui.Logseq_db_worker_lui_service.Upload_status
+        { operation
+        ; asset
+        ; target
+        ; title
+        ; status = Failed_upload _
+        ; local_committed = false
+        ; _
+        } ->
+      if
+        Worker.Uuid.equal operation source.operation
+        && Worker.Uuid.equal asset source.asset
+        && Worker.Uuid.equal target source.target
+        && String.equal title source.title
+      then Worker.upload_operation notice
+      else None
+    | _ -> None)
+
+let failed_upload_for_operation facts session operation =
+  if not(current_session facts session) then false else
+  session_asset_notices facts session
+  |> List.exists (fun notice ->
+    match Worker.asset_notice_data notice with
+    | Logseq_db_worker_lui.Logseq_db_worker_lui_service.Upload_status
+        { operation = actual
+        ; status = Failed_upload _
+        ; local_committed = false
+        ; _
+        } -> Worker.Uuid.equal actual operation
+    | _ -> false)
 let ticket_id ticket = ticket.id
 let ticket_acknowledgement ticket = ticket.acknowledgement
 
@@ -2080,7 +2116,7 @@ let adopt_file_result : type a. t -> a slot -> a Worker.reply -> t =
       let source_owner=match Graphs.find_opt key facts.imports with Some saved->saved.source_owner
         |None->(match slot.ticket.target with Direct session->session|_->assert false) in
       let failed_attempt=match result,progress with
-        |Worker.Answered(Error(Worker.Service_failed _ as error)),Some Worker.Import_unknown
+        |Worker.Answered(Error((Worker.Service_failed _ | Worker.Invalid_input _) as error)),Some Worker.Import_unknown
           when slot.admitted<>None && not slot.cancelled->Some(slot.ticket.id,error)
         |_->None in
       let imports=Graphs.add key {import_intent=intent;source_owner;progress;failed_attempt;source_adopted=(match progress with Some(Worker.Imported _)->true
@@ -2098,7 +2134,11 @@ let adopt_file_result : type a. t -> a slot -> a Worker.reply -> t =
               && Worker.encode_asset_import_intent intent=Worker.encode_asset_import_intent saved.import_intent
               && not(Slots.exists(fun _ (Entry active)->active.result=None && match active.ticket.query with
                 |Operation(Worker.Import pending)->Worker.Uuid.equal(import_key pending)key|_->false)state.facts.entries)->
-            {state.facts with imports=Graphs.add key{saved with progress=Some(Worker.Import_rejected error);failed_attempt=None}state.facts.imports}
+            let progress = match error with
+              | Worker.Invalid_input _ -> Worker.Import_rejected error
+              | Worker.Service_failed _ -> Worker.Import_failed error
+              | _ -> Worker.Import_failed error in
+            {state.facts with imports=Graphs.add key{saved with progress=Some progress;failed_attempt=None}state.facts.imports}
           |_->state.facts))
     |Operation(Worker.Recover_import_inputs _),Worker.Answered(Ok page)->
       Rrbvec.fold_left(fun facts (recovered:Worker.recovered_import_input)->
@@ -3357,7 +3397,7 @@ let retire_completed_imports transition =
           (Worker.import_preview imported)
       |_->true in
     match saved.progress with
-    |None|Some(Worker.Import_rejected _) when not live_ticket->Graphs.remove id active,history
+    |None|Some(Worker.Import_rejected _ | Worker.Import_failed _) when not live_ticket->Graphs.remove id active,history
     |Some(Worker.Imported imported) when not live_ticket && not leased->
       Graphs.remove id active,Graphs.add id(Worker.import_source_proof imported)history
     |_->active,history)facts.imports(facts.imports,facts.import_history) in
@@ -3724,12 +3764,14 @@ let plan_import state session intent operation =
   then Error(Worker.Invalid_input "This import operation already owns a different immutable source or target")
   else if Graphs.cardinal state.facts.imports>=128 && not(Graphs.mem key state.facts.imports)
   then Error(Worker.Invalid_input "Import recovery capacity is full")
+  else if failed_upload_for_operation state.facts session (Worker.asset_import_intent_id intent)
+  then Error(Worker.Invalid_input "This import was accepted; retry its failed upload operation")
   else
     let state=if Graphs.mem key state.facts.imports then state else
       {state with facts={state.facts with imports=Graphs.add key{import_intent=intent;source_owner=session;source_adopted=false;progress=None;failed_attempt=None}state.facts.imports}} in
     let state={state with facts={state.facts with imports=Graphs.update key
       (Option.map(fun saved->{saved with failed_attempt=None;
-        progress=(match saved.progress with Some(Worker.Import_rejected _)->None|_->saved.progress)}))state.facts.imports}} in
+        progress=(match saved.progress with Some(Worker.Import_rejected _ | Worker.Import_failed _)->None|_->saved.progress)}))state.facts.imports}} in
     match import_progress state.facts intent with
     |Some(Worker.Imported imported as progress) when Worker.equal_session session(Worker.imported_session imported)->
       Result.map(fun((ticket:Worker.import_progress ticket),planned)->

@@ -508,7 +508,8 @@
 
       Durable import:
         persist encode_asset_import_intent before first Import
-        -> Import_rejected / Import_unknown / Imported
+        -> Import_rejected (immutable validation) / Import_failed (retryable
+           dispatched failure) / Import_unknown / Imported
         -> optional Acquire_imported_file -> tracked file_lease
         -> existing upload/Sync owners report later upload status
     v}

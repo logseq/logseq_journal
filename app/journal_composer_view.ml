@@ -50,22 +50,23 @@ let content { kind; capture; saving; enabled; error; assets; bots; retry; reuse_
   let ignored = Ui.Event.Handler.create (fun _ -> ()) in
   let can_submit = can_submit ~capture ~saving ~enabled in
   let task_selected = Journal_capture.task_state capture <> Journal_model.No_status in
+  let asset_task_locked =
+    Journal_capture.retry_identity_locked capture
+    && Option.is_some (Journal_capture.asset_import capture)
+  in
+  let task_disabled = (not enabled) || saving || asset_task_locked in
   let task =
-    (* Circular icon capsule matching the composer actions row — buttons has
-       no disabled state, so the guard lives in the handler. *)
-    V.buttons
-      ~actions:
-        [ V.buttons_action
-            ~label:"Task"
-            ~icon:(if task_selected then "checkmark.circle" else "circle")
-            ~on_press:
-              (Ui.Event.Handler.create (fun _ ->
-                 if enabled && not saving
-                 then
-                   on_action (Toggle_task (not task_selected))))
-            ()
-        ]
-      ()
+    (* Native disabled state keeps a frozen or saving Task capsule visibly
+       and semantically unavailable instead of silently ignoring presses. *)
+    V.of_lui
+      (Lui_elements.icon_button
+         ~label:"Task"
+         ~icon:(`app (if task_selected then "checkmark-circle" else "circle"))
+         ~variant:`ghost ~foreground:"foreground" ~size:`icon
+         ~width:44 ~height:44 ~disabled:task_disabled
+         ~on_press:(fun _ ->
+            if not task_disabled then on_action (Toggle_task (not task_selected)))
+         [])
     |> V.with_test_id (Ui.Test_id.string (scope ^ "-task"))
   in
   let attach =

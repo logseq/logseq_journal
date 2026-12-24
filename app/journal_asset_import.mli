@@ -28,10 +28,26 @@ val staged_title : staged -> string
 val staged_type : staged -> string
 val staged_source_identity : staged -> string option
 
+val maximum_staged_bytes : int64
+
+(** Pre-dispatch validation of the owned staged file. Definite absence or a
+    size outside [0, maximum_staged_bytes] is an editable local error before
+    any Worker handoff; uncertain stat failures pass through to the Worker. *)
+val staged_preflight : staged -> (unit, string) result
+
+val staged_source_present : staged -> bool
+
 val to_import
   :  staged
   -> target:Logseq_db_types.Graph_types.Uuid.t
   -> Logseq_db_types.Asset_import.t
+
+(** Single-asset Capture import targeting the canonical journal day. The target
+    anchor is only a fallback; the Worker resolves or creates the page by day. *)
+val to_journal_import
+  :  staged
+  -> day:int
+  -> Logseq_db_types.Asset_import.t option
 
 val decode
   :  target:Logseq_db_types.Graph_types.Uuid.t

@@ -45,6 +45,8 @@ type input_event =
   | Update_detail of { entry_id : string option; detail : Journal_detail.t }
   | Block_updated of Journal_model.t
   | Children_reconciled of Journal_graph_projection.detail
+  | Asset_committed of string
+  | Asset_failed of { operation : string; message : string; definitive : bool }
   | Update_child_capture of { entry_id : string; request_generation : int64; capture : Journal_capture.t }
   | Child_created of { child : Journal_model.t; parent : Journal_model.t }
   | Child_failed of { block_id : string; message : string }
@@ -138,6 +140,15 @@ val child_attachment_imports
   -> child:Journal_model.t
   -> parent:Journal_model.t
   -> (string * Journal_asset_import.staged list) option
+
+(** Whether any live or retained Detail composer owns an asset import,
+    including a failed or rejected one awaiting projection completion. *)
+val has_asset_import : t -> bool
+
+(** Whether a live or retained Detail asset-only submission is actively
+    awaiting its inserted block confirmation. Scope this to Saving attempts for
+    termination; failed/rejected imports do not retain the Worker lifecycle. *)
+val has_pending_asset_import : t -> bool
 
 module Favorites : sig
   (**

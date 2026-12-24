@@ -1416,7 +1416,7 @@ let local_mutation ?append_title intent =
     let journal_day=Logseq_db_worker_contract.Worker_pure_day.value value.day in
     let title=Option.value append_title ~default:(journal_append_title None journal_day)in
     Worker_pure_data.{blocks=[];pages=[];scopes=[]},Overlay.Append_journal
-      {mutation_id;page=value.page;journal_day;title;root=append_node value.root}
+      {mutation_id;page=value.page;journal_day;title;root=append_node value.root;asset=None}
   |Mutation.Mutation_intent mutation->match Mutation.mutation_command mutation with
     |Mutation.Save_block{block;title;preconditions}->preconditions,Overlay.Save_block{mutation_id;block;title}
     |Insert_blocks{parent;roots;initial_task_status;preconditions}->
@@ -3206,12 +3206,12 @@ let run_upload t (context : Sync.asset_context) instruction =
       (Upload_notice ticket.Upload.operation) ticket.id detail in
   let database ticket f =
     if not (current ticket)
-    then Error Upload.Invalid_content
+    then Error (Upload.Persistence_failed "Upload owner retired")
     else (
       match attached_session t ticket.Upload.scope with
       | None ->
         on_diagnostic ticket (failure_detail ~operation:"assetUpload" ~reason:"databaseClosed" ());
-        Error Upload.Invalid_content
+        Error (Upload.Persistence_failed "Database closed")
       | Some session -> f session.database)
   in
   let finish ticket result success =
@@ -3358,7 +3358,7 @@ let submit_upload t (context : Sync.asset_context) instruction =
     if t.upload_current ticket && not (Hashtbl.mem t.upload_operations ticket)
     then (
       match reserve_writer t context.scope with
-      |Error _->t.post(Core.Upload_completed(ticket,Upload.Failed Upload.Invalid_content))
+      |Error _->t.post(Core.Upload_completed(ticket,Upload.Failed (Upload.Persistence_failed "Upload owner retired")))
       |Ok job->
         clear_notice_diagnostic t context.scope (Upload_notice ticket.operation);
         let cancelled, resolve = Eio.Promise.create () in
@@ -3982,6 +3982,7 @@ let prepare_import_unlocked
       ~target:request.target
       ~local_mutation:request.local_mutation
       ~metadata_mutation:request.metadata_mutation
+      ~journal_day:request.journal_day
       ~title:request.title
       ~version
       ~size
@@ -4020,7 +4021,8 @@ let prepare_import_unlocked
            && intent.version.file_type = request.file_type
            && intent.local_mutation = request.local_mutation
            && intent.replace_reference = request.replace_reference
-           && intent.metadata_mutation = request.metadata_mutation -> Ok intent
+           && intent.metadata_mutation = request.metadata_mutation
+           && intent.journal_day = request.journal_day -> Ok intent
     | Some _,Some _ -> source_error "identityConflict" (Error "This import identity is already in use")
     | None,None ->
       let detail = ref None in

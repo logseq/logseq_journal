@@ -491,6 +491,344 @@ let local_page_asset_import database =
       "local asset deletion changed pinned snapshot")
 ;;
 
+let journal_asset_append database =
+  let day = 20261010 in
+  let anchor =
+    Option.get (Logseq_db_types.Journal_title.journal_page_anchor ~day)
+  in
+  let asset = id 130 in
+  let version = A.version ~checksum:(String.make 64 'f') ~file_type:"png" |> get in
+  let mutation =
+    Types.Append_journal
+      { mutation_id = T.mutation_uuid 1300
+      ; page = anchor
+      ; title = "2026-10-10"
+      ; journal_day = day
+      ; root =
+          { uuid = asset
+          ; title = "Local journal PNG"
+          ; task_status = None
+          ; bot_page = None
+          ; children = T.Rrbvec.empty
+          }
+      ; asset = Some { replace_reference = None; version; size = 13L }
+      }
+  in
+  let expected = D.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> get in
+  T.require
+    (D.inspect_local_mutation database mutation |> get = None)
+    "fresh journal asset append has a receipt";
+  ignore (D.commit_local database ~expected mutation |> get);
+  T.require
+    (Option.is_some (D.inspect_local_mutation database mutation |> get))
+    "journal asset append durable receipt missing";
+  with_snapshot database (fun snapshot ->
+    (match D.get_pages snapshot [ anchor ] |> get with
+     | [ Types.Present_page { value; _ } ] ->
+       T.require
+         (value.page.kind = G.Journal_page { journal_day = day }
+          && value.page.title = "2026-10-10")
+         "journal asset append did not atomically create the day page"
+     | _ -> Alcotest.fail "journal asset append missing its created day page");
+    (match D.get_outline_blocks snapshot [ asset ] |> get with
+     | [ Types.Present_block { value; _ } ] ->
+       T.require
+         (G.Uuid.equal value.block.uuid asset
+          && G.Uuid.equal value.block.parent anchor
+          && G.Uuid.equal value.block.page anchor
+          && value.block.title = "Local journal PNG")
+         "journal asset root lost its real block position"
+     | _ -> Alcotest.fail "journal asset root missing");
+    (match D.get_asset_descriptors snapshot [ asset ] |> get with
+     | [ { A.uuid
+         ; source = Managed None
+         ; current_checksum = Some checksum
+         ; size = Some 13L
+         ; _
+         } ] ->
+       T.require
+         (G.Uuid.equal uuid asset && checksum = version.checksum)
+         "journal asset metadata differs from staged version"
+     | _ -> Alcotest.fail "journal asset local descriptor missing");
+    T.require
+      (collect snapshot [ anchor ] = [ asset ])
+      "journal asset root lost its day page ancestry");
+  let sync = D.inspect_sync database |> get in
+  T.require
+    (List.length (Types.sync_view_submissions sync) = 1)
+    "journal page and asset did not share one atomic outbox mutation";
+  ignore (D.commit_local database ~expected mutation |> get);
+  with_snapshot database (fun snapshot ->
+    let children =
+      match
+        D.get_structure
+          snapshot
+          (Types.Children { parent = anchor; limit = 10; cursor = None })
+        |> get
+      with
+      | Types.Children_result { items; _ } -> items
+      | _ -> Alcotest.fail "journal asset children missing"
+    in
+    T.require
+      (List.length children = 1
+       && List.length
+            (D.get_asset_descriptors snapshot [ asset ] |> get)
+          = 1)
+      "journal asset retry duplicated the block or descriptor");
+  let block_expected =
+    with_snapshot database (fun snapshot ->
+      match D.get_outline_blocks snapshot [ asset ] |> get with
+      | [ Types.Present_block block ] ->
+        D.write_precondition
+          ~blocks:[ asset, block.revision ]
+          ~pages:[]
+          ~scopes:[]
+        |> get
+      | _ -> Alcotest.fail "journal asset revision missing")
+  in
+  ignore
+    (D.publish_asset_metadata
+       database
+       ~expected:block_expected
+       ~mutation_id:(T.mutation_uuid 1301)
+       ~asset
+       ~version
+     |> get);
+  with_snapshot database (fun snapshot ->
+    (match D.get_asset_descriptors snapshot [ asset ] |> get with
+     | [ { A.source = Managed (Some actual); _ } ] ->
+       T.require
+         (actual = version)
+         "journal asset published version differs from uploaded version"
+     | _ -> Alcotest.fail "journal asset publication missing");
+    T.require
+      (List.length (D.get_asset_descriptors snapshot [ asset ] |> get) = 1
+       && collect snapshot [ anchor ] = [ asset ])
+      "journal asset publication duplicated or moved the block");
+  let sync = D.inspect_sync database |> get in
+  T.require
+    (List.length (Types.sync_view_submissions sync) = 2)
+    "journal asset publication did not use the same-block durable path";
+  (* Existing day with a different authoritative UUID is resolved by day, not candidate UUID. *)
+  let day2 = 20261011 in
+  let existing = id 141 in
+  let page_expected =
+    with_snapshot database (fun snapshot ->
+      match D.get_pages snapshot [ existing ] |> get with
+      | [ Types.Missing_page { revision; _ } ] ->
+        D.write_precondition ~blocks:[] ~pages:[ existing, revision ] ~scopes:[]
+        |> get
+      | _ -> Alcotest.fail "existing journal page unexpectedly exists")
+  in
+  ignore
+    (D.commit_local
+       database
+       ~expected:page_expected
+       (Types.Create_journal_page
+          { mutation_id = T.mutation_uuid 1302
+          ; page = existing
+          ; title = "2026-10-11"
+          ; journal_day = day2
+          })
+     |> get);
+  let candidate =
+    Option.get (Logseq_db_types.Journal_title.journal_page_anchor ~day:day2)
+  in
+  T.require (not (G.Uuid.equal candidate existing))
+    "existing-day fixture candidate unexpectedly matches";
+  let asset2 = id 131 in
+  let mutation2 =
+    Types.Append_journal
+      { mutation_id = T.mutation_uuid 1303
+      ; page = candidate
+      ; title = "2026-10-11"
+      ; journal_day = day2
+      ; root =
+          { uuid = asset2
+          ; title = "Existing day PDF"
+          ; task_status = None
+          ; bot_page = None
+          ; children = T.Rrbvec.empty
+          }
+      ; asset =
+          Some
+            { replace_reference = None
+            ; version = A.version ~checksum:(String.make 64 'e') ~file_type:"pdf" |> get
+            ; size = 603L
+            }
+      }
+  in
+  let expected = D.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> get in
+  ignore (D.commit_local database ~expected mutation2 |> get);
+  with_snapshot database (fun snapshot ->
+    (match D.get_outline_blocks snapshot [ asset2 ] |> get with
+     | [ Types.Present_block { value; _ } ] ->
+       T.require
+         (G.Uuid.equal value.block.parent existing
+          && G.Uuid.equal value.block.page existing)
+         "journal asset append assumed its candidate UUID instead of resolving by day"
+     | _ -> Alcotest.fail "existing-day asset root missing");
+    (match D.get_pages snapshot [ candidate ] |> get with
+     | [ Types.Missing_page _ ] -> ()
+     | _ -> Alcotest.fail "existing-day append created a second candidate page");
+    let children =
+      match
+        D.get_structure
+          snapshot
+          (Types.Children { parent = existing; limit = 10; cursor = None })
+        |> get
+      with
+      | Types.Children_result { items; _ } -> items
+      | _ -> Alcotest.fail "existing-day children missing"
+    in
+    T.require
+      (List.length children = 1
+       && G.Uuid.equal (List.hd children).block.block.uuid asset2)
+      "existing-day append did not place the asset directly at journal root");
+  (* Invalid asset append metadata or occupied asset UUID fails without a write. *)
+  let invalid
+        ?(root : Types.append_node option)
+        ?(asset : Types.asset_metadata option)
+        ?(mutation_id = T.mutation_uuid 1310)
+        page
+    =
+    Types.Append_journal
+      { mutation_id
+      ; page
+      ; title = "Invalid"
+      ; journal_day = day2
+      ; root =
+          (match root with
+           | Some root -> root
+           | None ->
+             { uuid = id 132
+             ; title = "Invalid asset"
+             ; task_status = None
+             ; bot_page = None
+             ; children = T.Rrbvec.empty
+             })
+      ; asset =
+          Some
+            (match asset with
+             | Some asset -> asset
+             | None -> { replace_reference = None; version; size = 1L })
+      }
+  in
+  let rejected label mutation =
+    T.require
+      (Result.is_error
+         (D.persist_local_intent database
+            ~namespace:(String.make 64 'b')
+            ~payload:label
+            ~expected mutation))
+      "journal asset append accepted %s" label
+  in
+  rejected "child-bearing asset root"
+    (invalid ~root:{ uuid = id 132; title = "Invalid asset"
+                   ; task_status = None; bot_page = None
+                   ; children = T.Rrbvec.singleton
+                       ({ uuid = id 133; title = "Child"
+                        ; task_status = None; bot_page = None
+                        ; children = T.Rrbvec.empty } : Types.append_node)
+                   }
+       candidate);
+  rejected "status-bearing asset root"
+    (invalid ~root:{ uuid = id 132; title = "Invalid asset"
+                   ; task_status = Some T.builtin_todo_uuid; bot_page = None
+                   ; children = T.Rrbvec.empty }
+       candidate);
+  rejected "bot-addressed asset root"
+    (invalid ~root:{ uuid = id 132; title = "Invalid asset"
+                   ; task_status = None; bot_page = Some (id 1)
+                   ; children = T.Rrbvec.empty }
+       candidate);
+  rejected "replacement asset root"
+    (invalid ~asset:{ replace_reference = Some (id 3); version; size = 1L }
+       candidate);
+  rejected "oversize asset root"
+    (invalid ~asset:{ replace_reference = None; version; size = 209715201L }
+       candidate);
+  let duplicate_asset =
+    Types.Append_journal
+      { mutation_id = T.mutation_uuid 1311
+      ; page = candidate
+      ; title = "2026-10-11"
+      ; journal_day = day2
+      ; root =
+          { uuid = asset2
+          ; title = "Duplicate journal asset"
+          ; task_status = None
+          ; bot_page = None
+          ; children = T.Rrbvec.empty
+          }
+      ; asset = Some { replace_reference = None; version; size = 1L }
+      }
+  in
+  T.require
+    (match D.commit_local database ~expected duplicate_asset with
+     | Error (Types.Invalid_local_mutation _) -> true
+     | _ -> false)
+    "journal asset append reused an occupied asset UUID";
+  with_snapshot database (fun snapshot ->
+    T.require
+      (D.get_asset_descriptors snapshot [ id 132 ] |> get = [])
+      "failed journal asset append left a descriptor")
+;;
+
+let restore_journal_asset_append () =
+  T.with_temp_directory "journal-asset-append-restart" (fun support ->
+    ignore (T.seed_mirror support);
+    let dependencies = T.dependencies ~behavior:"journal asset append restart" in
+    Eio_main.run (fun _ ->
+      Eio.Switch.run (fun sw ->
+        let open_database () =
+          let inspection =
+            D.inspect_mirror
+              ~application_support_directory:support
+              ~graph_id:T.graph_uuid
+            |> get
+          in
+          D.open_ ~sw dependencies inspection ~graph_name:"journal append restart"
+          |> get
+        in
+        let database = open_database () in
+        journal_asset_append database;
+        let before =
+          Types.sync_view_submissions (D.inspect_sync database |> get) |> List.length
+        in
+        D.close database |> get;
+        let restored = open_database () in
+        Fun.protect
+          ~finally:(fun () -> D.close restored |> get)
+          (fun () ->
+             let day = 20261010 in
+             let anchor =
+               Option.get (Logseq_db_types.Journal_title.journal_page_anchor ~day)
+             in
+             with_snapshot restored (fun snapshot ->
+               (match D.get_outline_blocks snapshot [ id 130 ] |> get with
+                | [ Types.Present_block { value; _ } ] ->
+                  T.require
+                    (G.Uuid.equal value.block.uuid (id 130)
+                     && G.Uuid.equal value.block.parent anchor
+                     && G.Uuid.equal value.block.page anchor)
+                    "reopen moved the atomic journal asset root"
+                | _ -> Alcotest.fail "reopen lost the journal asset root");
+               (match D.get_asset_descriptors snapshot [ id 130 ] |> get with
+                | [ { A.source = Managed (Some version); size = Some 13L; _ } ] ->
+                  T.require
+                    (version.checksum = String.make 64 'f')
+                    "reopen changed the published asset version"
+                | _ -> Alcotest.fail "reopen lost the published journal asset");
+               T.require
+                 (collect snapshot [ anchor ] = [ id 130 ])
+                 "reopen lost the journal asset placement");
+             let sync = D.inspect_sync restored |> get in
+             T.require
+               (before > 0 && List.length (Types.sync_view_submissions sync) = before)
+               "reopen duplicated or dropped journal asset submissions"))))
+;;
+
 let recycled_asset_ancestry database =
   seed database;
   apply database 2 [ add 0 "logseq.property/deleted-at" (Int64 1_788_192_000_001L) ];
@@ -1168,6 +1506,8 @@ let () =
     "asset reads"
     [ ( "durable asset mutations"
       , [ Alcotest.test_case "reopen pending outbox" `Quick restore_asset_mutations
+        ; Alcotest.test_case "reopen atomic journal asset append" `Quick
+            restore_journal_asset_append
         ; Alcotest.test_case "reopen references" `Quick restore_asset_references
         ; Alcotest.test_case "reopen replacement" `Quick restore_binary_replacement
         ] )
@@ -1224,6 +1564,7 @@ let () =
           ; "direct visible assets", direct_assets
           ; "local asset import", local_asset_import
           ; "local journal capture asset ancestry", local_page_asset_import
+          ; "atomic journal asset append", journal_asset_append
           ; "recycled asset ancestry", recycled_asset_ancestry
           ; "cyclic asset ancestry", cyclic_asset_ancestry
           ; "bounded asset ancestry", bounded_asset_ancestry

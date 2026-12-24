@@ -339,6 +339,7 @@ type local_mutation =
       ; title : string
       ; journal_day : int
       ; root : append_node
+      ; asset : asset_metadata option
       }
   | Delete_blocks of
       { mutation_id : Graph.Uuid.t

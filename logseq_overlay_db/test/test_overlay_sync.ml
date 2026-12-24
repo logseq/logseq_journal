@@ -1445,7 +1445,7 @@ let atomic_append_submits_and_replays_complete_tree
       | [Missing_page _] -> T.require (not remote_day) "%s: creator page missing" stage
       | _ -> Alcotest.fail (stage ^ ": unexpected page lookup result"))
   in
-  let mutation=Types.Append_journal{mutation_id=T.mutation_uuid 7793;page;title="2026-11-02";journal_day=20261102;root} in
+  let mutation=Types.Append_journal{mutation_id=T.mutation_uuid 7793;page;title="2026-11-02";journal_day=20261102;root;asset=None} in
   let expected=Database.write_precondition ~blocks:[] ~pages:[] ~scopes:[] |> T.require_ok ~behavior in
   let payload = Yojson.Safe.to_string (`Assoc ["owner", owner; "version", `Int 1]) in
   let intent=Database.persist_local_intent database ~namespace ~payload
@@ -1644,7 +1644,7 @@ let insert_bot_follow_up_with_status ~reopen database =
        ]);
   ignore (T.commit_mutation database ~expected:(T.empty_precondition ~behavior) ~behavior
     (Append_journal {mutation_id=T.mutation_uuid 7804;page;title="2026-11-02";journal_day=20261102;
-      root={uuid=root;title="Review request";task_status=None;bot_page=Some bot;children=Rrbvec.empty}}));
+      root={uuid=root;title="Review request";task_status=None;bot_page=Some bot;children=Rrbvec.empty};asset=None}));
   let cases =
     [ root, T.mutation_uuid 7805, None, Some T.builtin_todo_uuid
     ; root, T.mutation_uuid 7806, Some T.builtin_todo_uuid, Some T.builtin_todo_uuid
@@ -1694,7 +1694,7 @@ let atomic_append_queue_replans_actual_owners database =
     let slot=index mod 3 in
     let root:Types.append_node={uuid;title=Printf.sprintf "Queued root %d" index;task_status=None;bot_page=None;children=Rrbvec.empty} in
     let mutation=Types.Append_journal{mutation_id=T.mutation_uuid(90000+index);page=T.mutation_uuid(79000+slot);
-      title=Printf.sprintf "Day %d" slot;journal_day=20261101+slot;root} in
+      title=Printf.sprintf "Day %d" slot;journal_day=20261101+slot;root;asset=None} in
     ignore(T.commit_mutation database ~expected mutation ~behavior)) roots;
   let web=T.mutation_uuid 78000 in
   let module J=Transit_core.Json in
@@ -1744,7 +1744,7 @@ let atomic_append_tail_includes_later_submitted_shadow database =
     ignore(T.commit_mutation database ~expected ~behavior
       (Types.Append_journal{mutation_id=T.mutation_uuid(92100+index);page=T.mutation_uuid 92004;
         title="Unused candidate";journal_day=20261102;
-        root={uuid=T.mutation_uuid(92001+index);title="Queued append";task_status=None;bot_page=None;children=Rrbvec.empty}})) in
+        root={uuid=T.mutation_uuid(92001+index);title="Queued append";task_status=None;bot_page=None;children=Rrbvec.empty};asset=None})) in
   append 0;
   let saved=match T.commit_mutation database ~expected:(T.delete_precondition database
     ~block:T.authoritative_block_uuid ~behavior) ~behavior
@@ -1786,7 +1786,7 @@ let submitted_append_page_shadow_stays_in_journal_index database =
   let record=match T.commit_mutation database ~expected ~behavior
     (Types.Append_journal{mutation_id=T.mutation_uuid 92900;page=T.mutation_uuid 92901;
       title="Unused candidate";journal_day=20261102;
-      root={uuid=T.mutation_uuid 92902;title="Submitted root";task_status=None;bot_page=None;children=Rrbvec.empty}}) with
+      root={uuid=T.mutation_uuid 92902;title="Submitted root";task_status=None;bot_page=None;children=Rrbvec.empty};asset=None}) with
     |Local_committed record->record|_->Alcotest.fail "Append already existed" in
   let submitted=submit_one database record behavior in
   let own=server_transaction ~mutation_id:record.mutation_id ~operation:"append-journal" submitted in
@@ -4446,6 +4446,7 @@ let retired_capture_keeps_queued_content () =
           { mutation_id; page; title = "Legacy day"; journal_day = 20261102
           ; root = { uuid = block; title; task_status = Some (T.status_uuid 2)
                    ; bot_page = None; children = Rrbvec.empty }
+          ; asset = None
           }
       in
       let local = stale_commit first mutation behavior in
@@ -4590,6 +4591,7 @@ let legacy_task_tag_submission ?(recovery = `Echo) ~append () =
           Append_journal
             { mutation_id; page = T.mutation_uuid 7822; title = "Legacy day"; journal_day = 20261102
             ; root = {uuid = block; title; task_status = Some (T.status_uuid 2); bot_page = None; children = Rrbvec.empty}
+            ; asset = None
             }
         else Clear_task_status {mutation_id; block}
       in
@@ -5655,7 +5657,7 @@ let queued_delete_survives_own_append_echo ?(existing_block=false) ?(remote_late
  let root=if existing_block then T.authoritative_block_uuid else T.mutation_uuid 9001 in
  let append=Types.Append_journal {mutation_id=T.mutation_uuid 9002;page=T.mutation_uuid 9003;
  title="2026-11-07";journal_day=20261107;
- root={uuid=root;title="Synthetic capture";task_status=None;bot_page=None;children=Rrbvec.empty}} in
+ root={uuid=root;title="Synthetic capture";task_status=None;bot_page=None;children=Rrbvec.empty};asset=None} in
  let mutation = if existing_block then
    Types.Save_block {mutation_id=T.mutation_uuid 9002;block=root;title="Own saved title"}
    else append in

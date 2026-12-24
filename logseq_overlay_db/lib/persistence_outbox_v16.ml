@@ -139,7 +139,8 @@ type append_node_wire =
 [@@deriving yojson { strict = false }]
 
 type append_journal_wire =
-  {mutation_id:string;page:string;title:string;journal_day:int;root:append_node_wire}
+  {mutation_id:string;page:string;title:string;journal_day:int;root:append_node_wire;
+   asset:asset_metadata_v16 option}
 [@@deriving yojson]
 
 let rec append_to_wire (node:Types.append_node) : append_node_wire =
@@ -183,9 +184,12 @@ let mutation_to_wire = function
       ; checksum = version.checksum
       ; file_type = version.file_type
       }
-  | Types.Append_journal{mutation_id;page;title;journal_day;root}->
+  | Types.Append_journal{mutation_id;page;title;journal_day;root;asset}->
     Append_journal{mutation_id=Graph.Uuid.to_string mutation_id;page=Graph.Uuid.to_string page;
-      title;journal_day;root=append_to_wire root}
+      title;journal_day;root=append_to_wire root;
+      asset=Option.map (fun (asset:Types.asset_metadata) ->
+        {replace_reference=Option.map Graph.Uuid.to_string asset.replace_reference;
+         checksum=asset.version.checksum;file_type=asset.version.file_type;size=asset.size}) asset}
   | Types.Save_block { mutation_id; block; title } ->
     Save_block
       { block = Graph.Uuid.to_string block
@@ -237,7 +241,16 @@ let mutation_of_wire = function
     let* mutation_id=Graph.Uuid.of_string value.mutation_id in
     let* page=Graph.Uuid.of_string value.page in
     let* root=append_of_wire value.root in
-    Ok(Types.Append_journal{mutation_id;page;title=value.title;journal_day=value.journal_day;root})
+    let* asset=match value.asset with
+      | None -> Ok None
+      | Some asset ->
+        let* version=Logseq_db_types.Asset_descriptor.version
+          ~checksum:asset.checksum ~file_type:asset.file_type in
+        let* replace_reference=match asset.replace_reference with None->Ok None
+          |Some text->Result.map Option.some(Graph.Uuid.of_string text) in
+        if asset.size<0L || asset.size>209715200L then Error "Invalid persisted journal asset size"
+        else Ok(Some Types.{replace_reference;version;size=asset.size}) in
+    Ok(Types.Append_journal{mutation_id;page;title=value.title;journal_day=value.journal_day;root;asset})
   | Set_asset_reference value ->
     let* mutation_id = Graph.Uuid.of_string value.mutation_id in
     let* block = Graph.Uuid.of_string value.block in

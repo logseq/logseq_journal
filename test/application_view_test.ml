@@ -1,3 +1,11 @@
+let capture_retry_request t =
+  let next, retry = Journal_capture.retry_attempt t in
+  next, match retry with Some (Journal_capture.Retry_capture r) -> Some r | _ -> None
+
+let detail_retry_request t =
+  let next, retry = Journal_detail.retry_attempt t in
+  next, match retry with Some (Journal_detail.Retry_request r) -> Some r | _ -> None
+
 module Read = Worker_pure_read
 module Service = Logseq_db_worker_lui.Logseq_db_worker_lui_service
 
@@ -743,7 +751,7 @@ let run_favorites_native_visibility
     let source:A.t={operation=uuid ordinal;asset=uuid(ordinal+100);target=uuid 1;
       local_mutation=uuid(ordinal+200);metadata_mutation=uuid(ordinal+300);replace_reference=None;
       source_file="/isolated-picker/recorded-source.bin";
-      title=(if prepared then "Prepared attachment input" else "Unknown attachment input");file_type="bin"} in
+      title=(if prepared then "Prepared attachment input" else "Unknown attachment input");file_type="bin"; journal_day=None } in
     let namespace=Logseq_db_worker_contract.Worker_pure_mutation.namespace_for_owner
       ~origin:owner.account.managed_sync_origin ~user:owner.account.user_id ~graph:owner.graph_id in
     let input=A.Pure_intent.create ~namespace source |> Result.get_ok |> A.Pure_intent.encode in
@@ -751,7 +759,7 @@ let run_favorites_native_visibility
       ~origin:(Uri.to_string owner.account.managed_sync_origin) ~account:owner.account.user_id ~graph:owner.graph_id
       ~asset:source.asset ~version:(Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"bin" |> Result.get_ok)
       ~title:source.title ~size:4L ~staged_file:"isolated-prepared-input.bin" ~replace_reference:None ~target:source.target
-      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation |> Result.get_ok |> U.Pure_codec.encode) in
+      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation ~journal_day:None |> Result.get_ok |> U.Pure_codec.encode) in
     ({sequence=(if prepared then 1L else 2L);input;prepared=proof;acknowledged=false}:A.Recovery.item) in
   let detail_observes=Atomic.make 0 and detail_releases=Atomic.make 0 in
   let detail_observation_notice : Service.observation_invalidation option Atomic.t=Atomic.make None in
@@ -10334,7 +10342,7 @@ let test_recovered_composer_reuse () =
     (Journal_capture.can_reuse_interrupted locked);
   Alcotest.(check bool) "loaded draft is locked" false (Journal_capture.can_save locked);
   Alcotest.(check (option string)) "loaded draft does not replay unknown request" None
-    (Option.map (fun _ -> "request") (snd (Journal_capture.retry locked)));
+    (Option.map (fun _ -> "request") (snd (capture_retry_request locked)));
   let edited = (Journal_capture.Test.step locked (Replace_source "Changed")).next in
   Alcotest.(check string) "locked draft text cannot be lost by edit" source
     (Journal_capture.source edited);
@@ -10371,7 +10379,7 @@ let test_recovered_composer_reuse () =
   Alcotest.(check bool) "restored append offers explicit reuse" true
     (Journal_detail.can_reuse_child_draft restored);
   Alcotest.(check (option string)) "restored append does not retry unknown request" None
-    (Option.map (fun _ -> "request") (snd (Journal_detail.retry restored)));
+    (Option.map (fun _ -> "request") (snd (detail_retry_request restored)));
   let blocked = (Journal_detail.Test.step restored (Edit_child_source "Changed")).next in
   Alcotest.(check string) "restored append edit cannot lose draft" source
     (Option.get (Journal_detail.child_capture blocked) |> Journal_capture.source);
@@ -10425,7 +10433,7 @@ let test_recovered_composer_reuse () =
     (Journal_detail.can_reuse_child_draft restored_interrupted);
   Alcotest.(check (option string)) "interrupted retained append retries same request" (Some "same")
     (Option.map (fun actual -> if actual = Option.get request then "same" else "changed")
-       (snd (Journal_detail.retry restored_interrupted)))
+       (snd (detail_retry_request restored_interrupted)))
 ;;
 
 let check_composer_action props identifier expected =
@@ -10536,7 +10544,7 @@ let test_composer_waiting_recovery () =
            Alcotest.(check bool) "unscheduled Capture exposes Retry" true
              (Option.is_some (node_id "journal-capture-retry")));
          check_composer_action props "journal-capture-retry" Journal_composer_view.Retry;
-         let retrying, retried = Journal_capture.retry failed in
+         let retrying, retried = capture_retry_request failed in
          Alcotest.(check bool) "Capture Retry preserves same pending identity" true
            (retried = Some original
             && Journal_capture.pending_command retrying = Some command
@@ -10622,7 +10630,7 @@ let test_composer_waiting_recovery () =
            Alcotest.(check bool) "unscheduled Append exposes Retry" true
              (Option.is_some (node_id "journal-append-retry")));
          check_composer_action props "journal-append-retry" Journal_composer_view.Retry;
-         let retrying, retried = Journal_detail.retry detail in
+         let retrying, retried = detail_retry_request detail in
          Alcotest.(check bool) "Append Retry preserves same pending identity" true
            (retried = Some original
             && Journal_detail.mode retrying = Journal_detail.Saving_child
@@ -10692,7 +10700,7 @@ let test_paused_reopen_does_not_auto_resume () =
          && (let current, _ = Rrbvec.nth candidates 0 in current = command));
     if paused then
       let detail = Option.get (Journal_routes.detail routes) in
-      let retrying, retried = Journal_detail.retry detail in
+      let retrying, retried = detail_retry_request detail in
       Alcotest.(check bool) "manual paused Append Retry keeps same identity" true
         (retried = Some original
          && Journal_detail.mode retrying = Journal_detail.Saving_child
@@ -10765,7 +10773,7 @@ let test_paused_reopen_does_not_auto_resume () =
       Alcotest.(check bool) "non-paused Capture remains eligible for automatic resume" true
         (resume = Some command);
     if paused then (
-      let retrying, retried = Journal_capture.retry current in
+      let retrying, retried = capture_retry_request current in
       Alcotest.(check bool) "manual paused Capture Retry keeps same identity" true
         (retried = Some original
          && Journal_capture.pending_command retrying = Some command
@@ -10957,6 +10965,127 @@ let test_detail_composer_launcher_hidden () =
     (has_launcher (ops_for ~platform:"macos" true))
 ;;
 
+let test_asset_only_retry_controls () =
+  let staged = composer_test_staged "Single asset" in
+  let attached () =
+    composer_test_capture ""
+    |> fun capture -> (Journal_capture.Test.step capture (Add_attachment staged)).next
+  in
+  let creation_time = Journal_model.creation_time (composer_test_block ()) in
+  let saving = Journal_capture.admit_asset_save (attached ()) ~creation_time in
+  let import = Option.get (Journal_capture.asset_import saving) in
+  let operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation in
+  let failed definitive =
+    (Journal_capture.Test.step saving
+       (Asset_failed { operation; message = "Import failed"; definitive })).next
+  in
+  List.iter
+    (fun definitive ->
+       let capture = failed definitive in
+       let state =
+         Root_state.step (Root_state.create ~graph_generation:1) (Capture_admitted capture)
+       in
+       let props =
+         Option.get
+           (Application.capture_composer_props ~enabled:true ~bots:None
+              ~camera:None state)
+       in
+       Alcotest.(check bool) "asset-only Capture exposes Retry" true props.retry;
+       Alcotest.(check bool) "live asset failure never exposes reuse" false
+         props.reuse_draft;
+       with_composer_render props (fun (node_id, enabled, _, press, actions) ->
+         Alcotest.(check bool) "rendered Capture Retry control exists" true
+           (Option.is_some (node_id "journal-capture-retry"));
+         Alcotest.(check (option bool)) "rendered Capture Retry enabled" (Some true)
+           (enabled "journal-capture-retry");
+         Alcotest.(check (option bool)) "rendered frozen Task control is disabled"
+           (Some false) (enabled "journal-capture-task");
+         press "journal-capture-retry";
+         Alcotest.(check bool) "rendered Retry emits Retry"
+           true
+           (match !actions with [Journal_composer_view.Retry] -> true | _ -> false));
+       let retrying, retried = Journal_capture.retry_attempt capture in
+       let same_import =
+         match retried with
+         | Some (Journal_capture.Retry_asset next) -> next = import
+         | _ -> false
+       in
+       Alcotest.(check bool) "asset retry retains exact identity and returns Saving"
+         true
+         (same_import && Journal_capture.phase retrying = Journal_capture.Saving);
+       Alcotest.(check bool) "live asset failure stays locked while Worker may own it"
+         false
+         (Journal_capture.can_reuse_interrupted capture))
+    [ false; true ];
+  (* Detail control through the production presenter. *)
+  let root = composer_test_block () in
+  let routes = Result.get_ok (Journal_routes.Test.initial ()) in
+  let target = Journal_routes.prepare_open routes ~block_id:(Journal_model.id root) in
+  let routes = (Journal_routes.Test.step routes (Open_detail (target, 1L))).next in
+  let routes =
+    (Journal_routes.Test.step routes
+       (Detail_loaded
+          (1L, { root; children = { blocks = []; continuation = None } }))).next
+  in
+  let detail = Option.get (Journal_routes.detail routes) in
+  let detail = (Journal_detail.step detail (Edit_child_source "")).next in
+  let detail =
+    List.fold_left
+      (fun detail staged ->
+         Journal_detail.map_child_capture detail ~f:(fun capture ->
+           (Journal_capture.step capture (Add_attachment staged)).next))
+      detail [ staged ]
+  in
+  let saving_detail, _, _ = Journal_detail.admit_asset_child detail in
+  let import_detail = Option.get (Journal_detail.asset_import saving_detail) in
+  let operation_detail =
+    Logseq_db_types.Graph_types.Uuid.to_string import_detail.operation
+  in
+  let failed_detail =
+    (Journal_detail.step saving_detail
+       (Asset_failed { operation = operation_detail; message = "Import failed"; definitive = true })).next
+  in
+  let routes =
+    (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = failed_detail })).next
+  in
+  let props =
+    Option.get
+      (Application.append_composer_props ~enabled:true ~composer_error:None ~camera:None routes)
+  in
+  Alcotest.(check bool) "asset-only Append exposes Retry without live reuse" true
+    (props.retry && not props.reuse_draft);
+  with_composer_render props (fun (node_id, enabled, _, press, actions) ->
+    Alcotest.(check bool) "rendered Append Retry control exists" true
+      (Option.is_some (node_id "journal-append-retry"));
+    Alcotest.(check (option bool)) "rendered Append Retry enabled" (Some true)
+      (enabled "journal-append-retry");
+    Alcotest.(check (option bool)) "rendered frozen Append Task control is disabled"
+      (Some false) (enabled "journal-append-task");
+    press "journal-append-retry";
+    Alcotest.(check bool) "rendered Append Retry emits Retry" true
+      (match !actions with [Journal_composer_view.Retry] -> true | _ -> false));
+  let retrying, retried = Journal_detail.retry_attempt failed_detail in
+  Alcotest.(check bool) "Detail asset retry preserves identity and returns Saving"
+    true
+    (match retried with
+     | Some (Journal_detail.Retry_import next) ->
+       next = import_detail
+       && Journal_detail.mode retrying = Journal_detail.Saving_child
+     | _ -> false);
+  (* Task controls stay locked while an asset attempt is frozen. *)
+  let toggle =
+    (Journal_detail.step failed_detail
+       (Set_child_task Journal_model.Default_status)).next
+  in
+  Alcotest.(check bool) "task edit cannot change a frozen asset attempt" true
+    (match Journal_detail.child_capture toggle with
+     | Some capture ->
+       Journal_detail.mode toggle = Journal_detail.mode failed_detail
+       && Journal_capture.task_state capture = Journal_model.No_status
+       && Journal_capture.asset_import capture = Some import_detail
+     | None -> false)
+;;
+
 let () =
   if Sys.getenv_opt "JOURNAL_UNLOCK_SYNTHETIC_HOST" = Some "1"
   then (
@@ -10977,6 +11106,8 @@ let () =
             test_detail_composer_launcher_hidden
         ; Alcotest.test_case "attachment ownership excludes unrelated drafts" `Quick
             test_attachment_saving_ownership
+        ; Alcotest.test_case "asset-only retry exposes rendered controls" `Quick
+            test_asset_only_retry_controls
         ] )
     ; ( "Worker admission owner", [
       Alcotest.test_case "exclusive channel response routing" `Quick test_worker_response_routing])

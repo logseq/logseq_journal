@@ -317,7 +317,7 @@ module Resources = struct
     let source:Logseq_db_types.Asset_import.t=
       {operation=receipt.operation;asset=receipt.asset.uuid;replace_reference=None;target=receipt.target;
        local_mutation=id t;metadata_mutation=id t;source_file="/synthetic/picker-source";
-       title="Synthetic attachment";file_type=receipt.file_type} in
+       title="Synthetic attachment";file_type=receipt.file_type; journal_day=None } in
     let intent=W.asset_import_intent t.session source |> Result.get_ok in
     let request_id=id t in
     let operation=W.Import intent in
