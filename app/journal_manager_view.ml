@@ -144,8 +144,17 @@ let view ?picker_signal props ~on_action =
         ()
       |> V.with_test_id (Ui.Test_id.string "journal-startup-menu")
   in
-  let toolbar ?(sign_out = false) title actions body =
-    let account_menu = account_menu ~sign_out () in
+  let toolbar ?(sign_out = false) ?(show_menu = true) title actions body =
+    let account_menu =
+      if show_menu
+      then
+        [ V.Toolbar.item
+            ~key:(Ui.Key.string "startup-menu")
+            ~placement:Primary_action
+            (account_menu ~sign_out ())
+        ]
+      else []
+    in
     body
     |> V.Body.toolbar
          ~items:
@@ -154,11 +163,7 @@ let view ?picker_signal props ~on_action =
                ~placement:Principal
                (V.text title)
              :: actions)
-            @ [ V.Toolbar.item
-                  ~key:(Ui.Key.string "startup-menu")
-                  ~placement:Primary_action
-                  account_menu
-              ])
+            @ account_menu)
   in
   let unavailable ~title ~symbol ~message ~actions =
     Presentation.unavailable ~title ~symbol ~message ~actions
@@ -416,7 +421,7 @@ let view ?picker_signal props ~on_action =
       unavailable ~title:"Sign in to open a graph" ~symbol:"person.crop.circle"
         ~message:"Connect your account to access your graphs." ~actions:(V.empty ())
       |> toolbar "Journals" []
-    | Busy value -> busy value |> toolbar "" []
+    | Busy value -> busy value |> toolbar ~show_menu:(not value.initial) "" []
     | Picker value -> graph_picker value
     | Unlock value -> unlock value
     | Graph_unavailable child ->
