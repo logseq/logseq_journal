@@ -545,12 +545,23 @@ extension EnvironmentValues {
     }
 
     #if os(iOS)
+    private func userIsTracking(_ scrollView: UIScrollView) -> Bool {
+      let pan = scrollView.panGestureRecognizer.state
+      return userInteracting || scrollView.isTracking || pan == .began || pan == .changed
+    }
+
+    private func stopCoasting(_ scrollView: UIScrollView) {
+      guard scrollView.isDecelerating else { return }
+      scrollView.stopScrollingAndZooming()
+    }
+
     func start(token: Int64, reduced: Bool, complete: @escaping (Int64, String) -> Void) {
       guard active, let scrollView, scrollView.window != nil, let cover,
-        !userInteracting, !scrollView.isTracking, !scrollView.isDragging else {
+        !userIsTracking(scrollView) else {
         complete(token, "cancelled")
         return
       }
+      stopCoasting(scrollView)
       if scrollView.contentOffset.y + scrollView.adjustedContentInset.top <= 1 {
         complete(token, "succeeded")
         return
@@ -576,8 +587,9 @@ extension EnvironmentValues {
 
     private func jump(_ id: UUID) {
       guard active, pending?.id == id, let scrollView, scrollView.window != nil,
-        !scrollView.isTracking, !scrollView.isDragging else { cancel(); return }
+        !userIsTracking(scrollView) else { cancel(); return }
       phase = .jumping
+      stopCoasting(scrollView)
       UIView.performWithoutAnimation {
         scrollView.setContentOffset(
           CGPoint(x: scrollView.contentOffset.x, y: -scrollView.adjustedContentInset.top),

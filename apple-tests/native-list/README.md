@@ -154,3 +154,27 @@ its Detail row identifier is
 Simulator's hardware keyboard disabled so the software keyboard stays visible
 for both sends. The test inserts two disposable ASCII rows into that fixture
 only.
+
+## Journals reselect during native momentum
+
+The OCaml reducer issues the scroll request. Only the native List sees
+whether a finger is down or the list is coasting.
+
+Use the [isolated warm-start host](../warm-start/README.md) with 500 roots,
+135 children and two graphs. Use memory-only key storage and launch with
+`--fixture valid.json --support-root support-valid --application-only
+--light-appearance`. For each trial start fresh, record the date heading,
+first root, child 01 and `Native row 0002` positions, then tap
+`Jump downward in journal`. Confirm row 0500 and flick toward the first
+entry. On iPhone 17 we dragged from (200, 160) to (200, 760) in 0.18 s.
+
+1. On the parent, wait for two matching accessibility reads 0.8 s apart
+   away from the top. Tap `Journals` once and record the four positions
+   after 2.5 s and 4.5 s. Repeat on the candidate.
+2. Repeat on both builds, tapping `Journals` once 0.30 s after release
+   without an intervening accessibility read. At both checks the candidate
+   should match the settled return and preserve the three launch offsets
+   from the date within 1 pt. The pinned date alone cannot prove a return.
+3. Touch the list instead of tapping `Journals` at 0.30 s. Momentum should
+   stop away from the top. A later tap should return to the first entry.
+   A fresh drag should interrupt a pending return.
