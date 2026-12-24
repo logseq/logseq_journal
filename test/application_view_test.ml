@@ -655,6 +655,7 @@ let run_favorites_native_visibility
       ?(check_initial_feed = false)
       ?(check_generation = false)
       ?(check_reselect = false)
+      ?(check_filter_scroll_epoch = false)
       ?(check_timeline_metadata = false)
       ?(check_chrome = false)
       ?(check_error_control = false)
@@ -778,6 +779,7 @@ let run_favorites_native_visibility
   let reported_graph_generation = Atomic.make None in
   let queried = Atomic.make [] in
   let feed_queried = Atomic.make false in
+  let root_feed_reads = Atomic.make 0 in
   let initial_feed_continuation = Atomic.make false in
   let initial_feed_release = Atomic.make (not check_initial_feed) in
   let calendar_feed_reads = Atomic.make 0 in
@@ -1372,6 +1374,7 @@ let run_favorites_native_visibility
               else Ok (Ok (fixture_timeline_packet budget timeline
                 ~items:[ Worker_pure_data.{ page; journal_day = 20260901; revision = "p" } ] ~next:None))
             | Read.Timeline_read {query=(Read.Timeline.Roots _ as timeline);_} ->
+              let _ = Atomic.fetch_and_add root_feed_reads 1 in
               let count = Option.value media_rows ~default:timeline_rows in
               let offset = match cursor with None -> 0 | Some value -> int_of_string (G.Cursor.to_string value) in
               if check_initial_feed && offset > 0 then (
@@ -2400,24 +2403,38 @@ let run_favorites_native_visibility
        wait "Journals mounted" (fun () ->
          has_root "Favorites"
          && Option.is_some (find "text" "Timeline fixture 2"));
+       let chrome mode predicate =
+         Hashtbl.fold (fun id values found ->
+           match List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
+           | Some (`String "journal-chrome"), Some (`String text) ->
+             let json = Yojson.Safe.from_string text in
+             if Yojson.Safe.Util.member "mode" json = `String mode && predicate json
+             then Some (id, json) else found
+           | _ -> found) props None
+       in
+       let sheet () = chrome "filter-overlay" (fun json -> Yojson.Safe.Util.member "choices" json <> `Null) in
+       let send (node, _) id payload =
+         hooks.extension_event node "event"
+           (Yojson.Safe.to_string (`Assoc ["id", `Int id; "payload", `String payload])) |> consume in
+       let open_sheet () =
+         send (Option.get (chrome "filter-trigger" (fun json -> Yojson.Safe.Util.member "enabled" json = `Bool true))) 1 "open";
+         wait "filter sheet opens" (fun () -> Option.is_some (sheet ()));
+         let presentation = Option.get (sheet ()) in
+         presentation, Yojson.Safe.Util.to_int (Yojson.Safe.Util.member "sheetEpoch" (snd presentation)) in
+       let list () = Option.get (find "_extension" "journal-list") in
+       let request () =
+         List.assoc "scroll_request" (Hashtbl.find props (list ()))
+         |> Yojson.Safe.Util.to_string |> Yojson.Safe.from_string
+       in
+       let press label = dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" label))) in
+       let completion token outcome =
+         let event = Yojson.Safe.to_string (`Assoc
+           ["type", `String "scroll_completed"; "token", token; "outcome", `String outcome]) in
+         consume (hooks.extension_event (list ()) "event"
+           (Yojson.Safe.to_string (`Assoc ["id", `Int 1; "payload", `String event])))
+       in
        if check_filter_dismissal then (
          let open Yojson.Safe.Util in
-         let chrome mode predicate =
-           Hashtbl.fold (fun id values found ->
-             match List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
-             | Some (`String "journal-chrome"), Some (`String text) ->
-               let json = Yojson.Safe.from_string text in
-               if member "mode" json = `String mode && predicate json then Some (id, json) else found
-             | _ -> found) props None in
-         let sheet () = chrome "filter-overlay" (fun json -> member "choices" json <> `Null) in
-         let send (node, _) id payload =
-           hooks.extension_event node "event"
-             (Yojson.Safe.to_string (`Assoc ["id", `Int id; "payload", `String payload])) |> consume in
-         let open_sheet () =
-           send (Option.get (chrome "filter-trigger" (fun json -> member "enabled" json = `Bool true))) 1 "open";
-           wait "filter sheet opens" (fun () -> Option.is_some (sheet ()));
-           let presentation = Option.get (sheet ()) in
-           presentation, to_int (member "sheetEpoch" (snd presentation)) in
          let first, first_epoch = open_sheet () in
          send first first_epoch "cancel";
          wait "current Cancel closes the sheet" (fun () -> Option.is_none (sheet ()));
@@ -2612,18 +2629,6 @@ let run_favorites_native_visibility
          Alcotest.(check bool) "unrelated row metadata is unchanged" true
            (metadata 2 = Some (List.nth before 2)));
        if check_reselect then (
-         let list () = Option.get (find "_extension" "journal-list") in
-         let request () =
-           List.assoc "scroll_request" (Hashtbl.find props (list ()))
-           |> Yojson.Safe.Util.to_string |> Yojson.Safe.from_string
-         in
-         let press label = dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" label))) in
-         let completion token outcome =
-           let event = Yojson.Safe.to_string (`Assoc
-             ["type", `String "scroll_completed"; "token", token; "outcome", `String outcome]) in
-           consume (hooks.extension_event (list ()) "event"
-             (Yojson.Safe.to_string (`Assoc ["id", `Int 1; "payload", `String event])))
-         in
          Alcotest.(check bool) "mount has no unsolicited scroll" true (request () = `Null);
          let content = List.assoc "payload" (Hashtbl.find props (list ())) in
          Hashtbl.clear regions;
@@ -2669,6 +2674,53 @@ let run_favorites_native_visibility
          hooks.extension_event nav "path-changed" (payload ()) |> consume;
          hooks.extension_event nav "settled" (payload ()) |> consume;
          Alcotest.(check bool) "Detail cancels without requiring a native completion" true (request () = `Null));
+       if check_filter_scroll_epoch then (
+         let open Yojson.Safe.Util in
+         let request_token () =
+           match request () with
+           | `Null -> Alcotest.fail "expected Timeline scroll request"
+           | json -> member "token" json
+         in
+         let token_int token =
+           match token with
+           | `Int token -> Int64.of_int token
+           | `Intlit token -> Int64.of_string token
+           | _ -> Alcotest.fail "expected integer scroll token"
+         in
+         let list_ready () =
+           Option.is_some (find "_extension" "journal-list")
+           && Option.is_some (find "text" "Timeline fixture 2")
+         in
+         press "Journals";
+         let before_filter = request_token () in
+         completion before_filter "succeeded";
+         wait "prior top scroll completes" (fun () -> request () = `Null);
+         let root_reads_before = Atomic.get root_feed_reads in
+         let presentation, epoch = open_sheet () in
+         send presentation epoch "fortnight";
+         wait "fortnight selection updates the sheet" (fun () ->
+           Option.exists (fun (_, json) ->
+             member "choices" json |> member "times" |> to_list
+             |> List.exists (fun choice ->
+                  member "id" choice = `String "fortnight" && member "selected" choice = `Bool true))
+             (sheet ()));
+         send presentation epoch "apply";
+         wait "real filter change closes sheet" (fun () -> Option.is_none (sheet ()));
+         wait "real filter change reloads filtered feed" (fun () ->
+           Atomic.get root_feed_reads > root_reads_before);
+         wait "filtered Timeline mounts rows" list_ready;
+         Alcotest.(check bool) "filter applied to mounted trigger" true
+           (Option.exists (fun (_, json) -> member "level" json = `Int 1)
+              (chrome "filter-trigger" (fun _ -> true)));
+         press "Journals";
+         let after_filter = request_token () in
+         Alcotest.(check bool) "top after filter reset advances token" true
+           (Int64.compare (token_int after_filter) (token_int before_filter) > 0);
+         completion before_filter "cancelled";
+         Alcotest.(check bool) "stale pre-filter completion cannot settle new top" true
+           (request () <> `Null && request_token () = after_filter);
+         completion after_filter "succeeded";
+         wait "new top scroll completion clears request" (fun () -> request () = `Null));
        Option.iter (fun mode ->
          let identifier, payload, operation = match mode with
            | `List -> "journal-list", "private-malformed-event", "decodeListEvent"
@@ -11510,6 +11562,9 @@ let () =
     ; ( "Timeline metadata"
       , [ Alcotest.test_case "Worker tags and local creator updates" `Quick
             (fun () -> run_favorites_native_visibility ~timeline_rows:50 ~check_timeline_metadata:true ()) ] )
+    ; ( "Timeline filter scroll"
+      , [ Alcotest.test_case "filter reset preserves scroll tokens" `Quick
+            (fun () -> run_favorites_native_visibility ~check_filter_scroll_epoch:true ()) ] )
     ; ( "root navigation"
       , [ Alcotest.test_case "Timeline reselect ownership" `Quick
             (fun () -> run_favorites_native_visibility ~check_reselect:true ())
