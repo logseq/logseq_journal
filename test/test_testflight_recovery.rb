@@ -1,3 +1,4 @@
+require 'openssl'
 require_relative '../fastlane/lib/journal_release'
 
 def expect_release_failure(message)
@@ -17,6 +18,23 @@ def receipt_proof(package)
 end
 
 Dir.mktmpdir('journal-testflight-recovery-') do |directory|
+  trust = {
+    OpenSSL::X509::DEFAULT_CERT_FILE_ENV => File.join(directory, 'ca.pem'),
+    OpenSSL::X509::DEFAULT_CERT_DIR_ENV => directory,
+  }
+  private_settings = {'JOURNAL_ASC_PRIVATE_KEY' => 'fixture', 'SPACESHIP_DEBUG' => '1'}
+  original = ENV.to_h
+  begin
+    ENV.update(trust).update(private_settings)
+    JournalRelease.with_release_environment({}) do
+      raise 'Release exposed private settings' if private_settings.keys.any? { |key| ENV.key?(key) }
+      raise 'Release lost OpenSSL trust paths' unless ENV.slice(*trust.keys) == trust
+    end
+    raise 'Release did not restore the environment' unless ENV.to_h == original.merge(trust, private_settings)
+  ensure
+    ENV.replace(original)
+  end
+
   package = {'app_id'=>JournalRelease::APP_ID, 'version'=>'1.0', 'build'=>'202611280094'}
   ipa = File.join(directory, 'Journal.ipa')
   File.write(ipa, 'offline upload fixture')

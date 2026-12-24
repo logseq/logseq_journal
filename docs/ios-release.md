@@ -18,7 +18,13 @@ objects only through the build entry's hash checks.
 
 ## Publish to TestFlight
 
-Run one command from the repository root:
+Select a full Xcode installation with `xcode-select` or `DEVELOPER_DIR`.
+The signing wrapper reads the Apple WWDR G3 intermediate from that Xcode
+installation and verifies its SHA-256 fingerprint and trust chain locally.
+The release process preserves the CA file and directory settings that Ruby's
+OpenSSL uses for App Store Connect.
+
+Run the release command from the repository root.
 
 ```sh
 fastlane/release_testflight.sh
@@ -212,6 +218,7 @@ Run the release tooling checks:
 
 ```sh
 bundle exec ruby test/test_testflight_info.rb
+bundle exec ruby test/test_testflight_signing.rb
 bundle exec ruby test/test_testflight_recovery.rb
 bundle exec ruby test/test_testflight_runner_recovery.rb
 ```
