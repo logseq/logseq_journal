@@ -1532,7 +1532,11 @@ extension EnvironmentValues {
     func body(content: Content) -> some SwiftUI.View {
       Group {
         if style == .detail {
-          content.listStyle(.plain).listRowSpacing(0).environment(\.defaultMinListRowHeight, 0)
+          content.listStyle(.plain)
+            #if os(iOS)
+            .listRowSpacing(0)
+            #endif
+            .environment(\.defaultMinListRowHeight, 0)
         } else {
         #if os(macOS)
         if style == .plain {

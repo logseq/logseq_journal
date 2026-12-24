@@ -163,8 +163,8 @@ private struct WarmFixture: Decodable {
 
   private func record(_ event: String) {
     #if os(macOS)
-    let active = NSApp.isActive
-    let hidden = NSApp.isHidden
+    let active = NSApplication.shared.isActive
+    let hidden = NSApplication.shared.isHidden
     #else
     let active = UIApplication.shared.applicationState == .active
     let hidden = UIApplication.shared.applicationState == .background
