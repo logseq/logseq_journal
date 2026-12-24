@@ -1,6 +1,12 @@
 require 'date'
+require 'openssl'
 
 module JournalRelease
+  RELEASE_ENV_KEYS = (
+    %w[PATH HOME TMPDIR LANG LC_ALL TERM USER LOGNAME BUNDLE_GEMFILE BUNDLE_PATH BUNDLE_APP_CONFIG] +
+    [OpenSSL::X509::DEFAULT_CERT_FILE_ENV, OpenSSL::X509::DEFAULT_CERT_DIR_ENV]
+  ).freeze
+
   class << self
     attr_accessor :transport
   end
@@ -82,7 +88,7 @@ module JournalRelease
   def self.with_release_environment(api_key)
     saved=ENV.to_h
     begin
-      ENV.keys.each { |key| ENV.delete(key) unless %w[PATH HOME TMPDIR LANG LC_ALL TERM USER LOGNAME BUNDLE_GEMFILE BUNDLE_PATH BUNDLE_APP_CONFIG].include?(key) }
+      ENV.replace(saved.slice(*RELEASE_ENV_KEYS))
       ENV['FASTLANE_OPT_OUT_USAGE']='1'; ENV['FASTLANE_SKIP_UPDATE_CHECK']='1'
       ENV['FASTLANE_DONT_STORE_PASSWORD']='1'; ENV['FASTLANE_USER']=ACCOUNT
       yield
@@ -387,7 +393,7 @@ module JournalRelease
         raise Failure, 'ASC check expired while awaiting local input; check Apple again' unless (Time.now.utc-Time.iso8601(proof.fetch('checked_utc'))).between?(0,900)
         # Only standard runtime paths survive. Credentials are process-local;
         # the command references the environment variable, never its value.
-        ENV.keys.each { |key| ENV.delete(key) unless %w[PATH HOME TMPDIR LANG LC_ALL TERM USER LOGNAME BUNDLE_GEMFILE BUNDLE_PATH BUNDLE_APP_CONFIG].include?(key) }
+        ENV.replace(saved.slice(*RELEASE_ENV_KEYS))
         ENV['FASTLANE_OPT_OUT_USAGE']='1'; ENV['FASTLANE_SKIP_UPDATE_CHECK']='1'
         ENV['FASTLANE_DONT_STORE_PASSWORD']='1'; ENV['JOURNAL_UPLOAD_PASSWORD']=secret
         ENV['FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD']='@env:JOURNAL_UPLOAD_PASSWORD'

@@ -5,7 +5,7 @@ require 'shellwords'
 require_relative 'lib/journal_release'
 
 module JournalTestFlightSigning
-  WWDR_G3 = 'https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer'.freeze
+  WWDR_G3_SHA256 = 'dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f'.freeze
   SECURITY = '/usr/bin/security'.freeze
   LOGIN_KEYCHAIN = File.expand_path('~/Library/Keychains/login.keychain-db')
   XCODE_PROFILES = File.expand_path('~/Library/Developer/Xcode/UserData/Provisioning Profiles')
@@ -89,6 +89,20 @@ module JournalTestFlightSigning
     end
   end
 
+  def self.wwdr_g3!(dir)
+    contents = File.dirname(JournalRelease.run!('/usr/bin/xcode-select', '-p').strip)
+    Dir.glob('SharedFrameworks/*.framework/Resources/AppleWWDR*.cer', base: contents).each do |path|
+      data = File.binread(File.join(contents, path))
+      next unless Digest::SHA256.hexdigest(data) == WWDR_G3_SHA256
+
+      intermediate = File.join(dir, 'AppleWWDRCAG3.cer')
+      File.binwrite(intermediate, data)
+      security!('verify-cert', '-L', '-c', intermediate, '-p', 'basic')
+      return intermediate
+    end
+    raise JournalRelease::Failure, 'The selected Xcode does not contain the Apple WWDR G3 certificate'
+  end
+
   def self.run(command)
     umask_before = File.umask(0o077)
     lock_path = File.expand_path('~/Library/Caches/com.logseq.journal/testflight-signing.lock')
@@ -123,9 +137,7 @@ module JournalTestFlightSigning
     }
     entitlements_path = File.join(dir, 'Journal.entitlements')
     File.write(entitlements_path, Plist::Emit.dump(entitlements))
-    intermediate = File.join(dir, 'AppleWWDRCAG3.cer')
-    JournalRelease.run!('/usr/bin/curl', '--fail', '--silent', '--show-error', '--proto', '=https',
-                        '--output', intermediate, WWDR_G3)
+    intermediate = wwdr_g3!(dir)
 
     prior = keychains
     private_security!('Create temporary keychain', 'create-keychain', '-p', keychain_password, keychain)
