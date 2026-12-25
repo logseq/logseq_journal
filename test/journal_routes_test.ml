@@ -6339,6 +6339,41 @@ let test_child_known_rejection_is_terminal () =
     "settled non-insertion adopted a new child choice"
 ;;
 
+let test_child_stage_binding_preserves_logical_graph () =
+  let module F=Child_chain_fixture in let module C=F.C in
+  let fixture=F.make ~task_state:child_status_a () in
+  let _,_,reopened_projection,reopened_session=Coordination_test_fixture.fixture 5599L in
+  let reopened_presentation=Option.get(F.W.selected reopened_projection) in
+  let foreign_graph=F.G.Uuid.of_string "98000000-0000-4000-8000-000000008891" |> Result.get_ok in
+  let _,_,foreign_projection,foreign_session=Coordination_test_fixture.fixture ~graph:foreign_graph 5598L in
+  let foreign_presentation=Option.get(F.W.selected foreign_projection) in
+  require (F.W.same_logical_graph fixture.session reopened_session
+           && not (F.W.equal_session fixture.session reopened_session))
+    "reopened fixture is not a fresh session on the same logical graph";
+  require (not (F.W.same_logical_graph fixture.session foreign_session)
+           && not (F.W.equal_session fixture.session foreign_session))
+    "foreign fixture does not belong to another logical graph";
+  let inserted,parent=F.confirm fixture fixture.initial fixture.action in
+  let inserted=F.select_status inserted child_status_b in
+  let state,action=F.flush_prefix fixture inserted parent in
+  let index,round=match action with
+    | C.Write(index,round)->index,round
+    | _->fail "stage 1 ownership expected one child write" in
+  require (index=1) "stage 1 ownership did not reach the second child stage";
+  let reopened_intent=C.stage_intent reopened_session (C.stage state index) |> Result.get_ok in
+  let bound=C.bind state ~index ~round ~intent:reopened_intent ~presentation:reopened_presentation |> Result.get_ok in
+  require (C.presentation bound=Some reopened_presentation)
+    "fresh session on the same logical graph did not bind stage 1";
+  let require_refused label (refusal:C.transition) =
+    require (refusal.next=state
+             && (match refusal.effects with [C.Binding_refused _]->true|_->false)) label in
+  let foreign_intent=C.stage_intent foreign_session (C.stage state index) |> Result.get_ok in
+  let foreign_refused=C.transition state (C.Bind {index;round;intent=foreign_intent;presentation=foreign_presentation}) in
+  require_refused
+    "foreign logical graph self-consistent intent was not refused unchanged" foreign_refused;
+  let stale_refused=C.transition state (C.Bind {index;round=Int64.pred round;intent=reopened_intent;presentation=reopened_presentation}) in
+  require_refused "stale round was not refused unchanged against the unbound stage" stale_refused
+;;
 
 let test_detail_asset_commit_reveals_only_materialized_child () =
   let asset_id = "70000000-0000-4000-a000-00000000a001" in
@@ -6496,6 +6531,7 @@ let tests =
   ; "Rejected child status rebind reaches canonical ACK",test_child_rejected_status_rebound_canonical
   ; "Child prefixes progress through actual SDK capacity",test_child_chain_sdk_capacity_progress
   ; "Known child non-insertion is terminal",test_child_known_rejection_is_terminal
+  ; "Child stage binding preserves logical graph ownership",test_child_stage_binding_preserves_logical_graph
   ; "Child chain freezes unknown writes and status choices",test_child_chain_frozen_unknown_choice
   ; "Child chain ACK failure retains original proofs",test_child_chain_ack_failure_keeps_proofs
   ; "Uncertain plain child preserves insertion identity",test_uncertain_plain_child_keeps_identity
