@@ -689,6 +689,7 @@ let run_favorites_native_visibility
       ?(support_directory = "/tmp/journal-favorites-synthetic")
       ?(before_capture_send = fun () -> ())
       ?(check_draft_write_failure = false)
+      ?asset_draft_surface
       ?(check_media_rebind = false)
       ?(check_point_read_owner = false)
       ?(check_media_change_ack = false)
@@ -1729,6 +1730,9 @@ let run_favorites_native_visibility
           if original.input<>input || original.prepared<>Some prepared then Error "Source fixture rejected changed original proof" else (
             Atomic.incr source_acks;Atomic.set source_reviewed true;
             Ok(Service.Coordination_import_input_acknowledged{registration;owner;request_id}))
+        | Coordination_confirm_import_input{registration;owner;request_id;input=_}
+          when Option.is_some asset_draft_surface ->
+          Ok(Service.Coordination_import_input_confirmed{registration;owner;request_id;input=None})
         | Coordination_prepare_host_change _ when multi_graph ->
           Atomic.set multi_host_requested true;
           host_fixture context request
@@ -2435,6 +2439,165 @@ let run_favorites_native_visibility
          |> Yojson.Safe.Util.to_string |> Yojson.Safe.from_string
        in
        let press label = dispatch (Lui_protocol.Press (Option.get (find "accessibility-label" label))) in
+       Option.iter (fun surface ->
+         Atomic.set import_release true;
+         let detail = surface = `Detail in
+         let title = "First attachment" in
+         let find_import_adapter () =
+           press "Files";
+           Hashtbl.fold (fun id values found ->
+             match found, List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
+             | None, Some (`String "journal-asset-import"), Some (`String payload) ->
+               let open Yojson.Safe.Util in
+               let request = Yojson.Safe.from_string payload |> member "request" in
+               if member "staged" request = `Bool true && (member "id" request |> to_int) > 0
+               then Some (id, request) else None
+             | _ -> found) props None |> Option.get
+         in
+         let stage_single_attachment () =
+           let adapter, request = find_import_adapter () in
+           let path = Filename.temp_file "journal-import-" ".txt" in
+           staged_paths := !staged_paths @ [ path ];
+           let item =
+             `Assoc
+               [ "operation", `String (G.Uuid.to_string (uuid 30001))
+               ; "asset", `String (G.Uuid.to_string (uuid 31001))
+               ; "localMutation", `String (G.Uuid.to_string (uuid 32001))
+               ; "metadataMutation", `String (G.Uuid.to_string (uuid 33001))
+               ; "path", `String path
+               ; "title", `String title
+               ; "type", `String "txt"
+               ; "sourceIdentity", `String title
+               ]
+           in
+           let batch =
+             `Assoc
+               [ "action", `String "picked-batch"
+               ; "request", request
+               ; "items", `List [ item ]
+               ]
+           in
+           hooks.extension_event adapter "event"
+             (Yojson.Safe.to_string
+                (`Assoc [ "id", `Int 1; "payload", `String (Yojson.Safe.to_string batch) ]))
+           |> consume;
+           wait "single asset attachment mounts" (fun () ->
+             Option.is_some
+               (find "accessibility-identifier"
+                  ("composer-attachment:" ^ G.Uuid.to_string (uuid 30001))))
+         in
+         let manifest_path () =
+           let owned = Filename.concat support_directory "JournalDrafts-v1" in
+           if not (Sys.file_exists owned) then None
+           else
+             match Sys.readdir owned with
+             | [| account |] ->
+               let manifest = Filename.concat (Filename.concat owned account) "state.json" in
+               if not (Sys.file_exists manifest) then None
+               else
+                 (try
+                    let open Yojson.Safe.Util in
+                    let drafts = Yojson.Safe.from_file manifest |> member "drafts" |> to_list in
+                    if List.exists (fun draft ->
+                      List.map (fun asset -> asset |> member "title" |> to_string)
+                        (draft |> member "assets" |> to_list) = [ title ]) drafts
+                    then Some manifest else None
+                  with _ -> None)
+             | _ -> None
+         in
+         let corrupt_manifest () =
+           wait "draft manifest contains the attachment" (fun () ->
+             Option.is_some (manifest_path ()));
+           let manifest = Option.get (manifest_path ()) in
+           let content = In_channel.with_open_bin manifest In_channel.input_all in
+           let rec replace_with_directory attempts =
+             if attempts = 0 then Alcotest.fail "draft manifest stayed mutable"
+             else
+               try
+                 Unix.mkdir manifest 0o700
+               with Unix.Unix_error (Unix.EEXIST, _, _) ->
+                 (try Unix.unlink manifest with Unix.Unix_error _ -> ());
+                 Unix.sleepf 0.001;
+                 replace_with_directory (attempts - 1)
+           in
+           Unix.unlink manifest;
+           replace_with_directory 100;
+           manifest, content
+         in
+         let restore_manifest (manifest, content) =
+           (try Unix.rmdir manifest with Unix.Unix_error _ -> ());
+           let channel =
+             open_out_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] 0o600 manifest
+           in
+           output_string channel content;
+           close_out channel
+         in
+         let send_button () = Option.get (find "accessibility-label" "Send") in
+         let retry_button () =
+           ancestor_property (Option.get (find "text" "Retry")) "press-enabled"
+         in
+         let expect_rejected imports =
+           wait "draft validation rejection is visible" (fun () ->
+             Option.is_some
+               (find "text" "Nothing was submitted. Draft storage: Is a directory"));
+           for _ = 1 to 20 do hooks.pump () |> consume done;
+           Alcotest.(check (list string))
+             "rejected draft lock submits no import" imports (Atomic.get imports_entered);
+           Alcotest.(check bool) "rejected draft keeps its staged attachment"
+             true (Sys.file_exists (List.hd !staged_paths))
+         in
+         if detail then (
+           let label = Option.get (find "text" "Timeline fixture 0") in
+           dispatch (Lui_protocol.Press (ancestor_property label "press-enabled"));
+           wait "Detail root loads" (fun () ->
+             Option.is_some
+               (find "accessibility-identifier" ("detail-block:" ^ G.Uuid.to_string (uuid 1))));
+           let id, _ =
+             Hashtbl.fold (fun id values found ->
+               match found, List.assoc_opt "_extension" values, List.assoc_opt "payload" values with
+               | None, Some (`String "journal-chrome"), Some (`String payload) ->
+                 let json = Yojson.Safe.from_string payload in
+                 if Yojson.Safe.Util.member "mode" json = `String "detail-bottom-bar"
+                 then Some (id, json) else None
+               | _ -> found) props None |> Option.get
+           in
+           hooks.extension_event id "event" {|{"id":1,"payload":"capture"}|} |> consume;
+           wait "Detail Composer opens" (fun () ->
+             Option.is_some (find "accessibility-identifier" "journal-append-composer")))
+         else (
+           press_root "Capture";
+           wait "Timeline Composer opens" (fun () ->
+             Option.is_some (find "accessibility-identifier" "journal-capture-composer")));
+         stage_single_attachment ();
+         let saved = corrupt_manifest () in
+         dispatch (Lui_protocol.Press (send_button ()));
+         expect_rejected [];
+         restore_manifest saved;
+         dispatch (Lui_protocol.Press (send_button ()));
+         wait "accepted submission reaches Worker import" (fun () ->
+           List.length (Atomic.get imports_entered) = 1
+           && Atomic.get imports_finished = 1);
+         Alcotest.(check (list string))
+           "accepted submission starts exactly one import"
+           [ title ] (Atomic.get imports_entered);
+         wait "failed import exposes Retry" (fun () ->
+           Option.is_some (find "text" "Retry"));
+         let saved = corrupt_manifest () in
+         dispatch (Lui_protocol.Press (retry_button ()));
+         expect_rejected [ title ];
+         restore_manifest saved;
+         dispatch (Lui_protocol.Press (retry_button ()));
+         wait "accepted retry reaches Worker import" (fun () ->
+           List.length (Atomic.get imports_entered) = 2
+           && Atomic.get imports_finished = 2);
+         Alcotest.(check (list string))
+           "accepted retry repeats the same frozen import"
+           [ title; title ] (Atomic.get imports_entered);
+         Alcotest.(check bool) "accepted retry preserves the frozen target" true
+           (match Atomic.get import_targets with
+            | [ first; second ] -> G.Uuid.equal first second
+            | _ -> false);
+         raise Exit) asset_draft_surface;
        let completion token outcome =
          let event = Yojson.Safe.to_string (`Assoc
            ["type", `String "scroll_completed"; "token", token; "outcome", `String outcome]) in
@@ -11452,6 +11615,22 @@ let () =
                   ~support_directory:support ~check_capture_imports:true
                   ~before_capture_send ~check_draft_write_failure:true ()
                 with Exit->()));
+          Alcotest.test_case
+            "direct asset draft validation gates Timeline submit and retry"
+            `Quick
+            (fun () ->
+              try
+                run_favorites_native_visibility ~single_graph_shape:true
+                  ~check_capture_imports:true ~asset_draft_surface:`Timeline ()
+              with Exit -> ());
+          Alcotest.test_case
+            "direct asset draft validation gates Detail submit and retry"
+            `Quick
+            (fun () ->
+              try
+                run_favorites_native_visibility ~detail_capture:"asset-draft"
+                  ~asset_draft_surface:`Detail ()
+              with Exit -> ());
           Alcotest.test_case
             "ordered partial failure and staging release"
             `Quick

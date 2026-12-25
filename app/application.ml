@@ -7253,7 +7253,7 @@ let start
              Ok())))
     |_->Error "The destination is not ready for imports."
   in
-  let retry_or_send_asset_import ~owner ~generation ~staged
+  let send_asset_import ~owner ~generation ~staged
       (import : Logseq_db_types.Asset_import.t) =
     let operation = asset_operation import in
     if Hashtbl.mem (!capture_staged_items_cell) operation then Effect.ignore
@@ -7306,6 +7306,14 @@ let start
            Hashtbl.remove (!capture_staged_items_cell) operation;
            set_state (fun state ->
              fail_asset_operation state ~definitive:false operation message))
+  in
+
+  (* Staging and import dispatch run only after draft validation accepts the transition. *)
+  let retry_or_send_asset_import ~owner ~generation ~staged import =
+    Effect.bind
+      (Effect.of_thunk (fun () ->
+         send_asset_import ~owner ~generation ~staged import))
+      ~f:Fun.id
   in
   let process_change_signal signal =
       let snapshot = !state_ref in
