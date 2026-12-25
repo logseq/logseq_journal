@@ -74,6 +74,7 @@
  (modules test_effect_runner)
  (libraries datascript-ocaml-native logseq_db_worker.typed_data logseq_db_worker.typed_read logseq_db_worker.identity
   alcotest
+  base64
   datascript_ocaml
   datascript_ocaml.types
   eio
@@ -90,6 +91,7 @@
   logseq_overlay_db_test_support
   logseq_sync.effect_runner
   logseq_sync.pure_reducer
+  mirage-crypto
   rrbvec
   unix
   uri

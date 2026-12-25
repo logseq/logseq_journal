@@ -2,6 +2,7 @@ module Core = Logseq_db_worker_pure_reducer.Core
 module Runner = Logseq_db_worker_effect_runner.Effect_runner
 module Sync = Logseq_sync_pure_reducer.Core
 module T = Logseq_db_worker_test_support.Test_support
+module GCM = Mirage_crypto.AES.GCM
 
 let cleanup_ack : type ack. ack Sync.asset_cleanup_io -> ack Sync.asset_cleanup_ack = function
   | Sync.Release_file _ -> Sync.File_released
@@ -2998,34 +2999,6 @@ let authoritative_detail_cases =
   ]
 ;;
 
-let fixture_aes_gcm root mode ~key ~iv input =
-  let input_path = Filename.concat root "aes-input" in
-  let output_path = Filename.concat root "aes-output" in
-  Out_channel.with_open_bin input_path (fun channel -> output_string channel input);
-  let script = {python|
-import base64, sys
-from pathlib import Path
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-mode, key, iv, source, target = sys.argv[1:]
-cipher = AESGCM(key.encode())
-try:
-    result = getattr(cipher, mode)(iv.encode(), Path(source).read_bytes(), None)
-except InvalidTag:
-    sys.exit(2)
-Path(target).write_bytes(base64.b64encode(result) if mode == 'encrypt' else result)
-|python} in
-  let pid = Unix.create_process "python3" [| "python3"; "-c"; script; mode; key; iv; input_path; output_path |]
-    Unix.stdin Unix.stdout Unix.stderr in
-  let rec wait () =
-    try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR, _, _) -> wait ()
-  in
-  match wait () with
-  | Unix.WEXITED 0 -> Ok (In_channel.with_open_bin output_path In_channel.input_all)
-  | Unix.WEXITED 2 -> Error "AES-GCM authentication failed"
-  | _ -> Alcotest.fail "fixture AES-GCM subprocess failed"
-;;
-
 let encrypted_pull_peer = {python|
 import base64, hashlib, os, socket, ssl, struct, subprocess, sys
 root = sys.argv[1]
@@ -3258,7 +3231,10 @@ let test_authoritative_rejection_diagnostics ?tamper kind () =
             let json = Yojson.Safe.to_string in
             let plaintext = json (`String title) in
             let iv = String.make 12 'i' in
-            let ciphertext = fixture_aes_gcm root "encrypt" ~key:graph_key ~iv plaintext |> Result.get_ok in
+            let ciphertext =
+              GCM.authenticate_encrypt ~key:(GCM.of_secret graph_key) ~nonce:iv plaintext
+              |> Base64.encode_exn
+            in
             let ciphertext =
               if tamper then
                 (if ciphertext.[0] = 'A' then "B" else "A") ^ String.sub ciphertext 1 (String.length ciphertext - 1)
@@ -3313,9 +3289,9 @@ let test_authoritative_rejection_diagnostics ?tamper kind () =
             ~delete_account_secrets:(fun ~managed_sync_origin:_ ~user_id:_ -> Ok ()) |> Result.get_ok in
           let crypto = R.crypto ~encrypt_aes_gcm:(fun ~key:_ ~plaintext:_ -> Error "unused")
             ~decrypt_aes_gcm:(fun ~key ~iv ~ciphertext ->
-              match fixture_aes_gcm root "decrypt" ~key ~iv ciphertext with
-              | Ok _ as result -> result
-              | Error _ as error -> incr authenticated_failures; error) |> Result.get_ok in
+              match GCM.authenticate_decrypt ~key:(GCM.of_secret key) ~nonce:iv ciphertext with
+              | Some plaintext -> Ok plaintext
+              | None -> incr authenticated_failures; Error "AES-GCM authentication failed") |> Result.get_ok in
           let id_token_provider = R.id_token_provider
             ~acquire:(fun account ->
               if account.Sync.managed_sync_origin = origin then Ok "fixture" else Error "not loopback")
