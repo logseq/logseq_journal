@@ -79,14 +79,9 @@ type startup_facts =
   ; presentation_generation : int
   }
 
-type local_deletion_stage = Logseq_sync_pure_reducer.Core.local_deletion_stage =
-  | Closing_graph
-  | Deleting_mirror
-  | Clearing_selection
-
 type local_deletion = Logseq_sync_pure_reducer.Core.local_deletion =
-  | Deletion_in_progress of local_deletion_stage
-  | Deletion_failed of local_deletion_stage
+  | Deletion_in_progress
+  | Deletion_failed
 
 type error_attention = Logseq_sync_pure_reducer.Core.error_attention =
   | Transient_connection

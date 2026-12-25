@@ -78,9 +78,9 @@ let derive ~snapshot ~(graph : Logseq_db_worker.graph_state) =
   if Option.is_some snapshot.local_deletion && not ready
   then (
     match snapshot.local_deletion with
-    | Some (Graph_service.Deletion_in_progress _) ->
+    | Some Graph_service.Deletion_in_progress ->
       { phase = Deleting_local; error = None }
-    | Some (Graph_service.Deletion_failed _) ->
+    | Some Graph_service.Deletion_failed ->
       { phase = Failed
       ; error =
           Some

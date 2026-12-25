@@ -2529,7 +2529,7 @@ let deletion_authorized t (request : Sync.mirror_deletion) =
     snapshot.startup.authenticated
     && snapshot.startup.account_generation = request.account.account_generation
     && snapshot.selected_graph <> Some request.graph_id
-    && snapshot.local_deletion = Some (Sync.Deletion_in_progress Sync.Deleting_mirror)
+    && snapshot.local_deletion = Some Sync.Deletion_in_progress
     && Authorized_graphs.mem (Graph.Uuid.to_string request.graph_id) t.authorized_graphs
   | None -> false
 ;;
