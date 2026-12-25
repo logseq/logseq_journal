@@ -2319,16 +2319,29 @@ let retire_observation facts session id =
   | _ -> facts
 ;;
 
+let return_observation facts id value =
+  { facts with
+    observations =
+      Observation_ids.add
+        id
+        (Observing
+           { value with
+             obs_releasing = true
+           ; obs_returned = true
+           ; obs_cleanup_waiting = false
+           ; obs_cleanup_error = None
+           })
+        facts.observations
+  }
+;;
+
 let cancel_observation : type a. view -> a ticket -> view =
   fun facts ticket ->
   match ticket.query with
   | Operation (Worker.Observe _) ->
     (match Observation_ids.find_opt ticket.id facts.observations with
      | Some (Observing value) when Worker.equal_request_id ticket.id value.obs_initial.id
-       ->
-       let facts=retire_observation facts value.obs_session ticket.id in
-       {facts with observations=Observation_ids.add ticket.id (Observing{value with
-         obs_releasing=true;obs_returned=true;obs_cleanup_waiting=false;obs_cleanup_error=None})facts.observations}
+       -> return_observation facts ticket.id value
      | _ -> facts)
   | _ -> facts
 ;;
@@ -3128,10 +3141,9 @@ let step_base state event =
   | Observation_returned handle ->
     (match find_observation state.facts (Worker.observation_id handle) (Worker.observation_query handle) with
      |Some owned when observation_matches owned handle->
-       let facts=retire_observation state.facts owned.obs_session owned.obs_initial.id in
-       let observations=Observation_ids.add owned.obs_initial.id (Observing{owned with
-         obs_releasing=true;obs_returned=true;obs_cleanup_waiting=false;obs_cleanup_error=None})facts.observations in
-       changed {state with facts={facts with observations}} []
+       changed
+         {state with facts=return_observation state.facts owned.obs_initial.id owned}
+         []
      |_->unchanged state)
   | File_lease_returned lease ->
     let id=Worker.file_lease_id lease in
