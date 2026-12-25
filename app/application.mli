@@ -158,7 +158,6 @@ module Root_navigation : sig
         ; graph_id : Logseq_db_types.Graph_types.Uuid.t option
         }
     | Account_cleared
-    | Local_copy_deleted
 
   type output_instruction =
     | Cleanup of cleanup
@@ -187,6 +186,16 @@ module Root_navigation : sig
     :  current:Logseq_db_types.Graph_types.Uuid.t
     -> Logseq_db_types.Graph_types.Uuid.t list
     -> Logseq_db_types.Graph_types.Uuid.t option
+
+  (** Remove the retained draft for an inactive [graph_id] and return the next
+      state with the cleanup plan for its owned staged attachments in
+      capture-draft then append-draft order. The active draft and other
+      retained graphs are unchanged. Local copy removal guards the selected
+      and resident graphs before calling this. *)
+  val discard_retained_graph_draft
+    :  t
+    -> Logseq_db_types.Graph_types.Uuid.t
+    -> t * cleanup Rrbvec.t
 
   val diagnostic_rows : t -> (string * string) list
   val destination : t -> Journal_routes.destination

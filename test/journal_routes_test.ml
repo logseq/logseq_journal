@@ -2083,18 +2083,25 @@ let test_graph_draft_retention_and_privacy () =
     "Graph 中文"
     (Journal_capture.source (Option.get (R.capture stale)))
     "old graph session";
-  let deleted = R.step returned Local_copy_deleted |> switch (Some first) 5 in
-  require (R.capture deleted = None) "deleting local copy restored its discarded draft";
-  let other = deleted |> switch (Some second) 6 in
+  let second_active = switch (Some second) 5 returned in
+  let deleted, cleanup = R.discard_retained_graph_draft second_active first in
+  require (Rrbvec.is_empty cleanup) "inactive graph deletion emitted unexpected cleanup";
   require_string
     "Second graph"
-    (Journal_capture.source (Option.get (R.capture other)))
+    (Journal_capture.source (Option.get (R.capture deleted)))
+    "inactive graph deletion erased the active draft";
+  let first_gone = switch (Some first) 6 deleted in
+  require (R.capture first_gone = None) "deleting local copy restored its discarded draft";
+  let returned_second = switch (Some second) 7 first_gone in
+  require_string
+    "Second graph"
+    (Journal_capture.source (Option.get (R.capture returned_second)))
     "deleting one graph erased another graph's draft";
   let signed_out =
-    R.step other Account_cleared |> switch (Some first) 7 |> switch (Some second) 8
+    R.step returned_second Account_cleared |> switch (Some first) 8 |> switch (Some second) 9
   in
   require (R.capture signed_out = None) "account change retained private drafts";
-  let restarted = root_navigation ~graph_generation:9 |> switch (Some first) 9 in
+  let restarted = root_navigation ~graph_generation:10 |> switch (Some first) 10 in
   require
     (R.capture restarted = None)
     "process-local drafts leaked into a new application owner"
@@ -5101,15 +5108,29 @@ let test_root_cleanup_plan_contract () =
     let next, plan = R.step_with_cleanup selected (Graph_replaced {graph_id=Some (graph 1);generation=2}) in
     expect [a;b] plan;
     require (R.capture next = None) "anonymous draft gained named ownership");
-  check "local delete keeps other retained graph owner" (fun () ->
+  check "local copy removal keeps other graph and active draft" (fun () ->
     let one = switch (R.create ~graph_generation:1) 1 1
       |> fun s -> own (step s Capture_opened) [a] in
     let two = switch one 2 2 |> fun s -> own (step s Capture_opened) [b] in
-    let deleted, plan = R.step_with_cleanup two Local_copy_deleted in
-    expect [b] plan;
-    let returned = switch deleted 1 3 in
-    require (owned returned = [a]) "local deletion erased another graph owner";
-    let _, plan = R.step_with_cleanup returned Account_cleared in expect [a] plan);
+    let three = switch two 3 3 |> fun s -> own (step s Capture_opened) [c] in
+    let deleted, plan = R.discard_retained_graph_draft three (graph 2) in
+    require
+      (Rrbvec.to_list plan
+       |> List.map (function
+         | Application.Discard_staged_file staged ->
+           Journal_asset_import.staged_path staged)
+       = paths [b])
+      "local copy removal discarded the wrong staged attachments";
+    require (owned deleted = [c]) "local copy removal changed the active draft";
+    let one_again = switch deleted 1 4 in
+    require (owned one_again = [a]) "local copy removal erased another retained graph owner";
+    let two_again = switch one_again 2 5 in
+    require (R.capture two_again = None) "local copy removal restored the deleted graph draft";
+    let three_again = switch two_again 3 6 in
+    require (owned three_again = [c]) "local copy removal lost the preserved graph draft";
+    let signed_out, plan = R.step_with_cleanup three_again Account_cleared in
+    expect [a;c] plan;
+    require (R.capture signed_out = None) "account retained active draft");
   check "public reducer defers actual unlink until adapter" (fun () ->
     let path = Filename.temp_file "journal-import-cleanup-" ".png" in
     Fun.protect ~finally:(fun () -> if Sys.file_exists path then Sys.remove path)
