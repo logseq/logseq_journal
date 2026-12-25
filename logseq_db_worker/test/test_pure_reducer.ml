@@ -1297,6 +1297,65 @@ let resident_worker_fixture () =
   let opened=open_requests configured.next configured.effects in
   opened,first_scope,second_id
 ;;
+let test_single_graph_reopen_survives_late_detach () =
+  let ready, old_scope = worker_open_graph () in
+  let closing = Core.step ready (Sync_event Sync.Graph_picker_requested) in
+  let detach_ticket = List.find_map (function
+    | Core.Run_worker (Core.Request (ticket,
+        Core.Handle_sync_worker_effect (Sync.Detach_graph scope))) when scope=old_scope -> Some ticket
+    | _ -> None) closing.effects |> Option.get in
+  let selecting = Core.step closing.next (Sync_event (Sync.Graph_selected old_scope.graph_id)) in
+  let inspect_ticket, inspect_request = List.find_map (function
+    | Core.Run_worker (Core.Request (ticket,
+        Core.Handle_sync_worker_effect (Sync.Inspect_mirror request))) -> Some (ticket, request)
+    | _ -> None) selecting.effects |> Option.get in
+  let inspected = Core.step selecting.next (Runner_completed (Sync_worker_effect_completed
+    (inspect_ticket, Ok { event = Some (Sync.Mirror_inspected (Mirror_available inspect_request))
+                        ; lifecycle = Lifecycle_unchanged }))) in
+  let attach_ticket, attach_request = List.find_map (function
+    | Core.Run_worker (Core.Request (ticket,
+        Core.Handle_sync_worker_effect (Sync.Attach_graph request))) -> Some (ticket, request)
+    | _ -> None) inspected.effects |> Option.get in
+  Alcotest.(check bool) "reopen selects a fresh generation" true
+    (attach_request.scope.graph_id=old_scope.graph_id
+     && attach_request.scope.graph_generation<>old_scope.graph_generation);
+  let database_id = "reopen-new" in
+  let database = Core.database_opened ~database_id ~graph_id:attach_request.scope.graph_id in
+  let module O=Logseq_overlay_db.Types in
+  let sync=O.sync_view ~token:(O.sync_token_of_string "sync-token:v1:reopen" |> Result.get_ok)
+    ~checkpoint:(O.Server_cursor.of_int64 0L |> Result.get_ok) ~submissions:[] in
+  let attached = Core.step inspected.next (Runner_completed (Sync_worker_effect_completed
+    (attach_ticket, Ok { event = Some (Sync.Graph_attached {scope=attach_request.scope;sync})
+                       ; lifecycle = Lifecycle_opened (database,attach_request.scope.graph_generation) }))) in
+  let coordination = Core.coordination_state attached.next in
+  Alcotest.(check bool) "new incarnation is open before old detach settles" true
+    (Option.map (fun (scope:Sync.timeline_scope)->scope.graph_id,scope.graph_generation)
+       coordination.sync.selected=Some(old_scope.graph_id,attach_request.scope.graph_generation)
+     && List.exists (fun ((scope:Sync.graph_scope),(state:Core.graph_state))->
+       scope=attach_request.scope && state.phase=Core.Graph_open && state.generation=scope.graph_generation)
+       coordination.residents);
+  let request id = Core.Graph_request_for_scope {scope=attach_request.scope;
+    id=Core.request_id_of_int64 id;read=observation_read attach_request.scope 71L Read.Graph_info 16384} in
+  let uses_new_database (transition:Core.transition) = List.exists (function
+    | Core.Run_worker (Core.Request (_,Execute_request{database;_}))->
+      Core.database_handle_id database=database_id
+    | _->false) transition.effects in
+  let read = Core.step attached.next (request 811L) in
+  Alcotest.(check bool) "reopened scope executes against new database" true (uses_new_database read);
+  let detached = Core.step read.next (Runner_completed (Sync_worker_effect_completed
+    (detach_ticket, Ok { event = Some (Sync.Graph_detached (old_scope, Ok()))
+                       ; lifecycle = Lifecycle_closed old_scope.graph_generation }))) in
+  let final = Core.coordination_state detached.next in
+  Alcotest.(check bool) "late old detach preserves reopened incarnation" true
+    (List.map (fun ((scope:Sync.graph_scope),(state:Core.graph_state))->
+       scope.graph_generation,state.phase) final.residents
+       = [attach_request.scope.graph_generation, Core.Graph_open]
+     && List.map (fun (scope:Sync.graph_scope)->scope.graph_generation)
+          (Core.graph_scopes detached.next)=[attach_request.scope.graph_generation]);
+  let after = Core.step detached.next (request 812L) in
+  Alcotest.(check bool) "reopened scope keeps serving after old detach" true
+    (uses_new_database after)
+;;
 let test_resident_worker_routes_by_scope () =
   let opened,first_scope,second_id=resident_worker_fixture () in
   Alcotest.(check int) "two independent DB scopes remain open" 2 (List.length (Core.graph_scopes opened));
@@ -2488,6 +2547,7 @@ let () =
         Alcotest.test_case "100 shrinking owner and ACK traces" `Quick test_registration_retirement_properties]);
       ("worker Core contract", [ Alcotest.test_case "generated read and shutdown traces" `Quick test_worker_core_properties ]);
       ( "resident graphs", [
+        Alcotest.test_case "single graph reopen survives late detach" `Quick test_single_graph_reopen_survives_late_detach;
         Alcotest.test_case "single graph broadcast identity" `Quick test_single_graph_change_broadcast_keeps_scope;
         Alcotest.test_case "generated changefeed owner/ACK traces" `Quick test_changefeed_owner_properties;
         Alcotest.test_case "unallocated observation fence" `Quick test_unallocated_observation_fence;

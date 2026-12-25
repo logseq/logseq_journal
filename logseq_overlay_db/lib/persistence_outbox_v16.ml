@@ -140,7 +140,7 @@ type append_node_wire =
 
 type append_journal_wire =
   {mutation_id:string;page:string;title:string;journal_day:int;root:append_node_wire;
-   asset:asset_metadata_v16 option}
+   asset:asset_metadata_v16 option [@default None]}
 [@@deriving yojson]
 
 let rec append_to_wire (node:Types.append_node) : append_node_wire =
