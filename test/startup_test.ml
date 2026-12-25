@@ -236,7 +236,7 @@ let test_noncurrent_deletion_keeps_active_graph_ready () =
     let derived = Journal_startup.derive ~snapshot ~graph:(graph_state ()) in
     require (derived.phase = Journal_startup.Ready)
       "non-current deletion displaced the active graph")
-    [ Graph_service.Deletion_in_progress Deleting_mirror; Deletion_failed Deleting_mirror ]
+    [ Graph_service.Deletion_in_progress; Graph_service.Deletion_failed ]
 ;;
 
 module Presentation_test = Journal_startup.Presentation.Test

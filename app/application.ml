@@ -4293,12 +4293,7 @@ let manager_props state dispatch : Journal_manager_view.props =
      | Ready -> busy ~allow_graph_selection:true "Opening journal" ""
      | Restoring_local -> busy ~allow_graph_selection:true "Restoring your graph" ""
      | Deleting_local ->
-       let message = match snapshot.local_deletion with
-         | Some (Deletion_in_progress Closing_graph) -> "Closing the local graph"
-         | Some (Deletion_in_progress Deleting_mirror) -> "Deleting the local copy"
-         | Some (Deletion_in_progress Clearing_selection) -> "Clearing the saved selection"
-         | None | Some (Deletion_failed _) -> "Deleting the local copy" in
-       busy message ""
+       busy "Deleting the local copy" ""
      | Bootstrapping ->
        let value, message = match state.bootstrap_progress with
          | None -> None, "Preparing the local mirror"

@@ -98,14 +98,9 @@ type startup_facts =
   ; presentation_generation : presentation_generation
   }
 
-type local_deletion_stage =
-  | Closing_graph
-  | Deleting_mirror
-  | Clearing_selection
-
 type local_deletion =
-  | Deletion_in_progress of local_deletion_stage
-  | Deletion_failed of local_deletion_stage
+  | Deletion_in_progress
+  | Deletion_failed
 
 type unlock_challenge =
   { challenge_scope : graph_scope
@@ -3023,31 +3018,22 @@ let complete_catalog_load core cache =
   else restored
 ;;
 
-let deletion_failed ?source core stage =
+let deletion_failed ?source core =
   let core = match source with
     | None -> core
     | Some source ->
-      let operation, reason = match stage with
-        | Closing_graph -> "closeDatabase", "closeFailed"
-        | Deleting_mirror -> "deleteMirror", "deleteFailed"
-        | Clearing_selection -> "saveCatalog", "persistenceFailed" in
       let diagnostic = Logseq_db_types.Failure_diagnostic.of_source
-        ~operation ~reason source in
+        ~operation:"deleteMirror" ~reason:"deleteFailed" source in
       let groups = core.public_state.diagnostics.groups in
       let entries = List.concat_map (fun group ->
         if group.title = "Sync errors" then group.entries else []) groups in
       let group = { title = "Sync errors"; entries =
-        (operation, Logseq_db_types.Failure_diagnostic.message diagnostic)
-        :: List.remove_assoc operation entries } in
+        ("deleteMirror", Logseq_db_types.Failure_diagnostic.message diagnostic)
+        :: List.remove_assoc "deleteMirror" entries } in
       { core with public_state = { core.public_state with diagnostics =
         { groups = group :: List.filter (fun group -> group.title <> "Sync errors") groups } } }
   in
-  let message =
-    match stage with
-    | Closing_graph -> "Local graph close failed."
-    | Deleting_mirror -> "Local graph deletion failed. Try again."
-    | Clearing_selection -> "Clearing the saved graph selection failed."
-  in
+  let message = "Local graph deletion failed. Try again." in
   let next =
     set_snapshot
       { core with deletion_scope = None }
@@ -3060,27 +3046,11 @@ let deletion_failed ?source core stage =
   { next; effects = [ publish next ] }
 ;;
 
-let deletion_selection_saved core =
-  match core.public_state.snapshot.local_deletion with
-  | Some (Deletion_in_progress Clearing_selection) ->
-    let snapshot = core.public_state.snapshot in
-    let next =
-      set_snapshot
-        { core with deletion_scope = None }
-        { snapshot with
-          local_deletion = None
-        ; startup = { snapshot.startup with awaiting_selection = true }
-        }
-    in
-    { next; effects = [ publish next ] }
-  | None | Some _ -> unchanged core
-;;
-
 let complete_runner : type a. t -> a effect_ticket -> a -> transition =
   fun core ticket value ->
   match ticket.kind with
   | Load_catalog_kind -> complete_catalog_load core value
-  | Save_catalog_kind -> deletion_selection_saved core
+  | Save_catalog_kind -> unchanged core
   | Fetch_catalog_kind -> apply_fetched_catalog core value
   | Fetch_snapshot_baseline_kind ->
     (match bootstrap_scope core.bootstrap with
@@ -3204,10 +3174,7 @@ let consume_completion core = function
                { core.public_state with diagnostics =
                  { groups = group :: List.filter
                    (fun g -> g.title <> group.title) core.public_state.diagnostics.groups } } } in
-             (match core.public_state.snapshot.local_deletion with
-              | Some (Deletion_in_progress Clearing_selection) ->
-                deletion_failed next Clearing_selection
-              | None | Some _ -> { next; effects = [ publish next ] })
+             { next; effects = [ publish next ] }
            | Load_catalog_kind ->
              fail
                { core with
@@ -3356,47 +3323,20 @@ let begin_local_deletion core graph_id =
         { core with deletion_scope = Some scope
           ; next_effect_id = core.next_effect_id + 1
  }
-        { snapshot with local_deletion = Some (Deletion_in_progress Deleting_mirror); last_error = None } in
+        { snapshot with local_deletion = Some Deletion_in_progress; last_error = None } in
     { next; effects = [publish next; Delegate (Delete_mirror
         { account; graph_id; scope = effect_scope_of_graph scope })] }
   | _ -> unchanged core
 ;;
 
-let graph_detached core scope result =
-  match core.deletion_scope, core.public_state.snapshot.local_deletion with
-  | Some captured, Some (Deletion_in_progress Closing_graph) when captured = scope ->
-    (match result with
-     | Error source -> deletion_failed ~source core Closing_graph
-     | Ok () ->
-       let next =
-         set_snapshot
-           core
-           { core.public_state.snapshot with
-             local_deletion = Some (Deletion_in_progress Deleting_mirror)
-           }
-       in
-       { next
-       ; effects =
-           [ publish next
-           ; Delegate
-               (Delete_mirror
-                  { account = scope.account
-                  ; graph_id = scope.graph_id
-                  ; scope = effect_scope_of_graph scope
-                  })
-           ]
-       })
-  | _ -> unchanged core
-;;
-
 let mirror_deleted core (request : mirror_deletion) result =
   match core.deletion_scope, core.public_state.snapshot.local_deletion with
-  | Some scope, Some (Deletion_in_progress Deleting_mirror)
+  | Some scope, Some Deletion_in_progress
     when request.account = scope.account && request.graph_id = scope.graph_id
       && request.scope = effect_scope_of_graph scope ->
     (match result with
      | Error message ->
-       let failed = deletion_failed ~source:message core Deleting_mirror in
+       let failed = deletion_failed ~source:message core in
        if List.mem message
          [ "Switch to another graph before deleting."
          ; "The local copy is still in use. Close attachment previews and try again." ]
@@ -3413,7 +3353,7 @@ let mirror_deleted core (request : mirror_deletion) result =
 
 let deletion_blocks_event core event =
   match core.public_state.snapshot.local_deletion, event with
-  | Some (Deletion_in_progress _),
+  | Some Deletion_in_progress,
     (Local_cache_deletion_requested _ | Graph_selected _ | Graph_picker_requested) -> true
   | _ -> false
 ;;
@@ -3516,7 +3456,7 @@ let step_graph core event =
        | Some _ | None -> unchanged core)
     | Runner_completed completion -> consume_completion core completion
     | Graph_selected graph_id -> select_graph core graph_id
-    | Graph_detached (scope, result) -> graph_detached core scope result
+    | Graph_detached _ -> unchanged core
     | Mirror_deleted (request, result) -> mirror_deleted core request result
     | Mirror_inspected inspection -> mirror_inspected core inspection
     | Graph_attached attachment -> graph_attached core attachment

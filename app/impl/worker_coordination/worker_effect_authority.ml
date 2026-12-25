@@ -274,19 +274,14 @@ let issuer ~managed_origin ~user_id ~runtime_epoch ~worker_generation =
                        let deletion =
                          Option.map
                            (fun ((scope : Service.asset_scope), phase) ->
-                              let stage = function
-                                | Service.Closing_graph -> Closing_graph
-                                | Deleting_mirror -> Deleting_local
-                                | Clearing_selection -> Clearing_selection
-                              in
                               match phase with
-                              | Service.Deletion_in_progress s ->
-                                Removing (scope.graph_id, Ordinary, stage s)
-                              | Deletion_failed s ->
+                              | Service.Deletion_in_progress ->
+                                Removing (scope.graph_id, Ordinary, Deleting_local)
+                              | Service.Deletion_failed ->
                                 Removal_failed
                                   ( scope.graph_id
                                   , Ordinary
-                                  , stage s
+                                  , Deleting_local
                                   , Service_failed "Local removal failed" ))
                            state.sync.deletion
                        in

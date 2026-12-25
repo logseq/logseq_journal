@@ -86,14 +86,9 @@ type startup_facts =
     obtain explicit confirmation that unsynchronized content will be discarded.
     The selected graph and catalog entry are retained. Completion or failure
     releases the deletion flight so selection and retry remain available. *)
-type local_deletion_stage =
-  | Closing_graph
-  | Deleting_mirror
-  | Clearing_selection
-
 type local_deletion =
-  | Deletion_in_progress of local_deletion_stage
-  | Deletion_failed of local_deletion_stage
+  | Deletion_in_progress
+  | Deletion_failed
 
 (** Evidence is created by Core's package/crypto/attachment owners, never from
     UI booleans. Phases are projections; Core rechecks identity and current scope. *)
