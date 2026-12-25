@@ -118,10 +118,8 @@ type input_event =
   | Replace_source of string
   | Native_edit of Ui.Event.Payload.text_edit
   | Set_task_state of Journal_model.task_state
-  | Toggle_task_intent
   | Add_attachment of Journal_asset_import.staged
   | Remove_attachment of string
-  | Clear_attachments
   | Save_requested of save
   | Retry_requested
   | Reuse_interrupted
@@ -436,13 +434,6 @@ let step t event =
          else Some (Editor.replace editor ~source:new_source)))
   | Native_edit edit -> state (change_editor t (fun editor -> Editor.apply_text_edit editor edit))
   | Set_task_state task_state -> state (set_task_state t task_state)
-  | Toggle_task_intent ->
-    let task_state =
-      match t.task_state with
-      | Journal_model.No_status -> Journal_model.Default_status
-      | Status _ | Default_status | Invalid_status _ -> No_status
-    in
-    state (set_task_state t task_state)
   | Add_attachment staged when can_attach t && not (duplicate_attachment t staged) ->
     state { (replace_attempt t) with pending_attachments = t.pending_attachments @ [ staged ] }
   | Remove_attachment token when Option.is_none t.submitted_source ->
@@ -452,8 +443,6 @@ let step t event =
         t.pending_attachments
     in
     state (clear_empty_share { t with pending_attachments })
-  | Clear_attachments when t.pending_attachments <> [] ->
-    state (clear_empty_share { t with pending_attachments = [] })
   | Save_requested save when can_save t ->
     if asset_only t then
       state (admit_asset_save t ~creation_time:save.creation_time)
@@ -523,7 +512,7 @@ let step t event =
       (keep_chain t chain (fun () ->
          Journal_graph_mutation_confirmation.Pure_insertion.matches_child chain command
          && admitted_source t = command.source))
-  | Add_attachment _ | Remove_attachment _ | Clear_attachments | Save_requested _
+  | Add_attachment _ | Remove_attachment _ | Save_requested _
   | Await_confirmation | Fail _ -> state t
 ;;
 
@@ -533,10 +522,8 @@ let show_input_event = function
   | Replace_source _ -> "Replace_source"
   | Native_edit _ -> "Native_edit"
   | Set_task_state _ -> "Set_task_state"
-  | Toggle_task_intent -> "Toggle_task_intent"
   | Add_attachment _ -> "Add_attachment"
   | Remove_attachment _ -> "Remove_attachment"
-  | Clear_attachments -> "Clear_attachments"
   | Save_requested _ -> "Save_requested"
   | Retry_requested -> "Retry_requested"
   | Reuse_interrupted -> "Reuse_interrupted"
@@ -712,13 +699,7 @@ module Test : Stm_spec.TEST
             && accepted_local_revision next = edit.local_revision
             && document_revision next = ID.Text_input.Document_revision.succ (document_revision before))
        | _ -> unchanged)
-    | Set_task_state _ | Toggle_task_intent ->
-      let task_state =
-        match event with
-        | Set_task_state task_state -> task_state
-        | _ when before.task_state = Journal_model.No_status -> Default_status
-        | _ -> No_status
-      in
+    | Set_task_state task_state ->
       if before.phase = Saving || task_state = before.task_state
       then unchanged
       else (
@@ -756,7 +737,6 @@ module Test : Stm_spec.TEST
       else only (clear_empty_share { before with pending_attachments =
         List.filter (fun staged -> Journal_asset_import.staged_token staged <> token)
           before.pending_attachments })
-    | Clear_attachments -> only (clear_empty_share { before with pending_attachments = [] })
     | Save_requested save ->
       if before.phase <> Editing || Option.is_some before.submitted_source
          || (source_is_blank (source before) && before.pending_attachments = [])
@@ -926,7 +906,7 @@ module Test : Stm_spec.TEST
         ; Replace_source (Option.value t.submitted_source ~default:(source t))
         ; Native_edit (test_edit t salt)
         ; Set_task_state Journal_model.No_status
-        ; Toggle_task_intent
+        ; Set_task_state Journal_model.Default_status
         ; Add_attachment (List.nth (Lazy.force test_picks) (salt mod (attachment_limit + 2)))
         ; Save_requested save
         ; Begin_submission
@@ -940,7 +920,7 @@ module Test : Stm_spec.TEST
       let candidates =
         match t.pending_attachments with
         | staged :: _ ->
-          Remove_attachment (Journal_asset_import.staged_token staged) :: Clear_attachments :: candidates
+          Remove_attachment (Journal_asset_import.staged_token staged) :: candidates
         | [] -> candidates
       in
       let candidates =

@@ -78,9 +78,9 @@ let derive ~snapshot ~(graph : Logseq_db_worker.graph_state) =
   if Option.is_some snapshot.local_deletion && not ready
   then (
     match snapshot.local_deletion with
-    | Some (Graph_service.Deletion_in_progress _) ->
+    | Some Graph_service.Deletion_in_progress ->
       { phase = Deleting_local; error = None }
-    | Some (Graph_service.Deletion_failed _) ->
+    | Some Graph_service.Deletion_failed ->
       { phase = Failed
       ; error =
           Some
@@ -145,9 +145,6 @@ let derive ~snapshot ~(graph : Logseq_db_worker.graph_state) =
                (Option.value snapshot.last_error ~default:"Startup failed."))
       }
     | None when facts.catalog_loading -> { phase = Loading_catalog; error = None }
-    | None when facts.awaiting_selection -> { phase = Awaiting_selection; error = None }
-    | None when facts.awaiting_e2ee_password ->
-      { phase = Awaiting_e2ee_password; error = None }
     | None when facts.bootstrapping -> { phase = Bootstrapping; error = None }
     | None -> { phase = Restoring_local; error = None })
 ;;
@@ -208,7 +205,6 @@ module Presentation = struct
     }
   type account_result = Local | No_local | User | No_user
   type screen = Waiting | Timeline | Interaction of startup_state | Account_failure
-  type account = Discovering | Local_available | User_available | User_required
   type wait_kind = Cold_start | Operation
   type t =
     { screen : screen
@@ -217,7 +213,7 @@ module Presentation = struct
     ; account_serial : int64
     ; indicator : bool
     ; foreground : bool
-    ; account : account
+    ; sign_in_required : bool
     ; local_available : bool
     ; account_failed : bool
     ; observed : observation option
@@ -254,7 +250,7 @@ module Presentation = struct
   let required phase = Interaction { phase; error = None }
 
   let classify t =
-    if t.account = User_required then required Signed_out
+    if t.sign_in_required then required Signed_out
     else
       let waiting = if t.account_failed && not t.local_available then Account_failure else Waiting in
       match t.observed with
@@ -303,14 +299,12 @@ module Presentation = struct
         && previous.startup.account_generation <> next.startup.account_generation
       | _ -> false
     in
-    let account =
+    let sign_in_required =
       match observation.manager with
       | Some { startup = { authenticated = false; restoring_local = false;
                            local_access = Local_pending; _ }; _ } when changed_account ->
-        User_required
-      | Some { startup = { authenticated = true; _ }; _ } when t.account <> User_required ->
-        User_available
-      | _ -> t.account
+        true
+      | _ -> t.sign_in_required
     in
     let t =
       match previous, observation.manager with
@@ -322,18 +316,18 @@ module Presentation = struct
       | _ -> t
     in
     let account_serial = if changed_account then Int64.succ t.account_serial else t.account_serial in
-    project { t with observed = Some observation; account; account_serial }
+    project { t with observed = Some observation; sign_in_required; account_serial }
   ;;
 
   let resolve_account t result =
-    let account, local_available =
+    let sign_in_required, local_available =
       match result with
-      | Local -> Local_available, true
-      | No_local -> (if t.account = Local_available then Discovering else t.account), false
-      | User -> User_available, t.local_available
-      | No_user -> User_required, false
+      | Local -> false, true
+      | No_local -> t.sign_in_required, false
+      | User -> false, t.local_available
+      | No_user -> true, false
     in
-    project { t with account; local_available; account_failed = false }
+    project { t with sign_in_required; local_available; account_failed = false }
   ;;
 
   let reduce t = function
@@ -348,7 +342,7 @@ module Presentation = struct
       ; serial = Int64.succ t.serial
       ; account_serial = Int64.succ t.account_serial
       ; indicator = false
-      ; account = Discovering
+      ; sign_in_required = false
       ; local_available = false
       ; account_failed = false
       ; observed = None
@@ -357,7 +351,7 @@ module Presentation = struct
       { t with
         screen = required Signed_out
       ; indicator = false
-      ; account = User_required
+      ; sign_in_required = true
       ; account_serial = Int64.succ t.account_serial
       ; local_available = false
       ; account_failed = false
@@ -394,7 +388,7 @@ module Presentation = struct
         ; account_serial = 0L
         ; indicator = false
         ; foreground = true
-        ; account = Discovering
+        ; sign_in_required = false
         ; local_available = false
         ; account_failed = false
         ; observed = None
@@ -491,7 +485,7 @@ module Presentation = struct
         | _ -> false, false
       in
       let needs_sign_in =
-        before.account = User_required
+        before.sign_in_required
         || (account_changed
             && Option.fold ~none:false ~some:(fun (m : Graph_service.snapshot) ->
               not m.startup.authenticated && not m.startup.restoring_local
@@ -542,13 +536,13 @@ module Presentation = struct
         next.account_serial = before.account_serial && next.account_failed
         && next.local_available = before.local_available
         && (Option.is_some before.observed || before.local_available
-            || before.account = User_required || next.screen = Account_failure)
+            || before.sign_in_required || next.screen = Account_failure)
       | Begin_operation ->
         next.screen = before.screen && not (initial_attempt next) && fresh_grace before next
         && next.account_serial = before.account_serial
       | Retry ->
         next.screen = Waiting && not (initial_attempt next) && fresh_grace before next
-        && next.account_serial <> before.account_serial && next.account = Discovering
+        && next.account_serial <> before.account_serial && not next.sign_in_required
         && not next.local_available && not next.account_failed && Option.is_none next.observed
       | Signed_out ->
         next.screen = signed_out && next.account_serial <> before.account_serial

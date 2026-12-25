@@ -80,11 +80,6 @@ type 'cursor event =
       ; asset : Graph.Uuid.t
       ; availability : Transfer.availability
       }
-  | Visible of
-      { consumer : string
-      ; assets : Asset.t list
-      }
-  | Hidden of string
   | Shutdown
 
 type 'cursor t

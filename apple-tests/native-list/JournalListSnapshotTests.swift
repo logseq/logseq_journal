@@ -42,18 +42,40 @@ import UIKit
     check(!initialPresentation.covers(page: "A", visible: true, loading: true, cold: false), "loading and recovery content remain accessible")
     check(!initialPresentation.covers(page: "A", visible: false, loading: false, cold: false), "hidden manager never gets a cover")
     check(!initialPresentation.covers(page: "A", visible: true, loading: false, cold: true), "cold swipe retains its existing cover owner")
-    initialPresentation.ready(page: "A", nonce: UUID())
+    initialPresentation.ready(nonce: UUID())
     check(initialPresentation.covers(page: "A", visible: true, loading: false, cold: false), "stale layout completion cannot reveal content")
-    initialPresentation.ready(page: "A", nonce: nonce)
+    initialPresentation.ready(nonce: nonce)
     check(!initialPresentation.covers(page: "A", visible: true, loading: false, cold: false), "native layout reveals initial page including empty feed")
     check(!initialPresentation.covers(page: "A", visible: true, loading: false, cold: false), "resident return does not cover a presented page")
     check(!initialPresentation.covers(page: "B", visible: true, loading: false, cold: false), "new graph after first presentation never gets a startup cover")
     check(!initialPresentation.covers(page: "C", visible: true, loading: false, cold: false), "Favorites generation replacement never gets a startup cover")
-    var interruptedPresentation = JournalGraphInitialPresentation()
-    interruptedPresentation.cancel(page: "A")
-    check(!interruptedPresentation.covers(page: "B", visible: true, loading: false, cold: false), "interruption retires startup gate for all subsequent pages")
-    interruptedPresentation.ready(page: "A", nonce: interruptedPresentation.nonce)
-    check(!interruptedPresentation.covers(page: "B", visible: true, loading: false, cold: false), "late old-owner layout cannot rearm gate after initial focus replacement")
+    #if os(iOS)
+    let clock = JournalStartupClock()
+    let initialNonce = clock.layout.nonce
+    check(clock.layout.covers(page: "A", visible: true, loading: false, cold: false),
+      "startup clock initially covers the first page")
+    clock.invalidateLayout()
+    let currentNonce = clock.layout.nonce
+    check(currentNonce != initialNonce
+      && clock.layout.covers(page: "B", visible: true, loading: false, cold: false),
+      "layout invalidation mints a fresh nonce covering the replacement page")
+    clock.ready(nonce: initialNonce)
+    check(clock.layout.covers(page: "B", visible: true, loading: false, cold: false),
+      "stale callback cannot reveal the replacement page")
+    clock.ready(nonce: currentNonce)
+    check(!clock.layout.covers(page: "B", visible: true, loading: false, cold: false),
+      "current callback reveals the replacement page")
+    clock.finish()
+    clock.invalidateLayout()
+    check(clock.layout.nonce == currentNonce, "finish prevents later layout invalidation")
+    let finishedClock = JournalStartupClock()
+    let finishedNonce = finishedClock.layout.nonce
+    finishedClock.finish()
+    finishedClock.invalidateLayout()
+    check(finishedClock.layout.nonce == finishedNonce
+      && finishedClock.layout.covers(page: "B", visible: true, loading: false, cold: false),
+      "finish while covered prevents later layout invalidation")
+    #endif
     #if os(iOS)
     let handoff = JournalGraphHandoff()
     let cancelledGesture = handoff.startGesture()

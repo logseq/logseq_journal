@@ -8919,7 +8919,7 @@ let test_graph_picker_controls ?(hold_graph_refresh=false) scenario () =
           Atomic.set deletions (request::Atomic.get deletions);
           if during_delete then (
             let previous=Atomic.get current in
-            publish{previous with snapshot={previous.snapshot with local_deletion=Some(Deletion_in_progress Deleting_mirror)}};
+            publish{previous with snapshot={previous.snapshot with local_deletion=Some Deletion_in_progress}};
             while not(Atomic.get finish_deletion)do Unix.sleepf 0.001 done;
             let previous=Atomic.get current in
             publish{previous with snapshot={previous.snapshot with local_deletion=None}});

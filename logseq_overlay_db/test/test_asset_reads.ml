@@ -748,12 +748,16 @@ let journal_asset_append database =
   rejected "oversize asset root"
     (invalid ~asset:{ replace_reference = None; version; size = 209715201L }
        candidate);
-  let duplicate_asset =
+  let fresh_day = 20261012 in
+  let fresh_candidate =
+    Option.get (Logseq_db_types.Journal_title.journal_page_anchor ~day:fresh_day)
+  in
+  let duplicate mutation_id page title journal_day =
     Types.Append_journal
-      { mutation_id = T.mutation_uuid 1311
-      ; page = candidate
-      ; title = "2026-10-11"
-      ; journal_day = day2
+      { mutation_id
+      ; page
+      ; title
+      ; journal_day
       ; root =
           { uuid = asset2
           ; title = "Duplicate journal asset"
@@ -764,15 +768,57 @@ let journal_asset_append database =
       ; asset = Some { replace_reference = None; version; size = 1L }
       }
   in
-  T.require
-    (match D.commit_local database ~expected duplicate_asset with
-     | Error (Types.Invalid_local_mutation _) -> true
-     | _ -> false)
-    "journal asset append reused an occupied asset UUID";
-  with_snapshot database (fun snapshot ->
+  let duplicate_rollback label mutation =
+    let observed () =
+      let sync = D.inspect_sync database |> get in
+      with_snapshot database (fun snapshot ->
+        ( D.get_pages snapshot [ fresh_candidate ] |> get
+        , D.get_journals
+            snapshot
+            ~from_day:fresh_day
+            ~through_day:fresh_day
+            ~limit:10
+            ~cursor:None
+          |> get
+        , D.get_asset_descriptors snapshot [ asset2 ] |> get
+        , D.get_outline_blocks snapshot [ asset2 ] |> get
+        , collect snapshot [ existing ]
+        , Types.sync_view_submissions sync ))
+    in
+    let before = observed () in
+    (match before with
+     | ( [ Types.Missing_page _ ]
+       , { items = []; _ }
+       , [ { A.uuid
+           ; source = Managed None
+           ; current_checksum = Some checksum
+           ; size = Some 603L
+           ; _
+           } ]
+       , [ Types.Present_block _ ]
+       , [ asset ]
+       , _ :: _ ) ->
+       T.require
+         (G.Uuid.equal uuid asset2
+          && checksum = String.make 64 'e'
+          && G.Uuid.equal asset asset2)
+         "%s duplicate fixture is inconsistent"
+         label
+     | _ -> Alcotest.failf "%s duplicate fixture is incomplete" label);
     T.require
-      (D.get_asset_descriptors snapshot [ id 132 ] |> get = [])
-      "failed journal asset append left a descriptor")
+      (match D.commit_local database ~expected mutation with
+       | Error (Types.Invalid_local_mutation _) -> true
+       | _ -> false)
+      "%s journal asset append reused an occupied asset UUID"
+      label;
+    T.require (observed () = before) "%s duplicate changed rollback state" label
+  in
+  duplicate_rollback
+    "existing-day"
+    (duplicate (T.mutation_uuid 1311) candidate "2026-10-11" day2);
+  duplicate_rollback
+    "fresh-day"
+    (duplicate (T.mutation_uuid 1312) fresh_candidate "2026-10-12" fresh_day)
 ;;
 
 let restore_journal_asset_append () =
@@ -794,7 +840,7 @@ let restore_journal_asset_append () =
         let database = open_database () in
         journal_asset_append database;
         let before =
-          Types.sync_view_submissions (D.inspect_sync database |> get) |> List.length
+          Types.sync_view_submissions (D.inspect_sync database |> get)
         in
         D.close database |> get;
         let restored = open_database () in
@@ -822,10 +868,20 @@ let restore_journal_asset_append () =
                 | _ -> Alcotest.fail "reopen lost the published journal asset");
                T.require
                  (collect snapshot [ anchor ] = [ id 130 ])
-                 "reopen lost the journal asset placement");
+                 "reopen lost the journal asset placement";
+               let fresh_candidate =
+                 Option.get
+                   (Logseq_db_types.Journal_title.journal_page_anchor ~day:20261012)
+               in
+               T.require
+                 (match D.get_pages snapshot [ fresh_candidate ] |> get with
+                  | [ Types.Missing_page _ ] -> true
+                  | _ -> false)
+                 "reopen exposed a rejected new day page");
              let sync = D.inspect_sync restored |> get in
              T.require
-               (before > 0 && List.length (Types.sync_view_submissions sync) = before)
+               (before <> []
+                && Types.sync_view_submissions sync = before)
                "reopen duplicated or dropped journal asset submissions"))))
 ;;
 

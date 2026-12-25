@@ -326,7 +326,9 @@ let test_direct_capture_preserves_source_and_mutation_identity () =
     "editing changed the admitted original source";
   require (Journal_capture.retry_identity_locked failed)
     "unknown plain Capture did not retain its original identity";
-  let changed_choice = (Journal_capture.Test.step failed Toggle_task_intent).next in
+  let changed_choice =
+    (Journal_capture.Test.step failed (Set_task_state Journal_model.Default_status)).next
+  in
   let _, changed_retry = capture_retry_request changed_choice in
   (match request, changed_retry with
    | Some (Journal_graph_request.Capture original), Some (Capture latest) ->
@@ -527,12 +529,7 @@ let test_direct_capture_pending_attachments () =
   require (Journal_capture.asset_import retrying = Some import)
     "asset-only retry replaced the original complete import";
   require (Journal_capture.finish_submission retrying = None)
-    "unchanged asset-only submission did not retire the draft";
-  require
-    ((Journal_capture.Test.step attached Clear_attachments).next
-     |> Journal_capture.pending_attachments
-     |> List.is_empty)
-    "clear_attachments kept pending picks"
+    "unchanged asset-only submission did not retire the draft"
 ;;
 
 let test_single_asset_entry_and_detail () =
@@ -603,7 +600,7 @@ let test_single_asset_entry_and_detail () =
   let typed = timeline "typed 中文" [ pick2 ] in
   check_timeline ~picks:[ pick2 ] ~title:"typed 中文" "typed attachment" typed;
   let status =
-    (Journal_capture.Test.step (timeline "" [ pick1 ]) Toggle_task_intent).next
+    (Journal_capture.Test.step (timeline "" [ pick1 ]) (Set_task_state Journal_model.Default_status)).next
   in
   check_timeline ~status:true ~title:"one.png" "status-selected" status;
   let with_bot =
@@ -818,7 +815,7 @@ let test_collapse_retains_complete_capture () =
   let editing =
     List.fold_left
       (fun state staged -> (Journal_capture.Test.step state (Add_attachment staged)).next)
-      (Journal_capture.Test.step edited Toggle_task_intent).next
+      (Journal_capture.Test.step edited (Set_task_state Journal_model.Default_status)).next
       picks
   in
   let saving, request =
@@ -892,14 +889,16 @@ let test_collapse_retains_complete_capture () =
 let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
   let source = "  Todo 中文 👩🏽‍💻 exact  " in
   let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 12L; source }) in
-  let task_capture = (Journal_capture.Test.step capture Toggle_task_intent).next in
+  let task_capture =
+    (Journal_capture.Test.step capture (Set_task_state Journal_model.Default_status)).next
+  in
   require
     (Journal_capture.task_state task_capture = Journal_model.Default_status)
-    "Capture task intent did not toggle to Todo";
+    "Capture task intent did not select Todo";
   require_string
     source
     (Journal_capture.source task_capture)
-    "Capture task toggle changed the exact draft";
+    "Capture task selection changed the exact draft";
   let edited_source = source ^ "!" in
   let edited =
     (Journal_capture.Test.step task_capture (Native_edit (edit
@@ -929,10 +928,12 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
           { command = { source; task_state = Journal_model.Default_status; _ }; _ }) ->
      require_string edited_source source "Todo Capture admitted source"
    | _ -> fail "checked Capture did not admit one Todo request");
-  let gated = (Journal_capture.Test.step saving Toggle_task_intent).next in
+  let gated =
+    (Journal_capture.Test.step saving (Set_task_state Journal_model.No_status)).next
+  in
   require
     (Journal_capture.task_state gated = Journal_model.Default_status)
-    "Saving Capture accepted a contradictory task toggle";
+    "Saving Capture accepted a contradictory task change";
   let failed = (Journal_capture.Test.step saving (Fail "storage unavailable")).next in
   require
     (Journal_capture.task_state failed = Journal_model.Default_status)
@@ -942,7 +943,9 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
   require
     (Journal_capture.task_state retrying = Journal_model.Default_status)
     "Todo retry lost task intent";
-  let replacement = (Journal_capture.Test.step failed Toggle_task_intent).next in
+  let replacement =
+    (Journal_capture.Test.step failed (Set_task_state Journal_model.No_status)).next
+  in
   require
     (Journal_capture.task_state replacement = Journal_model.No_status)
     "failed task recovery did not clear intent";
@@ -2080,18 +2083,25 @@ let test_graph_draft_retention_and_privacy () =
     "Graph 中文"
     (Journal_capture.source (Option.get (R.capture stale)))
     "old graph session";
-  let deleted = R.step returned Local_copy_deleted |> switch (Some first) 5 in
-  require (R.capture deleted = None) "deleting local copy restored its discarded draft";
-  let other = deleted |> switch (Some second) 6 in
+  let second_active = switch (Some second) 5 returned in
+  let deleted, cleanup = R.discard_retained_graph_draft second_active first in
+  require (Rrbvec.is_empty cleanup) "inactive graph deletion emitted unexpected cleanup";
   require_string
     "Second graph"
-    (Journal_capture.source (Option.get (R.capture other)))
+    (Journal_capture.source (Option.get (R.capture deleted)))
+    "inactive graph deletion erased the active draft";
+  let first_gone = switch (Some first) 6 deleted in
+  require (R.capture first_gone = None) "deleting local copy restored its discarded draft";
+  let returned_second = switch (Some second) 7 first_gone in
+  require_string
+    "Second graph"
+    (Journal_capture.source (Option.get (R.capture returned_second)))
     "deleting one graph erased another graph's draft";
   let signed_out =
-    R.step other Account_cleared |> switch (Some first) 7 |> switch (Some second) 8
+    R.step returned_second Account_cleared |> switch (Some first) 8 |> switch (Some second) 9
   in
   require (R.capture signed_out = None) "account change retained private drafts";
-  let restarted = root_navigation ~graph_generation:9 |> switch (Some first) 9 in
+  let restarted = root_navigation ~graph_generation:10 |> switch (Some first) 10 in
   require
     (R.capture restarted = None)
     "process-local drafts leaked into a new application owner"
@@ -5098,15 +5108,29 @@ let test_root_cleanup_plan_contract () =
     let next, plan = R.step_with_cleanup selected (Graph_replaced {graph_id=Some (graph 1);generation=2}) in
     expect [a;b] plan;
     require (R.capture next = None) "anonymous draft gained named ownership");
-  check "local delete keeps other retained graph owner" (fun () ->
+  check "local copy removal keeps other graph and active draft" (fun () ->
     let one = switch (R.create ~graph_generation:1) 1 1
       |> fun s -> own (step s Capture_opened) [a] in
     let two = switch one 2 2 |> fun s -> own (step s Capture_opened) [b] in
-    let deleted, plan = R.step_with_cleanup two Local_copy_deleted in
-    expect [b] plan;
-    let returned = switch deleted 1 3 in
-    require (owned returned = [a]) "local deletion erased another graph owner";
-    let _, plan = R.step_with_cleanup returned Account_cleared in expect [a] plan);
+    let three = switch two 3 3 |> fun s -> own (step s Capture_opened) [c] in
+    let deleted, plan = R.discard_retained_graph_draft three (graph 2) in
+    require
+      (Rrbvec.to_list plan
+       |> List.map (function
+         | Application.Discard_staged_file staged ->
+           Journal_asset_import.staged_path staged)
+       = paths [b])
+      "local copy removal discarded the wrong staged attachments";
+    require (owned deleted = [c]) "local copy removal changed the active draft";
+    let one_again = switch deleted 1 4 in
+    require (owned one_again = [a]) "local copy removal erased another retained graph owner";
+    let two_again = switch one_again 2 5 in
+    require (R.capture two_again = None) "local copy removal restored the deleted graph draft";
+    let three_again = switch two_again 3 6 in
+    require (owned three_again = [c]) "local copy removal lost the preserved graph draft";
+    let signed_out, plan = R.step_with_cleanup three_again Account_cleared in
+    expect [a;c] plan;
+    require (R.capture signed_out = None) "account retained active draft");
   check "public reducer defers actual unlink until adapter" (fun () ->
     let path = Filename.temp_file "journal-import-cleanup-" ".png" in
     Fun.protect ~finally:(fun () -> if Sys.file_exists path then Sys.remove path)
@@ -6315,6 +6339,41 @@ let test_child_known_rejection_is_terminal () =
     "settled non-insertion adopted a new child choice"
 ;;
 
+let test_child_stage_binding_preserves_logical_graph () =
+  let module F=Child_chain_fixture in let module C=F.C in
+  let fixture=F.make ~task_state:child_status_a () in
+  let _,_,reopened_projection,reopened_session=Coordination_test_fixture.fixture 5599L in
+  let reopened_presentation=Option.get(F.W.selected reopened_projection) in
+  let foreign_graph=F.G.Uuid.of_string "98000000-0000-4000-8000-000000008891" |> Result.get_ok in
+  let _,_,foreign_projection,foreign_session=Coordination_test_fixture.fixture ~graph:foreign_graph 5598L in
+  let foreign_presentation=Option.get(F.W.selected foreign_projection) in
+  require (F.W.same_logical_graph fixture.session reopened_session
+           && not (F.W.equal_session fixture.session reopened_session))
+    "reopened fixture is not a fresh session on the same logical graph";
+  require (not (F.W.same_logical_graph fixture.session foreign_session)
+           && not (F.W.equal_session fixture.session foreign_session))
+    "foreign fixture does not belong to another logical graph";
+  let inserted,parent=F.confirm fixture fixture.initial fixture.action in
+  let inserted=F.select_status inserted child_status_b in
+  let state,action=F.flush_prefix fixture inserted parent in
+  let index,round=match action with
+    | C.Write(index,round)->index,round
+    | _->fail "stage 1 ownership expected one child write" in
+  require (index=1) "stage 1 ownership did not reach the second child stage";
+  let reopened_intent=C.stage_intent reopened_session (C.stage state index) |> Result.get_ok in
+  let bound=C.bind state ~index ~round ~intent:reopened_intent ~presentation:reopened_presentation |> Result.get_ok in
+  require (C.presentation bound=Some reopened_presentation)
+    "fresh session on the same logical graph did not bind stage 1";
+  let require_refused label (refusal:C.transition) =
+    require (refusal.next=state
+             && (match refusal.effects with [C.Binding_refused _]->true|_->false)) label in
+  let foreign_intent=C.stage_intent foreign_session (C.stage state index) |> Result.get_ok in
+  let foreign_refused=C.transition state (C.Bind {index;round;intent=foreign_intent;presentation=foreign_presentation}) in
+  require_refused
+    "foreign logical graph self-consistent intent was not refused unchanged" foreign_refused;
+  let stale_refused=C.transition state (C.Bind {index;round=Int64.pred round;intent=reopened_intent;presentation=reopened_presentation}) in
+  require_refused "stale round was not refused unchanged against the unbound stage" stale_refused
+;;
 
 let test_detail_asset_commit_reveals_only_materialized_child () =
   let asset_id = "70000000-0000-4000-a000-00000000a001" in
@@ -6472,6 +6531,7 @@ let tests =
   ; "Rejected child status rebind reaches canonical ACK",test_child_rejected_status_rebound_canonical
   ; "Child prefixes progress through actual SDK capacity",test_child_chain_sdk_capacity_progress
   ; "Known child non-insertion is terminal",test_child_known_rejection_is_terminal
+  ; "Child stage binding preserves logical graph ownership",test_child_stage_binding_preserves_logical_graph
   ; "Child chain freezes unknown writes and status choices",test_child_chain_frozen_unknown_choice
   ; "Child chain ACK failure retains original proofs",test_child_chain_ack_failure_keeps_proofs
   ; "Uncertain plain child preserves insertion identity",test_uncertain_plain_child_keeps_identity

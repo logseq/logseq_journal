@@ -880,7 +880,6 @@ type authoritative_preparation =
 and authoritative_state =
   | Authoritative_awaiting
   | Authoritative_ready of authoritative_candidate
-  | Authoritative_deferred_state
   | Authoritative_consumed
 
 and authoritative_candidate =
@@ -10572,7 +10571,7 @@ let prepare_authoritative_candidate preparation ~decrypted =
     when same_authoritative_decrypted_input
            candidate.authoritative_decrypted_input
            decrypted -> Ok (`Candidate candidate)
-  | Authoritative_ready _ | Authoritative_deferred_state | Authoritative_consumed ->
+  | Authoritative_ready _ | Authoritative_consumed ->
     Error Types.Authoritative_preparation_consumed
   | Authoritative_awaiting ->
     let decrypted_values =
@@ -10796,7 +10795,6 @@ let prepare_authoritative_candidate preparation ~decrypted =
                     (List.rev classified)
                 with
                 | Some batch_id ->
-                  preparation.authoritative_state <- Authoritative_deferred_state;
                   Ok (`Deferred (Types.Await_submission_outcome batch_id))
                 | None ->
                   let submitted_remote_won =

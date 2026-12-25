@@ -2644,11 +2644,11 @@ let deletion_mirror effects =
   | None -> Alcotest.fail "non-current deletion must delegate mirror removal"
 ;;
 
-let check_deletion_stage stage core =
+let check_deletion_in_progress core =
   Alcotest.(check bool)
-    "visible deletion stage"
+    "visible deletion in progress"
     true
-    ((Core.state core).snapshot.local_deletion = Some (Core.Deletion_in_progress stage));
+    ((Core.state core).snapshot.local_deletion = Some Core.Deletion_in_progress);
   Alcotest.(check bool)
     "picker waits for persistence"
     false
@@ -2710,7 +2710,7 @@ let local_deletion_orders_cleanup encrypted () =
   let ready, scope, sync, selection_effects = deletion_noncurrent original in
   check_no_work ready [ Core.Local_cache_deletion_requested other_graph_id ];
   let deleting = Core.step ready (Core.Local_cache_deletion_requested graph_id) in
-  check_deletion_stage Deleting_mirror deleting.next;
+  check_deletion_in_progress deleting.next;
   let request = deletion_mirror deleting.effects in
   Alcotest.(check bool) "target differs from current" true
     (request.graph_id = graph_id && scope.graph_id = other_graph_id);

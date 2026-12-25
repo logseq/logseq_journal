@@ -766,18 +766,6 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
   }
 ;;
 
-let discard_local_graph_state ~discard state =
-  let graph_drafts =
-    match state.draft_graph with
-    | None -> state.graph_drafts
-    | Some id ->
-      Graph_drafts.remove
-        (Logseq_db_types.Graph_types.Uuid.to_string id)
-        state.graph_drafts
-  in
-  { (clear_graph_surface ~discard state) with draft_graph = None; graph_drafts }
-;;
-
 let rec clear_account_drafts ~discard state =
   Graph_drafts.iter (fun _ saved->ignore(clear_account_drafts ~discard saved)) state.resident_states;
   Graph_drafts.iter
@@ -2165,7 +2153,6 @@ module Root_navigation_machine = struct
         ; graph_id : Logseq_db_types.Graph_types.Uuid.t option
         }
     | Account_cleared
-    | Local_copy_deleted
 
   type output_instruction =
     | Cleanup of cleanup
@@ -2225,6 +2212,20 @@ module Root_navigation_machine = struct
         | []->None | [id] when id=current->Some first
         | id::next::_ when id=current->Some next | _::rest->find rest in
       find order
+  ;;
+
+  let discard_retained_graph_draft state graph_id =
+    with_cleanup (fun ~discard ->
+      let key = Logseq_db_types.Graph_types.Uuid.to_string graph_id in
+      Option.iter
+        (fun draft ->
+           Option.iter
+             (fun capture ->
+                List.iter discard (Journal_capture.pending_attachments capture))
+             draft.capture_draft;
+           List.iter discard (Journal_routes.retained_attachments draft.append_drafts))
+        (Graph_drafts.find_opt key state.graph_drafts);
+      { state with graph_drafts = Graph_drafts.remove key state.graph_drafts })
   ;;
 
   let diagnostic_rows state = application_error_rows state.worker_errors
@@ -2478,7 +2479,6 @@ module Root_navigation_machine = struct
       | Account_cleared ->
         { (clear_account_drafts ~discard state) with
           account_user_id=None;resident_states=Graph_drafts.empty;graph_preview=None }
-      | Local_copy_deleted -> discard_local_graph_state ~discard state
     in
     track_capture_session state
   ;;
@@ -2522,7 +2522,6 @@ module Root_navigation_machine = struct
     | Graph_focused _ -> "Graph_focused"
     | Graph_replaced _ -> "Graph_replaced"
     | Account_cleared -> "Account_cleared"
-    | Local_copy_deleted -> "Local_copy_deleted"
 
   let show state =
     let destination = match destination state with Journals -> "Journals" | Favorites -> "Favorites" in
@@ -2581,7 +2580,7 @@ module Root_navigation = struct
 
     let precond state = function
       | Select _ | Capture_opened | Capture_closed | Graph_replaced _
-      | Account_cleared | Local_copy_deleted -> true
+      | Account_cleared -> true
       | Capture_discarded -> Option.is_some state.direct_capture
       | Capture_reused -> Option.exists Journal_capture.can_reuse_interrupted state.direct_capture
       | Capture_picker_requested _ ->
@@ -2697,10 +2696,6 @@ module Root_navigation = struct
         && Graph_drafts.is_empty next.graph_drafts && Graph_drafts.is_empty next.resident_states
         && next.account_user_id = None
         && cleanup_ends_with (attachments state.direct_capture) effects
-      | Local_copy_deleted ->
-        next.direct_capture = None && next.draft_graph = None
-        && Option.for_all (fun id -> saved_draft next id = None) state.draft_graph
-        && cleanup_ends_with (attachments state.direct_capture) effects
       | Initial_feed_started { request_generation; local_day } ->
         not next.feed_loaded && next.feed_refresh = None && effects = []
         && next.presented_feed_context = None
@@ -2797,7 +2792,7 @@ module Root_navigation = struct
         else []
       in
       [ Select Journals; Select Favorites; Capture_opened; Capture_closed; Capture_discarded
-      ; Capture_picker_requested Files; Account_cleared; Local_copy_deleted
+      ; Capture_picker_requested Files; Account_cleared
       ] @ reuse @ replacements @ active_batches @ stale_batches @ feed_events
       |> List.filter (precond state)
       |> QCheck.oneof_list ~print:show_input_event
@@ -4293,12 +4288,7 @@ let manager_props state dispatch : Journal_manager_view.props =
      | Ready -> busy ~allow_graph_selection:true "Opening journal" ""
      | Restoring_local -> busy ~allow_graph_selection:true "Restoring your graph" ""
      | Deleting_local ->
-       let message = match snapshot.local_deletion with
-         | Some (Deletion_in_progress Closing_graph) -> "Closing the local graph"
-         | Some (Deletion_in_progress Deleting_mirror) -> "Deleting the local copy"
-         | Some (Deletion_in_progress Clearing_selection) -> "Clearing the saved selection"
-         | None | Some (Deletion_failed _) -> "Deleting the local copy" in
-       busy message ""
+       busy "Deleting the local copy" ""
      | Bootstrapping ->
        let value, message = match state.bootstrap_progress with
          | None -> None, "Preparing the local mirror"
@@ -5699,14 +5689,7 @@ let start
     | _ -> ()
   in
   let discard_graph_copy_draft state graph_id =
-    finish_cleanup (with_cleanup (fun ~discard ->
-    let key = Logseq_db_types.Graph_types.Uuid.to_string graph_id in
-    Option.iter (fun draft ->
-      Option.iter (fun capture ->
-        List.iter discard (Journal_capture.pending_attachments capture)) draft.capture_draft;
-      List.iter discard (Journal_routes.retained_attachments draft.append_drafts))
-      (Graph_drafts.find_opt key state.graph_drafts);
-    { state with graph_drafts = Graph_drafts.remove key state.graph_drafts }))
+    finish_cleanup (Root_navigation.discard_retained_graph_draft state graph_id)
   in
   let submit request =
     let retained=match request,(!state_ref).direct_capture with
