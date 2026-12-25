@@ -205,6 +205,11 @@ type capture_import_batch =
   ; batch_items : Journal_asset_import.staged list
   }
 
+type capture_import_in_flight =
+  { batch : capture_import_batch
+  ; direct_asset : Logseq_db_types.Asset_import.t option
+  }
+
 type composer_owner =
   | Timeline_composer
   | Detail_composer of string * int64
@@ -608,6 +613,26 @@ let set_composer_error state owner error =
   | None when Option.value state.capture_error_owner ~default:Timeline_composer = owner ->
     { state with capture_error = None; capture_error_owner = None }
   | None -> state
+;;
+
+let finish_detail_route_update state ~was_editing routes =
+  let completed_active =
+    was_editing
+    && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
+  in
+  let state =
+    match state.capture_error_owner with
+    | Some (Detail_composer _ as owner)
+      when composer_capture state owner <> None
+           && composer_capture { state with routes } owner = None ->
+      set_composer_error state owner None
+    | _ -> state
+  in
+  { state with
+    routes
+  ; modal =
+      (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
+  }
 ;;
 
 let discard_import_batches ~discard batches =
@@ -1635,23 +1660,7 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
           state.routes
           windows
       in
-      let completed_active =
-        was_editing
-        && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
-      in
-      let state =
-        match state.capture_error_owner with
-        | Some (Detail_composer _ as owner)
-          when composer_capture state owner <> None
-               && composer_capture { state with routes } owner = None ->
-          set_composer_error state owner None
-        | _ -> state
-      in
-      { state with
-        routes
-      ; modal =
-          (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
-      })
+      finish_detail_route_update state ~was_editing routes)
   | Projection_resync | Creator_names_changed _ -> state
   | Task_statuses_changed { items; default_status; complete; error } ->
     if
@@ -1951,23 +1960,7 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
     let routes =
       route_state state.routes (Children_reconciled detail)
     in
-    let completed_active =
-      was_editing
-      && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
-    in
-    let state =
-      match state.capture_error_owner with
-      | Some (Detail_composer _ as owner)
-        when composer_capture state owner <> None
-             && composer_capture { state with routes } owner = None ->
-        set_composer_error state owner None
-      | _ -> state
-    in
-    { state with
-      routes
-    ; modal =
-        (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
-    }
+    finish_detail_route_update state ~was_editing routes
   | Update_conflict {block=latest;timeline_entry_update} ->
     let routes =
       route_state state.routes (Block_updated latest)
@@ -1994,21 +1987,9 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
       <> None
     in
     let routes = route_state state.routes (Child_created { child; parent }) in
-    let state =
-      match state.capture_error_owner with
-      | Some (Detail_composer _ as owner)
-        when composer_capture state owner <> None
-             && composer_capture { state with routes } owner = None ->
-        set_composer_error state owner None
-      | _ -> state
-    in
-    let completed_active =
-      was_editing
-      && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
-    in
+    let state = finish_detail_route_update state ~was_editing routes in
     { state with
-      routes
-    ; capture_imports =
+      capture_imports =
         (match imports with
          | None -> state.capture_imports
          | Some (batch_target, batch_items) ->
@@ -2017,8 +1998,6 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
              ; batch_target
              ; batch_items
              })
-    ; modal =
-        (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
     ; timeline =
         Option.fold
           ~none:state.timeline
@@ -5320,8 +5299,6 @@ let start
   in
   let capture_staged_items_cell = graph_ref (fun () ->
     Hashtbl.create 2) in
-  let direct_asset_previews_cell = graph_ref (fun () ->
-    Hashtbl.create 2) in
   let capture_import_queue_cell = graph_ref (fun () ->
     Queue.create ()) in
   let drain_capture_imports = ref (fun () -> Effect.ignore) in
@@ -6638,9 +6615,8 @@ let start
     if Option.exists import_sources_pending(current_owner()) then () else (
     Queue.iter (fun (_,_,staged)->run_cleanup(Rrbvec.singleton(Discard_staged_file staged))) (!capture_import_queue_cell);
     Queue.clear (!capture_import_queue_cell);
-    Hashtbl.iter (fun _ batch->run_cleanup(cleanup_batches [batch])) (!capture_staged_items_cell);
-    Hashtbl.clear (!capture_staged_items_cell);
-    Hashtbl.clear (!direct_asset_previews_cell))
+    Hashtbl.iter (fun _ entry->run_cleanup(cleanup_batches [entry.batch])) (!capture_staged_items_cell);
+    Hashtbl.clear (!capture_staged_items_cell))
   in
   let capture_imports_queued_here () =
     (not (Queue.is_empty !capture_import_queue_cell))
@@ -7136,27 +7112,18 @@ let start
     let result=Result.map Wc.import_data typed_result in
       let capture_completion =
         match pending with
-        | Some (_, operation, _) ->
+        | Some (generation, operation, _) ->
           (match Hashtbl.find_opt (!capture_staged_items_cell) operation with
            | None -> Effect.ignore
-           | Some batch ->
-             let direct_asset =
-               match Hashtbl.find_opt (!direct_asset_previews_cell) operation with
-               | Some (_, import) -> Some import
-               | None -> None
-             in
+           | Some entry ->
+             let batch = entry.batch in
              (match result with
               | Ok _ ->
                 run_cleanup (cleanup_batches [ batch ]);
                 Effect.ignore
               | Error message ->
-                (match direct_asset with
+                (match entry.direct_asset with
                  | Some import ->
-                   let generation =
-                     match pending with
-                     | Some (generation, _, _) -> generation
-                     | None -> !state_ref.graph_state.generation
-                   in
                    reconcile_failed_asset_import ~generation ~operation ~import ~message
                  | None ->
                    set_state (fun state -> import_failure_transition state batch))))
@@ -7197,9 +7164,12 @@ let start
              let preview_root =
                match pending with
                | Some (_, operation, _) ->
-                 Option.map
-                   (fun (asset, _) -> asset)
-                   (Hashtbl.find_opt (!direct_asset_previews_cell) operation)
+                 Option.bind
+                   (Hashtbl.find_opt (!capture_staged_items_cell) operation)
+                   (fun entry ->
+                      Option.map
+                        (fun (import : Logseq_db_types.Asset_import.t) -> import.asset)
+                        entry.direct_asset)
                | None -> None
              in
              Result.iter
@@ -7207,11 +7177,7 @@ let start
                   (!media_runtime_cell)
                   ~current
                   ?preview_root)
-               typed_result;
-             (match pending with
-              | Some (_, operation, _) ->
-                Hashtbl.remove (!direct_asset_previews_cell) operation
-              | None -> ())))
+               typed_result))
           ~f:(fun () ->
             Effect.many
               [ flush_media set_state
@@ -7326,17 +7292,18 @@ let start
                           reply))))
            ; Effect.ignore)
       | None ->
-        Hashtbl.replace (!direct_asset_previews_cell) operation (import.asset, import);
         Hashtbl.replace (!capture_staged_items_cell) operation
-          { batch_generation = generation
-          ; batch_target = Logseq_db_types.Graph_types.Uuid.to_string import.target
-          ; batch_items = [ staged ]
+          { batch =
+              { batch_generation = generation
+              ; batch_target = Logseq_db_types.Graph_types.Uuid.to_string import.target
+              ; batch_items = [ staged ]
+              }
+          ; direct_asset = Some import
           };
         (match send_coordinated_import import (generation, operation, owner) with
          | Ok () -> Effect.ignore
          | Error message ->
            Hashtbl.remove (!capture_staged_items_cell) operation;
-           Hashtbl.remove (!direct_asset_previews_cell) operation;
            set_state (fun state ->
              fail_asset_operation state ~definitive:false operation message))
   in
@@ -8036,7 +8003,8 @@ let start
             (generation,operation,None) with
           |Ok()->
             Hashtbl.replace (!capture_staged_items_cell) operation
-              {batch_generation=generation;batch_target=Logseq_db_types.Graph_types.Uuid.to_string target;batch_items=[staged]};
+              {batch={batch_generation=generation;batch_target=Logseq_db_types.Graph_types.Uuid.to_string target;batch_items=[staged]};
+               direct_asset=None};
             None
           |Error message->Some message)
       in

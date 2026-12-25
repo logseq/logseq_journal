@@ -391,6 +391,32 @@ let make_request t (save : save) =
   }
 ;;
 
+let admit_asset_with t ~convert =
+  if can_save t && asset_only t
+  then
+    match t.pending_attachments with
+    | [ staged ] ->
+      (match convert staged with
+       | None -> t, None
+       | Some import ->
+         ( { (begin_attempt t) with pending = Some (Asset { import; rejected = false }) }
+         , Some import ))
+    | [] | _ :: _ :: _ -> t, None
+  else t, None
+;;
+
+let admit_asset t ~target =
+  admit_asset_with t ~convert:(fun staged ->
+    Some (Journal_asset_import.to_import staged ~target))
+;;
+
+let admit_asset_save t ~creation_time =
+  fst
+    (admit_asset_with t ~convert:(fun staged ->
+       Journal_asset_import.to_journal_import staged
+         ~day:(Journal_time.local_day creation_time)))
+;;
+
 let keep_chain t chain matches =
   match t.retained_chain with
   | Some previous when previous == chain -> t
@@ -430,21 +456,7 @@ let step t event =
     state (clear_empty_share { t with pending_attachments = [] })
   | Save_requested save when can_save t ->
     if asset_only t then
-      (match t.pending_attachments with
-       | [ staged ] ->
-         (match
-            Journal_asset_import.to_journal_import staged
-              ~day:(Journal_time.local_day save.creation_time)
-          with
-          | None -> state t
-          | Some import ->
-            { next =
-                { (begin_attempt t) with
-                  pending = Some (Asset { import; rejected = false })
-                }
-            ; effects = []
-            })
-       | [] | _ :: _ :: _ -> state t)
+      state (admit_asset_save t ~creation_time:save.creation_time)
     else
       let request = make_request t save in
       { next = { (begin_attempt t) with pending = Some (Capture request) }
@@ -565,21 +577,6 @@ let admit_save t ~mutation_id ~block_id ~sibling_order ~calendar_generation ~cre
   step t (Save_requested { mutation_id; block_id; sibling_order; calendar_generation; creation_time })
   |> graph_save_result
 
-let admit_asset_save t ~creation_time =
-  if can_save t && asset_only t
-  then
-    match t.pending_attachments with
-    | [ staged ] ->
-      (match
-         Journal_asset_import.to_journal_import staged
-           ~day:(Journal_time.local_day creation_time)
-       with
-       | None -> t
-       | Some import ->
-         { (begin_attempt t) with pending = Some (Asset { import; rejected = false }) })
-    | [] | _ :: _ :: _ -> t
-  else t
-
 type retry =
   | Retry_capture of Journal_graph_request.t
   | Retry_asset of Logseq_db_types.Asset_import.t
@@ -594,17 +591,6 @@ let retry_attempt t =
   | { next; effects = [ Submit_capture { calendar_generation; command } ] } ->
     next, Some (Retry_capture (Journal_graph_request.Capture { calendar_generation; command }))
   | _ -> assert false
-
-let admit_asset t ~target =
-  if asset_only t && t.phase = Editing && Option.is_none t.submitted_source
-  then
-    match t.pending_attachments with
-    | [ staged ] ->
-      let import = Journal_asset_import.to_import staged ~target in
-      ( { (begin_attempt t) with pending = Some (Asset { import; rejected = false }) }
-      , Some import )
-    | [] | _ :: _ :: _ -> t, None
-  else t, None
 
 module Test : Stm_spec.TEST
   with type t = t
