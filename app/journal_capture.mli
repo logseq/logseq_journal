@@ -33,10 +33,8 @@ type input_event =
       (** Ignore obsolete sessions, non-increasing local revisions, future
           document revisions and exact mount echoes. *)
   | Set_task_state of Journal_model.task_state
-  | Toggle_task_intent
   | Add_attachment of Journal_asset_import.staged
   | Remove_attachment of string
-  | Clear_attachments
   | Save_requested of save
   | Retry_requested
   | Reuse_interrupted
