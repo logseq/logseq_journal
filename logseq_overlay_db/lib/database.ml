@@ -7496,7 +7496,7 @@ let delete_artifacts database context ~now root =
 ;;
 
 let planned_effect database context ~now = function
-  | Types.Append_journal{page;root;journal_day;asset;_}->
+  | Types.Append_journal{page;root;journal_day;_}->
     let resolved=resolve_append_page context.read_snapshot ~candidate:page ~day:journal_day in
     let nodes=Overlay_planner.append_nodes root in
     let authoritative = authoritative_database database in
@@ -7509,13 +7509,6 @@ let planned_effect database context ~now = function
         |Some status when task_status_at context.read_snapshot status=None ->Some "Append status is missing or recycled."
         |Some _ when not has_task_class -> Some "Built-in Task class is missing or has no UUID."
         |_->None) nodes in
-    let invalid = match invalid, asset with
-      | Some _, _ -> invalid
-      | None, Some asset when Rrbvec.length root.children<>0
-          || Option.is_some root.task_status || Option.is_some root.bot_page
-          || Option.is_some asset.replace_reference
-          || asset.size<0L || asset.size>209715200L -> Some "Journal asset append requires one unattached root block"
-      | None, _ -> None in
     (match invalid,read_page context resolved with
      | Some message,_->Error(Types.Invalid_local_mutation message)
      | _,Some page when page.page.recycled || page.page.kind<>Graph.Journal_page{journal_day}->

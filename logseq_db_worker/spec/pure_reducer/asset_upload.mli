@@ -109,6 +109,14 @@ val failure : t -> failure option
 val ticket_current : t -> ticket -> bool
 val status : t -> status option
 
+(** Whether accepted progress reached local commit, including after a
+    checkpoint failure or cancellation. *)
+val local_committed : t -> bool
+
+(** Whether Retry has retained failed work to resume; offline work still obeys
+    availability. *)
+val retry_pending : t -> bool
+
 (** The contract generates lifecycle inputs, compatible completion events and
     retired-ticket replays. It checks durable checkpoints and effect authority
     against the observed transition. *)

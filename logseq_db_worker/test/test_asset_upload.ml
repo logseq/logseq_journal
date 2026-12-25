@@ -327,6 +327,7 @@ let recover_remote () =
 let recover_prepared () =
   let t, e = step (initial ~available:true) (Restore intent) in
   let t, e = complete t (one e) (Inspected Local_present) in
+  Alcotest.(check bool) "local present commits locally" true (U.local_committed t);
   let t, e = persisted t (one e) in
   let _, e = persisted t (one e) in
   Alcotest.(check bool)
@@ -340,6 +341,7 @@ let recover_prepared () =
 let cancel_fences () =
   let t, put = to_put () in
   let t, e = step t Cancel in
+  Alcotest.(check bool) "cancel keeps local commit" true (U.local_committed t);
   let save =
     List.find
       (function
@@ -359,7 +361,13 @@ let failures () =
   let t, e = complete t e (Failed (Persistence_failed "disk full")) in
   Alcotest.(check int) "no mutation before durable prepare" 0 (List.length e);
   Alcotest.(check bool) "failure surfaced" true (Option.is_some (U.failure t));
-  let _, e = step t Retry in
+  Alcotest.(check bool) "failed preparation is precommit and retryable" true
+    (U.retry_pending t && not (U.local_committed t));
+  let cancelled, _ = step t Cancel in
+  Alcotest.(check bool) "cancel before commit clears retry" true
+    (not (U.local_committed cancelled) && not (U.retry_pending cancelled));
+  let retried, e = step t Retry in
+  Alcotest.(check bool) "retrying failure is active" false (U.retry_pending retried);
   Alcotest.(check bool)
     "retry preparation"
     true
@@ -375,9 +383,12 @@ let failed_insert_retry_resumes_same_work () =
   let original_ticket = ticket insert in
   let t, e = complete t insert (Failed (Persistence_failed "local persistence uncertain")) in
   Alcotest.(check int) "failed insert issues no immediate duplicate" 0 (List.length e);
+  Alcotest.(check bool) "failed insert retains retry, not commit" true
+    (U.retry_pending t && not (U.local_committed t));
   let t, restore_effects = step t (Restore intent) in
   Alcotest.(check int) "restore on failed task is a no-op" 0 (List.length restore_effects);
-  let _, retry_effects = step t Retry in
+  let retried, retry_effects = step t Retry in
+  Alcotest.(check bool) "retried insert is active" false (U.retry_pending retried);
   Alcotest.(check bool) "retry resumes the same precommit insert" true
     (match one retry_effects with
      | U.Apply_local (next_ticket, next_intent) ->
@@ -393,6 +404,7 @@ let duplicate () =
   let expected = one e in
   let t, e = complete t put Put_succeeded in
   Alcotest.(check int) "duplicate completion does not persist twice" 0 (List.length e);
+  Alcotest.(check bool) "stale success keeps local commit" true (U.local_committed t);
   let _, e = persisted t expected in
   Alcotest.(check int) "original persistence still completes" 1 (List.length e)
 ;;
@@ -410,6 +422,7 @@ let paused_recovery () =
   let t, effects = step (initial ~available:false) (Restore saved) in
   let t, effects = complete t (one effects) (Inspected Local_present) in
   Alcotest.(check int) "offline restore does not PUT" 0 (List.length effects);
+  Alcotest.(check bool) "paused offline work is not retryable" true (U.local_committed t && not (U.retry_pending t));
   phase t Uploading;
   let t, effects = step t Retry in
   Alcotest.(check int) "retry cannot bypass pause" 0 (List.length effects);
@@ -489,6 +502,16 @@ let pause_during_checkpoint () =
      | _ -> false)
 ;;
 
+let committed_checkpoint_cancel () =
+  let t, save = started () in
+  let t, e = persisted t save in
+  let t, e = complete t (one e) Local_applied in
+  let t, _ = complete t (one e) (Failed (Persistence_failed "checkpoint")) in
+  Alcotest.(check bool) "failed commit checkpoint stays committed" true (U.local_committed t && U.retry_pending t);
+  let t, _ = step t Cancel in
+  Alcotest.(check bool) "cancel keeps commit and clears retry" true (U.local_committed t && not (U.retry_pending t))
+;;
+
 let generated_traces () =
   let trace (available, seed) =
     let rand = Random.State.make [| seed |] in
@@ -541,6 +564,7 @@ let () =
           ; "paused recovery", paused_recovery
           ; "pause active PUT", pause_inflight
           ; "pause during checkpoint", pause_during_checkpoint
+          ; "commit checkpoint cancel", committed_checkpoint_cancel
           ; "generated upload traces", generated_traces
           ] )
     ]
