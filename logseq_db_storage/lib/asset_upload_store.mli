@@ -31,6 +31,15 @@ val delete_account
   -> input_namespaces:string Seq.t
   -> (unit, string) result
 
+(** Atomically removes one exact terminal checkpoint and its scoped complete
+    input proof after staging/cache release succeeded. Repeating cleanup is
+    idempotent; a changed or nonterminal checkpoint is never removed. *)
+val delete_terminal
+  :  Sqlite3.db
+  -> expected:Logseq_db_types.Asset_upload_intent.t
+  -> namespace:string
+  -> (unit, string) result
+
 (** Immutable complete source input and original Prepared proof share this
     store's SQLite connection. Namespace authorization belongs to the caller;
     stored source paths never grant file access or deletion authority. *)
@@ -50,6 +59,7 @@ module Inputs : sig
   val pending:Sqlite3.db -> owner:owner -> after:int64 option -> maximum_items:int -> maximum_bytes:int -> (page,string)result
   val encoded_bytes:record -> int
   val acknowledge:Sqlite3.db -> owner:owner -> input:Input.t -> evidence:string -> (unit,string)result
+  (** Late acknowledgement after terminal cleanup is an idempotent no-op. *)
 end
 
 (** A frozen set of exact checkpoint payloads for coordinated local retirement. *)

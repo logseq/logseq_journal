@@ -1297,6 +1297,18 @@ let upload_ticket_current_single = upload_ticket_current
 let upload_ticket_current state (ticket:Asset_upload.ticket) = upload_ticket_current_single (load_graph state ticket.scope) ticket
 let upload_recovery_current_single = upload_recovery_current
 let upload_recovery_current state ticket = upload_recovery_current_single (load_graph state ticket.scope) ticket
+let upload_query state (scope:Sync.graph_scope) operation predicate =
+  let loaded = load_graph state scope in
+  match asset_scope loaded with
+  | Some context when context.scope = scope ->
+    List.exists
+      (fun (_, id, upload) -> id = operation && predicate upload)
+      loaded.uploads
+  | _ -> false
+let upload_local_committed state scope operation =
+  upload_query state scope operation Asset_upload.local_committed
+let upload_retry_pending state scope operation =
+  upload_query state scope operation Asset_upload.retry_pending
 let import_context_single = import_context
 let import_context state ~graph_generation =
   match List.find_opt (fun (scope:Sync.graph_scope)->scope.graph_generation=graph_generation) (graph_scopes state) with

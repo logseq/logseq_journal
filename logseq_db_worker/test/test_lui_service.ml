@@ -412,6 +412,7 @@ let test_uploads_do_not_erase_downloads () =
           ; target = asset_uuid 3
           ; title = "Fixture upload"
           ; status
+          ; local_committed = false
           } )
   in
   let result =
@@ -1757,7 +1758,7 @@ let test_asset_failure_rows () =
     {consumer="PRIVATE_SYNTHETIC_PAYLOAD";asset=uuid;descriptor=notice_descriptor uuid;
      availability=A.Failed{failure;attempts=2;retry_scheduled=retry}} in
   let upload failure = Service.Upload_status{operation=uuid;asset=uuid;target=uuid;
-    title="PRIVATE_SYNTHETIC_PAYLOAD";status=U.Failed_upload failure} in
+    title="PRIVATE_SYNTHETIC_PAYLOAD";status=U.Failed_upload failure;local_committed=false} in
   let cases=List.map(fun(failure,reason)->download failure,"assetDownload",reason)
     A.[Network,"networkFailed";Not_found,"notFound";Checksum_mismatch,"checksumMismatch";
        Authentication,"authenticationFailed";Locked,"locked";Storage_full,"storageFull";

@@ -205,6 +205,11 @@ type capture_import_batch =
   ; batch_items : Journal_asset_import.staged list
   }
 
+type capture_import_in_flight =
+  { batch : capture_import_batch
+  ; direct_asset : Logseq_db_types.Asset_import.t option
+  }
+
 type composer_owner =
   | Timeline_composer
   | Detail_composer of string * int64
@@ -608,6 +613,26 @@ let set_composer_error state owner error =
   | None when Option.value state.capture_error_owner ~default:Timeline_composer = owner ->
     { state with capture_error = None; capture_error_owner = None }
   | None -> state
+;;
+
+let finish_detail_route_update state ~was_editing routes =
+  let completed_active =
+    was_editing
+    && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
+  in
+  let state =
+    match state.capture_error_owner with
+    | Some (Detail_composer _ as owner)
+      when composer_capture state owner <> None
+           && composer_capture { state with routes } owner = None ->
+      set_composer_error state owner None
+    | _ -> state
+  in
+  { state with
+    routes
+  ; modal =
+      (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
+  }
 ;;
 
 let discard_import_batches ~discard batches =
@@ -1374,6 +1399,17 @@ let asset_operation (import : Logseq_db_types.Asset_import.t) =
   Logseq_db_types.Graph_types.Uuid.to_string import.operation
 ;;
 
+let asset_preflight_error capture =
+  if Journal_capture.asset_only capture then
+    match Journal_capture.pending_attachments capture with
+    | [ staged ] ->
+      (match Journal_asset_import.staged_preflight staged with
+       | Error message -> Some message
+       | Ok () -> None)
+    | [] | _ :: _ :: _ -> None
+  else None
+;;
+
 let fail_asset_operation state ~definitive operation message =
   let direct_capture, direct_changed =
     match state.direct_capture with
@@ -1624,23 +1660,7 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
           state.routes
           windows
       in
-      let completed_active =
-        was_editing
-        && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
-      in
-      let state =
-        match state.capture_error_owner with
-        | Some (Detail_composer _ as owner)
-          when composer_capture state owner <> None
-               && composer_capture { state with routes } owner = None ->
-          set_composer_error state owner None
-        | _ -> state
-      in
-      { state with
-        routes
-      ; modal =
-          (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
-      })
+      finish_detail_route_update state ~was_editing routes)
   | Projection_resync | Creator_names_changed _ -> state
   | Task_statuses_changed { items; default_status; complete; error } ->
     if
@@ -1797,7 +1817,15 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
        }
      | _ -> state)
   | Detail_loaded { request_generation; detail } ->
-    open_detail_state state detail request_generation
+    let was_editing =
+      Option.bind (Journal_routes.detail state.routes) Journal_detail.child_capture <> None
+    in
+    let next = open_detail_state state detail request_generation in
+    if next == state
+    then state
+    else
+      finish_detail_route_update { state with timeline = next.timeline }
+        ~was_editing next.routes
   | Detail_failed { request_generation; block_id; missing; stale_cursor; failure } ->
     let routes =
       route_state state.routes (Detail_failed
@@ -1885,6 +1913,9 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
           timeline_entry_update
     }
   | Block_updated { block; timeline_entry_update } ->
+    let was_editing =
+      Option.bind (Journal_routes.detail state.routes) Journal_detail.child_capture <> None
+    in
     let pending_status, timeline_notice =
       match state.pending_status with
       | Some pending when settling && String.equal pending.block_id (Journal_model.id block) ->
@@ -1898,19 +1929,20 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
     let routes =
       route_state state.routes (Block_updated block)
     in
-    { state with
-      routes
-    ; pending_status
-    ; timeline_notice
-    ; timeline =
-        Option.fold
-          ~none:
-            (if Journal_model.journal_day_opt block = None
-             then state.timeline
-             else advance_timeline state.timeline (Replace_block block))
-          ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
-          timeline_entry_update
-    }
+    finish_detail_route_update
+      { state with
+        pending_status
+      ; timeline_notice
+      ; timeline =
+          Option.fold
+            ~none:
+              (if Journal_model.journal_day_opt block = None
+               then state.timeline
+               else advance_timeline state.timeline (Replace_block block))
+            ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
+            timeline_entry_update
+      }
+      ~was_editing routes
   | Block_removed { block_id } -> commit_deleted ~discard state block_id
   | Block_observed_missing { block_id } ->
     favorites_event
@@ -1940,23 +1972,7 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
     let routes =
       route_state state.routes (Children_reconciled detail)
     in
-    let completed_active =
-      was_editing
-      && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
-    in
-    let state =
-      match state.capture_error_owner with
-      | Some (Detail_composer _ as owner)
-        when composer_capture state owner <> None
-             && composer_capture { state with routes } owner = None ->
-        set_composer_error state owner None
-      | _ -> state
-    in
-    { state with
-      routes
-    ; modal =
-        (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
-    }
+    finish_detail_route_update state ~was_editing routes
   | Update_conflict {block=latest;timeline_entry_update} ->
     let routes =
       route_state state.routes (Block_updated latest)
@@ -1983,21 +1999,9 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
       <> None
     in
     let routes = route_state state.routes (Child_created { child; parent }) in
-    let state =
-      match state.capture_error_owner with
-      | Some (Detail_composer _ as owner)
-        when composer_capture state owner <> None
-             && composer_capture { state with routes } owner = None ->
-        set_composer_error state owner None
-      | _ -> state
-    in
-    let completed_active =
-      was_editing
-      && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
-    in
+    let state = finish_detail_route_update state ~was_editing routes in
     { state with
-      routes
-    ; capture_imports =
+      capture_imports =
         (match imports with
          | None -> state.capture_imports
          | Some (batch_target, batch_items) ->
@@ -2006,8 +2010,6 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
              ; batch_target
              ; batch_items
              })
-    ; modal =
-        (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
     ; timeline =
         Option.fold
           ~none:state.timeline
@@ -3545,14 +3547,11 @@ let presentation_assets = Option.map (fun camera -> { Journal_composer_view.came
 let capture_composer_props ~enabled ~bots ~camera (state : Root_navigation.t) =
   Option.map
     (fun capture ->
-       let retry =
-         match Journal_capture.phase capture with
-         | Failed _ -> Option.is_some (snd (Journal_capture.retry capture))
-         | Editing | Saving -> false
-       in
+       let retry = Journal_capture.can_retry capture in
        let reuse_draft = Journal_capture.can_reuse_interrupted capture in
+       let asset_rejected = Journal_capture.asset_rejected capture in
        let error =
-         if reuse_draft
+         if reuse_draft && not asset_rejected
          then Some recovered_draft_message
          else
            match Option.map capture_failure_message (composer_error state Timeline_composer) with
@@ -3580,14 +3579,14 @@ let append_composer_props ~enabled ~composer_error ~camera
   Option.bind (Journal_routes.detail routes) (fun detail ->
     Option.map
       (fun capture ->
-         let retry =
-           match Journal_detail.mode detail with
-           | Failed _ -> Option.is_some (snd (Journal_detail.retry detail))
-           | Reading | Saving_child -> false
-         in
+         let retry = Journal_detail.can_retry detail in
          let reuse_draft = Journal_detail.can_reuse_child_draft detail in
+         let asset_rejected =
+           Option.exists Journal_capture.asset_rejected
+             (Journal_detail.child_capture detail)
+         in
          let error =
-           if reuse_draft
+           if reuse_draft && not asset_rejected
            then Some recovered_draft_message
            else
              match Journal_detail.mode detail with
@@ -6288,8 +6287,10 @@ let start
              let capture=Option.bind capture(fun command->Option.bind state.direct_capture(fun current->
                match resumable_capture ~runtime current with
                | Some current_command when current_command=command ->
-                 let capture,request=Journal_capture.retry current in
-                 Option.map(fun request->capture,request)request
+                 let capture,retry=Journal_capture.retry_attempt current in
+                 (match retry with
+                  | Some (Journal_capture.Retry_capture request)->Some(capture,request)
+                  | Some (Journal_capture.Retry_asset _)|None->None)
                | _ -> None))in
              let children=resumable_children ~runtime state.routes |> Rrbvec.filter(fun((current:Journal_graph_projection.create_child),_)->
                Mutations.mem current.mutation_id candidates)in
@@ -6626,7 +6627,7 @@ let start
     if Option.exists import_sources_pending(current_owner()) then () else (
     Queue.iter (fun (_,_,staged)->run_cleanup(Rrbvec.singleton(Discard_staged_file staged))) (!capture_import_queue_cell);
     Queue.clear (!capture_import_queue_cell);
-    Hashtbl.iter (fun _ batch->run_cleanup(cleanup_batches [batch])) (!capture_staged_items_cell);
+    Hashtbl.iter (fun _ entry->run_cleanup(cleanup_batches [entry.batch])) (!capture_staged_items_cell);
     Hashtbl.clear (!capture_staged_items_cell))
   in
   let capture_imports_queued_here () =
@@ -6635,6 +6636,12 @@ let start
   in
   let state_has_pending_capture_imports (state : state) =
     Option.is_some state.capture_imports
+    || Option.exists
+         (fun capture ->
+            Journal_capture.phase capture = Journal_capture.Saving
+            && Option.is_some (Journal_capture.asset_import capture))
+         state.direct_capture
+    || Journal_routes.has_pending_asset_import state.routes
   in
   let runtime_has_pending_attachment_save (state : state) =
     let runtime = !graph_runtime_cell in
@@ -7075,19 +7082,66 @@ let start
             ~graph_open:(snapshot.graph_state.phase = Graph_open)
         ])
   in
+  let reconcile_failed_asset_import ~generation ~operation
+      ~(import : Logseq_db_types.Asset_import.t) ~message =
+    Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+      ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset);
+    let failure_message host intent message =
+      match Coordination.import_progress (Coordination_host.view host) intent with
+      | Some (Wc.Import_rejected error | Wc.Import_failed error) ->
+        Coordination_host.error_message error
+      | _ -> message
+    in
+    match coordinated_asset_context () with
+    | Some (live_owner, host, session) when live_owner.graph_generation = generation ->
+      (match Wc.asset_import_intent session import with
+       | Error _ ->
+         set_state (fun state ->
+           fail_asset_operation state ~definitive:false operation message)
+       | Ok intent ->
+         (match Coordination_host.request host session (Wc.Confirm_import_source intent) with
+          | Error _ ->
+            set_state (fun state ->
+              fail_asset_operation state ~definitive:false operation message)
+          | Ok ticket ->
+            Coordination_host.watch host ticket ~f:(fun reply ->
+              let message =
+                match reply with
+                | Wc.Answered (Ok (Some recovered)) ->
+                  (match recovered.Wc.prepared with
+                   | Some _ -> message
+                   | None -> failure_message host intent message)
+                | Wc.Answered (Ok None) -> failure_message host intent message
+                | _ -> message
+              in
+              if runtime_owner_is_live !state_ref live_owner then
+                run_owned (Some live_owner) (fun () ->
+                  set_state (fun state ->
+                    fail_asset_operation state ~definitive:false operation message)))
+            ; Effect.ignore))
+    | _ ->
+      set_state (fun state ->
+        fail_asset_operation state ~definitive:false operation message)
+  in
   let complete_import pending typed_result =
     let result=Result.map Wc.import_data typed_result in
       let capture_completion =
         match pending with
-        | Some (_, operation, _) ->
+        | Some (generation, operation, _) ->
           (match Hashtbl.find_opt (!capture_staged_items_cell) operation with
            | None -> Effect.ignore
-           | Some batch ->
+           | Some entry ->
+             let batch = entry.batch in
              (match result with
               | Ok _ ->
                 run_cleanup (cleanup_batches [ batch ]);
                 Effect.ignore
-              | Error _ -> set_state (fun state -> import_failure_transition state batch)))
+              | Error message ->
+                (match entry.direct_asset with
+                 | Some import ->
+                   reconcile_failed_asset_import ~generation ~operation ~import ~message
+                 | None ->
+                   set_state (fun state -> import_failure_transition state batch))))
         | None -> Effect.ignore
       in
       let completion =
@@ -7122,7 +7176,23 @@ let start
         Effect.bind
           (Effect.of_thunk (fun () ->
              sync_media !state_ref;
-             Result.iter (Journal_media_runtime.imported (!media_runtime_cell) ~current) typed_result))
+             let preview_root =
+               match pending with
+               | Some (_, operation, _) ->
+                 Option.bind
+                   (Hashtbl.find_opt (!capture_staged_items_cell) operation)
+                   (fun entry ->
+                      Option.map
+                        (fun (import : Logseq_db_types.Asset_import.t) -> import.asset)
+                        entry.direct_asset)
+               | None -> None
+             in
+             Result.iter
+               (Journal_media_runtime.imported
+                  (!media_runtime_cell)
+                  ~current
+                  ?preview_root)
+               typed_result))
           ~f:(fun () ->
             Effect.many
               [ flush_media set_state
@@ -7198,22 +7268,81 @@ let start
              Ok())))
     |_->Error "The destination is not ready for imports."
   in
-  let send_direct_asset_import ~owner ~generation ~staged
+  let send_asset_import ~owner ~generation ~staged
       (import : Logseq_db_types.Asset_import.t) =
     let operation = asset_operation import in
+    (match owner with
+     | Some _ ->
+       Journal_graph_runtime.watch_detail_block (!graph_runtime_cell)
+         ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+     | None -> ());
     if Hashtbl.mem (!capture_staged_items_cell) operation then Effect.ignore
-    else (
-      Hashtbl.replace (!capture_staged_items_cell) operation
-        { batch_generation = generation
-        ; batch_target = Logseq_db_types.Graph_types.Uuid.to_string import.target
-        ; batch_items = [ staged ]
-        };
-      match send_coordinated_import import (generation, operation, owner) with
-      | Ok () -> Effect.ignore
-      | Error message ->
-        Hashtbl.remove (!capture_staged_items_cell) operation;
-        set_state (fun state ->
-          fail_asset_operation state ~definitive:false operation message))
+    else
+      let failed_upload =
+        match coordinated_asset_context () with
+        | Some (live_owner, host, session) when live_owner.graph_generation = generation ->
+          Option.map
+            (fun upload -> live_owner, host, session, upload)
+            (Coordination.retryable_failed_upload
+               (Coordination_host.view host)
+               session
+               import)
+        | _ -> None
+      in
+      match failed_upload with
+      | Some (live_owner, host, session, upload) ->
+        (match Coordination_host.request host session (Wc.Retry_upload upload) with
+         | Error error ->
+           Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+             ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset);
+           set_state (fun state ->
+             fail_asset_operation state ~definitive:false operation
+               (coordinated_error_message error))
+         | Ok ticket ->
+           Coordination_host.watch host ticket ~f:(fun reply ->
+             match reply with
+             | Wc.Answered (Ok ()) | Wc.Answered (Error Revoked_session)
+             | Wc.Interrupted Cancelled | Wc.Interrupted Worker_stopped -> ()
+             | _ ->
+               if runtime_owner_is_live !state_ref live_owner then
+                 run_owned (Some live_owner) (fun () ->
+                   Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+                     ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset);
+                   set_state (fun state ->
+                     fail_asset_operation state ~definitive:false operation
+                       (Coordination_host.reply_error_message
+                          ~fallback:
+                            "The upload retry did not finish. Check its status and retry the same attachment."
+                          reply))))
+           ; Effect.ignore)
+      | None ->
+        Hashtbl.replace (!capture_staged_items_cell) operation
+          { batch =
+              { batch_generation = generation
+              ; batch_target = Logseq_db_types.Graph_types.Uuid.to_string import.target
+              ; batch_items = [ staged ]
+              }
+          ; direct_asset = Some import
+          };
+        (match send_coordinated_import import (generation, operation, owner) with
+         | Ok () -> Effect.ignore
+         | Error message ->
+           Hashtbl.remove (!capture_staged_items_cell) operation;
+           (match owner with
+            | Some _ ->
+              Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+                ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+            | None -> ());
+           set_state (fun state ->
+             fail_asset_operation state ~definitive:false operation message))
+  in
+
+  (* Staging and import dispatch run only after draft validation accepts the transition. *)
+  let retry_or_send_asset_import ~owner ~generation ~staged import =
+    Effect.bind
+      (Effect.of_thunk (fun () ->
+         send_asset_import ~owner ~generation ~staged import))
+      ~f:Fun.id
   in
   let process_change_signal signal =
       let snapshot = !state_ref in
@@ -7301,14 +7430,51 @@ let start
       Effect.bind applied ~f:(fun()->Effect.many
         [ flush_media set_state
         ; set_state (fun state ->
-            { state with
-              uploads =
-                List.fold_left
-                  (fun uploads (scope, notice) ->
-                     Journal_uploads.notice uploads scope notice)
-                  (Journal_uploads.sync state.uploads (upload_context state))
-                  notices
-            })
+            let state =
+              { state with
+                uploads =
+                  List.fold_left
+                    (fun uploads (scope, notice) ->
+                       Journal_uploads.notice uploads scope notice)
+                    (Journal_uploads.sync state.uploads (upload_context state))
+                    notices
+              }
+            in
+            List.fold_left
+              (fun state ((scope : Graph_service.asset_scope), notice) ->
+                 match notice with
+                 | Graph_service.Upload_status
+                     { operation
+                     ; local_committed
+                     ; status =
+                         Logseq_db_worker_pure_reducer.Asset_upload.Failed_upload failure
+                     ; _
+                     }
+                   when scope.graph_generation = state.graph_state.generation ->
+                   if local_committed then
+                     (* Once the Worker checkpoint/work stage is past local
+                        commit, failures belong only to uploads/Diagnostics;
+                        never release or discard the committed attachment. *)
+                     state
+                   else
+                     (match failure with
+                      | Logseq_db_worker_pure_reducer.Asset_upload.Network
+                      | Authentication | Revoked_access -> state
+                      | Persistence_failed _ | Missing_source | Size_rejected
+                      | Invalid_content ->
+                        let operation =
+                          Logseq_db_types.Graph_types.Uuid.to_string operation
+                        in
+                        (match Hashtbl.find_opt (!capture_staged_items_cell) operation with
+                         | Some { direct_asset = Some import; _ } ->
+                           Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+                             ~block_id:
+                               (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+                         | Some _ | None -> ());
+                        fail_asset_operation state ~definitive:false operation
+                          (Journal_uploads.failure_message failure))
+                 | _ -> state)
+              state notices)
         ])
     | Worker.Response {outcome=Completed(Asset_imported _);_}->Effect.ignore
     | Worker.Response { request_id; outcome = Failed _ | Cancelled | Shutdown; _ }
@@ -7882,7 +8048,8 @@ let start
             (generation,operation,None) with
           |Ok()->
             Hashtbl.replace (!capture_staged_items_cell) operation
-              {batch_generation=generation;batch_target=Logseq_db_types.Graph_types.Uuid.to_string target;batch_items=[staged]};
+              {batch={batch_generation=generation;batch_target=Logseq_db_types.Graph_types.Uuid.to_string target;batch_items=[staged]};
+               direct_asset=None};
             None
           |Error message->Some message)
       in
@@ -8245,17 +8412,32 @@ let start
         (match Journal_capture.phase capture with
          | Saving -> Effect.ignore
          | Failed _ ->
-           let capture, request = Journal_capture.retry capture in
-           (match request with
-            | None -> Effect.ignore
-            | Some request ->
+           let capture, retry = Journal_capture.retry_attempt capture in
+           (match retry with
+            | Some (Journal_capture.Retry_capture request) ->
               with_direct_request
                 (step_root snapshot (Capture_admitted capture))
-                request)
+                request
+            | Some (Journal_capture.Retry_asset import) ->
+              (match Journal_capture.pending_attachments capture with
+               | staged :: _ ->
+                 set_state_and_effect (fun state ->
+                   let state = step_root state (Capture_admitted capture) in
+                   let generation = state.graph_state.generation in
+                   ( state
+                   , retry_or_send_asset_import ~owner:None ~generation ~staged import ))
+               | [] -> Effect.ignore)
+            | None -> Effect.ignore)
          | Editing ->
            if not (Journal_capture.can_save capture)
            then Effect.ignore
            else (
+             match asset_preflight_error capture with
+             | Some message ->
+               update (fun state ->
+                 set_composer_error state Timeline_composer
+                   (Some (Local_capture_failure message)))
+             | None ->
              match Journal_calendar.Sampler.sample calendar_sampler with
              | Error error ->
                update (fun state ->
@@ -8292,7 +8474,7 @@ let start
                       in
                       let generation = state.graph_state.generation in
                       ( state
-                      , send_direct_asset_import ~owner:None ~generation ~staged import ))
+                      , retry_or_send_asset_import ~owner:None ~generation ~staged import ))
                   | _ -> Effect.ignore)
                else
                  let admission =
@@ -8771,7 +8953,8 @@ let start
            && snapshot.pending_status = None ->
       set_state_and_effect (fun state -> load_capture_bots (step_root state Capture_opened))
     | Close_composer -> update (fun state -> step_root state Capture_closed)
-    | Capture_reuse_draft -> update (fun state -> step_root state Capture_reused)
+    | Capture_reuse_draft ->
+      update (fun state -> step_root state Capture_reused)
     | Reload_capture_bots when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
       set_state_and_effect load_capture_bots
     | Pick_capture_bot page when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
@@ -9131,15 +9314,34 @@ let start
             , send_route_requests effects ))
     | Detail_retry_child revision ->
       with_live_detail_save revision (fun state entry_id detail ->
-         let detail, request = Journal_detail.retry detail in
-         match request with
-         | None -> state, Effect.ignore
-         | Some request ->
+         let detail, retry = Journal_detail.retry_attempt detail in
+         match retry with
+         | Some (Journal_detail.Retry_request request) ->
            ( { state with
                routes = update_route_detail ~entry_id state.routes detail
              ; next_local_sequence = Int64.succ state.next_local_sequence
              }
-           , send request ))
+           , send request )
+         | Some (Journal_detail.Retry_import import) ->
+           let staged =
+             Option.map Journal_capture.pending_attachments
+               (Journal_detail.child_capture detail)
+             |> Option.value ~default:[]
+           in
+           (match staged with
+            | staged :: _ ->
+              let owner =
+                Some (entry_id, Journal_routes.detail_request_generation state.routes)
+              in
+              ( { state with
+                  routes = update_route_detail ~entry_id state.routes detail
+                ; capture_error = None
+                ; capture_error_owner = None
+                }
+              , retry_or_send_asset_import ~owner
+                  ~generation:state.graph_state.generation ~staged import )
+            | [] -> state, Effect.ignore)
+         | None -> state, Effect.ignore)
     | Detail_reuse_draft revision ->
       with_live_detail_save revision (fun state entry_id detail ->
          if not (Journal_detail.can_reuse_child_draft detail) then state, Effect.ignore
@@ -9164,6 +9366,9 @@ let start
           let fail message =
             set_composer_error state owner (Some (Local_capture_failure message)), Effect.ignore
           in
+          (match asset_preflight_error capture with
+           | Some message -> fail message
+           | None ->
           let source = Journal_capture.source capture in
           let detail = (Journal_detail.step detail (Edit_child_source source)).next in
           let number = state.next_local_sequence in
@@ -9178,8 +9383,26 @@ let start
               }
             , send request )
           in
-          (match Journal_detail.retry detail with
-           | detail, Some request -> send_admitted (install detail) request
+          (match Journal_detail.retry_attempt detail with
+           | detail, Some (Journal_detail.Retry_request request) ->
+             send_admitted (install detail) request
+           | detail, Some (Journal_detail.Retry_import import) ->
+             (match
+                Option.map Journal_capture.pending_attachments
+                  (Journal_detail.child_capture detail)
+                |> Option.value ~default:[]
+              with
+              | staged :: _ ->
+                let owner_key =
+                  Some (entry_id, Journal_routes.detail_request_generation state.routes)
+                in
+                ( { (install detail) with
+                    capture_error = None
+                  ; capture_error_owner = None
+                  }
+                , retry_or_send_asset_import ~owner:owner_key
+                    ~generation:state.graph_state.generation ~staged import )
+              | [] -> install detail, Effect.ignore)
            | detail, None ->
              (match Journal_detail.asset_import detail with
               | Some _ when Journal_detail.mode detail = Journal_detail.Saving_child ->
@@ -9209,7 +9432,7 @@ let start
                           ; capture_error_owner = None
                           ; next_local_sequence = Int64.succ number
                           }
-                        , send_direct_asset_import ~owner:owner_key
+                        , retry_or_send_asset_import ~owner:owner_key
                             ~generation:state.graph_state.generation ~staged import )
                       | _ -> install detail, Effect.ignore)
                    else
@@ -9229,7 +9452,7 @@ let start
                       | Error message -> fail message
                       | Ok (detail, None) -> install detail, Effect.ignore
                       | Ok (detail, Some request) ->
-                        send_admitted { (install detail) with calendar = Some calendar } request))))
+                        send_admitted { (install detail) with calendar = Some calendar } request)))))
         | _ -> state, Effect.ignore)
     | Timeline_status value ->
       let block_id = value in

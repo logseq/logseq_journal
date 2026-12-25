@@ -32,6 +32,7 @@ type t = private
   ; local_mutation : Graph_types.Uuid.t
   ; metadata_mutation : Graph_types.Uuid.t
   ; journal_day : int option
+  ; journal_title : string option
   ; phase : phase
   ; revision : int
   }
@@ -47,7 +48,9 @@ type output_instruction = Rejected of rejection
     nonempty origin and account, a valid nonblank UTF-8 title of at most 1024 bytes
     with no NUL, a size from 0 through 200 MiB, and a staging basename other than
     [.] or [..]. The mutation identifiers must differ, and any replacement
-    reference must differ from the asset identifier. *)
+    reference must differ from the asset identifier. [journal_title] is present
+    exactly when [journal_day] is present and freezes the original journal page
+    title with the upload intent. *)
 module Config : sig
   type t =
     { operation_id : Graph_types.Uuid.t
@@ -64,6 +67,7 @@ module Config : sig
     ; local_mutation : Graph_types.Uuid.t
     ; metadata_mutation : Graph_types.Uuid.t
     ; journal_day : int option
+    ; journal_title : string option
     }
 end
 
@@ -76,8 +80,9 @@ include
      and type init_error = string
 
 (** Labeled constructor equivalent to {!initial}. When [journal_day] is present
-    the target is the canonical day anchor and Worker resolves or creates the
-    day page atomically; [None] is a block target. *)
+    the target is the canonical day anchor and [journal_title] is the frozen
+    journal page title used by every local append, inspection and retry;
+    [None] is a block target. *)
 val prepare
   :  operation_id:Graph_types.Uuid.t
   -> origin:string
@@ -93,6 +98,7 @@ val prepare
   -> local_mutation:Graph_types.Uuid.t
   -> metadata_mutation:Graph_types.Uuid.t
   -> journal_day:int option
+  -> journal_title:string option
   -> (t, string) result
 
 (** Advance one phase and increment the revision. An incomplete checkpoint may
@@ -105,7 +111,8 @@ val advance : t -> phase -> (t, string) result
     accepts revisions through six plus the maximum number of advances from
     [Prepared] to the restored phase. This preserves the revision sequence for
     canonical checkpoints of the current shape; bytes missing current fields
-    such as [journal_day] are rejected by [Pure_codec.decode], not migrated. *)
+    such as [journal_day] or [journal_title] are rejected by [Pure_codec.decode],
+    not migrated. *)
 val restore : t -> phase:phase -> revision:int -> (t, string) result
 
 (** Canonical durable checkpoint bytes. Encoding omits runtime generations.

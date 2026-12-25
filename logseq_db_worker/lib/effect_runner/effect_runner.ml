@@ -400,6 +400,13 @@ type writer_job={writer_operation:Core.Writer_fence.operation;writer_scope:Sync.
   writer_finished:unit Eio.Promise.t;writer_resolve:unit Eio.Promise.u}
 module Cleanup_ids=Set.Make(Int64)
 
+type local_import_entry=
+  |Import_pending of Graph.Uuid.t
+  |Import_published of Logseq_db_types.Asset_descriptor.version
+type local_import_source=
+  |Staged_import of Logseq_db_types.Asset_upload_intent.t
+  |Published_import of Logseq_db_types.Asset_descriptor.version
+
 type host_copy={mutable copy_handoff:Graph.Uuid.t;copy_registration:int64;copy_owner:Sync.account_scope;
   copy_graph:Graph.Uuid.t;copy_retirement:Sync.retirement_id;
   copy_preparation:Database.prepared_mirror_deletion;copy_generation:Overlay.mirror_generation;
@@ -417,7 +424,7 @@ type t =
   ; mutable next_asset_operation : int64
   ; upload_staging_lock : Eio.Mutex.t
   ; mutable staging_reconciled : Sync.graph_scope list
-  ; local_imports : (Sync.graph_scope * Graph.Uuid.t * string, Graph.Uuid.t) Hashtbl.t
+  ; local_imports : (Sync.graph_scope * Graph.Uuid.t * string, local_import_entry) Hashtbl.t
   ; recovery_current : Core.upload_recovery_ticket -> bool
   ; upload_current : Upload.ticket -> bool
   ; asset_current : Logseq_sync_pure_reducer.Asset_transfer.ticket -> bool
@@ -816,7 +823,8 @@ let reconcile_staging t (scope : Sync.graph_scope) ~current =
                         let module I = Logseq_db_types.Asset_upload_intent in
                         if intent.I.phase <> I.Cancelled then
                           Hashtbl.replace t.local_imports
-                            (scope, intent.asset, intent.version.checksum) intent.operation_id;
+                            (scope, intent.asset, intent.version.checksum)
+                            (Import_pending intent.operation_id);
                         intent.staged_file :: files)
                      reversed
                      intents
@@ -3206,12 +3214,12 @@ let run_upload t (context : Sync.asset_context) instruction =
       (Upload_notice ticket.Upload.operation) ticket.id detail in
   let database ticket f =
     if not (current ticket)
-    then Error Upload.Invalid_content
+    then Error (Upload.Persistence_failed "Upload owner retired")
     else (
       match attached_session t ticket.Upload.scope with
       | None ->
         on_diagnostic ticket (failure_detail ~operation:"assetUpload" ~reason:"databaseClosed" ());
-        Error Upload.Invalid_content
+        Error (Upload.Persistence_failed "Database closed")
       | Some session -> f session.database)
   in
   let finish ticket result success =
@@ -3258,7 +3266,28 @@ let run_upload t (context : Sync.asset_context) instruction =
        Result.bind can_release (fun () ->
          asset_unit ~on_failure ~on_diagnostic t ~scope:context.scope (Sync.Release_staged_file intent.staged_file))
      with
-     | Ok () -> ()
+     | Ok () ->
+       let namespace =
+         Logseq_db_worker_contract.Worker_pure_mutation.namespace_for_owner
+           ~origin:context.scope.account.managed_sync_origin
+           ~user:context.scope.account.user_id
+           ~graph:context.scope.graph_id
+       in
+       (match
+          with_upload_store t (fun db ->
+            Logseq_db_storage.Asset_upload_store.delete_terminal db ~expected:intent ~namespace)
+        with
+        | Ok () ->
+          let key = (context.scope, intent.asset, intent.version.checksum) in
+          (match Hashtbl.find_opt t.local_imports key with
+           | Some (Import_pending operation)
+             when Logseq_db_types.Graph_types.Uuid.equal operation intent.operation_id ->
+             if intent.phase = Logseq_db_types.Asset_upload_intent.Cancelled
+             then Hashtbl.remove t.local_imports key
+             else Hashtbl.replace t.local_imports key (Import_published intent.version)
+           | Some (Import_pending _ | Import_published _) | None -> ())
+        | Error _ ->
+          report_warning "journal: phase=cleanup operation=cleanupTerminalUpload code=cleanupPending recovery=reopen\n")
      | Error source ->
        let detail = Option.value !detail ~default:(failure_detail ~source ~operation:"assetRelease" ~reason:"cleanupFailed" ()) in
        if Logseq_db_types.Failure_diagnostic.reason detail <> "cancelled" then
@@ -3358,7 +3387,7 @@ let submit_upload t (context : Sync.asset_context) instruction =
     if t.upload_current ticket && not (Hashtbl.mem t.upload_operations ticket)
     then (
       match reserve_writer t context.scope with
-      |Error _->t.post(Core.Upload_completed(ticket,Upload.Failed Upload.Invalid_content))
+      |Error _->t.post(Core.Upload_completed(ticket,Upload.Failed (Upload.Persistence_failed "Upload owner retired")))
       |Ok job->
         clear_notice_diagnostic t context.scope (Upload_notice ticket.operation);
         let cancelled, resolve = Eio.Promise.create () in
@@ -3391,7 +3420,8 @@ let local_import t ~(scope : Sync.graph_scope) ~asset ~checksum ~current =
     let* () = reconcile_staging t scope ~current in
     match Hashtbl.find_opt t.local_imports (scope, asset, checksum) with
     | None -> Ok None
-    | Some operation ->
+    | Some (Import_published version) -> Ok (Some (Published_import version))
+    | Some (Import_pending operation) ->
       let* intent =
         with_upload_store t (fun db ->
           Logseq_db_storage.Asset_upload_store.read db ~operation)
@@ -3407,7 +3437,7 @@ let local_import t ~(scope : Sync.graph_scope) ~asset ~checksum ~current =
              && i.asset = asset
              && i.version.checksum = checksum
              && i.phase <> Logseq_db_types.Asset_upload_intent.Cancelled
-           then Some i
+           then Some (Staged_import i)
            else None)))
 ;;
 
@@ -3417,7 +3447,12 @@ let lookup_local_asset t ~scope ~asset ~checksum ~current ~diagnostic call =
     if current () then report_source_failure t scope "assetMetadata" "persistenceFailed" source;
     Error Sync.Asset_cancelled
   | Ok None -> Ok (Sync.Asset_cached None)
-  | Ok (Some intent) ->
+  | Ok (Some (Published_import version)) ->
+    (match call (Sync.Check_asset_cache (asset, version)) with
+     | Ok (Sync.Asset_cached (Some _) as value) -> Ok value
+     | Error _ as error -> error
+     | Ok _ -> Ok (Sync.Asset_cached None))
+  | Ok (Some (Staged_import intent)) ->
     (match call (Sync.Check_asset_cache (asset, intent.version)) with
      | Ok (Sync.Asset_cached (Some _) as value) -> Ok value
      | Error _ as error -> error
@@ -3971,7 +4006,7 @@ let prepare_import_unlocked
   let ( let* ) = Result.bind in
   let source_error reason result = Result.map_error (fun source ->
     on_diagnostic (failure_detail ~source ~operation:"assetMetadata" ~reason ()); source) result in
-  let prepare version size staged_file =
+  let prepare version size staged_file journal_title =
     I.prepare
       ~replace_reference:request.replace_reference
       ~operation_id:request.operation
@@ -3983,13 +4018,15 @@ let prepare_import_unlocked
       ~local_mutation:request.local_mutation
       ~metadata_mutation:request.metadata_mutation
       ~journal_day:request.journal_day
+      ~journal_title
       ~title:request.title
       ~version
       ~size
       ~staged_file
   in
   let* version = source_error "invalidRequest" (A.version ~checksum:(String.make 64 '0') ~file_type:request.file_type) in
-  let* _ = source_error "invalidRequest" (prepare version 0L "validation.bin") in
+  let* _ = source_error "invalidRequest"
+      (prepare version 0L "validation.bin" (Option.map (fun _ -> "journal") request.journal_day)) in
   let namespace=Logseq_db_worker_contract.Worker_pure_mutation.namespace_for_owner
     ~origin:context.scope.account.managed_sync_origin ~user:context.scope.account.user_id ~graph:context.scope.graph_id in
   let input_owner:Logseq_db_storage.Asset_upload_store.Inputs.owner={namespace;
@@ -4045,10 +4082,34 @@ let prepare_import_unlocked
           Error (asset_failure_message failure)
         | Ok _ -> source_error "invalidContent" (Error "Unexpected staging completion")
       in
+      let resolve_journal_title () =
+        match request.journal_day with
+        | None -> Ok None
+        | Some day ->
+          (match attached_session t context.scope with
+           | None -> Error "The graph is unavailable for journal title resolution"
+           | Some session ->
+             let* snapshot =
+               match Database.current_snapshot session.database with
+               | Ok snapshot -> Ok snapshot
+               | Error _ -> Error "The graph could not be read for journal title resolution"
+             in
+             Fun.protect
+               ~finally:(fun () -> Database.release_snapshot snapshot)
+               (fun () ->
+                  match Database.graph_info snapshot with
+                  | Error _ -> Error "The graph could not be read for journal title resolution"
+                  | Ok info ->
+                    (match Logseq_db_types.Journal_title.for_journal_day
+                             ~pattern:info.journal_title_format day with
+                     | Some title -> Ok (Some title)
+                     | None -> Error "The journal title format could not render this day")))
+      in
       let persistence_attempted = ref false in
       let result =
         let* version = source_error "invalidRequest" (A.version ~checksum ~file_type:request.file_type) in
-        let* intent = source_error "invalidRequest" (prepare version size file) in
+        let* journal_title = source_error "persistenceFailed" (resolve_journal_title ()) in
+        let* intent = source_error "invalidRequest" (prepare version size file journal_title) in
         if (not (current ())) || t.stopped
         then Error "The selected graph is no longer active"
         else (
@@ -4080,7 +4141,7 @@ let prepare_import_unfenced t ~(context : Sync.asset_context) request ~current =
          Hashtbl.replace
            t.local_imports
            (context.scope, intent.asset, intent.version.checksum)
-           intent.operation_id;
+           (Import_pending intent.operation_id);
          if intent.phase <> Logseq_db_types.Asset_upload_intent.Cancelled && current ()
          then
            (let detail = ref None in

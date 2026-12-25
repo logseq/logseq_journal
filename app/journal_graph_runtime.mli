@@ -160,6 +160,11 @@ val reset : t -> unit
 val retire_timeline : t -> before:Journal_timeline_state.t -> after:Journal_timeline_state.t -> output
 val set_timeline_filter : t -> tags:Logseq_db_types.Graph_types.Uuid.t list -> statuses:Logseq_db_types.Graph_types.Uuid.t list -> days:(int * int) option -> unit
 val set_calendar : t -> Journal_calendar.t -> unit
+(** Watch one pending Detail child UUID so its next change window hydrates
+    that exact block through the existing changed-block read. The watch is
+    removed once the block publishes and the child joins Detail's page map. *)
+val watch_detail_block : t -> block_id:string -> unit
+val forget_detail_block : t -> block_id:string -> unit
 val start : t -> Logseq_db_types.Graph_types.Uuid.t
 val submit : ?capture_chain:Journal_graph_mutation_confirmation.Pure_insertion.t ->
   ?child_chain:Journal_graph_mutation_confirmation.Pure_insertion.t -> t -> Journal_graph_request.t -> output

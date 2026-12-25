@@ -1008,6 +1008,206 @@ let test_import_input_readonly_recovery_and_proof_ack () =
     Alcotest.(check bool) "ACK retains original canonical bytes and proof" true(saved.input=input && saved.prepared=Some proof && saved.acknowledged))
 ;;
 
+let test_legacy_upload_upgrade_and_readonly () =
+  with_asset_bridge (fun fixture ->
+    let module S = Logseq_db_storage.Asset_upload_store in
+    let module P = Logseq_db_types.Asset_import.Pure_intent in
+    let module W = Logseq_db_worker_contract.Worker_pure_mutation in
+    let module I = Logseq_db_types.Asset_upload_intent in
+    let store = Filename.concat fixture.support "asset-upload-intents.sqlite" in
+    let scope = fixture.context.scope in
+    let source = picker_import fixture.support 930 in
+    let file =
+      match fixture.fixture_asset (Sync.Stage_asset_file
+        { operation = source.operation; file_type = source.file_type; source_file = source.source_file }) with
+      | Sync.Asset_staged { file; _ } -> file
+      | _ -> Alcotest.fail "legacy staging failed"
+    in
+    let lease, path =
+      match fixture.fixture_asset (Sync.Retain_staged_file file) with
+      | Sync.Asset_retained (Some value) -> value
+      | _ -> Alcotest.fail "legacy staged path unavailable"
+    in
+    ignore (fixture.fixture_asset (Sync.Release_asset_file lease));
+    let version = Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"bin" |> Result.get_ok in
+    let prepared =
+      I.prepare ~replace_reference:None ~operation_id:source.operation
+        ~origin:(Uri.to_string scope.account.managed_sync_origin) ~account:scope.account.user_id
+        ~graph:scope.graph_id ~asset:source.asset ~version ~title:source.title ~size:4L
+        ~staged_file:file ~target:source.target ~local_mutation:source.local_mutation
+        ~metadata_mutation:source.metadata_mutation ~journal_day:None ~journal_title:None |> Result.get_ok
+    in
+    let strip keys bytes =
+      match Yojson.Safe.from_string bytes with
+      | `Assoc fields ->
+        `Assoc (List.filter (fun (key, _) -> not (List.mem key keys)) fields) |> Yojson.Safe.to_string
+      | _ -> assert false
+    in
+    let legacy_checkpoint = strip ["journal_day"; "journal_title"] (I.Pure_codec.encode prepared) in
+    let legacy_input = strip ["journal_day"] (P.encode (P.create ~namespace:(W.namespace_for_owner
+      ~origin:scope.account.managed_sync_origin ~user:scope.account.user_id ~graph:scope.graph_id) source |> Result.get_ok)) in
+    let namespace = W.namespace_for_owner ~origin:scope.account.managed_sync_origin
+        ~user:scope.account.user_id ~graph:scope.graph_id in
+    let db = Sqlite3.db_open store in
+    ignore (S.initialize_database db |> Result.get_ok);
+    Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA user_version = 0");
+    let insert_intent () =
+      let stmt = Sqlite3.prepare db "INSERT INTO asset_upload_intents(operation,origin,account,graph,revision,payload) VALUES(?,?,?,?,?,?)" in
+      Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+        Sqlite3.Rc.check (Sqlite3.bind_values stmt
+          [ Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string source.operation)
+          ; Sqlite3.Data.TEXT prepared.origin; Sqlite3.Data.TEXT prepared.account
+          ; Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string prepared.graph)
+          ; Sqlite3.Data.INT 1L; Sqlite3.Data.TEXT legacy_checkpoint ]);
+        Sqlite3.Rc.check (Sqlite3.step stmt))
+    in
+    insert_intent ();
+    let stmt = Sqlite3.prepare db "INSERT INTO overlay_intents_v1(namespace,mutation_id,payload,evidence) VALUES(?,?,?,?)" in
+    Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+      Sqlite3.Rc.check (Sqlite3.bind_values stmt
+        [ Sqlite3.Data.TEXT namespace
+        ; Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string source.operation)
+        ; Sqlite3.Data.BLOB legacy_input; Sqlite3.Data.BLOB legacy_checkpoint ]);
+      Sqlite3.Rc.check (Sqlite3.step stmt));
+    ignore (Sqlite3.db_close db);
+    let counts () =
+      let db = Sqlite3.db_open ~mode:`READONLY store in
+      Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+        let one sql = let stmt = Sqlite3.prepare db sql in
+          Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+            ignore (Sqlite3.step stmt); Sqlite3.column_int stmt 0) in
+        one "SELECT count(*) FROM asset_upload_intents", one "SELECT count(*) FROM overlay_intents_v1",
+        one "PRAGMA user_version")
+    in
+    let before = counts () in
+    let recovered = Runner.recover_import_inputs fixture.runner ~scope ~after:None ~maximum_items:8
+        ~maximum_bytes:32768 ~current:(fun () -> true) in
+    Alcotest.(check bool) "readonly pre-init skips old records without failing" true
+      (match recovered with Ok page -> page.items = [] && page.next = None | Error _ -> false);
+    Alcotest.(check bool) "readonly pre-init preserves rows and legacy staging" true
+      (counts () = before && Sys.file_exists path);
+    let fresh = picker_import fixture.support 931 in
+    let prepared_fresh = Runner.prepare_import fixture.runner ~context:fixture.context fresh ~current:(fun () -> true) |> Result.get_ok in
+    Alcotest.(check bool) "upgrade keeps new preparation usable" true (prepared_fresh.I.phase = I.Prepared);
+    let after = counts () in
+    Alcotest.(check bool) "upgrade discards old rows and sets marker" true
+      (let intents, inputs, version = after in
+       intents = 1 && inputs = 1 && version = 1);
+    Alcotest.(check bool) "legacy stale staging is pruned by reconciliation" false (Sys.file_exists path);
+    ignore (fixture.fixture_result (Sync.Release_staged_file prepared_fresh.staged_file)))
+;;
+
+let test_terminal_upload_cleanup_and_cache_fallback () =
+  with_asset_bridge (fun fixture ->
+    let module S = Logseq_db_storage.Asset_upload_store in
+    let module P = Logseq_db_types.Asset_import.Pure_intent in
+    let module W = Logseq_db_worker_contract.Worker_pure_mutation in
+    let module I = Logseq_db_types.Asset_upload_intent in
+    let module U = Logseq_db_worker_pure_reducer.Asset_upload in
+    let scope = fixture.context.scope in
+    let store = Filename.concat fixture.support "asset-upload-intents.sqlite" in
+    let namespace = W.namespace_for_owner ~origin:scope.account.managed_sync_origin
+        ~user:scope.account.user_id ~graph:scope.graph_id in
+    let owner : S.Inputs.owner =
+      { namespace; origin = Uri.to_string scope.account.managed_sync_origin
+      ; account = scope.account.user_id; graph = scope.graph_id }
+    in
+    let prepare ordinal =
+      let source = picker_import fixture.support ordinal in
+      let prepared = Runner.prepare_import fixture.runner ~context:fixture.context source
+          ~current:(fun () -> true) |> Result.get_ok in
+      source, prepared
+    in
+    let staged_path file =
+      match fixture.fixture_asset (Sync.Retain_staged_file file) with
+      | Sync.Asset_retained (Some (lease, path)) ->
+        ignore (fixture.fixture_asset (Sync.Release_asset_file lease)); path
+      | _ -> Alcotest.fail "terminal fixture staging unavailable"
+    in
+    let cleanup prepared phases =
+      let db = Sqlite3.db_open store in
+      let terminal =
+        List.fold_left (fun previous phase ->
+          let next = I.advance previous phase |> Result.get_ok in
+          ignore (S.save db ~expected:(Some previous.I.revision) next |> Result.get_ok);
+          next) prepared phases
+      in
+      ignore (Sqlite3.db_close db);
+      let state = U.initial { scope; available = false } |> Result.get_ok in
+      let { U.effects; _ } = U.step state (Restore terminal) in
+      match effects with
+      | [ (U.Release_staging _ as instruction) ] -> instruction
+      | _ -> Alcotest.fail "terminal recovery attempted non-cleanup work"
+    in
+    let source, prepared = prepare 940 in
+    let path = staged_path prepared.staged_file in
+    let instruction = cleanup prepared [I.Local_committed; I.Uploading; I.Remote_stored; I.Metadata_pending; I.Complete] in
+    Alcotest.(check bool) "complete pending staging present before release" true (Sys.file_exists path);
+    Runner.submit fixture.runner (Core.Run_upload (fixture.context, instruction));
+    Alcotest.(check bool) "complete success releases staging and removes DB record and proof" true
+      ((not (Sys.file_exists path))
+       && (let db = Sqlite3.db_open store in
+           Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+             S.read db ~operation:prepared.I.operation_id = Ok None
+             && S.Inputs.read db ~owner ~operation:prepared.operation_id = Ok None)));
+    let input = P.create ~namespace source |> Result.get_ok |> P.encode in
+    let proof = I.Pure_codec.encode prepared in
+    Runner.acknowledge_import_input fixture.runner ~scope ~input ~prepared:proof
+      ~current:(fun () -> true) |> Result.get_ok;
+    Alcotest.(check bool) "late ACK after terminal GC cannot revive rows" true
+      (let db = Sqlite3.db_open store in
+       Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+         S.read db ~operation:prepared.I.operation_id = Ok None
+         && S.Inputs.read db ~owner ~operation:prepared.operation_id = Ok None));
+    let module Transfer = Logseq_sync_pure_reducer.Asset_transfer in
+    let descriptor = Logseq_db_types.Asset_descriptor.create ~uuid:prepared.asset
+        ~source:(Managed None) ~current_checksum:(Some prepared.version.checksum)
+        ~size:None ~dimensions:None |> Result.get_ok in
+    let transfer = Transfer.initial { active = 2; foreground_reserved = 1; pending = 3; retries = 0
+        ; scope; online = true; unlocked = true } |> Result.get_ok in
+    let { Transfer.effects = work; _ } = Transfer.step transfer
+        (Replace { consumer = "local-preview"; priority = Foreground; assets = [ descriptor ] }) in
+    let lookup = List.find_map (function Transfer.Check_cache ticket -> Some ticket | _ -> None) work |> Option.get in
+    fixture.set_asset_current (function Transfer.Lookup ticket -> ticket.id = lookup.id | _ -> false);
+    let observed = ref None in
+    fixture.on_asset_completed (fun event ->
+      match event with
+      | Transfer.Cache_checked (ticket, result) when ticket.id = lookup.id -> observed := Some result
+      | _ -> ());
+    Runner.submit fixture.runner (Core.Run_asset (fixture.context, Transfer.Check_cache lookup));
+    let cached = match !observed with
+      | Some (Ok (Some handle)) -> ignore (fixture.fixture_asset (Sync.Release_asset_file handle)); true
+      | _ -> false
+    in
+    Alcotest.(check bool) "local-only preview recovers published cache after Complete GC" true cached;
+    (* ACK-first order then cancellation cleanup. *)
+    let source2, prepared2 = prepare 941 in
+    let input2 = P.create ~namespace source2 |> Result.get_ok |> P.encode in
+    let proof2 = I.Pure_codec.encode prepared2 in
+    Runner.acknowledge_import_input fixture.runner ~scope ~input:input2 ~prepared:proof2
+      ~current:(fun () -> true) |> Result.get_ok;
+    let path2 = staged_path prepared2.staged_file in
+    let instruction2 = cleanup prepared2 [I.Cancelled] in
+    Runner.submit fixture.runner (Core.Run_upload (fixture.context, instruction2));
+    Alcotest.(check bool) "ACK-first cancellation removes staging, record and proof" true
+      ((not (Sys.file_exists path2))
+       && (let db = Sqlite3.db_open store in
+           Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+             S.read db ~operation:prepared2.I.operation_id = Ok None
+             && S.Inputs.read db ~owner ~operation:prepared2.operation_id = Ok None)));
+    (* Replay same immutable source after successful GC creates a fresh Prepared proof. *)
+    let replayed = Runner.prepare_import fixture.runner ~context:fixture.context source
+        ~current:(fun () -> true) |> Result.get_ok in
+    let replayed_proof =
+      let db = Sqlite3.db_open store in
+      Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+        S.Inputs.read db ~owner ~operation:replayed.operation_id |> Result.get_ok)
+    in
+    Alcotest.(check bool) "replay after Complete GC restores Prepared with fresh proof" true
+      (replayed.I.phase = I.Prepared && Option.is_some replayed_proof);
+    ignore (fixture.fixture_result (Sync.Release_staged_file replayed.staged_file)))
+;;
+
 let test_worker_sync_io_fence_correlates_real_child () =
   with_asset_bridge ~asynchronous:true ~asynchronous_io:true(fun fixture->
     let source=picker_import fixture.support 950 in
@@ -1936,6 +2136,7 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
       ~local_mutation:(uuid 5)
       ~metadata_mutation:(uuid 6)
       ~journal_day:None
+      ~journal_title:None
     |> Result.get_ok
   in
   let initial ~available =
@@ -2371,6 +2572,19 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
           | [ (U.Release_staging _ as instruction) ] -> instruction
           | _ -> Alcotest.fail "terminal recovery attempted non-cleanup work"
         in
+        let input_owner : Logseq_db_storage.Asset_upload_store.Inputs.owner =
+          { namespace = Logseq_db_worker_contract.Worker_pure_mutation.namespace_for_owner
+              ~origin:(Uri.of_string complete.origin) ~user:complete.account ~graph:complete.graph
+          ; origin = complete.origin; account = complete.account; graph = complete.graph }
+        in
+        let retained () =
+          let db = Sqlite3.db_open checkpoint_path in
+          Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+            Store.read db ~operation:complete.operation_id = Ok (Some complete)
+            && Option.is_some
+                 (Logseq_db_storage.Asset_upload_store.Inputs.read db
+                    ~owner:input_owner ~operation:complete.operation_id |> Result.get_ok))
+        in
         let staging_directory = Filename.dirname source_path in
         Unix.chmod staging_directory 0o500;
         Fun.protect
@@ -2390,6 +2604,7 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
                "unavailable cache retains pending source"
                true
                (Sys.file_exists source_path);
+             Alcotest.(check bool) "failed release retains terminal record and proof" true (retained ());
              Alcotest.(check bool)
                "failed cleanup is observable"
                true
@@ -2449,9 +2664,22 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
           "restart completes durable terminal cleanup"
           false
           (Sys.file_exists source_path);
+        let record_and_proof_removed () =
+          let db = Sqlite3.db_open checkpoint_path in
+          Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+            Store.read db ~operation:complete.operation_id = Ok None
+            && Logseq_db_storage.Asset_upload_store.Inputs.read db
+                 ~owner:input_owner ~operation:complete.operation_id = Ok None)
+        in
+        Alcotest.(check bool)
+          "successful cleanup removes terminal record and input proof" true
+          (record_and_proof_removed ());
         published := [];
-        Runner.submit restarted (Core.Run_upload (context, restore_terminal ()));
+        Runner.submit restarted (Core.Run_upload (context, cleanup));
         Alcotest.(check int) "repeated cleanup is idempotent" 0 (List.length !published);
+        Alcotest.(check bool)
+          "repeated cleanup leaves no record or proof" true
+          (record_and_proof_removed ());
         Alcotest.(check int)
           "every asset request returns through reducer output"
           !bridge_requests
@@ -4090,6 +4318,8 @@ let () =
                 (Logseq_db_storage.Logseq_sqlite_codec.Unsupported_tag "PRIVATE_SYNTHETIC_PAYLOAD")))
               ~expected_source:"unknown" ~expected_reason:"codecUnsupportedTag")
         ; Alcotest.test_case "readonly import input recovery and exact proof ACK" `Quick test_import_input_readonly_recovery_and_proof_ack
+        ; Alcotest.test_case "legacy upload upgrade and readonly pre-init" `Quick test_legacy_upload_upgrade_and_readonly
+        ; Alcotest.test_case "terminal upload cleanup, late ACK and cache fallback" `Quick test_terminal_upload_cleanup_and_cache_fallback
         ; Alcotest.test_case "initial observation snapshot joins real release" `Quick test_observation_release_waits_for_initial_snapshot
         ; Alcotest.test_case "host internal followup survives full actor queue" `Quick test_host_followup_survives_full_actor_queue
         ; Alcotest.test_case "host scope settlement preserves real lease" `Quick test_host_scope_settlement_preserves_live_lease

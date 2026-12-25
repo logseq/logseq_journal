@@ -741,8 +741,13 @@ let test_upload_session () =
       ~local_mutation:(id 4)
       ~metadata_mutation:(id 5)
       ~journal_day:None
+      ~journal_title:None
     |> Result.get_ok
   in
+  let restore = Core.step state (Upload_requested { graph_generation = scope.graph_generation; operation = intent.operation_id; event = U.Restore intent }) in
+  let fresh_retry = Core.step restore.next (Upload_requested { graph_generation = scope.graph_generation; operation = intent.operation_id; event = U.Retry }) in
+  Alcotest.(check bool) "fresh restore and retry are inert" true
+    (fresh_retry.effects = [] && not (Core.upload_local_committed restore.next scope intent.operation_id) && not (Core.upload_retry_pending restore.next scope intent.operation_id));
   let requested =
     Core.step
       state
@@ -867,6 +872,7 @@ let recovery_intent (scope : Sync.graph_scope) n =
     ~local_mutation:(id (n + 200))
     ~metadata_mutation:(id (n + 300))
     ~journal_day:None
+    ~journal_title:None
   |> Result.get_ok
 ;;
 
@@ -880,6 +886,9 @@ let test_cancel_during_final_upload_save () =
     |> Result.get_ok
   in
   let restored = Core.step opened.next (Uploads_loaded (recovery, Ok [ intent ])) in
+  let stale_scope = { scope with graph_generation = scope.graph_generation + 1 } in
+  Alcotest.(check bool) "restored local progress is committed only in exact scope" true
+    (Core.upload_local_committed restored.next scope intent.operation_id && not (Core.upload_retry_pending restored.next scope intent.operation_id) && not (Core.upload_local_committed restored.next stale_scope intent.operation_id));
   let inspect =
     List.find_map
       (function Core.Run_upload (_, U.Inspect (ticket, _)) -> Some ticket | _ -> None)
@@ -909,6 +918,8 @@ let test_cancel_during_final_upload_save () =
   in
   Alcotest.(check bool) "cancel waits for the final write" true
     (Core.upload_ticket_current cancelling.next save
+     && Core.upload_local_committed cancelling.next scope intent.operation_id
+     && not (Core.upload_retry_pending cancelling.next scope intent.operation_id)
      && match cancelling.effects with
         | [ Core.Publish (Asset_notice (_, Upload_status { status = U.Cancelling; _ })) ] -> true
         | _ -> false);
@@ -918,7 +929,9 @@ let test_cancel_during_final_upload_save () =
      | [ Core.Publish (Asset_notice (owner, Upload_status { operation; status = U.Uploaded; _ }))
        ; Core.Run_upload (_, U.Release_staging released) ] ->
        owner = scope && operation = intent.operation_id && released = candidate
-     | _ -> false)
+     | _ -> false);
+  Alcotest.(check bool) "terminal upload is removed from canonical queries" true
+    (not (Core.upload_local_committed saved.next scope intent.operation_id) && not (Core.upload_retry_pending saved.next scope intent.operation_id))
 ;;
 
 let test_upload_recovery_backpressure () =

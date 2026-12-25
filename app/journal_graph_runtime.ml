@@ -347,6 +347,7 @@ type t =
   ; children_interests : (string, children_interest) Hashtbl.t
   ; detail_pages : (string, Graph.page) Hashtbl.t
   ; detail_children : (string, Projection.children_page) Hashtbl.t
+  ; watched_detail_blocks : (string, unit) Hashtbl.t
   ; mutable favorites : Favorites.t
   ; changed_point_epochs : (string, int64) Hashtbl.t
   ; mutable confirmations : Confirmation.t
@@ -411,6 +412,7 @@ let create ?(on_change=fun _->()) ?(on_projection_changes=fun _->()) ?(localtime
   ; children_interests = Hashtbl.create 32
   ; detail_pages = Hashtbl.create 32
   ; detail_children = Hashtbl.create 32
+  ; watched_detail_blocks = Hashtbl.create 8
   ; favorites = Result.get_ok (Favorites.initial ())
   ; changed_point_epochs = Hashtbl.create 32
   ; confirmations = Confirmation.initial () |> Result.get_ok
@@ -456,11 +458,20 @@ let reset t =
   Hashtbl.clear t.children_interests;
   Hashtbl.clear t.detail_pages;
   Hashtbl.clear t.detail_children;
+  Hashtbl.clear t.watched_detail_blocks;
   t.favorites <- (Favorites.step t.favorites Favorites.Reset).next;
   Hashtbl.clear t.changed_point_epochs;
   ignore (step_confirmation t Confirmation.Reset);
   ignore (feed_transition t (Set_filter {tags=[];statuses=[];days=None}));
   ignore (feed_transition t Reset)
+;;
+
+let watch_detail_block t ~block_id =
+  Hashtbl.replace t.watched_detail_blocks block_id ()
+;;
+
+let forget_detail_block t ~block_id =
+  Hashtbl.remove t.watched_detail_blocks block_id
 ;;
 
 let set_calendar t (calendar : Journal_calendar.t) =
@@ -1581,13 +1592,15 @@ let hydration_for_changes t ~request_generation windows =
                 (Changed_block { block_id })
                 (Worker.Outline_block {uuid=block;revision=None}))
          | None ->
-           Option.map
-             (fun _ ->
-                read
+           if Hashtbl.mem t.detail_pages block_id
+              || Hashtbl.mem t.watched_detail_blocks block_id
+           then
+             Some
+               (read
                   t
-                  (Changed_detail_block { block_id; observed=false })
+                  (Changed_detail_block { block_id; observed = false })
                   (Worker.Outline_block {uuid=block;revision=None}))
-               (Hashtbl.find_opt t.detail_pages block_id)))
+           else None))
       blocks
   in
   let reference_reads =
@@ -1917,8 +1930,10 @@ let publish_changed_point
           remember_block_page t journal block_id
         | None ->
           t.block_pages <- List.filter (fun (id, _) -> id <> block_id) t.block_pages);
-       if Hashtbl.mem t.detail_pages block_id
+       let watched = Hashtbl.mem t.watched_detail_blocks block_id in
+       if watched || Hashtbl.mem t.detail_pages block_id
        then Hashtbl.replace t.detail_pages block_id page;
+       Hashtbl.remove t.watched_detail_blocks block_id;
        Option.iter
          (fun (interest : children_interest) ->
             Hashtbl.replace t.children_interests block_id { interest with page })
@@ -2512,6 +2527,7 @@ let receive_result t ~observe_favorite ~origin ~request_id result =
           Hashtbl.remove t.detail_pages block_id;
           Hashtbl.remove t.children_interests block_id;
           Hashtbl.remove t.detail_children block_id;
+          Hashtbl.remove t.watched_detail_blocks block_id;
           let payload=match operation with
             | Changed_detail_block {observed=true;_}->Block_observed_missing{block_id}
             | _->Block_removed{block_id} in

@@ -6,20 +6,31 @@ module T = Logseq_overlay_db.Types
 module Diagnostic = Logseq_db_types.Failure_diagnostic
 
 let ( let* ) = Result.bind
-let reject on_diagnostic reason source =
+let report on_diagnostic reason source =
   let detail = match source with
     | None -> Diagnostic.create ~operation:"assetUpload" ~reason ()
     | Some source -> Diagnostic.of_source ~operation:"assetUpload" ~reason source in
-  (try on_diagnostic detail with _ -> ());
+  (try on_diagnostic detail with _ -> ())
+;;
+
+let reject on_diagnostic reason source =
+  report on_diagnostic reason source;
   Error U.Invalid_content
 ;;
 
-let map_error on_diagnostic classify = function
-  | Ok value -> Ok value
-  | Error error -> let reason, source = classify error in reject on_diagnostic reason source
+let uncertain on_diagnostic reason source =
+  report on_diagnostic reason source;
+  Error (U.Persistence_failed reason)
 ;;
 
-let read on_diagnostic = map_error on_diagnostic (function
+let read_failure on_diagnostic classify = function
+  | Ok value -> Ok value
+  | Error error ->
+    let reason, source = classify error in
+    uncertain on_diagnostic reason source
+;;
+
+let read on_diagnostic = read_failure on_diagnostic (function
   | T.Database_closed | Snapshot_released | Snapshot_generation_invalidated -> "databaseClosed", None
   | Read_limit_exceeded -> "limitExceeded", None
   | Stale_read_cursor -> "staleCommit", None
@@ -27,30 +38,36 @@ let read on_diagnostic = map_error on_diagnostic (function
   | Fatal_read_state source -> "fatalState", Some source)
 ;;
 
-let local_result on_diagnostic = map_error on_diagnostic (function
-  | T.Local_database_closed -> "databaseClosed", None
-  | Invalid_local_mutation source -> "invalidMutation", Some source
-  | Mutation_identity_conflict -> "identityConflict", None
-  | Missing_precondition _ -> "missingPrecondition", None
-  | Target_precondition_conflict -> "preconditionConflict", None
-  | Planner_limit_exceeded -> "limitExceeded", None
-  | Delete_unsupported_for_footprint -> "unsupportedFootprint", None
-  | Local_commit_busy -> "busy", None
-  | Local_commit_persistence_failed source -> "persistenceFailed", Some source
-  | Local_commit_fatal_state source -> "fatalState", Some source)
+let local_result on_diagnostic = function
+  | Ok value -> Ok value
+  | Error error ->
+    (match error with
+     | T.Local_database_closed -> uncertain on_diagnostic "databaseClosed" None
+     | Invalid_local_mutation source -> reject on_diagnostic "invalidMutation" (Some source)
+     | Mutation_identity_conflict -> reject on_diagnostic "identityConflict" None
+     | Missing_precondition _ -> reject on_diagnostic "missingPrecondition" None
+     | Target_precondition_conflict -> reject on_diagnostic "preconditionConflict" None
+     | Planner_limit_exceeded -> reject on_diagnostic "limitExceeded" None
+     | Delete_unsupported_for_footprint -> reject on_diagnostic "unsupportedFootprint" None
+     | Local_commit_busy -> uncertain on_diagnostic "busy" None
+     | Local_commit_persistence_failed source -> uncertain on_diagnostic "persistenceFailed" (Some source)
+     | Local_commit_fatal_state source -> uncertain on_diagnostic "fatalState" (Some source))
 ;;
 
-let sync_result on_diagnostic = map_error on_diagnostic (function
+let sync_result on_diagnostic = read_failure on_diagnostic (function
   | T.Sync_database_closed -> "databaseClosed", None
   | Sync_fatal_state source -> "fatalState", Some source)
 ;;
 
-let precondition on_diagnostic = map_error on_diagnostic (function
-  | T.Duplicate_block_precondition _ | Duplicate_page_precondition _
-  | Duplicate_scope_precondition _ -> "preconditionConflict", None)
+let precondition on_diagnostic = function
+  | Ok value -> Ok value
+  | Error error ->
+    (match error with
+     | T.Duplicate_block_precondition _ | Duplicate_page_precondition _
+     | Duplicate_scope_precondition _ -> reject on_diagnostic "preconditionConflict" None)
 ;;
 
-let local_mutation on_diagnostic db (i : I.t) =
+let local_mutation on_diagnostic _db (i : I.t) =
   match i.journal_day with
   | None ->
     Ok
@@ -66,36 +83,29 @@ let local_mutation on_diagnostic db (i : I.t) =
   | Some day when not (Logseq_db_types.Journal_title.valid_journal_day day) ->
     reject on_diagnostic "invalidContent" None
   | Some day ->
-    let* snapshot = read on_diagnostic (D.current_snapshot db) in
-    Fun.protect
-      ~finally:(fun () -> D.release_snapshot snapshot)
-      (fun () ->
-         let* info = read on_diagnostic (D.graph_info snapshot) in
-         match Logseq_db_types.Journal_title.for_journal_day
-                 ~pattern:info.journal_title_format day
-         with
-         | None -> reject on_diagnostic "invalidContent" None
-         | Some title ->
-           Ok
-             (T.Append_journal
-                { mutation_id = i.local_mutation
-                ; page = i.target
-                ; title
-                ; journal_day = day
-                ; root =
-                    { uuid = i.asset
-                    ; title = i.title
-                    ; task_status = None
-                    ; bot_page = None
-                    ; children = Rrbvec.empty
-                    }
-                ; asset =
-                    Some
-                      { replace_reference = i.replace_reference
-                      ; version = i.version
-                      ; size = i.size
-                      }
-                }))
+    (match i.journal_title with
+     | None -> reject on_diagnostic "invalidContent" None
+     | Some title ->
+       Ok
+         (T.Append_journal
+            { mutation_id = i.local_mutation
+            ; page = i.target
+            ; title
+            ; journal_day = day
+            ; root =
+                { uuid = i.asset
+                ; title = i.title
+                ; task_status = None
+                ; bot_page = None
+                ; children = Rrbvec.empty
+                }
+            ; asset =
+                Some
+                  { replace_reference = i.replace_reference
+                  ; version = i.version
+                  ; size = i.size
+                  }
+            }))
 ;;
 
 let metadata (i : I.t) =

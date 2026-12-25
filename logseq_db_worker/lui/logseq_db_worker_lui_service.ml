@@ -265,7 +265,7 @@ end
 type account_scope = Logseq_sync_pure_reducer.Core.account_scope
 type asset_scope = Logseq_sync_pure_reducer.Core.graph_scope
 
-type asset_notice = Logseq_db_worker_pure_reducer.Core.asset_notice =
+type asset_notice =
   | Asset_availability of
       { consumer : string
       ; asset : Logseq_db_types.Graph_types.Uuid.t
@@ -281,6 +281,7 @@ type asset_notice = Logseq_db_worker_pure_reducer.Core.asset_notice =
       ; target : Logseq_db_types.Graph_types.Uuid.t
       ; title : string
       ; status : Logseq_db_worker_pure_reducer.Asset_upload.status
+      ; local_committed : bool
       }
 
 type asset_command =
@@ -527,7 +528,7 @@ type push =
   | Graph_state_changed of Db.graph_state
   | Asset_notice of
       Logseq_sync_pure_reducer.Core.graph_scope
-      * Logseq_db_worker_pure_reducer.Core.asset_notice
+      * asset_notice
 
 let invalidation_topic = ID.Worker.Push_topic.of_int 0
 let manager_topic = ID.Worker.Push_topic.of_int 1
@@ -840,15 +841,34 @@ let diagnostic_asset_notice notice =
       | Logseq_db_worker_pure_reducer.Asset_upload.Network -> "networkFailed",None
       | Authentication -> "authenticationFailed",None | Missing_source -> "missingSource",None
       | Size_rejected -> "sizeRejected",None | Revoked_access -> "revokedAccess",None
-      | Invalid_content -> "invalidContent",None | Persistence_failed s -> "persistenceFailed",Some s in
+      | Invalid_content -> "invalidContent",None
+      | Persistence_failed s -> "persistenceFailed",Some s in
     signal "assetUpload" reason source
   | _ -> None
 ;;
 
-let publish context ~graph_scopes =
+let publish context ~graph_scopes ~upload_local_committed =
   let latest : state option ref = ref None in
   let owner = ref None in
   let reports = ref [] in
+  let convert_asset_notice scope (notice : Logseq_db_worker_pure_reducer.Core.asset_notice) =
+    match notice with
+    | Logseq_db_worker_pure_reducer.Core.Asset_availability
+        { consumer; asset; descriptor; availability } ->
+      Asset_availability { consumer; asset; descriptor; availability }
+    | Asset_demand_accepted consumer -> Asset_demand_accepted consumer
+    | Asset_backpressure consumer -> Asset_backpressure consumer
+    | Asset_capacity_available -> Asset_capacity_available
+    | Upload_status { operation; asset; target; title; status } ->
+      let module U = Logseq_db_worker_pure_reducer.Asset_upload in
+      let committed =
+        match status with
+        | U.Uploaded | Cancelled -> true
+        | _ -> upload_local_committed ~scope operation
+      in
+      Upload_status
+        { operation; asset; target; title; status; local_committed = committed }
+  in
   let with_reports (state : state) =
     let scope = state.snapshot.startup in
     let entries =
@@ -872,7 +892,8 @@ let publish context ~graph_scopes =
     Option.iter emit !latest
   in
   function
-  | Pure.Asset_notice (scope, notice) ->
+  | Pure.Asset_notice (scope, core_notice) ->
+    let notice = convert_asset_notice scope core_notice in
     (match !latest with
      | Some current when current.snapshot.startup.account_generation=scope.account.account_generation
          && current.snapshot.startup.graph_generation=scope.graph_generation ->
@@ -1170,6 +1191,8 @@ let build_service ?cognito ~(dependencies : dependencies) () =
       let asset_diagnostic_sink =
         ref (fun ~scope:_ ~operation:_ ~request_operation:_
                  (_ : Logseq_db_types.Failure_diagnostic.t) -> ()) in
+      let upload_local_committed =
+        ref (fun ~scope:(_ : Sync.graph_scope) (_ : Logseq_db_types.Graph_types.Uuid.t) -> false) in
 
       let authenticated_user = ref None in
       let token_cache =
@@ -1266,7 +1289,8 @@ let build_service ?cognito ~(dependencies : dependencies) () =
                 ~config
                 ~overlay:dependencies.overlay
                 ~sync_runner:selected_sync_runner
-                ~publish:(publish context ~graph_scopes:(fun () -> !graph_scopes ()))
+                ~publish:(publish context ~graph_scopes:(fun () -> !graph_scopes ())
+                  ~upload_local_committed:(fun ~scope operation -> !upload_local_committed ~scope operation))
             with
             | Error error -> Error (worker_dependency_error_message error)
             | Ok runner_dependencies ->
@@ -1276,6 +1300,8 @@ let build_service ?cognito ~(dependencies : dependencies) () =
                  event_sink := Db.post worker;
                  graph_scopes := (fun () -> Db.graph_scopes worker);
                  asset_diagnostic_sink := Db.report_asset_diagnostic worker;
+                 upload_local_committed := (fun ~scope operation ->
+                   Db.upload_local_committed worker ~scope operation);
                  let auth_seen = ref false in
                  let auth_sequence = ref 0
                  and auth_enqueued_sequence = ref 0 in

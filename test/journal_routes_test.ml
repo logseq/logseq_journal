@@ -1,3 +1,11 @@
+let capture_retry_request t =
+  let next, retry = Journal_capture.retry_attempt t in
+  next, match retry with Some (Journal_capture.Retry_capture r) -> Some r | _ -> None
+
+let detail_retry_request t =
+  let next, retry = Journal_detail.retry_attempt t in
+  next, match retry with Some (Journal_detail.Retry_request r) -> Some r | _ -> None
+
 module Root_state = struct
   include Application.Root_navigation
   let create ~graph_generation = Result.get_ok (Test.initial (Graph_generation graph_generation))
@@ -319,7 +327,7 @@ let test_direct_capture_preserves_source_and_mutation_identity () =
   require (Journal_capture.retry_identity_locked failed)
     "unknown plain Capture did not retain its original identity";
   let changed_choice = (Journal_capture.Test.step failed Toggle_task_intent).next in
-  let _, changed_retry = Journal_capture.retry changed_choice in
+  let _, changed_retry = capture_retry_request changed_choice in
   (match request, changed_retry with
    | Some (Journal_graph_request.Capture original), Some (Capture latest) ->
      require (latest.command.mutation_id = original.command.mutation_id
@@ -328,7 +336,7 @@ let test_direct_capture_preserves_source_and_mutation_identity () =
        && latest.command.status_intent_revision = 1L)
        "unknown plain Capture status retry replaced its original insertion"
    | _ -> fail "unknown plain Capture lost its retry");
-  let retrying, retry = Journal_capture.retry failed in
+  let retrying, retry = capture_retry_request failed in
   require
     (retry = request)
     "unchanged direct Capture retry did not reuse its admitted mutation identity";
@@ -493,7 +501,32 @@ let test_direct_capture_pending_attachments () =
     "pending submission allowed removal of its original staged input";
   require (Journal_capture.attachment_imports saving = None)
     "asset-only submission exposed a wrapper attachment import";
-  require (Journal_capture.finish_submission saving = None)
+  let failed =
+    (Journal_capture.Test.step saving
+       (Asset_failed
+          { operation = "70000000-0000-4000-a000-00000000a010"
+          ; message = "disk full"
+          ; definitive = false
+          })).next
+  in
+  require (Journal_capture.phase failed = Journal_capture.Failed "disk full")
+    "matching asset failure did not keep the draft error";
+  require (Journal_capture.asset_import failed = Some import)
+    "asset failure changed the frozen import identity";
+  require
+    (let stale =
+       (Journal_capture.Test.step failed
+          (Asset_failed { operation = "stale"; message = "ignored"; definitive = false })).next
+     in
+     stale == failed)
+    "stale asset failure changed the draft";
+  let retrying, retried = capture_retry_request failed in
+  require (Option.is_none retried) "asset-only retry emitted a wrapper request";
+  require (Journal_capture.phase retrying = Journal_capture.Saving)
+    "asset-only retry did not resume Saving";
+  require (Journal_capture.asset_import retrying = Some import)
+    "asset-only retry replaced the original complete import";
+  require (Journal_capture.finish_submission retrying = None)
     "unchanged asset-only submission did not retire the draft";
   require
     ((Journal_capture.Test.step attached Clear_attachments).next
@@ -536,64 +569,47 @@ let test_single_asset_entry_and_detail () =
       ~creation_time:(creation_time 543)
   in
   (* Preserved controls: multiple assets, typed text plus asset, selected status and bot. *)
-  let multi =
-    timeline "" [ pick1; pick2 ]
+  let check_timeline ?picks ?bot ?(status=false) ~title label draft =
+    require (not (Journal_capture.asset_only draft))
+      "%s was treated as asset-only" label;
+    let saved, request = admit_timeline draft in
+    (match request with
+     | Some (Journal_graph_request.Capture { command; _ }) ->
+       require_string title command.source (label ^ " wrapper title");
+       Option.iter
+         (fun picks ->
+            require
+              (Journal_capture.attachment_imports saved = Some (command.block_id, picks))
+              "%s wrapper lost ordered attachments" label)
+         picks;
+       if status then
+         require command.status_confirmation "%s lost status confirmation" label;
+       Option.iter
+         (fun (bot_uuid : Logseq_db_types.Graph_types.Uuid.t) ->
+            require (command.bot_page = Some bot_uuid) "%s lost its bot page" label)
+         bot
+     | Some _ -> fail "%s did not emit a Capture request" label
+     | None -> fail "%s lost the wrapper control" label);
+    require (Journal_capture.asset_import saved = None)
+      "%s froze an asset-only import" label
   in
-  require (not (Journal_capture.asset_only multi))
-    "multiple attachments were treated as asset-only";
-  let saved, request = admit_timeline multi in
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require_string "one.png" command.source "multi-asset wrapper title";
-     require (Journal_capture.attachment_imports saved
-              = Some (command.block_id, [ pick1; pick2 ]))
-       "multi-asset wrapper lost ordered attachments"
-   | Some _ -> fail "multiple assets did not emit a Capture request"
-   | None -> fail "multiple assets lost the wrapper control");
+  let bot =
+    { Logseq_db_types.Graph_types.uuid = uuid "70000000-0000-4000-a000-0000000001b0"
+    ; title = "Bot"
+    }
+  in
+  let multi = timeline "" [ pick1; pick2 ] in
+  check_timeline ~picks:[ pick1; pick2 ] ~title:"one.png" "multi-asset" multi;
   let typed = timeline "typed 中文" [ pick2 ] in
-  let saved, request = admit_timeline typed in
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require_string "typed 中文" command.source "typed attachment wrapper source";
-     require (Journal_capture.attachment_imports saved
-              = Some (command.block_id, [ pick2 ]))
-       "typed attachment wrapper lost its import"
-   | Some _ -> fail "typed text plus asset did not emit a Capture request"
-   | None -> fail "typed text plus asset lost the wrapper control");
-  require (Journal_capture.asset_import saved = None)
-    "typed attachment draft froze an asset-only import";
+  check_timeline ~picks:[ pick2 ] ~title:"typed 中文" "typed attachment" typed;
   let status =
     (Journal_capture.Test.step (timeline "" [ pick1 ]) Toggle_task_intent).next
   in
-  require (not (Journal_capture.asset_only status))
-    "status-selected single attachment was treated as asset-only";
-  let saved, request = admit_timeline status in
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require command.status_confirmation
-       "status-selected single attachment lost status confirmation";
-     require_string "one.png" command.source "status attachment wrapper title"
-   | Some _ -> fail "status-selected single attachment did not emit a Capture request"
-   | None -> fail "status-selected single attachment lost wrapper control");
-  require (Journal_capture.asset_import saved = None)
-    "status-selected single attachment froze an asset-only import";
-  let bot = { Logseq_db_types.Graph_types.uuid = uuid "70000000-0000-4000-a000-0000000001b0"
-            ; title = "Bot" } in
+  check_timeline ~status:true ~title:"one.png" "status-selected" status;
   let with_bot =
     Journal_capture.select_bot (timeline "" [ pick1 ]) (Some bot)
   in
-  require (not (Journal_capture.asset_only with_bot))
-    "bot-addressed single attachment was treated as asset-only";
-  let saved, request = admit_timeline with_bot in
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require (command.bot_page = Some bot.uuid)
-       "bot-addressed attachment lost its bot page";
-     require_string "one.png" command.source "bot attachment wrapper title"
-   | Some _ -> fail "bot-addressed single attachment did not emit a Capture request"
-   | None -> fail "bot-addressed single attachment lost wrapper control");
-  require (Journal_capture.asset_import saved = None)
-    "bot-addressed single attachment froze an asset-only import";
+  check_timeline ~bot:bot.uuid ~title:"one.png" "bot-addressed" with_bot;
   (* Detail entry and controls. *)
   let root = block () in
   let detail =
@@ -616,6 +632,20 @@ let test_single_asset_entry_and_detail () =
       ~block_id:"70000000-0000-4000-a000-000000000104"
       ~sibling_order:"000000000104"
       ~creation_time:(creation_time 543)
+  in
+  let check_detail ?title ?(status=false) label draft =
+    let admitted, request = admit_detail draft in
+    (match request with
+     | Some (Journal_graph_request.Create_child command) ->
+       Option.iter
+         (fun title -> require_string title command.source (label ^ " wrapper source"))
+         title;
+       if status then
+         require command.status_confirmation "%s lost status confirmation" label;
+       require (Journal_detail.asset_import admitted = None)
+         "%s froze an asset-only import" label
+     | Some _ -> fail "%s emitted a non-Create_child request" label
+     | None -> fail "%s lost wrapper control" label)
   in
   let admitted, request, _ =
     let detail, request, _ =
@@ -643,6 +673,25 @@ let test_single_asset_entry_and_detail () =
     "Detail asset-only import replaced an existing reference";
   require (Journal_detail.pending_submission admitted = None)
     "Detail asset-only admission retained a Create_child chain";
+  let failed =
+    (Journal_detail.step admitted
+       (Asset_failed
+          { operation = "70000000-0000-4000-9000-000000000101"
+          ; message = "storage unavailable"
+          ; definitive = false
+          })).next
+  in
+  require (Journal_detail.mode failed = Journal_detail.Failed "storage unavailable")
+    "Detail asset failure lost the draft error";
+  require (Journal_detail.asset_import failed = Some import)
+    "Detail asset failure changed the frozen import";
+  let retrying, request = detail_retry_request failed in
+  require (Option.is_none request)
+    "Detail asset retry emitted a wrapper Create_child";
+  require (Journal_detail.mode retrying = Journal_detail.Saving_child)
+    "Detail asset retry did not resume Saving";
+  require (Journal_detail.asset_import retrying = Some import)
+    "Detail asset retry replaced the original import";
   let child =
     block
       ~id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
@@ -654,7 +703,7 @@ let test_single_asset_entry_and_detail () =
       ()
   in
   let completed =
-    (Journal_detail.step admitted (Child_created { child; parent = root })).next
+    (Journal_detail.step retrying (Child_created { child; parent = root })).next
   in
   require (Journal_detail.mode completed = Journal_detail.Reading)
     "Detail asset confirmation did not retire Saving";
@@ -664,35 +713,23 @@ let test_single_asset_entry_and_detail () =
     "Detail asset confirmation kept the submitted draft";
   require (Journal_detail.reveal_id completed = Some (Journal_model.id child))
     "Detail asset confirmation did not reveal the inserted block";
-  let detail_multi, request = admit_detail (draft detail "" [ pick1; pick2 ]) in
-  (match request with
-   | Some (Journal_graph_request.Create_child command) ->
-     require_string "one.png" command.source "Detail multi-asset wrapper title";
-     require (Journal_detail.asset_import detail_multi = None)
-       "Detail multi-asset draft froze an asset-only import"
-   | Some _ -> fail "Detail multiple assets emitted a non-Create_child request"
-   | None -> fail "Detail multiple assets lost wrapper control");
-  let detail_typed, request = admit_detail (draft detail "typed text" [ pick1 ]) in
-  (match request with
-   | Some (Journal_graph_request.Create_child command) ->
-     require_string "typed text" command.source "Detail typed wrapper source";
-     require (Journal_detail.asset_import detail_typed = None)
-       "Detail typed draft froze an asset-only import"
-   | Some _ -> fail "Detail typed plus asset emitted a non-Create_child request"
-   | None -> fail "Detail typed plus asset lost wrapper control");
-  let detail_status =
-    (Journal_detail.step (draft detail "" [ pick1 ])
-       (Set_child_task Journal_model.Default_status)).next
+  check_detail ~title:"one.png" "multi-asset"
+    (draft detail "" [ pick1; pick2 ]);
+  check_detail ~title:"typed text" "typed" (draft detail "typed text" [ pick1 ]);
+  check_detail ~status:true "status-selected"
+    ((Journal_detail.step (draft detail "" [ pick1 ])
+        (Set_child_task Journal_model.Default_status)).next);
+;;
+
+let test_single_asset_import_codec () =
+  let uuid text = Logseq_db_types.Graph_types.Uuid.of_string text |> Result.get_ok in
+  let pick1 =
+    staged_pick
+      ~operation:"70000000-0000-4000-9000-000000000101"
+      ~path:"/tmp/one.png"
+      ~title:"one.png"
+      ~file_type:"png"
   in
-  let detail_status, request = admit_detail detail_status in
-  (match request with
-   | Some (Journal_graph_request.Create_child command) ->
-     require command.status_confirmation
-       "Detail status-selected attachment lost status confirmation";
-     require (Journal_detail.asset_import detail_status = None)
-       "Detail status-selected attachment froze an asset-only import"
-   | Some _ -> fail "Detail status-selected attachment emitted a non-Create_child request"
-   | None -> fail "Detail status-selected attachment lost wrapper control");
   (* Complete asset import validation keeps journal-day target and exact bytes. *)
   let namespace = String.make 64 'a' in
   let journal_import =
@@ -754,7 +791,6 @@ let test_single_asset_entry_and_detail () =
          "obsolete import wire without journal_day was accepted")
     [ bytes; block_bytes ]
 ;;
-
 
 let test_collapse_retains_complete_capture () =
   let module R = Root_state in
@@ -901,7 +937,7 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
   require
     (Journal_capture.task_state failed = Journal_model.Default_status)
     "failed Capture lost task intent";
-  let retrying, retry = Journal_capture.retry failed in
+  let retrying, retry = capture_retry_request failed in
   require (retry = request) "Todo retry did not reuse the admitted request";
   require
     (Journal_capture.task_state retrying = Journal_model.Default_status)
@@ -914,7 +950,7 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
   require_string "Another draft" (Journal_capture.source edited) "failed task draft remains editable";
   require(Journal_capture.pending_command edited=Journal_capture.pending_command replacement)
     "task draft edit changed its admitted payload";
-  let _, replacement_request = Journal_capture.retry replacement in
+  let _, replacement_request = capture_retry_request replacement in
   match replacement_request with
   | Some
       (Journal_graph_request.Capture
@@ -1429,7 +1465,7 @@ let test_outline_branches_append_and_delete () =
   require
     (D.mode correlated = Failed "Append rejected")
     "matching append failure remained Saving";
-  let _, retried = D.retry failed in
+  let _, retried = detail_retry_request failed in
   require (retried = request) "append retry changed identity or parent";
   let wrong_child =
     (Journal_detail.Test.step saving (Child_created { child = grandchild; parent = root })).next
@@ -1942,7 +1978,7 @@ let test_detached_append_completion_and_failure () =
   let returned = load_parent failed first 30L in
   let owner = Option.get (R.detail returned) in
   require (Journal_detail.mode owner = Failed "Offline") "off-screen failure was lost";
-  let _, retry = Journal_detail.retry owner in
+  let _, retry = detail_retry_request owner in
   require (retry = request) "off-screen retry changed mutation identity";
   let child =
     block
@@ -2097,7 +2133,7 @@ let test_graph_interruption_preserves_capture_attempt () =
      | Failed _ -> true
      | _ -> false)
     "interrupted save remained indefinitely busy or silently became a new attempt";
-  let _, retry = Journal_capture.retry retained in
+  let _, retry = capture_retry_request retained in
   require (retry = request) "graph return changed admitted mutation identity"
 ;;
 
@@ -2129,7 +2165,7 @@ let test_graph_retained_append_owner () =
      | Failed _ -> true
      | _ -> false)
     "graph interruption left Append indefinitely busy";
-  let _, retry = Journal_detail.retry owner in
+  let _, retry = detail_retry_request owner in
   require (retry = admitted) "graph restoration changed Append request identity";
   require_string
     "Pending across graph"
@@ -2223,7 +2259,7 @@ let test_uncertain_append_keeps_original_attempt () =
   require_string "Corrected" (Journal_capture.source(Option.get(D.child_capture changed)))
     "failed Append editor buffer";
   require
-    (D.mode changed = Failed "Offline" && snd (D.retry changed) = request)
+    (D.mode changed = Failed "Offline" && snd (detail_retry_request changed) = request)
     "uncertain insertion lost its original retry";
   let child =
     block
@@ -2246,7 +2282,7 @@ let test_uncertain_append_keeps_original_attempt () =
   require(Journal_capture.can_save(Option.get(D.child_capture late))) "settled child kept the newer draft blocked";
   let toggled = step failed (Toggle_child_task Default_status) in
   require
-    (D.mode toggled = Failed "Offline" && snd (D.retry toggled) <> None)
+    (D.mode toggled = Failed "Offline" && snd (detail_retry_request toggled) <> None)
     "task edit discarded uncertain insertion";
   require
     (Journal_capture.task_state (Option.get (D.child_capture toggled))
@@ -2255,7 +2291,7 @@ let test_uncertain_append_keeps_original_attempt () =
   let text_changed = step failed (Edit_child_source "Replacement") in
   require_string "Replacement" (Journal_capture.source(Option.get(D.child_capture text_changed)))
     "uncertain Append editor buffer";
-  require(snd(D.retry text_changed)=request) "editor buffer replaced the original child request"
+  require(snd(detail_retry_request text_changed)=request) "editor buffer replaced the original child request"
 ;;
 
 let test_failed_task_append_retains_identity () =
@@ -2283,7 +2319,7 @@ let test_failed_task_append_retains_identity () =
   let edited = (Journal_detail.Test.step cleared (Edit_child_source "Another draft")).next in
   require_string "Another draft" (Journal_capture.source(Option.get(D.child_capture edited)))
     "task Append editor buffer";
-  match snd (D.retry edited) with
+  match snd (detail_retry_request edited) with
   | Some (Journal_graph_request.Create_child command) ->
     require_string
       "70000000-0000-4000-a000-000000000012"
@@ -2336,7 +2372,7 @@ let test_retained_task_append_keeps_recovery_identity () =
        in
        require_string "Another draft" (Journal_capture.source(Option.get(D.child_capture restored)))
          "retained task editor buffer";
-       match snd (D.retry restored) with
+       match snd (detail_retry_request restored) with
        | Some (Journal_graph_request.Create_child command) ->
          require
            (command.status_confirmation && command.task_state = Journal_model.No_status)
@@ -5236,12 +5272,12 @@ let failed_child_choice () = failed_child_choice_from child_status_a
 let test_child_reselected_status_intent () =
   let failed,first=failed_child_choice() in
   let duplicate=(Journal_detail.Test.step failed (Set_child_task child_status_a)).next in
-  child_equal (Some first)(snd(Journal_detail.retry duplicate)) "duplicate choice keeps its intent";
+  child_equal (Some first)(snd(detail_retry_request duplicate)) "duplicate choice keeps its intent";
   let second=(Journal_detail.Test.step failed (Set_child_task child_status_b)).next in
-  let second,request_b=Journal_detail.retry second in
+  let second,request_b=detail_retry_request second in
   let second = child_failed second (child_command first).block_id "Second response unknown" in
   let third=(Journal_detail.Test.step second (Set_child_task child_status_a)).next in
-  let _,request_a2=Journal_detail.retry third in
+  let _,request_a2=detail_retry_request third in
   require(Option.get request_a2<>first) "A to B to A reused the first child status intent";
   let original=child_command first and actual=child_command(Option.get request_a2) in
   child_equal original.mutation_id actual.mutation_id "new status choice replaced original insertion";
@@ -5256,7 +5292,7 @@ let test_retained_child_status_keeps_frozen_attempt () =
   let retained=Journal_detail.map_retained_capture retained
     ~f:(fun capture->(Journal_capture.Test.step capture (Set_task_state child_status_b)).next) in
   let restored=Journal_detail.restore_composer(child_identity_detail())retained in
-  let _,request=Journal_detail.retry restored in
+  let _,request=detail_retry_request restored in
   let current=Option.get request |> child_command and original=child_command first in
   child_equal original.mutation_id current.mutation_id "retained choice lost insertion owner";
   child_equal original.source current.source "retained choice lost frozen source";
@@ -5272,7 +5308,7 @@ let test_uncertain_plain_child_keeps_identity () =
   List.iter (fun owner ->
     let owner = (Journal_detail.Test.step owner (Set_child_task child_status_a)).next in
     let owner = (Journal_detail.Test.step owner (Edit_child_source "Unsafe replacement")).next in
-    let _, request = Journal_detail.retry owner in
+    let _, request = detail_retry_request owner in
     require (request <> None) "uncertain plain insertion lost its retry owner";
     let actual = Option.get request |> child_command in
     child_equal original.mutation_id actual.mutation_id "plain insertion ID replaced";
@@ -5280,7 +5316,7 @@ let test_uncertain_plain_child_keeps_identity () =
     child_equal original.source actual.source "uncertain plain child source replaced";
     require actual.status_confirmation "new status choice was not retained as a sub-operation";
     let cleared = (Journal_detail.Test.step owner (Set_child_task Journal_model.No_status)).next in
-    let command = snd (Journal_detail.retry cleared) |> Option.get |> child_command in
+    let command = snd (detail_retry_request cleared) |> Option.get |> child_command in
     require command.status_confirmation "returning to No status silently skipped Clear";
     child_equal 2L command.status_intent_revision "plain child lost A to Clear choice history")
     [failed; Journal_detail.restore_composer (child_identity_detail ())
@@ -5296,7 +5332,7 @@ let test_child_choice_traces () =
     let current = ref initial and selected = ref initial_choice and revision = ref 0L in
     List.iteri (fun index action ->
       let before = !current in
-      let _, before_request = Journal_detail.retry before in
+      let _, before_request = detail_retry_request before in
       let pick = choices.(action mod Array.length choices) in
       let choose () =
         if pick <> !selected then revision := Int64.succ !revision;
@@ -5314,11 +5350,11 @@ let test_child_choice_traces () =
           Journal_detail.restore_composer (child_identity_detail ()) draft
         | 3 -> (Journal_detail.Test.step before (Edit_child_source "Do not replace frozen source")).next
         | 4 ->
-          let saving, admitted = Journal_detail.retry before in
+          let saving, admitted = detail_retry_request before in
           child_equal before_request admitted "retry replaced the frozen request";
           let ignored = (Journal_detail.Test.step saving (Set_child_task pick)).next in
           let failed = child_failed ignored original.block_id "Still uncertain" in
-          child_equal admitted (snd (Journal_detail.retry failed))
+          child_equal admitted (snd (detail_retry_request failed))
             "in-flight status edit changed an admitted operation";
           failed
         | _ ->
@@ -5328,9 +5364,9 @@ let test_child_choice_traces () =
           require (Journal_detail.child_capture (Journal_detail.restore_composer other draft)=None)
             "foreign root adopted a retained child";
           before);
-      child_equal before_request (snd (Journal_detail.retry before))
+      child_equal before_request (snd (detail_retry_request before))
         "later pure transition mutated an earlier state";
-      let _, pending = Journal_detail.retry !current in
+      let _, pending = detail_retry_request !current in
       let actual = Option.get pending |> child_command in
       child_equal !selected actual.task_state "selected status lost";
       child_equal !revision actual.status_intent_revision "choice history reused a status identity";
@@ -5861,7 +5897,7 @@ let test_capture_retained_attempt_survives_runtime_reset () =
   in
   let capture=(Journal_capture.Test.step capture (Set_task_state child_status_a)).next in
   R.reset runtime;R.set_calendar runtime calendar;
-  let capture,request=Journal_capture.retry capture in
+  let capture,request=capture_retry_request capture in
   let resumed=R.submit ?capture_chain:(Journal_capture.retained_chain capture) runtime (Option.get request) |> only in
   let resumed_wire=R.worker_intent runtime resumed fixture.session |> Result.get_ok |> F.W.encode_durable_intent in
   require(resumed_wire=wire) "Runtime reset reconstructed the accepted Append with a new status payload";
@@ -5886,7 +5922,7 @@ let test_capture_retained_attempt_survives_runtime_reset () =
     (Journal_capture.Test.step capture (Retain_capture_chain chain)).next |> fun capture->(Journal_capture.Test.step capture (Fail "Unknown original status")).next
   in
   R.reset runtime;R.set_calendar runtime calendar;
-  let capture,request=Journal_capture.retry capture in
+  let capture,request=capture_retry_request capture in
   let resumed=R.submit ?capture_chain:(Journal_capture.retained_chain capture) runtime (Option.get request) |> only in
   require(F.W.encode_durable_intent(R.worker_intent runtime resumed fixture.session |> Result.get_ok)=F.W.encode_durable_intent status_intent) "Runtime reset rebuilt an accepted status with new preconditions";
   let _,_,projection,session=Coordination_test_fixture.fixture 5520L in
@@ -5967,7 +6003,7 @@ let test_child_retained_chain_survives_projection_reopen () =
     require(Option.exists(fun retained->retained==chain)(D.retained_child_chain retained ~command:fixture.command))
       "interruption discarded the original Child stage";
     let reopened=D.restore_composer(child_identity_detail())retained |> fun detail->(Journal_detail.Test.step detail (Set_child_task child_status_b)).next in
-    let _,request=D.retry reopened in
+    let _,request=detail_retry_request reopened in
     let command=Option.get request |> child_command in
     let chain=D.child_chain reopened ~command |> Option.get in
     let chain=C.retarget chain ~command
@@ -5999,7 +6035,7 @@ let test_child_retained_chain_generated_roundtrips () =
         | 1->(Journal_detail.Test.step before (Set_child_task (if (action/6) mod 3=0 then Journal_model.No_status
             else if (action/6) mod 3=1 then child_status_a else child_status_b))).next
         | 2->(Journal_detail.Test.step before (Edit_child_source "Do not replace accepted source")).next
-        | 3->let saving,_=D.retry before in child_failed saving block_id "Still unknown"
+        | 3->let saving,_=detail_retry_request before in child_failed saving block_id "Still unknown"
         | 4->let draft=D.retain_composer before |> Option.get in
           let foreign=
             Result.get_ok (Journal_detail.Test.initial { session_number = 5531L; projection = {root=block ~id:"70000000-0000-4000-a000-000000005531" ();children={blocks=[];continuation=None}} })
@@ -6007,14 +6043,14 @@ let test_child_retained_chain_generated_roundtrips () =
           require(D.child_capture(D.restore_composer foreign draft)=None) "foreign Detail adopted the original chain";
           before
         | _->child_failed before block_id "Duplicate interruption");
-      let _,request=D.retry(child_failed !current block_id "Read pending") in
+      let _,request=detail_retry_request(child_failed !current block_id "Read pending") in
       let command=Option.get request |> child_command in
       let retained=D.child_chain !current ~command |> Option.get in
       require((F.W.encode_durable_intent(C.stage_intent fixture.session(C.stage retained index) |> Result.get_ok))=expected) "retained Child acquired a new payload";
       require(command.source=fixture.command.source) "retained Child admitted source changed";
       require(command.mutation_id=fixture.command.mutation_id && command.block_id=fixture.command.block_id)
         "retained Child replaced an original identity";
-      let _,previous_request=D.retry(child_failed before block_id "Old snapshot") in
+      let _,previous_request=detail_retry_request(child_failed before block_id "Old snapshot") in
       require(previous_request<>None) "later transition mutated an old pending owner")actions in
   let fails stage actions=try run stage actions;false with _->true in
   let rec shrink stage actions=
@@ -6280,6 +6316,156 @@ let test_child_known_rejection_is_terminal () =
 ;;
 
 
+let test_detail_asset_commit_reveals_only_materialized_child () =
+  let asset_id = "70000000-0000-4000-a000-00000000a001" in
+  let pick =
+    staged_pick ~operation:"70000000-0000-4000-a000-00000000a040"
+      ~path:"/tmp/reveal.png" ~title:"reveal.png" ~file_type:"png"
+  in
+  let admit detail =
+    let detail =
+      (Journal_detail.step detail (Edit_child_source "")).next
+      |> fun detail ->
+      Journal_detail.map_child_capture detail ~f:(fun capture ->
+        (Journal_capture.step capture (Add_attachment pick)).next)
+    in
+    let saving, request, import = Journal_detail.admit_asset_child detail in
+    require (request = None) "Detail asset admission emitted a wrapper request";
+    saving, Option.get import
+  in
+  let normal_root = block ~id:"70000000-0000-4000-a000-00000000a050" ~child_count:0 () in
+  let normal =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 71L; projection = { root = normal_root; children = { blocks = []; continuation = None } } })
+  in
+  let saving, import = admit normal in
+  let committed = (Journal_detail.Test.step saving (Asset_committed asset_id)).next in
+  require (committed == saving)
+    "normal asset commit changed state before child hydration";
+  require (Journal_detail.reveal_id committed = None)
+    "normal asset commit revealed an absent row";
+  let normal_child =
+    block ~id:asset_id ~parent_id:(Some (Journal_model.id normal_root))
+      ~source:"reveal.png" ~task_state:Journal_model.No_status ~child_count:0
+      ~revision:"asset" ()
+  in
+  let normal_parent = block ~id:(Journal_model.id normal_root) ~child_count:1 () in
+  let completed =
+    (Journal_detail.Test.step committed (Child_created { child = normal_child; parent = normal_parent })).next
+  in
+  let token = Option.get (Journal_detail.reveal_token completed) in
+  require (Journal_detail.reveal_id completed = Some asset_id)
+    "normal child materialization did not request its reveal";
+  require (Journal_detail.child_capture completed = None)
+    "normal child materialization retained the submitted asset draft";
+  require (List.map Journal_model.id (Journal_detail.children completed) = [ asset_id ])
+    "normal child materialization lost the root branch row";
+  require
+    ((Journal_detail.Test.step completed (Child_created { child = normal_child; parent = normal_parent })).next
+     == completed
+     && (Journal_detail.Test.step completed (Asset_committed asset_id)).next == completed)
+    "duplicate commit hydration issued another reveal";
+  require (Journal_detail.reveal_token completed = Some token)
+    "duplicate commit hydration replaced the active reveal";
+  let failed =
+    (Journal_detail.Test.step saving
+       (Asset_failed { operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation
+                     ; message = "disk full"; definitive = false })).next
+  in
+  require (Journal_detail.mode failed = Journal_detail.Failed "disk full")
+    "asset failure fixture lost Failed mode";
+  require
+    ((Journal_detail.Test.step failed (Asset_committed asset_id)).next == failed)
+    "commit before hydration discarded recoverable failure state";
+  (* Paginated root: refreshed first page omits the appended child; the later page reveals it. *)
+  let root_id = "79000000-0000-4000-a000-000000000001" in
+  let child_id index = Printf.sprintf "79000000-0000-4000-a000-%012d" index in
+  let first_children =
+    List.init 128 (fun index ->
+      block ~id:(child_id (100 + index)) ~parent_id:(Some root_id)
+        ~order:(Printf.sprintf "%06d" (index + 1)) ~child_count:0 ())
+  in
+  let last_child = List.hd (List.rev first_children) in
+  let cursor : Journal_graph_projection.block_cursor =
+    { after_sibling_order = Journal_model.sibling_order last_child
+    ; after_block_id = Journal_model.id last_child
+    ; protocol_cursor = None
+    }
+  in
+  let root = block ~id:root_id ~child_count:129 ~revision:"root-page" () in
+  let initial : Journal_graph_projection.detail =
+    { root; children = { blocks = first_children; continuation = Some cursor } }
+  in
+  let routes = Result.get_ok (Journal_routes.Test.initial ()) in
+  let routes = open_detail_fixture routes ~block_id:root_id ~request_generation:72L in
+  let first_page : Journal_graph_projection.detail =
+    { root; children = { blocks = []; continuation = None } }
+  in
+  let routes = (Journal_routes.Test.step routes (Detail_loaded (72L, first_page))).next in
+  let saving, pagination_import =
+    admit
+      (Result.get_ok
+         (Journal_detail.Test.initial { session_number = 73L; projection = initial }))
+  in
+  let routes = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = saving })).next in
+  let committed_routes =
+    (Journal_routes.Test.step routes (Asset_committed asset_id)).next
+  in
+  let committed_detail = Option.get (Journal_routes.detail committed_routes) in
+  require (committed_detail == saving && Journal_detail.reveal_id committed_detail = None)
+    "route asset commit changed Detail or revealed an absent paginated row";
+  let refreshed_routes =
+    (Journal_routes.Test.step committed_routes (Children_reconciled initial)).next
+  in
+  let refreshed = Option.get (Journal_routes.detail refreshed_routes) in
+  require (Journal_detail.reveal_id refreshed = None
+           && Journal_detail.asset_import refreshed = Some pagination_import
+           && List.length (Journal_detail.children refreshed) = 128)
+    "first-page hydration retired the asset or revealed outside the page";
+  let more = Journal_detail.step refreshed (Load_more root_id) in
+  let generation =
+    match more.effects with
+    | [ Journal_graph_request.Load_detail { block_id; after = Some actual; request_generation; _ } ] ->
+      require (block_id = root_id && actual = cursor)
+        "paginated asset refresh lost its continuation";
+      request_generation
+    | _ -> fail "paginated asset refresh did not require one next page"
+  in
+  let loading_routes =
+    (Journal_routes.Test.step refreshed_routes
+       (Update_detail { entry_id = None; detail = more.next })).next
+  in
+  let asset_child =
+    block ~id:asset_id ~parent_id:(Some root_id) ~order:"999999"
+      ~source:"reveal.png" ~task_state:Journal_model.No_status ~child_count:0
+      ~revision:"asset-page" ()
+  in
+  let page : Journal_graph_projection.detail =
+    { root; children = { blocks = [ asset_child ]; continuation = None } }
+  in
+  let loaded_routes =
+    (Journal_routes.Test.step loading_routes (Detail_loaded (generation, page))).next
+  in
+  let loaded = Option.get (Journal_routes.detail loaded_routes) in
+  require (Journal_detail.reveal_id loaded = Some asset_id)
+    "later page hydration did not reveal the materialized asset child";
+  require (Journal_detail.child_capture loaded = None)
+    "later page hydration retained the submitted asset draft";
+  require
+    (Journal_detail.find_block loaded ~block_id:asset_id = Some asset_child
+     && List.length (Journal_detail.children loaded) = 129
+     && List.mem asset_id (List.map Journal_model.id (Journal_detail.children loaded)))
+    "later page hydration lost the committed child or root branch row";
+  let loaded_token = Option.get (Journal_detail.reveal_token loaded) in
+  let replayed =
+    (Journal_routes.Test.step loaded_routes (Detail_loaded (generation, page))).next
+  in
+  require (replayed == loaded_routes
+           && Journal_detail.reveal_token (Option.get (Journal_routes.detail replayed)) = Some loaded_token)
+    "replayed page hydration issued a second reveal"
+;;
+
 let tests =
   [ "Detail stateful reducer contract", test_detail_machine_generated_traces
   ; "Child generated lifecycle traces",(fun ()->test_child_chain_generated_traces ())
@@ -6399,6 +6585,9 @@ let tests =
     , test_direct_capture_preserves_source_and_mutation_identity )
   ; "direct Capture pending attachments", test_direct_capture_pending_attachments
   ; "single asset entry and detail", test_single_asset_entry_and_detail
+  ; ( "detail asset commit reveals only materialized child"
+    , test_detail_asset_commit_reveals_only_materialized_child )
+  ; "single asset import codec", test_single_asset_import_codec
   ; ( "direct Capture task intent lifecycle"
     , test_direct_capture_task_intent_survives_edit_failure_and_retry )
   ; "outline branches, append and subtree Undo", test_outline_branches_append_and_delete
@@ -7360,7 +7549,7 @@ let test_restart_draft_store () =
     require(not(Journal_capture.can_save restored.capture)) "interrupted save became a new mutation";
     let edited=(Journal_capture.Test.step restored.capture (Replace_source "must not become editable")).next in
     require(Journal_capture.source edited="unsaved 中文") "interrupted recovery allowed editing an unknown submission";
-    let _,retry=Journal_capture.retry edited in
+    let _,retry=capture_retry_request edited in
     require(retry=None) "interrupted recovery admitted another mutation";
     require(Journal_capture.attachment_imports restored.capture=None) "execution authority survived restart";
     let media=Filename.temp_file "journal-import-test-" ".bin" in
@@ -7597,3 +7786,130 @@ let test_writer_cleanup_warning_and_retry () =
     require(Atomic.get warnings=first) "successful cleanup invented another warning")
 ;;
 let ()=test_writer_cleanup_warning_and_retry ()
+
+let test_asset_missing_source_and_detail_edits () =
+  (* Definite staged-file absence is observable before any dispatch. *)
+  let path = Filename.temp_file "journal-import-check-" ".png" in
+  let staged =
+    staged_pick ~operation:"70000000-0000-4000-a000-00000000a020"
+      ~path ~title:"check.png" ~file_type:"png"
+  in
+  require (Journal_asset_import.staged_source_present staged)
+    "existing staged source was not detected";
+  require (Result.is_ok (Journal_asset_import.staged_preflight staged))
+    "existing bounded staged source failed preflight";
+  Unix.unlink path;
+  require (not (Journal_asset_import.staged_source_present staged))
+    "absent staged source was not a definite absence";
+  require (match Journal_asset_import.staged_preflight staged with Error _ -> true | Ok () -> false)
+    "absent staged source passed preflight";
+  let oversized = Filename.temp_file "journal-import-oversized-" ".png" in
+  let oversized_staged =
+    staged_pick ~operation:"70000000-0000-4000-a000-00000000a022"
+      ~path:oversized ~title:"oversized.png" ~file_type:"png"
+  in
+  Fun.protect ~finally:(fun () -> if Sys.file_exists oversized then Unix.unlink oversized) (fun () ->
+    let fd = Unix.openfile oversized [ Unix.O_RDWR ] 0o600 in
+    Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
+      Unix.LargeFile.ftruncate fd 209715200L;
+      require (Result.is_ok (Journal_asset_import.staged_preflight oversized_staged))
+        "maximum bounded staged source failed preflight";
+      Unix.LargeFile.ftruncate fd (Int64.succ 209715200L);
+      require (match Journal_asset_import.staged_preflight oversized_staged with Error _ -> true | Ok () -> false)
+        "out-of-bounds staged source passed preflight"));
+  (* Editing during asset Saving keeps Saving mode and preserves input. *)
+  let root = block () in
+  let detail_state =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 41L; projection = detail ~root () })
+  in
+  let pick =
+    staged_pick ~operation:"70000000-0000-4000-a000-00000000a021"
+      ~path:"/tmp/edit.png" ~title:"edit.png" ~file_type:"png"
+  in
+  let drafted =
+    (Journal_detail.step detail_state (Edit_child_source "")).next
+    |> fun detail ->
+    Journal_detail.map_child_capture detail ~f:(fun capture ->
+      (Journal_capture.step capture (Add_attachment pick)).next)
+  in
+  let saving, _, import = Journal_detail.admit_asset_child drafted in
+  let import = Option.get import in
+  let edited =
+    (Journal_detail.Test.step saving (Edit_child_source "typed during save")).next
+  in
+  require (Journal_detail.mode edited = Journal_detail.Saving_child)
+    "editing during asset Saving hid in-progress state";
+  require (Option.map Journal_capture.source (Journal_detail.child_capture edited)
+           = Some "typed during save")
+    "editing during asset Saving dropped the input";
+  require (Journal_detail.asset_import edited = Some import)
+    "editing during asset Saving replaced the frozen import";
+  let committed =
+    (Journal_detail.Test.step edited (Asset_committed (Logseq_db_types.Graph_types.Uuid.to_string import.asset))).next
+  in
+  require (committed == edited)
+    "commit retired the attempt before its child row was present";
+  require (Journal_detail.reveal_id committed = None)
+    "commit requested a reveal for an absent row";
+  require (Option.map Journal_capture.source (Journal_detail.child_capture committed)
+           = Some "typed during save")
+    "commit before hydration dropped the edited input";
+  let edited_child =
+    block ~id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+      ~parent_id:(Some (Journal_model.id root)) ~source:"edit.png"
+      ~task_state:Journal_model.No_status ~child_count:0 ~revision:"asset" ()
+  in
+  let completed =
+    (Journal_detail.Test.step committed (Child_created { child = edited_child; parent = root })).next
+  in
+  require (Journal_detail.mode completed = Journal_detail.Reading)
+    "completion after editing during Saving was hidden";
+  require (Option.map Journal_capture.source (Journal_detail.child_capture completed)
+           = Some "typed during save")
+    "completion after editing during Saving dropped the input";
+  require (Journal_detail.reveal_id completed = Some (Journal_model.id edited_child))
+    "completion after editing during Saving did not reveal the materialized child";
+  (* Termination predicate only counts actively saving asset attempts. *)
+  let routes = Result.get_ok (Journal_routes.Test.initial ()) in
+  let routes = open_detail_fixture routes ~block_id:(Journal_model.id root) ~request_generation:51L in
+  let routes = (Journal_routes.Test.step routes (Detail_loaded (51L, detail ~root ()))).next in
+  let saving_routes = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = saving })).next in
+  require (Journal_routes.has_pending_asset_import saving_routes)
+    "active Saving asset did not retain termination ownership";
+  let failed =
+    (Journal_detail.step saving
+       (Asset_failed { operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation
+                     ; message = "gone"; definitive = true })).next
+  in
+  let failed_routes = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = failed })).next in
+  require (not (Journal_routes.has_pending_asset_import failed_routes))
+    "failed definitive asset blocked termination";
+  (* Retained asset draft completes when restored detail already contains it. *)
+  let retained_routes = (Journal_routes.Test.step saving_routes Back).next in
+  require (Journal_routes.detail retained_routes = None)
+    "Back did not detach the saving Detail";
+  let draft = Option.get (Journal_detail.retain_composer saving) in
+  let child =
+    block ~id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+      ~parent_id:(Some (Journal_model.id root)) ~source:"edit.png"
+      ~task_state:Journal_model.No_status ~child_count:0 ~revision:"asset" ()
+  in
+  let projection = detail ~root () in
+  let base =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 42L; projection })
+    |> fun detail ->
+    Journal_detail.reconcile_children detail
+      { root; children = { blocks = [ child ]; continuation = None } }
+  in
+  let resumed = Journal_detail.restore_composer base draft in
+  require (Journal_detail.mode resumed = Journal_detail.Reading)
+    "restored committed asset left the retained attempt pending";
+  require (Journal_detail.child_capture resumed = None)
+    "restored committed asset kept the retained capture";
+  ()
+;;
+let () = test_asset_missing_source_and_detail_edits ()

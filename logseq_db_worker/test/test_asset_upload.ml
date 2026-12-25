@@ -43,6 +43,7 @@ let config size : I.config =
   ; local_mutation = uuid 5
   ; metadata_mutation = uuid 6
   ; journal_day = None
+  ; journal_title = None
   }
 ;;
 
@@ -80,13 +81,17 @@ let durable_size_boundary () =
   in
   Alcotest.(check bool) "canonical block checkpoint includes journal_day" true
     (contains encoded "\"journal_day\":null");
-  let legacy =
+  Alcotest.(check bool) "canonical block checkpoint includes journal_title" true
+    (contains encoded "\"journal_title\":null");
+  let drop prefix =
     String.split_on_char ',' encoded
-    |> List.filter (fun field -> not (String.starts_with ~prefix:"\"journal_day\":" field))
+    |> List.filter (fun field -> not (String.starts_with ~prefix field))
     |> String.concat ","
   in
   Alcotest.(check bool) "obsolete checkpoint without journal_day is rejected" true
-    (Result.is_error (I.Pure_codec.decode legacy));
+    (Result.is_error (I.Pure_codec.decode (drop "\"journal_day\":")));
+  Alcotest.(check bool) "obsolete checkpoint without journal_title is rejected" true
+    (Result.is_error (I.Pure_codec.decode (drop "\"journal_title\":")));
   Alcotest.(check bool) "prepare rejects ceiling plus one" true
     (Result.is_error (Checkpoint_test.initial (config (Int64.succ maximum))));
   let oversized =
@@ -120,18 +125,18 @@ let durable_transition_contract () =
 let recovered_checkpoint_round_trip () =
   let round_trip checkpoint =
     match I.Pure_codec.decode (I.Pure_codec.encode checkpoint) with
-    | Ok restored when restored = checkpoint -> ()
+    | Ok restored when restored = checkpoint -> checkpoint
     | Ok _ -> Alcotest.failf "checkpoint changed on recovery: %s" (I.show checkpoint)
     | Error message -> Alcotest.failf "%s: %s" (I.show checkpoint) message
   in
   let advance state phase =
     let next = get (I.advance state phase) in
-    round_trip next;
+    ignore (round_trip next);
     next
   in
   let check_path phase remaining =
     let recovered = get (I.restore intent ~phase ~revision:6) in
-    round_trip recovered;
+    ignore (round_trip recovered);
     List.fold_left
       (fun state next ->
          let advanced = advance state next in
@@ -154,12 +159,18 @@ let recovered_checkpoint_round_trip () =
          { (config 4L) with
            target = anchor
          ; journal_day = Some 20260809
+         ; journal_title = Some "2026-08-09"
          })
   in
-  round_trip (get (I.advance journal Local_committed));
+  let uploading = round_trip (get (I.advance journal Local_committed)) in
+  Alcotest.(check bool) "journal checkpoint retains frozen page title" true
+    (uploading.journal_title = Some "2026-08-09");
   Alcotest.(check bool) "journal upload requires its canonical day anchor" true
     (Result.is_error
-       (I.initial { (config 4L) with journal_day = Some 20260809 }))
+       (I.initial { (config 4L) with journal_day = Some 20260809; journal_title = Some "2026-08-09" }));
+  Alcotest.(check bool) "journal upload requires both day and frozen title" true
+    (Result.is_error (I.initial { (config 4L) with journal_title = Some "2026-08-09" })
+     && Result.is_error (I.initial { (config 4L) with journal_day = Some 20260809 }))
 ;;
 
 let one = function
@@ -316,6 +327,7 @@ let recover_remote () =
 let recover_prepared () =
   let t, e = step (initial ~available:true) (Restore intent) in
   let t, e = complete t (one e) (Inspected Local_present) in
+  Alcotest.(check bool) "local present commits locally" true (U.local_committed t);
   let t, e = persisted t (one e) in
   let _, e = persisted t (one e) in
   Alcotest.(check bool)
@@ -329,6 +341,7 @@ let recover_prepared () =
 let cancel_fences () =
   let t, put = to_put () in
   let t, e = step t Cancel in
+  Alcotest.(check bool) "cancel keeps local commit" true (U.local_committed t);
   let save =
     List.find
       (function
@@ -348,7 +361,13 @@ let failures () =
   let t, e = complete t e (Failed (Persistence_failed "disk full")) in
   Alcotest.(check int) "no mutation before durable prepare" 0 (List.length e);
   Alcotest.(check bool) "failure surfaced" true (Option.is_some (U.failure t));
-  let _, e = step t Retry in
+  Alcotest.(check bool) "failed preparation is precommit and retryable" true
+    (U.retry_pending t && not (U.local_committed t));
+  let cancelled, _ = step t Cancel in
+  Alcotest.(check bool) "cancel before commit clears retry" true
+    (not (U.local_committed cancelled) && not (U.retry_pending cancelled));
+  let retried, e = step t Retry in
+  Alcotest.(check bool) "retrying failure is active" false (U.retry_pending retried);
   Alcotest.(check bool)
     "retry preparation"
     true
@@ -357,6 +376,27 @@ let failures () =
      | _ -> false)
 ;;
 
+let failed_insert_retry_resumes_same_work () =
+  let t, e = started () in
+  let t, e = persisted t e in
+  let insert = one e in
+  let original_ticket = ticket insert in
+  let t, e = complete t insert (Failed (Persistence_failed "local persistence uncertain")) in
+  Alcotest.(check int) "failed insert issues no immediate duplicate" 0 (List.length e);
+  Alcotest.(check bool) "failed insert retains retry, not commit" true
+    (U.retry_pending t && not (U.local_committed t));
+  let t, restore_effects = step t (Restore intent) in
+  Alcotest.(check int) "restore on failed task is a no-op" 0 (List.length restore_effects);
+  let retried, retry_effects = step t Retry in
+  Alcotest.(check bool) "retried insert is active" false (U.retry_pending retried);
+  Alcotest.(check bool) "retry resumes the same precommit insert" true
+    (match one retry_effects with
+     | U.Apply_local (next_ticket, next_intent) ->
+       next_ticket.U.operation = original_ticket.U.operation
+       && next_ticket.scope = original_ticket.scope
+       && I.Pure_codec.encode next_intent = I.Pure_codec.encode intent
+     | _ -> false)
+;;
 
 let duplicate () =
   let t, put = to_put () in
@@ -364,6 +404,7 @@ let duplicate () =
   let expected = one e in
   let t, e = complete t put Put_succeeded in
   Alcotest.(check int) "duplicate completion does not persist twice" 0 (List.length e);
+  Alcotest.(check bool) "stale success keeps local commit" true (U.local_committed t);
   let _, e = persisted t expected in
   Alcotest.(check int) "original persistence still completes" 1 (List.length e)
 ;;
@@ -381,6 +422,7 @@ let paused_recovery () =
   let t, effects = step (initial ~available:false) (Restore saved) in
   let t, effects = complete t (one effects) (Inspected Local_present) in
   Alcotest.(check int) "offline restore does not PUT" 0 (List.length effects);
+  Alcotest.(check bool) "paused offline work is not retryable" true (U.local_committed t && not (U.retry_pending t));
   phase t Uploading;
   let t, effects = step t Retry in
   Alcotest.(check int) "retry cannot bypass pause" 0 (List.length effects);
@@ -460,6 +502,16 @@ let pause_during_checkpoint () =
      | _ -> false)
 ;;
 
+let committed_checkpoint_cancel () =
+  let t, save = started () in
+  let t, e = persisted t save in
+  let t, e = complete t (one e) Local_applied in
+  let t, _ = complete t (one e) (Failed (Persistence_failed "checkpoint")) in
+  Alcotest.(check bool) "failed commit checkpoint stays committed" true (U.local_committed t && U.retry_pending t);
+  let t, _ = step t Cancel in
+  Alcotest.(check bool) "cancel keeps commit and clears retry" true (U.local_committed t && not (U.retry_pending t))
+;;
+
 let generated_traces () =
   let trace (available, seed) =
     let rand = Random.State.make [| seed |] in
@@ -506,11 +558,13 @@ let () =
           ; "prepared recovery", recover_prepared
           ; "cancel fences", cancel_fences
           ; "persistence failure", failures
+          ; "failed insert retry resumes", failed_insert_retry_resumes_same_work
           ; "duplicate completion", duplicate
           ; "deleted entity recovery", cancellation_recovery
           ; "paused recovery", paused_recovery
           ; "pause active PUT", pause_inflight
           ; "pause during checkpoint", pause_during_checkpoint
+          ; "commit checkpoint cancel", committed_checkpoint_cancel
           ; "generated upload traces", generated_traces
           ] )
     ]

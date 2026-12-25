@@ -148,6 +148,10 @@ let step_host t event =
   t.host_handoff <- next;
   effects
 
+let upload_local_committed t ~(scope : Sync.graph_scope) operation =
+  Pure_reducer.upload_local_committed !(t.state) scope operation
+;;
+
 let dispatch t event =
   let refused_deletion=ref None in
   let before = !(t.state) in
@@ -611,7 +615,7 @@ type import_receipt =
   ; preview : (string * string) option
   }
 
-let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation request =
+let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation (request : Logseq_db_types.Asset_import.t) =
   let authorized=current in
   let context=match scope with None->Pure_reducer.import_context !(t.state) ~graph_generation
     |Some (scope:Sync.graph_scope) when scope.graph_generation=graph_generation->Pure_reducer.import_context_for_scope !(t.state) scope
@@ -648,11 +652,20 @@ let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation request =
              ~dimensions:None
            |> Result.get_ok
          in
+         let operation = intent.Logseq_db_types.Asset_upload_intent.operation_id in
          dispatch
            t
            (Pure_reducer.Upload_requested_for_scope
-              (context.scope, intent.Logseq_db_types.Asset_upload_intent.operation_id,
+              (context.scope, operation,
                 Logseq_db_worker_pure_reducer.Asset_upload.Restore intent));
+         (* Retry only retained failed work in canonical upload state. *)
+         if Pure_reducer.upload_retry_pending !(t.state) context.scope operation
+         then
+           dispatch
+             t
+             (Pure_reducer.Upload_requested_for_scope
+                (context.scope, operation,
+                  Logseq_db_worker_pure_reducer.Asset_upload.Retry));
          Ok { operation = intent.operation_id
          ; graph_generation
          ; scope = context.scope

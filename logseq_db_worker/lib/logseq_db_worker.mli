@@ -102,6 +102,14 @@ val import_asset
   -> Logseq_db_types.Asset_import.t
   -> (import_receipt, string) result
 
+(** Actual local commit fact for [operation]: local insertion or inspection of
+    locally present content. Survives checkpoint failure and cancellation. *)
+val upload_local_committed
+  :  t
+  -> scope:Logseq_sync_pure_reducer.Core.graph_scope
+  -> Logseq_db_types.Graph_types.Uuid.t
+  -> bool
+
 val retain_imported_file
   :  t
   -> scope:Logseq_sync_pure_reducer.Core.graph_scope

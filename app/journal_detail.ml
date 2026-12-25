@@ -195,6 +195,7 @@ let retain_composer (t : t) =
 
 let complete_retained_composer draft ~child ~parent =
   if matching_child draft.draft_pending ~root_id:draft.draft_parent ~child ~parent
+     || matching_asset_capture draft.draft_capture ~root_id:draft.draft_parent ~child ~parent
   then Option.map(fun capture->{draft with draft_capture=capture;draft_mode=Reading;
     draft_pending=None;draft_error=None;draft_projection=None})
       (Journal_capture.finish_submission draft.draft_capture)
@@ -205,7 +206,41 @@ let lock_retained_attempt draft ~message =
   match draft.draft_pending with
   | Some (Journal_graph_request.Create_child _) ->
     { draft with draft_capture = (Journal_capture.step draft.draft_capture (Fail message)).next }
+  | _ when Option.is_some (Journal_capture.asset_import draft.draft_capture) ->
+    { draft with draft_capture = (Journal_capture.step draft.draft_capture (Fail message)).next }
   | _ -> draft
+;;
+
+let fail_retained_asset draft ~operation ~message ~definitive =
+  let capture =
+    (Journal_capture.step draft.draft_capture
+       (Asset_failed { operation; message; definitive })).next
+  in
+  if capture == draft.draft_capture
+  then draft
+  else { draft with draft_capture = capture; draft_mode = Failed message
+       ; draft_error = Some message }
+;;
+
+let complete_retained_asset draft ~asset =
+  match Journal_capture.asset_import draft.draft_capture with
+  | Some import
+    when String.equal
+           (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+           asset
+         && (draft.draft_mode = Saving_child
+             || match draft.draft_mode with Failed _ -> true | _ -> false) ->
+    Option.map
+      (fun capture ->
+         { draft with
+           draft_capture = capture
+         ; draft_mode = Reading
+         ; draft_pending = None
+         ; draft_error = None
+         ; draft_projection = None
+         })
+      (Journal_capture.finish_submission draft.draft_capture)
+  | _ -> Some draft
 ;;
 
 let fail_retained_composer draft ~block_id ~message =
@@ -360,6 +395,7 @@ let retained_attachment_imports draft ~child ~parent =
 
 let retained_attachments draft = Journal_capture.pending_attachments draft.draft_capture
 let retained_capture draft = draft.draft_capture
+let retained_asset_import draft = Journal_capture.asset_import draft.draft_capture
 let retained_saving draft = draft.draft_mode = Saving_child
 
 let map_retained_capture draft ~f =
@@ -887,6 +923,19 @@ let complete_child (t : t) ~child ~parent =
   else t
 ;;
 
+let complete_asset_capture (t : t) =
+  match t.child_capture with
+  | None -> t
+  | Some capture ->
+    (match Journal_capture.asset_import capture with
+     | None -> t
+     | Some import ->
+       let asset = Logseq_db_types.Graph_types.Uuid.to_string import.asset in
+       (match Blocks.find_opt asset t.blocks with
+        | Some child -> complete_child t ~child ~parent:(root t)
+        | None -> t))
+;;
+
 let row_key = function
   | Block { block; _ } -> "block:" ^ Journal_model.id block
   | More { parent_id; _ } -> "more:" ^ parent_id
@@ -934,32 +983,20 @@ let step (t : t) = function
      | None -> no_effect t)
   | Admit_asset_child -> start_asset_child t
   | Asset_committed asset ->
-    (match t.child_capture with
-     | Some capture ->
-       (match Journal_capture.asset_import capture with
-        | Some import
-          when String.equal
-                 (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
-                 asset
-               && (t.mode = Saving_child || match t.mode with Failed _ -> true | _ -> false) ->
-          let next_capture = Journal_capture.finish_submission capture in
-          no_effect
-            { t with
-              mode = Reading
-            ; pending = None
-            ; child_capture = next_capture
-            ; child_error = None
-            ; composer_revision = Int64.succ t.composer_revision
-            ; session_number =
-                Int64.succ
-                  (ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
-            ; reveal_id = Some asset
-            ; reveal_token = Some (Int64.succ t.scroll_revision)
-            ; reveal_outcome = None
-            ; scroll_revision = Int64.succ t.scroll_revision
-            }
-        | _ -> no_effect t)
-     | None -> no_effect t)
+    let matched =
+      Option.exists
+        (fun capture ->
+           match Journal_capture.asset_import capture with
+           | Some import ->
+             String.equal
+               (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+               asset
+             && (t.mode = Saving_child
+                 || match t.mode with Failed _ -> true | _ -> false)
+           | None -> false)
+        t.child_capture
+    in
+    no_effect (if matched then complete_asset_capture t else t)
   | Edit_child_source source -> no_effect (replace_child_source t source)
   | Edit_child edit -> no_effect (accept_child_edit t edit)
   | Set_child_task task_state -> no_effect (choose_child_task t task_state)
@@ -968,10 +1005,22 @@ let step (t : t) = function
   | Child_created { child; parent } -> no_effect (complete_child t ~child ~parent)
   | Admit_child admission -> start_child t admission
   | Retry_child ->
-    (match t.mode, t.pending with
-     | Failed _, Some request ->
+    (match t.mode, t.pending, t.child_capture with
+     | Failed _, Some request, _ ->
        { next = { t with mode = Saving_child; child_error = None }; effects = [request] }
-     | _ -> no_effect t)
+     | Failed _, None, Some capture ->
+       (match Journal_capture.retry_attempt capture with
+        | next_capture, Some (Journal_capture.Retry_asset _) ->
+          { next =
+              { t with
+                mode = Saving_child
+              ; child_error = None
+              ; child_capture = Some next_capture
+              }
+          ; effects = []
+          }
+        | _ -> no_effect t)
+     | Failed _, None, None | Reading, _, _ | Saving_child, _, _ -> no_effect t)
   | Reuse_child_draft ->
     if not (can_reuse_child_draft t)
     then no_effect t
@@ -1123,10 +1172,29 @@ let await_retained_confirmation draft ~block_id ~message =
       draft_capture=(Journal_capture.step draft.draft_capture Await_confirmation).next}
 ;;
 
-let retry (t : t) =
-  let { next; effects } = step t Retry_child in
-  next, List.nth_opt effects 0
+type retry =
+  | Retry_request of Journal_graph_request.t
+  | Retry_import of Logseq_db_types.Asset_import.t
+
+let can_retry (t : t) =
+  match t.mode with
+  | Failed _ ->
+    Option.is_some t.pending
+    || Option.exists (fun capture -> Option.is_some (Journal_capture.asset_import capture)) t.child_capture
+  | Reading | Saving_child -> false
 ;;
+
+let retry_attempt (t : t) =
+  let { next; effects } = step t Retry_child in
+  match List.nth_opt effects 0 with
+  | Some request -> next, Some (Retry_request request)
+  | None ->
+    (match t.mode, next.mode, t.child_capture, next.child_capture with
+     | Failed _, Saving_child, Some _, Some after ->
+       (match Journal_capture.asset_import after with
+        | Some import -> next, Some (Retry_import import)
+        | None -> next, None)
+     | _ -> next, None)
 
 let admit_asset_child t =
   let { next; effects } = step t Admit_asset_child in
@@ -1135,9 +1203,17 @@ let admit_asset_child t =
 
 let apply_block (t : t) block =
   let id = Journal_model.id block in
-  if Blocks.mem id t.blocks
-  then invalidate_rows { t with blocks = Blocks.add id block t.blocks }
-  else t
+  let t =
+    if Blocks.mem id t.blocks
+    then invalidate_rows { t with blocks = Blocks.add id block t.blocks }
+    else t
+  in
+  match t.child_capture with
+  | Some capture
+    when matching_asset_capture capture ~root_id:t.root_id ~child:block
+           ~parent:(root t) ->
+    complete_child t ~child:block ~parent:(root t)
+  | _ -> t
 ;;
 
 let reconcile_children (t : t) (detail : Journal_graph_projection.detail) =
@@ -1184,7 +1260,8 @@ let reconcile_children (t : t) (detail : Journal_graph_projection.detail) =
             ; error = None
             }
             t.branches
-      })
+      }
+    |> complete_asset_capture)
 ;;
 
 let cancel_initial_reads (t : t) =
@@ -1280,11 +1357,27 @@ let restore_composer (t : t) draft =
       ; pending = draft.draft_pending
       ; child_error = draft.draft_error
       } in
-    match draft.draft_projection,draft.draft_pending with
-    | Some(child,parent),Some(Journal_graph_request.Create_child command)->
-      let next=preview_child_created restored ~command ~child ~parent ~error:draft.draft_error in
-      {next with mode=draft.draft_mode}
-    | _->restored)
+    let restored =
+      match draft.draft_projection,draft.draft_pending with
+      | Some(child,parent),Some(Journal_graph_request.Create_child command)->
+        let next=preview_child_created restored ~command ~child ~parent ~error:draft.draft_error in
+        {next with mode=draft.draft_mode}
+      | _->restored
+    in
+    match restored.child_capture with
+    | Some capture ->
+      (match Journal_capture.asset_import capture with
+       | Some import ->
+         let asset_id =
+           Logseq_db_types.Graph_types.Uuid.to_string import.asset
+         in
+         (match Blocks.find_opt asset_id restored.blocks with
+          | Some child ->
+            (step restored
+               (Child_created { child; parent = root restored })).next
+          | None -> restored)
+       | None -> restored)
+    | None -> restored)
 ;;
 
 let remove_block (t : t) ~block_id =
@@ -1420,9 +1513,6 @@ struct
 
   let can_admit t =
     t.mode = Reading && Option.exists Journal_capture.can_save t.child_capture
-
-  let can_retry t =
-    match t.mode with Failed _ -> Option.is_some t.pending | Reading | Saving_child -> false
 
   let precond t = function
     | Load_next -> Option.is_some (next_automatic_load t)
@@ -1706,14 +1796,20 @@ struct
   let postcond t event { next; effects } =
     let unchanged = next == t && effects = [] in
     t.root_id = next.root_id
-    && (match event with Child_created _ -> true | _ -> t.session_number = next.session_number)
+    && (match event with
+        | Child_created _ | Asset_committed _ -> true
+        | _ -> t.session_number = next.session_number)
     && (match event with Observe_visible_range _ -> true | _ -> t.visible_range = next.visible_range)
     && (match event with Observe_bottom _ -> true | _ -> t.at_bottom = next.at_bottom)
     && (match event with Request_bottom -> true | _ -> t.bottom_scroll = next.bottom_scroll)
-    && (match event with Request_bottom | Child_created _ -> true | _ -> t.scroll_revision = next.scroll_revision)
-    && (match event with Child_created _ -> true | _ -> t.reveal_token = next.reveal_token)
     && (match event with
-        | Toggle_bot_reply _ | Child_created _ -> true
+        | Request_bottom | Child_created _ | Asset_committed _ -> true
+        | _ -> t.scroll_revision = next.scroll_revision)
+    && (match event with
+        | Child_created _ | Asset_committed _ -> true
+        | _ -> t.reveal_token = next.reveal_token)
+    && (match event with
+        | Toggle_bot_reply _ | Child_created _ | Asset_committed _ -> true
         | _ -> t.bot_reply_expansions == next.bot_reply_expansions)
     && (match event with
         | Observe_visible_range (first, last) ->
@@ -1857,22 +1953,31 @@ struct
                  | None -> false)
               t.child_capture
           in
-          if matched
-          then
-            effects = []
-            && next.mode = Reading
-            && next.pending = None
-            && next.child_error = None
-            && next.composer_revision = Int64.succ t.composer_revision
-            && next.reveal_id = Some asset
-            && other_branches_unchanged t next t.root_id
-          else unchanged
+          if not matched
+          then unchanged
+          else
+            (match find_block t ~block_id:asset with
+             | Some child ->
+               effects = [] && check_completion t next ~child ~parent:(root t)
+             | None -> unchanged)
         | Retry_child ->
-          (match t.pending with
-           | Some request when can_retry t ->
+          (match t.pending, t.child_capture with
+           | Some request, _ when can_retry t ->
              effects = [request] && next.pending = t.pending
              && next.mode = Saving_child && next.child_error = None
              && next.child_capture == t.child_capture && same_outline t next
+           | None, Some capture when can_retry t ->
+             effects = []
+             && next.pending = None
+             && next.mode = Saving_child
+             && next.child_error = None
+             && Option.exists
+                  (fun frozen ->
+                     Journal_capture.phase frozen = Journal_capture.Saving
+                     && Journal_capture.asset_import frozen
+                        = Journal_capture.asset_import capture)
+                  next.child_capture
+             && same_outline t next
            | _ -> unchanged)
         | Reuse_child_draft ->
           if can_reuse_child_draft t
@@ -2016,6 +2121,18 @@ struct
           |> Result.to_option
         in
         [ return
+            (Asset_failed
+               { operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation
+               ; message = "Generated asset failure"
+               ; definitive = false
+               })
+        ; return
+            (Asset_failed
+               { operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation
+               ; message = "Generated asset rejection"
+               ; definitive = true
+               })
+        ; return
             (Asset_committed
                (Logseq_db_types.Graph_types.Uuid.to_string import.asset))
         ]
@@ -2023,6 +2140,7 @@ struct
             (fun child ->
                Option.map (fun child -> return (Child_created { child; parent = root t })) child)
             [ asset ]
+      | Failed _, Some _ when can_retry t -> [ return Retry_child ]
       | _ -> []
     in
     let composer =

@@ -46,6 +46,34 @@ let staged_title (staged : staged) = staged.title
 let staged_type (staged : staged) = staged.file_type
 let staged_source_identity (staged : staged) = staged.source_identity
 
+let maximum_staged_bytes = 209715200L
+
+(* Validate the owned staged temp file before the first dispatch. Only a
+   definite absence or an out-of-bounds regular-file size is rejected; any
+   other stat failure is uncertain and must not turn into a rejection. *)
+let staged_preflight (staged : staged) =
+  try
+    let stat = Unix.stat staged.source_file in
+    match stat.Unix.st_kind with
+    | Unix.S_REG
+      when Int64.of_int stat.st_size < 0L
+           || Int64.of_int stat.st_size > maximum_staged_bytes ->
+      Error "Attachment file is too large. Choose a file up to 200 MB."
+    | Unix.S_REG -> Ok ()
+    | _ ->
+      Error "Attachment file is no longer available. Attach the file again or remove it."
+  with
+  | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+    Error "Attachment file is no longer available. Attach the file again or remove it."
+  | Unix.Unix_error _ | Sys_error _ -> Ok ()
+;;
+
+let staged_source_present (staged : staged) =
+  try (Unix.stat staged.source_file).Unix.st_kind = Unix.S_REG
+  with
+  | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> false
+  | Unix.Unix_error _ | Sys_error _ -> true
+
 module Json = struct
   type request = { id : int; source : string option [@default None]; staged : bool option [@default None]; maxSelections : int option [@default None] }
   [@@deriving yojson]

@@ -23,6 +23,7 @@ type t =
   ; local_mutation : Graph_types.Uuid.t
   ; metadata_mutation : Graph_types.Uuid.t
   ; journal_day : int option
+  ; journal_title : string option
   ; phase : phase
   ; revision : int
   }
@@ -47,6 +48,7 @@ module Config = struct
     ; local_mutation : Graph_types.Uuid.t
     ; metadata_mutation : Graph_types.Uuid.t
     ; journal_day : int option
+    ; journal_title : string option
     }
 end
 
@@ -82,6 +84,7 @@ module Machine = struct
         ; local_mutation
         ; metadata_mutation
         ; journal_day
+        ; journal_title
         } : config)
     =
     if
@@ -99,14 +102,17 @@ module Machine = struct
       || staged_file = ".."
       || replace_reference = Some asset
       || Graph_types.Uuid.equal local_mutation metadata_mutation
-      || (match journal_day with
-          | None -> false
-          | Some day ->
+      || (match journal_day, journal_title with
+          | None, None -> false
+          | Some day, Some title ->
             replace_reference <> None
             || (not (Journal_title.valid_journal_day day))
             || (match Journal_title.journal_page_anchor ~day with
                 | Some anchor -> not (Graph_types.Uuid.equal anchor target)
-                | None -> true))
+                | None -> true)
+            || (not (String.is_valid_utf_8 title))
+            || String.contains title '\000'
+          | None, Some _ | Some _, None -> true)
     then Error "Invalid asset upload intent"
     else
       Ok
@@ -124,6 +130,7 @@ module Machine = struct
         ; local_mutation
         ; metadata_mutation
         ; journal_day
+        ; journal_title
         ; phase = Prepared
         ; revision = 0
         }
@@ -201,6 +208,7 @@ let prepare
       ~local_mutation
       ~metadata_mutation
       ~journal_day
+      ~journal_title
   =
   initial
     { operation_id
@@ -217,6 +225,7 @@ let prepare
     ; local_mutation
     ; metadata_mutation
     ; journal_day
+    ; journal_title
     }
 ;;
 
@@ -321,6 +330,7 @@ type checkpoint =
   ; local_mutation : Uuid.t
   ; metadata_mutation : Uuid.t
   ; journal_day : int option
+  ; journal_title : string option
   ; phase : phase
   ; revision : int
   }
@@ -343,6 +353,7 @@ let encode (i : Intent.t) =
     ; local_mutation = i.local_mutation
     ; metadata_mutation = i.metadata_mutation
     ; journal_day = i.journal_day
+    ; journal_title = i.journal_title
     ; phase = i.phase
     ; revision = i.revision
     }
@@ -356,8 +367,8 @@ let decode payload =
     else
       let json = Yojson.Safe.from_string payload in
       let () = match json with
-        | `Assoc fields when List.mem_assoc "journal_day" fields -> ()
-        | _ -> raise (Failure "missing journal_day")
+        | `Assoc fields when List.mem_assoc "journal_day" fields && List.mem_assoc "journal_title" fields -> ()
+        | _ -> raise (Failure "missing journal_day or journal_title")
       in
       let* value =
         Json_codec.decode
@@ -395,6 +406,7 @@ let decode payload =
             ~local_mutation:value.local_mutation
             ~metadata_mutation:value.metadata_mutation
             ~journal_day:value.journal_day
+            ~journal_title:value.journal_title
           |> Result.map_error (fun _ -> "Upload checkpoint intent is invalid")
         in
         Intent.restore prepared ~phase:value.phase ~revision:value.revision

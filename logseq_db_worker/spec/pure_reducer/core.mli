@@ -203,6 +203,21 @@ val asset_scope_current : state -> Logseq_sync_pure_reducer.Core.graph_scope -> 
 val upload_ticket_current : state -> Asset_upload.ticket -> bool
 val upload_recovery_current : state -> upload_recovery_ticket -> bool
 
+(** Whether [operation] in [scope] reached local commit, including after a
+    checkpoint failure or cancellation. *)
+val upload_local_committed
+  :  state
+  -> Logseq_sync_pure_reducer.Core.graph_scope
+  -> Logseq_db_types.Graph_types.Uuid.t
+  -> bool
+
+(** Whether [operation] in [scope] has retained failed work for Retry. *)
+val upload_retry_pending
+  :  state
+  -> Logseq_sync_pure_reducer.Core.graph_scope
+  -> Logseq_db_types.Graph_types.Uuid.t
+  -> bool
+
 val import_context
   :  state
   -> graph_generation:int

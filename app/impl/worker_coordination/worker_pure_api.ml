@@ -183,6 +183,7 @@ type import_input_recovery={inputs:recovered_import_input Rrbvec.t;continuation:
 
 type import_progress =
   | Import_rejected of error
+  | Import_failed of error
   | Import_unknown
   | Imported of imported
 

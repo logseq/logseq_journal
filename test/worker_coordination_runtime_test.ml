@@ -367,12 +367,12 @@ let with_client_sessions ?epoch_ms ?favorites ?assets ?statuses ?change_max_item
       current := Some client;
       client
     in
-    Fun.protect ~finally:stop (fun () -> f start))
+    Fun.protect ~finally:stop (fun () -> f start stop config))
 ;;
 
 let with_client ?epoch_ms ?favorites ?assets ?statuses ?change_max_items ?prepare f =
   with_client_sessions ?epoch_ms ?favorites ?assets ?statuses ?change_max_items ?prepare
-    (fun start -> f (start ()))
+    (fun start _stop _config -> f (start ()))
 ;;
 
 let with_client_output_wait ?epoch_ms ?prepare ?change_max_items f =
@@ -3746,7 +3746,7 @@ let test_revoked_hidden_lease_blocks_unregister_ack () =
 ;;
 
 let test_prepared_import_survives_worker_lifetime () =
-  with_client_sessions (fun start ->
+  with_client_sessions (fun start _stop _config ->
     let source_file=Filename.temp_file "journal-restarted-import-synthetic-" ".png" in
     Fun.protect ~finally:(fun()->if Sys.file_exists source_file then Sys.remove source_file)(fun()->
       Out_channel.with_open_bin source_file(fun output->output_string output "file");
@@ -4719,10 +4719,288 @@ let test_physical_outbox_failure_carries_unknown_reason () =
       | _ -> false) "same immutable intent did not recover after physical fault removal")
 ;;
 
+
+(* Regression: a single-asset journal upload freezes its original page title with
+   the durable upload intent before local append. The title survives later
+   authoritative journal-format changes through upload, inspection, retry and restart. *)
+let write_journal_title_format support ~cursor format =
+  let module D=Logseq_overlay_db.Database in
+  let module J=Transit_core.Json in
+  Eio_main.run(fun _->Eio.Switch.run(fun sw->
+    let inspection=D.inspect_mirror ~application_support_directory:support ~graph_id:Test_support.graph_uuid |> Result.get_ok in
+    let database=D.open_ ~sw (Test_support.dependencies ~behavior:"journal title format fixture") inspection ~graph_name:"journal title format fixture" |> Result.get_ok in
+    Fun.protect ~finally:(fun()->ignore(D.close database))(fun()->
+      Test_support.apply_test_transaction database ~cursor
+        [Test_support.status_add (J.Keyword "logseq.class/Journal")
+           "logseq.property.journal/title-format" (J.String format)])))
+
+let read_journal_asset_projection support ~asset ~page =
+  let module D=Logseq_overlay_db.Database in
+  let module Ty=Logseq_overlay_db.Types in
+  Eio_main.run(fun _->Eio.Switch.run(fun sw->
+    let inspection=D.inspect_mirror ~application_support_directory:support ~graph_id:Test_support.graph_uuid |> Result.get_ok in
+    let database=D.open_ ~sw (Test_support.dependencies ~behavior:"journal title format fixture") inspection ~graph_name:"journal title format probe" |> Result.get_ok in
+    Fun.protect ~finally:(fun()->ignore(D.close database))(fun()->
+      let snapshot=D.current_snapshot database |> Result.get_ok in
+      Fun.protect ~finally:(fun()->D.release_snapshot snapshot)(fun()->
+        let info=D.graph_info snapshot |> Result.get_ok in
+        let asset_title=match D.get_outline_blocks snapshot [asset] |> Result.get_ok with
+          | [Ty.Present_block{value;_}]->Some value.block.title | _->None in
+        let page_title=match D.get_pages snapshot [page] |> Result.get_ok with
+          | [Ty.Present_page{value;_}]->Some value.page.title | _->None in
+        let sync=D.inspect_sync database |> Result.get_ok in
+        let submissions=List.map(fun (s:Ty.submission_descriptor)->
+          (Logseq_db_types.Graph_types.Uuid.to_string s.mutation_id,
+           Ty.Mutation_fingerprint.to_string s.fingerprint))(Ty.sync_view_submissions sync) in
+        (info.journal_title_format,asset_title,page_title,submissions)))))
+
+let journal_contains text part =
+  let n=String.length text and m=String.length part in
+  let rec loop i = i+m<=n && (String.sub text i m=part || loop(i+1)) in
+  loop 0
+
+type probe_request = { request : 'a. 'a W.request -> 'a W.reply }
+
+let start_probe ~start ~context ~timeout_message ~request_id =
+  let client=start() in
+  let replies=Hashtbl.create 16 and baseline=ref None in
+  let statuses=ref [] and diagnostics=ref [] in
+  Mailbox.on_event client (fun event->
+    match event with
+    | Mailbox.Response{request_id;outcome;_}->Hashtbl.replace replies request_id outcome
+    | Mailbox.Push push->
+      (match push.payload with
+       | Service.Coordination_updates updates->
+         List.iter(function Service.Coordination_snapshot value->remember_baseline baseline value|_->()) updates
+       | Service.Asset_notice _ | Service.Asset_notices _->
+         List.iter(fun (_,notice)->match notice with
+           | Service.Upload_status{operation;_}->statuses:=(operation,notice)::!statuses
+           | _->())(Service.asset_notices push.payload)
+       | Service.Client_state_changed state->
+         List.iter(fun (group:Service.diagnostic_group)->
+           List.iter(fun (key,value)->diagnostics:=(key,value)::!diagnostics) group.entries)
+           state.diagnostics.groups
+       | _->())
+    | _->());
+  let wait label predicate=
+    let deadline=Unix.gettimeofday()+.8. in
+    while not(predicate()) && Unix.gettimeofday()<deadline do
+      Mailbox.Private.deliver client ~max_events:64;Thread.delay 0.001 done;
+    require (predicate()) (timeout_message label)
+  in
+  let call request=
+    let id=match Mailbox.send client request with Accepted id->id|_->failwith(context^" admission") in
+    wait "reply" (fun()->Hashtbl.mem replies id);Hashtbl.find replies id in
+  ignore(call(Service.Client_command(Restore_local_account{user_id="user-1"})));
+  let issuer=Worker_effect_authority.issuer ~managed_origin:"https://api.logseq.io" ~user_id:"user-1"
+      ~runtime_epoch:(Mailbox.runtime_epoch client) ~worker_generation:(Mailbox.worker_generation client) |> Result.get_ok in
+  let module I=(val issuer:Worker_effect_authority.ISSUER) in
+  (match call(I.bootstrap_request() |> Result.get_ok) with
+   |Completed(Service.Coordination_registered value)->remember_baseline baseline value
+   |_->failwith(context^" bootstrap failed"));
+  wait "graph open" (fun()->Option.exists(fun value->List.exists(fun((scope:Sync.graph_scope),graph)->
+    scope.graph_id=Test_support.graph_uuid
+    && graph.Logseq_db_worker.phase=Graph_open)value.Service.baseline.state.residents)!baseline);
+  let projection=match I.bootstrap(Service.Coordination_registered(Option.get !baseline)) with
+    |Ok(W.Ready value)->value|_->failwith(context^" baseline invalid") in
+  let session=(List.find(fun resident->W.graph_id resident.W.session=Test_support.graph_uuid)(W.residents projection)).session in
+  let sequence=ref 0 in
+  let request : type a. a W.request -> a W.reply = fun operation->
+    incr sequence;
+    let request_id=W.request_id(uuid(request_id !sequence)) in
+    let raw=I.request session ~request_id operation |> Result.get_ok in
+    match call raw with
+    |Completed response->I.reply session ~request_id operation response |> Result.get_ok
+    |Failed message->failwith(context^" request failed: "^message)
+    |_->failwith(context^" request interrupted") in
+  let budget=W.read_budget session ~maximum_items:8 ~maximum_bytes:65536 |> Result.get_ok in
+  statuses,diagnostics,wait,call,{request},session,budget
+;;
+
+let test_asset_journal_title_format_recovery ~change_format () =
+  let role = if change_format then "changed" else "control" in
+  let initial_format="yyyy-MM-dd" and changed_format="EEEE, MMM do, yyyy" and day=20260809 in
+  let source:Logseq_db_types.Asset_import.t=
+    {operation=uuid "9e000000-0000-4000-8000-000000000001";
+     asset=uuid "9e000000-0000-4000-8000-000000000002";
+     target=(match Logseq_db_types.Journal_title.journal_page_anchor ~day with Some value->value|None->failwith "invalid synthetic journal day");
+     replace_reference=None;
+     local_mutation=uuid "9e000000-0000-4000-8000-000000000003";
+     metadata_mutation=uuid "9e000000-0000-4000-8000-000000000004";
+     source_file=(let path=Filename.temp_file "journal-title-format-" ".png" in
+       Out_channel.with_open_bin path(fun output->output_string output "synthetic title format attachment bytes");
+       path);
+     title="Synthetic journal attachment";file_type="png";journal_day=Some day}
+  in
+  let old_title=Option.get(Logseq_db_types.Journal_title.for_journal_day ~pattern:(Some initial_format) day) in
+  let expected_format=if change_format then changed_format else initial_format in
+  Fun.protect ~finally:(fun()->if Sys.file_exists source.source_file then Sys.remove source.source_file)(fun()->
+    with_client_sessions ~prepare:(fun support->write_journal_title_format support ~cursor:1 initial_format)
+      (fun start stop config ->
+        let support=config.Logseq_db_worker.Config.application_support_directory in
+        let startup tag =
+          let statuses,diagnostics,wait,call,probe,session,budget=
+            start_probe ~start ~context:"probe"
+              ~timeout_message:(fun label->Printf.sprintf "%s role=%s phase=%s timeout" label role tag)
+              ~request_id:(fun sequence->
+                let base=if tag="before" then 1000 else 2000 in
+                Printf.sprintf "9e000000-0000-4000-8000-%012d" (base + sequence)) in
+          let request : type a. a W.request -> a W.reply = fun operation->probe.request operation in
+          let graph_info()=match request(W.Query(budget,W.Graph_info)) with
+            | W.Answered(Ok value)->value|_->failwith "probe graph info failed" in
+          let summary()=match request(W.Query(budget,W.Block_summary{block=source.asset;after=None})) with
+            | W.Answered(Ok value)->value|_->failwith "probe block summary failed" in
+          let import source =
+            let intent=W.asset_import_intent session source |> Result.get_ok in
+            match request(W.Import intent) with
+            | W.Answered(Ok(W.Imported value))->value
+            | W.Answered(Error(W.Service_failed message))->failwith("probe import failed: "^message)
+            | _->failwith "probe import did not settle"
+          in
+          let release preview =
+            Option.iter(fun lease->match request(W.Release_file lease) with
+              | W.Answered(Ok())->()|_->failwith "probe preview release failed") (W.import_preview preview)
+          in
+          (statuses,diagnostics,wait,call,graph_info,summary,import,release)
+        in
+          let committed (operation,notice)=
+            operation=source.operation && match notice with
+            | Service.Upload_status{local_committed;_}->local_committed|_->false in
+          let (statuses1,_,wait1,call1,graph_info1,summary1,import1,release1) = startup "before" in
+          let imported=import1 source in release1 imported;
+          wait1 "first local commit" (fun()->List.exists committed !statuses1);
+          let info_before=graph_info1() and summary_before=summary1() in
+          let asset_before,page_before=match summary_before.lookup,summary_before.page with
+            | Worker_pure_data.V2_present_block{value;_},Some(Worker_pure_data.V2_present_page{page;_})->(value.block.title,Some page.title)
+            | _->failwith "initial committed asset projection missing" in
+          require (info_before.journal_title_format=Some initial_format && asset_before=source.title && page_before=Some old_title)
+            "original committed format/asset/page title mismatch";
+          ignore(call1(Service.Client_command(Acknowledge_local_feed)));
+          stop();
+          if change_format then write_journal_title_format support ~cursor:2 changed_format;
+          let (format,stored_asset,stored_page,submissions_before)=read_journal_asset_projection support ~asset:source.asset ~page:source.target in
+          require (format=Some expected_format && stored_asset=Some source.title && stored_page=Some old_title)
+            (Printf.sprintf "role=%s stored durable title/format changed" role);
+          let (statuses2,diagnostics2,wait2,_,graph_info2,summary2,import2,release2) = startup "after" in
+          wait2 "recovery inspection" (fun()->List.exists committed !statuses2
+            || List.exists(fun(k,v)->journal_contains k "identityConflict" || journal_contains v "identityConflict") !diagnostics2);
+          let info_after=graph_info2() and summary_after=summary2() in
+          let asset_after,page_after=match summary_after.lookup,summary_after.page with
+            | Worker_pure_data.V2_present_block{value;_},Some(Worker_pure_data.V2_present_page{page;_})->(value.block.title,Some page.title)
+            | _->failwith "recovered asset projection missing" in
+          require (info_after.journal_title_format=Some expected_format) "restart saw wrong authoritative format";
+          require (asset_after=source.title && page_after=Some old_title) "restart did not retain original committed titles";
+          require (List.exists committed !statuses2)
+            (Printf.sprintf "role=%s recovery did not observe Local_present" role);
+          require (not (List.exists(fun(k,v)->journal_contains k "identityConflict" || journal_contains v "identityConflict") !diagnostics2))
+            (Printf.sprintf "role=%s recovery reported identityConflict" role);
+          let retried=import2 source in release2 retried;
+          require ((W.import_data retried).operation=source.operation && (W.import_data retried).target=source.target)
+            "retry changed original import identity";
+          require ((graph_info2()).journal_title_format=Some expected_format) "retry saw wrong authoritative format";
+          stop();
+          let (final_format,final_asset,final_page,submissions_after)=read_journal_asset_projection support ~asset:source.asset ~page:source.target in
+          require (final_format=Some expected_format && final_asset=Some source.title && final_page=Some old_title)
+            "final stored title/format changed";
+          require (submissions_after=submissions_before) "restart/retry mutated durable outbox identity"))
+;;
+
+
+(* Regression: Worker ownership of a failed upload uses the actual local commit
+   fact. Post-insert checkpoint failure writing Local_committed or Uploading must
+   keep local_committed=true; a persistence failure before local insertion keeps
+   local_committed=false. *)
+let test_upload_checkpoint_commit_ownership () =
+  let run_case ~role ~fault ~expected_committed ~expected_reason =
+    let serial = match fault with `Precommit_missing_target -> 1 | `Local_committed -> 2 | `Uploading -> 3 in
+    let source:Logseq_db_types.Asset_import.t =
+      { operation = uuid (Printf.sprintf "9e100000-0000-4000-8000-%012d" (100 + serial))
+      ; asset = uuid (Printf.sprintf "9e100000-0000-4000-8000-%012d" (200 + serial))
+      ; target = (match fault with `Precommit_missing_target -> uuid "9e100000-0000-4000-8000-000000009999" | _ -> Test_support.authoritative_block_uuid)
+      ; replace_reference = None
+      ; local_mutation = uuid (Printf.sprintf "9e100000-0000-4000-8000-%012d" (300 + serial))
+      ; metadata_mutation = uuid (Printf.sprintf "9e100000-0000-4000-8000-%012d" (400 + serial))
+      ; source_file = (let path = Filename.temp_file ("upload-commit-" ^ role ^ "-") ".png" in
+          Out_channel.with_open_bin path (fun output -> output_string output "synthetic checkpoint attachment bytes");
+          path)
+      ; title = "Synthetic checkpoint attachment"
+      ; file_type = "png"
+      ; journal_day = None
+      }
+    in
+    let prepare support =
+      match fault with
+      | `Precommit_missing_target -> ()
+      | `Local_committed ->
+        Test_support.set_asset_upload_checkpoint_rejection
+          (Filename.concat support "asset-upload-intents.sqlite") ~minimum_revision:(Some 0)
+      | `Uploading ->
+        Test_support.set_asset_upload_checkpoint_rejection
+          (Filename.concat support "asset-upload-intents.sqlite") ~minimum_revision:(Some 1)
+    in
+    Fun.protect ~finally:(fun()->if Sys.file_exists source.source_file then Sys.remove source.source_file)(fun()->
+      with_client_sessions ~prepare (fun start _stop _config ->
+        let statuses,_,wait,_,probe,session,budget=
+          start_probe ~start ~context:"upload commit"
+            ~timeout_message:(fun label->Printf.sprintf "upload commit role=%s timed out at %s" role label)
+            ~request_id:(fun sequence->
+              Printf.sprintf "9e900000-0000-4000-8000-%012d" (1000 + serial * 100 + sequence)) in
+        let request : type a. a W.request -> a W.reply = fun operation->probe.request operation in
+          let children()=match request(W.Query(budget,W.Children{parent=source.target;after=None})) with
+            | W.Answered(Ok value)->value.items
+            | W.Answered(Error(W.Service_failed message))->failwith("upload commit children query failed: "^message)
+            | W.Answered(Error error)->failwith("upload commit children query rejected role="^role^": "^match error with
+                | W.Revoked_session->"revoked" | W.Invalid_input m->"invalid "^m | W.Response_budget_exceeded->"budget"
+                | W.Stale_read m->"stale "^m | W.Resync_required m->"resync "^m | W.Host_change_in_progress->"host"
+                | W.Protocol_mismatch m->"protocol "^m | W.Db_error error->"db "^Logseq_db_worker.Error.message error
+                | W.Service_failed m->"service "^m | W.Unsupported_operation m->"unsupported "^m)
+            | W.Interrupted _->failwith "upload commit children query interrupted"
+            | _->failwith "upload commit children query failed" in
+          require (not(List.exists(fun block->W.block_uuid block=source.asset)(children())))
+            "fixture asset existed before import";
+          let intent=W.asset_import_intent session source |> Result.get_ok in
+          let imported=match request(W.Import intent) with
+            | W.Answered(Ok(W.Imported value))->value
+            | W.Answered(Error(W.Service_failed message))->failwith("upload commit import failed: "^message)
+            | _->failwith "upload commit import did not settle" in
+          let failed_notice()=List.find_map(fun(op,notice)->if op=source.operation then
+            Option.map(fun signal->notice,signal)(Service.diagnostic_asset_notice notice) else None)!statuses in
+          wait "failed upload notice" (fun()->Option.is_some(failed_notice()));
+          let (notice,signal)=Option.get(failed_notice()) in
+          let reported_committed=match notice with Service.Upload_status{local_committed;_}->local_committed|_->assert false in
+          let module Diagnostic=Logseq_db_types.Failure_diagnostic in
+          let prefix=Diagnostic.signal_prefix in
+          require (String.starts_with ~prefix signal) "failed upload lost its typed diagnostic";
+          let detail=match Diagnostic.decode(String.sub signal (String.length prefix)(String.length signal-String.length prefix)) with
+            | Some detail->detail|None->failwith "failed upload diagnostic was undecodable" in
+          require (Diagnostic.reason detail=expected_reason)
+            (Printf.sprintf "role=%s checkpoint fault reached reason=%s" role (Diagnostic.reason detail));
+          require (reported_committed=expected_committed)
+            (Printf.sprintf "role=%s reported local_committed=%b expected=%b" role reported_committed expected_committed);
+          require (List.exists(fun block->W.block_uuid block=source.asset)(children())=expected_committed)
+            (Printf.sprintf "role=%s local insertion did not match expected commit fact" role);
+          Option.iter(fun lease->match request(W.Release_file lease) with
+            | W.Answered _->()|_->failwith "upload commit preview release failed") (W.import_preview imported)))
+  in
+  run_case ~role:"precommit" ~fault:`Precommit_missing_target ~expected_committed:false ~expected_reason:"invalidContent";
+  run_case ~role:"local_committed" ~fault:`Local_committed ~expected_committed:true ~expected_reason:"persistenceFailed";
+  run_case ~role:"uploading" ~fault:`Uploading ~expected_committed:true ~expected_reason:"persistenceFailed"
+;;
+
 let () =
+  if Array.mem "--upload-commit-ownership-only" Sys.argv then (
+    test_upload_checkpoint_commit_ownership ();
+    print_endline "Upload checkpoint commit ownership regression passed"; exit 0);
+  if Array.mem "--journal-title-recovery-only" Sys.argv then (
+    test_asset_journal_title_format_recovery ~change_format:false ();
+    test_asset_journal_title_format_recovery ~change_format:true ();
+    print_endline "Journal asset title recovery paired regression passed"; exit 0);
   if Array.mem "--physical-outbox-cause-only" Sys.argv then (
     test_physical_outbox_failure_carries_unknown_reason (); exit 0);
   test_physical_outbox_failure_carries_unknown_reason ();
+  test_upload_checkpoint_commit_ownership ();
+  test_asset_journal_title_format_recovery ~change_format:false ();
+  test_asset_journal_title_format_recovery ~change_format:true ();
   if Array.mem "--typed-read-only" Sys.argv then (
     test_client_to_typed_read ();
     print_endline "Worker coordination real typed client/read passed (1 test)"; exit 0);

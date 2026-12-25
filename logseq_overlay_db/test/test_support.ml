@@ -81,6 +81,28 @@ let set_physical_outbox_rejection database_path ~enabled =
       else "DROP TRIGGER synthetic_rejection")))
 ;;
 
+let set_asset_upload_checkpoint_rejection path ~minimum_revision =
+  let db = Sqlite3.db_open path in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db))
+    (fun () ->
+       match Logseq_db_storage.Asset_upload_store.initialize_database db with
+       | Error message -> Alcotest.failf "unable to initialize upload fixture: %s" message
+       | Ok () ->
+         Sqlite3.Rc.check
+           (Sqlite3.exec db "DROP TRIGGER IF EXISTS synthetic_upload_checkpoint_rejection");
+         match minimum_revision with
+         | None -> ()
+         | Some revision ->
+           Sqlite3.Rc.check
+             (Sqlite3.exec db
+                (Printf.sprintf
+                   "CREATE TRIGGER synthetic_upload_checkpoint_rejection BEFORE UPDATE ON \
+                    asset_upload_intents WHEN OLD.revision >= %d BEGIN SELECT RAISE(ABORT, \
+                    'synthetic upload checkpoint failure'); END"
+                   revision)))
+;;
+
 let copy_storage_fixture database_path =
   let open Yojson.Safe.Util in
   let fixture_path =

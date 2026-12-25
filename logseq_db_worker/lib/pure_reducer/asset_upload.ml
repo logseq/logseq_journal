@@ -81,6 +81,7 @@ type t =
   ; cancel_requested : bool
   ; stopped : bool
   ; available : bool
+  ; committed : bool
   }
 
 type config =
@@ -108,6 +109,7 @@ let initial ({ scope; available } : config) : (t, init_error) result =
     ; cancel_requested = false
     ; stopped = false
     ; available
+    ; committed = false
     }
 ;;
 
@@ -119,10 +121,17 @@ let work_intent = function
   | Save (i, _) | Observe i | Insert i | Upload i | Publish i | Await i -> i
 ;;
 
+let committed_phase (intent : Intent.t) =
+  match intent.Intent.phase with
+  | Local_committed | Uploading | Remote_stored | Metadata_pending | Complete -> true
+  | Prepared | Cancelled -> false
+;;
+
 let issue (t : t) work =
+  let committed = t.committed || committed_phase (work_intent work) in
   match work with
   | Upload _ when not t.available ->
-    no_effects { t with pending = None; retry = Some work; last_failure = None }
+    no_effects { t with pending = None; retry = Some work; last_failure = None; committed }
   | Save _ | Observe _ | Insert _ | Upload _ | Publish _ | Await _ ->
     let intent = work_intent work in
     let ticket =
@@ -143,6 +152,7 @@ let issue (t : t) work =
         ; retry = None
         ; last_failure = None
         ; serial = ticket.id
+        ; committed
         }
     ; effects = [ instruction ]
     }
@@ -247,7 +257,12 @@ let step t event =
            && intent.revision = 0 -> issue t (Save (intent, None))
     | Restore intent
       when t.durable = None && t.pending = None && t.retry = None && belongs t intent ->
-      let t = { t with durable = Some intent } in
+      let t =
+        { t with
+          durable = Some intent
+        ; committed = t.committed || committed_phase intent
+        }
+      in
       if terminal intent then release_staging t intent else issue t (Observe intent)
     | Start _ | Restore _ -> no_effects t
     | Completed (ticket, completion) -> complete t ticket completion
@@ -283,6 +298,16 @@ let ticket_current t ticket =
   match t.pending with
   | Some (expected, _) -> expected = ticket
   | None -> false
+;;
+
+let local_committed t = t.committed
+
+let retry_pending t =
+  (not t.stopped)
+  && (not t.cancel_requested)
+  && Option.is_some t.last_failure
+  && Option.is_none t.pending
+  && Option.is_some t.retry
 ;;
 
 let status t =
@@ -597,6 +622,7 @@ module Test :
       ~local_mutation:(uuid 4)
       ~metadata_mutation:(uuid 5)
       ~journal_day:None
+      ~journal_title:None
     |> Result.to_option
   ;;
 

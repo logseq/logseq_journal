@@ -106,7 +106,15 @@ val resync : t -> unit
 val notice : t -> Worker.asset_notice -> unit
 val demand_backpressured : ?ticket:Worker.asset_demand Coordination.ticket -> t -> string -> unit
 val pump : t -> unit
-val imported : t -> current:bool -> Worker.imported -> unit
+(** Register the process-local imported preview. [preview_root] defaults to the
+    insertion parent; direct single-asset Capture passes the asset block UUID so
+    an existing Detail parent never owns the preview. *)
+val imported
+  :  t
+  -> current:bool
+  -> ?preview_root:Logseq_db_types.Graph_types.Uuid.t
+  -> Worker.imported
+  -> unit
 val idle : t -> bool
 
 (** Observe the original accepted spec query and value without a transport envelope.

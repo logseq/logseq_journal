@@ -591,14 +591,37 @@ let release_rejected_child t ~command ~message =
 ;;
 
 let has_asset_import t =
-  Owners.exists
-    (fun _ view ->
-       match view with
-       | Detail_view { detail; _ }
-       | Detail_loading_view { staged_detail = Some detail; _ } ->
-         Option.is_some (Journal_detail.asset_import detail)
-       | _ -> false)
-    t.owners
+  Drafts.exists
+    (fun _ draft ->
+       Option.is_some (Journal_detail.retained_asset_import draft.composer))
+    t.drafts
+  || Owners.exists
+       (fun _ view ->
+          match view with
+          | Detail_view { detail; _ }
+          | Detail_loading_view { staged_detail = Some detail; _ } ->
+            Option.is_some (Journal_detail.asset_import detail)
+          | _ -> false)
+       t.owners
+;;
+
+let has_pending_asset_import t =
+  let saving_import capture =
+    Option.is_some (Journal_capture.asset_import capture)
+    && Journal_capture.phase capture = Journal_capture.Saving
+  in
+  Drafts.exists
+    (fun _ draft ->
+       saving_import (Journal_detail.retained_capture draft.composer))
+    t.drafts
+  || Owners.exists
+       (fun _ view ->
+          match view with
+          | Detail_view { detail; _ }
+          | Detail_loading_view { staged_detail = Some detail; _ } ->
+            Option.exists saving_import (Journal_detail.child_capture detail)
+          | _ -> false)
+       t.owners
 ;;
 
 let apply_detail_response t ~request_generation projection =
@@ -1462,15 +1485,68 @@ let step t =
       | Some entry_id -> update_detail_at t ~entry_id detail)
   | Block_updated block -> keep (map_details t ~f:(fun detail -> Journal_detail.apply_block detail block))
   | Children_reconciled projection ->
+    let drafts =
+      Drafts.filter_map
+        (fun _ draft ->
+           if draft.block_id <> Journal_model.id projection.Journal_graph_projection.root
+           then Some draft
+           else
+             match Journal_detail.retained_asset_import draft.composer with
+             | None -> Some draft
+             | Some import ->
+               let asset_id =
+                 Logseq_db_types.Graph_types.Uuid.to_string import.asset
+               in
+               (match
+                  List.find_opt
+                    (fun (block : Journal_model.t) ->
+                       String.equal (Journal_model.id block) asset_id)
+                    projection.Journal_graph_projection.children.blocks
+                with
+                | None -> Some draft
+                | Some child ->
+                  Option.map
+                    (fun composer -> { draft with composer })
+                    (Journal_detail.complete_retained_composer draft.composer
+                       ~child
+                       ~parent:projection.Journal_graph_projection.root)))
+        t.drafts
+    in
+    let t = if drafts == t.drafts then t else { t with drafts } in
     keep
       (map_details t ~f:(fun detail ->
          Journal_detail.reconcile_children detail projection
          |> complete_observed_asset_child))
   | Asset_committed asset ->
+    let drafts =
+      Drafts.filter_map
+        (fun _ draft ->
+           match Journal_detail.retained_asset_import draft.composer with
+           | Some import
+             when String.equal
+                    (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+                    asset ->
+             Option.map
+               (fun composer -> { draft with composer })
+               (Journal_detail.complete_retained_asset draft.composer ~asset)
+           | _ -> Some draft)
+        t.drafts
+    in
+    let t = if drafts == t.drafts then t else { t with drafts } in
     keep
       (map_details t ~f:(fun detail ->
          (Journal_detail.step detail (Asset_committed asset)).next))
   | Asset_failed { operation; message; definitive } ->
+    let drafts =
+      Drafts.map
+        (fun draft ->
+           let composer =
+             Journal_detail.fail_retained_asset draft.composer ~operation ~message ~definitive
+           in
+           if composer == draft.composer then draft else { draft with composer })
+        t.drafts
+    in
+    let t = if drafts == t.drafts then t else { t with drafts } in
     keep
       (map_details t ~f:(fun detail ->
          (Journal_detail.step detail (Asset_failed { operation; message; definitive })).next))
