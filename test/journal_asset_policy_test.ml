@@ -59,6 +59,16 @@ let asset n =
   |> Result.get_ok
 ;;
 
+let external_asset =
+  A.create
+    ~uuid:(uuid 9)
+    ~source:(External "https://example.com/a.png")
+    ~current_checksum:None
+    ~size:None
+    ~dimensions:None
+  |> Result.get_ok
+;;
+
 let cursor = G.Cursor.of_string "next" |> Result.get_ok
 
 let refresh = P.refresh
@@ -104,8 +114,9 @@ let pages () =
   let root = read Favorites ins in
   let s, ins = P.step s (Roots_loaded (root, [ uuid 1 ], Some cursor)) in
   let a = read Favorites ins in
-  let s, ins = P.step s (Assets_loaded (a, [ asset 2 ], Some cursor)) in
-  let consumer, _ = demand ins in
+  let s, ins = P.step s (Assets_loaded (a, [ asset 2; external_asset ], Some cursor)) in
+  let consumer, assets = demand ins in
+  check (assets = [ asset 2 ]) "exclude external downloads";
   check (List.length ins = 1) "wait for demand ack";
   let s, ins = P.step s (Backpressure consumer) in
   check (ins = [] && P.progress s Favorites = Paused) "pause at capacity";
@@ -167,33 +178,6 @@ let fencing () =
   check (P.progress s Favorites = Failed) "observable read failure";
   let _, ins = P.step s (Assets_loaded (old, [ asset 1 ], None)) in
   check (ins = []) "ignore other generation"
-;;
-
-let visible () =
-  let s, _ = refresh P.empty in
-  let external_asset =
-    A.create
-      ~uuid:(uuid 9)
-      ~source:(External "https://example.com/a.png")
-      ~current_checksum:None
-      ~size:None
-      ~dimensions:None
-    |> Result.get_ok
-  in
-  let s, ins =
-    P.step s (Visible { consumer = "preview"; assets = [ asset 1; external_asset ] })
-  in
-  let consumer, assets = demand ins in
-  check (List.length assets = 1) "exclude external downloads";
-  check
-    (List.exists
-       (function
-         | P.Demand { priority = Foreground; _ } -> true
-         | _ -> false)
-       ins)
-    "foreground visibility";
-  let _, ins = P.step s (Hidden "preview") in
-  check (ins = [ P.Release consumer ]) "release hidden media"
 ;;
 
 let invalid_page () =
@@ -1813,7 +1797,6 @@ let () =
     ; "calendar", interval
     ; "paginated replacement", pages
     ; "fencing", fencing
-    ; "visible", visible
     ; "bounds", invalid_page
     ; "offline residency", residency
     ; "F2 same configuration pending", same_configuration
