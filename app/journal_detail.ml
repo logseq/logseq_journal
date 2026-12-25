@@ -89,7 +89,10 @@ type input_event =
   | Loaded of int64 * Journal_graph_projection.detail
   | Load_failed of int64 * bool * string
   | Append_failed of string * string
+  | Asset_failed of { operation : string; message : string; definitive : bool }
   | Admit_child of child_admission
+  | Admit_asset_child
+  | Asset_committed of string
   | Retry_child
   | Reuse_child_draft
   | Edit_child_source of string
@@ -162,6 +165,18 @@ let matching_child pending ~root_id ~child ~parent =
             && Journal_model.page_id child = root_id
             && Journal_model.parent_id child = None))
   | _ -> false
+;;
+
+let matching_asset_capture capture ~root_id ~child ~parent =
+  String.equal (Journal_model.id parent) root_id
+  && match Journal_capture.asset_import capture with
+     | Some import ->
+       String.equal (Journal_model.id child)
+         (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+       && String.equal
+            (Logseq_db_types.Graph_types.Uuid.to_string import.target)
+            root_id
+     | None -> false
 ;;
 
 let retain_composer (t : t) =
@@ -328,6 +343,10 @@ let matching_attachment_imports pending capture ~root_id ~child ~parent =
 
 let child_attachment_imports (t : t) ~child ~parent =
   matching_attachment_imports t.pending t.child_capture ~root_id:t.root_id ~child ~parent
+;;
+
+let asset_import t =
+  Option.bind t.child_capture Journal_capture.asset_import
 ;;
 
 let retained_attachment_imports draft ~child ~parent =
@@ -698,12 +717,34 @@ let fail_child_attempt (t : t) message =
   }
 ;;
 
+let start_asset_child (t : t) =
+  match t.mode, t.child_capture with
+  | Reading, Some capture when Journal_capture.can_save capture && Journal_capture.asset_only capture ->
+    (match Logseq_db_types.Graph_types.Uuid.of_string t.root_id with
+     | Error _ -> no_effect t
+     | Ok target ->
+       let capture, import = Journal_capture.admit_asset capture ~target in
+       (match import with
+        | None -> no_effect t
+        | Some _ ->
+          { next =
+              { t with
+                mode = Saving_child
+              ; pending = None
+              ; child_error = None
+              ; child_capture = Some capture
+              }
+          ; effects = []
+          }))
+  | _ -> no_effect t
+;;
+
 let start_child
       (t : t)
       { mutation_id; calendar_generation; block_id; sibling_order; creation_time }
   =
   match t.mode, t.child_capture with
-  | Reading, Some capture when Journal_capture.can_save capture ->
+  | Reading, Some capture when Journal_capture.can_save capture && not (Journal_capture.asset_only capture) ->
     let task_state = Journal_capture.task_state capture in
     let request =
       Journal_graph_request.Create_child
@@ -732,6 +773,11 @@ let start_child
   | _ -> no_effect t
 ;;
 
+let child_capture_keeps_mode t =
+  t.mode = Saving_child
+  || Option.exists Journal_capture.retry_identity_locked t.child_capture
+;;
+
 let replace_child_source (t : t) source =
   let capture =
     match t.child_capture with
@@ -739,7 +785,7 @@ let replace_child_source (t : t) source =
       Result.get_ok (Journal_capture.initial { session_number = t.session_number; source })
     | Some capture -> (Journal_capture.step capture (Replace_source source)).next
   in
-  if t.pending <> None
+  if t.pending <> None || child_capture_keeps_mode t
   then { t with child_capture = Some capture }
   else { t with child_capture = Some capture; mode = Reading; child_error = None }
 ;;
@@ -754,7 +800,7 @@ let accept_child_edit t edit =
   let capture = (Journal_capture.step initial (Native_edit edit)).next in
   if capture == initial
   then t
-  else if t.pending <> None
+  else if t.pending <> None || child_capture_keeps_mode t
   then { t with child_capture = Some capture }
   else { t with child_capture = Some capture; mode = Reading; child_error = None }
 ;;
@@ -790,6 +836,9 @@ let toggle_task (t : t) selected =
 
 let complete_child (t : t) ~child ~parent =
   if matching_child t.pending ~root_id:t.root_id ~child ~parent
+     || Option.exists
+          (fun capture -> matching_asset_capture capture ~root_id:t.root_id ~child ~parent)
+          t.child_capture
   then (
     let current = branch t t.root_id in
     let id = Journal_model.id child in
@@ -868,6 +917,49 @@ let step (t : t) = function
          })
   | Append_failed (block_id, message) ->
     no_effect (if pending_child t.pending block_id then fail_child_attempt t message else t)
+  | Asset_failed { operation; message; definitive } ->
+    (match t.child_capture with
+     | Some capture ->
+       let next =
+         (Journal_capture.step capture
+            (Asset_failed { operation; message; definitive })).next
+       in
+       if next == capture
+       then no_effect t
+       else
+         no_effect
+           { t with mode = Failed message; child_capture = Some next
+           ; child_error = Some message
+           }
+     | None -> no_effect t)
+  | Admit_asset_child -> start_asset_child t
+  | Asset_committed asset ->
+    (match t.child_capture with
+     | Some capture ->
+       (match Journal_capture.asset_import capture with
+        | Some import
+          when String.equal
+                 (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+                 asset
+               && (t.mode = Saving_child || match t.mode with Failed _ -> true | _ -> false) ->
+          let next_capture = Journal_capture.finish_submission capture in
+          no_effect
+            { t with
+              mode = Reading
+            ; pending = None
+            ; child_capture = next_capture
+            ; child_error = None
+            ; composer_revision = Int64.succ t.composer_revision
+            ; session_number =
+                Int64.succ
+                  (ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
+            ; reveal_id = Some asset
+            ; reveal_token = Some (Int64.succ t.scroll_revision)
+            ; reveal_outcome = None
+            ; scroll_revision = Int64.succ t.scroll_revision
+            }
+        | _ -> no_effect t)
+     | None -> no_effect t)
   | Edit_child_source source -> no_effect (replace_child_source t source)
   | Edit_child edit -> no_effect (accept_child_edit t edit)
   | Set_child_task task_state -> no_effect (choose_child_task t task_state)
@@ -1034,6 +1126,11 @@ let await_retained_confirmation draft ~block_id ~message =
 let retry (t : t) =
   let { next; effects } = step t Retry_child in
   next, List.nth_opt effects 0
+;;
+
+let admit_asset_child t =
+  let { next; effects } = step t Admit_asset_child in
+  next, List.nth_opt effects 0, asset_import next
 ;;
 
 let apply_block (t : t) block =
@@ -1279,7 +1376,10 @@ let show_input_event = function
   | Load_failed (generation, stale, _) ->
     Printf.sprintf "Load_failed(%Ld, stale_cursor=%b)" generation stale
   | Append_failed _ -> "Append_failed"
+  | Asset_failed _ -> "Asset_failed"
   | Admit_child _ -> "Admit_child"
+  | Admit_asset_child -> "Admit_asset_child"
+  | Asset_committed _ -> "Asset_committed"
   | Retry_child -> "Retry_child"
   | Reuse_child_draft -> "Reuse_child_draft"
   | Edit_child_source _ -> "Edit_child_source"
@@ -1329,11 +1429,12 @@ struct
     | Load_initial_next -> (match initial_staging t with `Load _ -> true | _ -> false)
     | Load_more id -> explicit_load_available t id
     | Loaded (_, detail) -> List.length detail.children.blocks <= page_limit
-    | Admit_child _ -> can_admit t
+    | Admit_child _ -> can_admit t && not (Option.exists Journal_capture.asset_only t.child_capture)
+    | Admit_asset_child -> can_admit t && Option.exists Journal_capture.asset_only t.child_capture
     | Retry_child -> can_retry t
     | Reuse_child_draft -> can_reuse_child_draft t
     | Observe_visible_range _ | Observe_bottom _ | Request_bottom
-    | Load_failed _ | Append_failed _
+    | Load_failed _ | Append_failed _ | Asset_failed _ | Asset_committed _
     | Edit_child_source _ | Edit_child _ | Set_child_task _ | Toggle_child_task _
     | Toggle_bot_reply _ | Child_created _ -> true
 
@@ -1444,8 +1545,21 @@ struct
     && same_composer t next
 
   let check_admit t next effects admission capture =
-    (match effects with
-     | [Journal_graph_request.Create_child command as request] ->
+    let asset = Journal_capture.asset_import capture in
+    (match effects, asset with
+     | [], Some import ->
+       Journal_capture.asset_only capture
+       && next.pending = None
+       && next.mode = Saving_child
+       && next.child_error = None
+       && Option.exists
+            (fun frozen ->
+               Journal_capture.retry_identity_locked frozen
+               && Journal_capture.phase frozen = Journal_capture.Saving
+               && Journal_capture.asset_import frozen = Some import
+               && Journal_capture.source frozen = Journal_capture.source capture)
+            next.child_capture
+     | [Journal_graph_request.Create_child command as request], None ->
        command.parent_block_id = t.root_id
        && command.expected_parent_revision = Journal_model.revision (root t)
        && command.mutation_id = admission.mutation_id
@@ -1458,14 +1572,14 @@ struct
        && command.status_confirmation = (command.task_state <> Journal_model.No_status)
        && command.status_intent_revision = 0L
        && next.pending = Some request
+       && next.mode = Saving_child
+       && next.child_error = None
+       && Option.exists
+            (fun frozen ->
+               Journal_capture.retry_identity_locked frozen
+               && Journal_capture.source frozen = Journal_capture.source capture)
+            next.child_capture
      | _ -> false)
-    && next.mode = Saving_child
-    && next.child_error = None
-    && Option.exists
-         (fun frozen ->
-            Journal_capture.retry_identity_locked frozen
-            && Journal_capture.source frozen = Journal_capture.source capture)
-         next.child_capture
     && same_outline t next
 
   let draft_source t = Option.map Journal_capture.source t.child_capture
@@ -1495,8 +1609,9 @@ struct
     t.pending <> None
     || Option.fold ~none:true
          ~some:(fun capture ->
-           Journal_capture.phase capture <> Saving
-           && not (Journal_capture.retry_identity_locked capture))
+           Option.is_some (Journal_capture.asset_import capture)
+           || (Journal_capture.phase capture <> Saving
+               && not (Journal_capture.retry_identity_locked capture)))
          t.child_capture
   ;;
 
@@ -1556,7 +1671,12 @@ struct
   ;;
 
   let check_completion t next ~child ~parent =
-    if not (matching_child t.pending ~root_id:t.root_id ~child ~parent)
+    let asset =
+      Option.exists
+        (fun capture -> matching_asset_capture capture ~root_id:t.root_id ~child ~parent)
+        t.child_capture
+    in
+    if not (matching_child t.pending ~root_id:t.root_id ~child ~parent || asset)
     then next == t
     else
       let child_id = Journal_model.id child in
@@ -1676,10 +1796,77 @@ struct
                = Option.map Journal_capture.source t.child_capture
             && same_outline t next
           else unchanged
+        | Asset_failed { operation; message; definitive = _ } ->
+          let matched =
+            Option.exists
+              (fun capture ->
+                 match Journal_capture.asset_import capture with
+                 | Some import ->
+                   Logseq_db_types.Graph_types.Uuid.to_string import.operation = operation
+                   && Journal_capture.phase capture <> Journal_capture.Editing
+                 | None -> false)
+              t.child_capture
+          in
+          if matched
+          then
+            effects = []
+            && next.mode = Failed message
+            && next.pending = t.pending
+            && next.child_error = Some message
+            && Option.exists
+                 (fun frozen ->
+                    Journal_capture.phase frozen = Journal_capture.Failed message
+                    && not (Journal_capture.can_reuse_interrupted frozen)
+                    && Option.exists
+                         (fun (import : Logseq_db_types.Asset_import.t) ->
+                            Logseq_db_types.Graph_types.Uuid.to_string import.operation = operation)
+                         (Journal_capture.asset_import frozen))
+                 next.child_capture
+            && same_outline t next
+          else unchanged
         | Admit_child admission ->
           (match t.child_capture with
            | Some capture when can_admit t -> check_admit t next effects admission capture
            | _ -> unchanged)
+        | Admit_asset_child ->
+          (match t.child_capture with
+           | Some capture when can_admit t && Journal_capture.asset_only capture ->
+             let import = Option.bind next.child_capture Journal_capture.asset_import in
+             effects = []
+             && next.mode = Saving_child
+             && next.pending = None
+             && next.child_error = None
+             && Option.is_some import
+             && Option.exists
+                  (fun frozen ->
+                     Journal_capture.retry_identity_locked frozen
+                     && Journal_capture.phase frozen = Journal_capture.Saving
+                     && Journal_capture.asset_import frozen = import)
+                  next.child_capture
+             && same_outline t next
+           | _ -> unchanged)
+        | Asset_committed asset ->
+          let matched =
+            Option.exists
+              (fun capture ->
+                 match Journal_capture.asset_import capture with
+                 | Some import ->
+                   String.equal (Logseq_db_types.Graph_types.Uuid.to_string import.asset) asset
+                   && (t.mode = Saving_child
+                       || match t.mode with Failed _ -> true | _ -> false)
+                 | None -> false)
+              t.child_capture
+          in
+          if matched
+          then
+            effects = []
+            && next.mode = Reading
+            && next.pending = None
+            && next.child_error = None
+            && next.composer_revision = Int64.succ t.composer_revision
+            && next.reveal_id = Some asset
+            && other_branches_unchanged t next t.root_id
+          else unchanged
         | Retry_child ->
           (match t.pending with
            | Some request when can_retry t ->
@@ -1814,6 +2001,30 @@ struct
         ; return (Load_failed (Int64.pred generation, false, "Generated superseded failure"))
         ]
     in
+    let asset_composer =
+      match t.mode, Option.bind t.child_capture Journal_capture.asset_import with
+      | Saving_child, Some import ->
+        let asset =
+          Journal_model.create_on_page
+            ~id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+            ~page_id:(Journal_model.page_id (root t))
+            ~journal_day:(Journal_model.journal_day_opt (root t))
+            ~parent_id:(Some t.root_id) ~sibling_order:"a0"
+            ~source:import.title ~task_state:No_status ~child_count:0
+            ~creation_time:(Journal_model.creation_time (root t))
+            ~revision:"generated-asset" ~last_mutation_id:(Journal_model.id (root t))
+          |> Result.to_option
+        in
+        [ return
+            (Asset_committed
+               (Logseq_db_types.Graph_types.Uuid.to_string import.asset))
+        ]
+        @ List.filter_map
+            (fun child ->
+               Option.map (fun child -> return (Child_created { child; parent = root t })) child)
+            [ asset ]
+      | _ -> []
+    in
     let composer =
       match t.mode, t.pending with
       | Saving_child, Some (Journal_graph_request.Create_child command) ->
@@ -1823,18 +2034,22 @@ struct
         @ fixed (Option.to_list (generated_completion t command))
       | Failed _, Some _ -> [return Retry_child]
       | _ when can_admit t ->
-        [map
-           (fun serial ->
-              Admit_child
-                { mutation_id = generated_id (serial + 1_000_001)
-                ; calendar_generation = 1L
-                ; block_id = generated_id serial
-                ; sibling_order = "z"
-                ; creation_time = Journal_model.creation_time (root t)
-                })
-           (int_bound 999_999)]
+        if Option.exists Journal_capture.asset_only t.child_capture
+        then [ return Admit_asset_child ]
+        else
+          [map
+             (fun serial ->
+                Admit_child
+                  { mutation_id = generated_id (serial + 1_000_001)
+                  ; calendar_generation = 1L
+                  ; block_id = generated_id serial
+                  ; sibling_order = "z"
+                  ; creation_time = Journal_model.creation_time (root t)
+                  })
+             (int_bound 999_999)]
       | _ -> []
     in
+    let composer = asset_composer @ composer in
     let bot_toggles =
       List.filter_map
         (function

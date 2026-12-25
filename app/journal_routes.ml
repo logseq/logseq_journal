@@ -448,6 +448,18 @@ let favorite_block_id (item : Worker_pure_data.favorite_item) =
     Logseq_db_types.Graph_types.Uuid.to_string uuid
 ;;
 
+let complete_observed_asset_child detail =
+  match Journal_detail.asset_import detail with
+  | None -> detail
+  | Some import ->
+    let asset_id = Logseq_db_types.Graph_types.Uuid.to_string import.asset in
+    (match Journal_detail.find_block detail ~block_id:asset_id with
+     | Some child ->
+       (Journal_detail.step detail
+          (Child_created { child; parent = Journal_detail.root detail })).next
+     | None -> detail)
+;;
+
 let settle_initial t ~entry_id =
   match Owners.find_opt entry_id t.owners with
   | Some (Detail_loading_view ({ staged_detail = Some detail; _ } as loading))
@@ -460,6 +472,10 @@ let settle_initial t ~entry_id =
       | None -> detail
       | Some draft -> Journal_detail.restore_composer detail draft.composer
     in
+    (* Complete an asset whose block is already present after restoring its
+       retained attempt, so reopening cannot leave a stale Saving/Failed
+       composer over committed data. *)
+    let detail = complete_observed_asset_child detail in
     let t = track_detail_session t detail in
     { t with
       drafts =
@@ -574,6 +590,17 @@ let release_rejected_child t ~command ~message =
   map_details {t with drafts} ~f:(fun detail->Journal_detail.release_rejected_child detail ~command ~message)
 ;;
 
+let has_asset_import t =
+  Owners.exists
+    (fun _ view ->
+       match view with
+       | Detail_view { detail; _ }
+       | Detail_loading_view { staged_detail = Some detail; _ } ->
+         Option.is_some (Journal_detail.asset_import detail)
+       | _ -> false)
+    t.owners
+;;
+
 let apply_detail_response t ~request_generation projection =
   Owners.fold
     (fun entry_id view t ->
@@ -585,6 +612,7 @@ let apply_detail_response t ~request_generation projection =
          let detail =
            Journal_detail.initial { session_number = loading.session_number; projection }
            |> Result.get_ok
+           |> complete_observed_asset_child
          in
          settle_initial
            { t with
@@ -596,12 +624,12 @@ let apply_detail_response t ~request_generation projection =
          let { Journal_detail.next; _ } =
            Journal_detail.step detail (Loaded (request_generation, projection))
          in
-         update_detail_at t ~entry_id next
+         update_detail_at t ~entry_id (complete_observed_asset_child next)
        | Detail_view { detail; _ } ->
          let { Journal_detail.next; _ } =
            Journal_detail.step detail (Loaded (request_generation, projection))
          in
-         update_detail_at t ~entry_id next
+         update_detail_at t ~entry_id (complete_observed_asset_child next)
        | _ -> t)
     t.owners
     t
@@ -1350,6 +1378,8 @@ type input_event =
   | Update_detail of { entry_id : string option; detail : Journal_detail.t }
   | Block_updated of Journal_model.t
   | Children_reconciled of Journal_graph_projection.detail
+  | Asset_committed of string
+  | Asset_failed of { operation : string; message : string; definitive : bool }
   | Update_child_capture of { entry_id : string; request_generation : int64; capture : Journal_capture.t }
   | Child_created of { child : Journal_model.t; parent : Journal_model.t }
   | Child_failed of { block_id : string; message : string }
@@ -1432,7 +1462,18 @@ let step t =
       | Some entry_id -> update_detail_at t ~entry_id detail)
   | Block_updated block -> keep (map_details t ~f:(fun detail -> Journal_detail.apply_block detail block))
   | Children_reconciled projection ->
-    keep (map_details t ~f:(fun detail -> Journal_detail.reconcile_children detail projection))
+    keep
+      (map_details t ~f:(fun detail ->
+         Journal_detail.reconcile_children detail projection
+         |> complete_observed_asset_child))
+  | Asset_committed asset ->
+    keep
+      (map_details t ~f:(fun detail ->
+         (Journal_detail.step detail (Asset_committed asset)).next))
+  | Asset_failed { operation; message; definitive } ->
+    keep
+      (map_details t ~f:(fun detail ->
+         (Journal_detail.step detail (Asset_failed { operation; message; definitive })).next))
   | Update_child_capture { entry_id; request_generation; capture } ->
     keep (map_child_capture_at t ~entry_id ~request_generation ~f:(fun _ -> capture))
   | Child_created { child; parent } -> keep (apply_child_created t ~child ~parent)
@@ -1473,6 +1514,8 @@ let show_input_event = function
   | Update_detail _ -> "Update_detail"
   | Block_updated _ -> "Block_updated"
   | Children_reconciled _ -> "Children_reconciled"
+  | Asset_committed _ -> "Asset_committed"
+  | Asset_failed _ -> "Asset_failed"
   | Update_child_capture _ -> "Update_child_capture"
   | Child_created _ -> "Child_created"
   | Child_failed _ -> "Child_failed"
@@ -1701,7 +1744,8 @@ module Test = struct
     | Commit_delete block_id ->
       same_stack && not (Drafts.exists (fun _ draft -> draft.block_id = block_id) next.drafts)
       && List.for_all (function Discard_staged_attachment _ -> true | _ -> false) effects
-    | Update_detail _ | Block_updated _ | Children_reconciled _ | Update_child_capture _
+    | Update_detail _ | Block_updated _ | Children_reconciled _ | Asset_committed _ | Asset_failed _
+    | Update_child_capture _
     | Child_created _ | Child_failed _ | Preview_child_created _ | Preview_child_failed _
     | Reject_child _ | Await_child_confirmation _ | Retain_child_chain _ | Restore_drafts _ ->
       quiet && same_stack

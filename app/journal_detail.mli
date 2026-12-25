@@ -33,7 +33,10 @@ type input_event =
       point update since dispatch survives that completion. *)
   | Load_failed of int64 * bool * string
   | Append_failed of string * string
+  | Asset_failed of { operation : string; message : string; definitive : bool }
   | Admit_child of child_admission
+  | Admit_asset_child
+  | Asset_committed of string
   | Retry_child
   | Reuse_child_draft
   | Edit_child_source of string
@@ -150,6 +153,10 @@ val child_attachment_imports
   -> parent:Journal_model.t
   -> (string * Journal_asset_import.staged list) option
 
+(** Complete asset import intent for an asset-only child submission under this
+    Detail root. It is present while Saving or Failed and absent on completion. *)
+val asset_import : t -> Logseq_db_types.Asset_import.t option
+
 val retry : t -> t * Journal_graph_request.t option
 
 val admit_child
@@ -160,6 +167,10 @@ val admit_child
   -> sibling_order:string
   -> creation_time:Journal_time.t
   -> t * Journal_graph_request.t option
+
+(** Freeze an asset-only Detail draft under this root without allocating a
+    wrapper block, mutation or sibling order. *)
+val admit_asset_child : t -> t * Journal_graph_request.t option * Logseq_db_types.Asset_import.t option
 
 val apply_block : t -> Journal_model.t -> t
 val reconcile_children : t -> Journal_graph_projection.detail -> t

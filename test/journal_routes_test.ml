@@ -455,42 +455,306 @@ let test_direct_capture_pending_attachments () =
   require
     (not (Journal_capture.can_attach over_limit))
     "Capture at the attachment limit still accepted picks";
-  let saving, request =
-    Journal_capture.admit_save
-      attached
-      ~mutation_id:"70000000-0000-4000-9000-000000000013"
-      ~block_id:"70000000-0000-4000-a000-000000000013"
-      ~sibling_order:"000000000013"
-      ~calendar_generation:7L
+  require (Journal_capture.asset_only attached)
+    "blank single attachment did not take the asset-only path";
+  let saving =
+    Journal_capture.admit_asset_save attached
       ~creation_time:(creation_time 543)
   in
-  require (Option.is_some request) "attachment-only Capture did not admit Save";
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require_string
-       "a.png"
-       command.source
-       "attachment-only Capture did not name the block after its pick"
-   | _ -> fail "attachment-only Capture admitted a non-Capture request");
+  require (Journal_capture.pending_command saving = None)
+    "single-attachment blank Capture kept a capture command";
+  require (Journal_capture.phase saving = Journal_capture.Saving)
+    "asset-only Capture did not enter Saving";
+  let import =
+    match Journal_capture.asset_import saving with
+    | Some import -> import
+    | None -> fail "asset-only Capture did not freeze its complete import"
+  in
+  let uuid text = Logseq_db_types.Graph_types.Uuid.of_string text |> Result.get_ok in
+  require (import.operation = uuid "70000000-0000-4000-a000-00000000a010")
+    "asset-only import did not preserve operation identity";
+  require (import.asset = uuid "70000000-0000-4000-a000-00000000a001")
+    "asset-only import did not use the host asset UUID";
+  require (import.local_mutation = uuid "70000000-0000-4000-a000-00000000a002")
+    "asset-only import did not preserve local mutation identity";
+  require (import.metadata_mutation = uuid "70000000-0000-4000-a000-00000000a003")
+    "asset-only import did not preserve metadata mutation identity";
+  require
+    (import.target
+     = uuid "00000001-2026-0809-0000-000000000000")
+    "asset-only Timeline import did not target its journal day anchor";
+  require (import.journal_day = Some 20260809)
+    "asset-only Timeline import did not keep the journal day";
+  require (import.replace_reference = None)
+    "asset-only import replaced an existing reference";
+  require_string "a.png" import.title "asset-only import title";
+  require_string "/tmp/a.png" import.source_file "asset-only import source";
   require((Journal_capture.Test.step saving (Remove_attachment token)).next==saving)
     "pending submission allowed removal of its original staged input";
-  (match Journal_capture.attachment_imports saving with
-   | Some (block_id, [ staged ]) ->
-     require_string
-       "70000000-0000-4000-a000-000000000013"
-       block_id
-       "attachment imports lost the captured block";
-     require_string
-       "/tmp/a.png"
-       (Journal_asset_import.staged_path staged)
-       "attachment imports lost the staged path"
-   | _ -> fail "attachment imports did not expose the pending pick");
+  require (Journal_capture.attachment_imports saving = None)
+    "asset-only submission exposed a wrapper attachment import";
+  require (Journal_capture.finish_submission saving = None)
+    "unchanged asset-only submission did not retire the draft";
   require
     ((Journal_capture.Test.step attached Clear_attachments).next
      |> Journal_capture.pending_attachments
      |> List.is_empty)
     "clear_attachments kept pending picks"
 ;;
+
+let test_single_asset_entry_and_detail () =
+  let uuid text = Logseq_db_types.Graph_types.Uuid.of_string text |> Result.get_ok in
+  let pick1 =
+    staged_pick
+      ~operation:"70000000-0000-4000-9000-000000000101"
+      ~path:"/tmp/one.png"
+      ~title:"one.png"
+      ~file_type:"png"
+  in
+  let pick2 =
+    staged_pick
+      ~operation:"70000000-0000-4000-9000-000000000102"
+      ~path:"/tmp/two.pdf"
+      ~title:"two.pdf"
+      ~file_type:"pdf"
+  in
+  let timeline source picks =
+    let capture =
+      Result.get_ok (Journal_capture.Test.initial { session_number = 31L; source })
+    in
+    List.fold_left
+      (fun capture pick ->
+         (Journal_capture.Test.step capture (Add_attachment pick)).next)
+      capture picks
+  in
+  let admit_timeline capture =
+    Journal_capture.admit_save capture
+      ~mutation_id:"70000000-0000-4000-9000-000000000103"
+      ~block_id:"70000000-0000-4000-a000-000000000103"
+      ~sibling_order:"000000000103"
+      ~calendar_generation:7L
+      ~creation_time:(creation_time 543)
+  in
+  (* Preserved controls: multiple assets, typed text plus asset, selected status and bot. *)
+  let multi =
+    timeline "" [ pick1; pick2 ]
+  in
+  require (not (Journal_capture.asset_only multi))
+    "multiple attachments were treated as asset-only";
+  let saved, request = admit_timeline multi in
+  (match request with
+   | Some (Journal_graph_request.Capture { command; _ }) ->
+     require_string "one.png" command.source "multi-asset wrapper title";
+     require (Journal_capture.attachment_imports saved
+              = Some (command.block_id, [ pick1; pick2 ]))
+       "multi-asset wrapper lost ordered attachments"
+   | Some _ -> fail "multiple assets did not emit a Capture request"
+   | None -> fail "multiple assets lost the wrapper control");
+  let typed = timeline "typed 中文" [ pick2 ] in
+  let saved, request = admit_timeline typed in
+  (match request with
+   | Some (Journal_graph_request.Capture { command; _ }) ->
+     require_string "typed 中文" command.source "typed attachment wrapper source";
+     require (Journal_capture.attachment_imports saved
+              = Some (command.block_id, [ pick2 ]))
+       "typed attachment wrapper lost its import"
+   | Some _ -> fail "typed text plus asset did not emit a Capture request"
+   | None -> fail "typed text plus asset lost the wrapper control");
+  require (Journal_capture.asset_import saved = None)
+    "typed attachment draft froze an asset-only import";
+  let status =
+    (Journal_capture.Test.step (timeline "" [ pick1 ]) Toggle_task_intent).next
+  in
+  require (not (Journal_capture.asset_only status))
+    "status-selected single attachment was treated as asset-only";
+  let saved, request = admit_timeline status in
+  (match request with
+   | Some (Journal_graph_request.Capture { command; _ }) ->
+     require command.status_confirmation
+       "status-selected single attachment lost status confirmation";
+     require_string "one.png" command.source "status attachment wrapper title"
+   | Some _ -> fail "status-selected single attachment did not emit a Capture request"
+   | None -> fail "status-selected single attachment lost wrapper control");
+  require (Journal_capture.asset_import saved = None)
+    "status-selected single attachment froze an asset-only import";
+  let bot = { Logseq_db_types.Graph_types.uuid = uuid "70000000-0000-4000-a000-0000000001b0"
+            ; title = "Bot" } in
+  let with_bot =
+    Journal_capture.select_bot (timeline "" [ pick1 ]) (Some bot)
+  in
+  require (not (Journal_capture.asset_only with_bot))
+    "bot-addressed single attachment was treated as asset-only";
+  let saved, request = admit_timeline with_bot in
+  (match request with
+   | Some (Journal_graph_request.Capture { command; _ }) ->
+     require (command.bot_page = Some bot.uuid)
+       "bot-addressed attachment lost its bot page";
+     require_string "one.png" command.source "bot attachment wrapper title"
+   | Some _ -> fail "bot-addressed single attachment did not emit a Capture request"
+   | None -> fail "bot-addressed single attachment lost wrapper control");
+  require (Journal_capture.asset_import saved = None)
+    "bot-addressed single attachment froze an asset-only import";
+  (* Detail entry and controls. *)
+  let root = block () in
+  let detail =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 32L; projection = detail ~root () })
+  in
+  let draft detail source picks =
+    let detail = (Journal_detail.step detail (Edit_child_source source)).next in
+    List.fold_left
+      (fun detail pick ->
+         Journal_detail.map_child_capture detail ~f:(fun capture ->
+           (Journal_capture.step capture (Add_attachment pick)).next))
+      detail picks
+  in
+  let admit_detail detail =
+    Journal_detail.admit_child detail
+      ~mutation_id:"70000000-0000-4000-9000-000000000104"
+      ~calendar_generation:9L
+      ~block_id:"70000000-0000-4000-a000-000000000104"
+      ~sibling_order:"000000000104"
+      ~creation_time:(creation_time 543)
+  in
+  let admitted, request, _ =
+    let detail, request, _ =
+      Journal_detail.admit_asset_child (draft detail "" [ pick1 ])
+    in
+    detail, request, ()
+  in
+  require (Option.is_none request)
+    "Detail single asset blank emitted Create_child wrapper";
+  require (Journal_detail.mode admitted = Journal_detail.Saving_child)
+    "Detail asset-only admission did not enter Saving";
+  let import =
+    match Journal_detail.asset_import admitted with
+    | Some import -> import
+    | None -> fail "Detail asset-only admission did not freeze its import"
+  in
+  require (import.asset = uuid "70000000-0000-4000-a000-00000000a001")
+    "Detail asset-only import lost host asset UUID";
+  require
+    (import.target = uuid (Journal_model.id root))
+    "Detail asset-only import did not target the Detail root";
+  require (import.journal_day = None)
+    "Detail asset-only import wrongly targeted a journal day";
+  require (import.replace_reference = None)
+    "Detail asset-only import replaced an existing reference";
+  require (Journal_detail.pending_submission admitted = None)
+    "Detail asset-only admission retained a Create_child chain";
+  let child =
+    block
+      ~id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+      ~parent_id:(Some (Journal_model.id root))
+      ~source:"one.png"
+      ~task_state:Journal_model.No_status
+      ~child_count:0
+      ~revision:"asset-rev"
+      ()
+  in
+  let completed =
+    (Journal_detail.step admitted (Child_created { child; parent = root })).next
+  in
+  require (Journal_detail.mode completed = Journal_detail.Reading)
+    "Detail asset confirmation did not retire Saving";
+  require (Journal_detail.asset_import completed = None)
+    "Detail asset confirmation retained the import";
+  require (Journal_detail.child_capture completed = None)
+    "Detail asset confirmation kept the submitted draft";
+  require (Journal_detail.reveal_id completed = Some (Journal_model.id child))
+    "Detail asset confirmation did not reveal the inserted block";
+  let detail_multi, request = admit_detail (draft detail "" [ pick1; pick2 ]) in
+  (match request with
+   | Some (Journal_graph_request.Create_child command) ->
+     require_string "one.png" command.source "Detail multi-asset wrapper title";
+     require (Journal_detail.asset_import detail_multi = None)
+       "Detail multi-asset draft froze an asset-only import"
+   | Some _ -> fail "Detail multiple assets emitted a non-Create_child request"
+   | None -> fail "Detail multiple assets lost wrapper control");
+  let detail_typed, request = admit_detail (draft detail "typed text" [ pick1 ]) in
+  (match request with
+   | Some (Journal_graph_request.Create_child command) ->
+     require_string "typed text" command.source "Detail typed wrapper source";
+     require (Journal_detail.asset_import detail_typed = None)
+       "Detail typed draft froze an asset-only import"
+   | Some _ -> fail "Detail typed plus asset emitted a non-Create_child request"
+   | None -> fail "Detail typed plus asset lost wrapper control");
+  let detail_status =
+    (Journal_detail.step (draft detail "" [ pick1 ])
+       (Set_child_task Journal_model.Default_status)).next
+  in
+  let detail_status, request = admit_detail detail_status in
+  (match request with
+   | Some (Journal_graph_request.Create_child command) ->
+     require command.status_confirmation
+       "Detail status-selected attachment lost status confirmation";
+     require (Journal_detail.asset_import detail_status = None)
+       "Detail status-selected attachment froze an asset-only import"
+   | Some _ -> fail "Detail status-selected attachment emitted a non-Create_child request"
+   | None -> fail "Detail status-selected attachment lost wrapper control");
+  (* Complete asset import validation keeps journal-day target and exact bytes. *)
+  let namespace = String.make 64 'a' in
+  let journal_import =
+    match Journal_asset_import.to_journal_import pick1 ~day:20260809 with
+    | Some import -> import
+    | None -> fail "journal anchor rejected a valid day"
+  in
+  require (journal_import.journal_day = Some 20260809)
+    "journal import lost its day";
+  let intent =
+    match Logseq_db_types.Asset_import.Pure_intent.create ~namespace journal_import with
+    | Ok intent -> intent
+    | Error _ -> fail "valid journal import target rejected"
+  in
+  let bytes = Logseq_db_types.Asset_import.Pure_intent.encode intent in
+  require
+    (Result.is_ok
+       (Logseq_db_types.Asset_import.Pure_intent.restore ~namespace bytes))
+    "journal import canonical bytes did not restore";
+  require
+    (Result.is_error
+       (Logseq_db_types.Asset_import.Pure_intent.create ~namespace
+          { journal_import with target = journal_import.asset }))
+    "journal import accepted a non-day target";
+  require
+    (Result.is_error
+       (Logseq_db_types.Asset_import.Pure_intent.create ~namespace
+          { journal_import with journal_day = Some 20260230 }))
+    "journal import accepted an invalid Gregorian day";
+  let block_import =
+    Journal_asset_import.to_import pick1 ~target:(uuid "70000000-0000-4000-a000-0000000001c0")
+  in
+  let block_intent =
+    match Logseq_db_types.Asset_import.Pure_intent.create ~namespace block_import with
+    | Ok intent -> intent
+    | Error _ -> fail "block import target rejected"
+  in
+  let block_bytes = Logseq_db_types.Asset_import.Pure_intent.encode block_intent in
+  require (not (String.equal block_bytes bytes))
+    "journal and block complete import bytes collided";
+  require
+    (Result.is_ok
+       (Logseq_db_types.Asset_import.Pure_intent.restore ~namespace block_bytes))
+    "block import canonical bytes did not restore";
+  let open Yojson.Safe.Util in
+  List.iter
+    (fun canonical ->
+       let json = Yojson.Safe.from_string canonical in
+       require (List.mem_assoc "journal_day" (to_assoc json))
+         "canonical wire omitted required journal_day field";
+       let legacy =
+         json |> to_assoc
+         |> List.filter (fun (key, _) -> key <> "journal_day")
+         |> fun fields -> `Assoc fields |> Yojson.Safe.to_string
+       in
+       require
+         (Result.is_error
+            (Logseq_db_types.Asset_import.Pure_intent.restore ~namespace legacy))
+         "obsolete import wire without journal_day was accepted")
+    [ bytes; block_bytes ]
+;;
+
 
 let test_collapse_retains_complete_capture () =
   let module R = Root_state in
@@ -3714,10 +3978,22 @@ let test_unicode_blank_capture_admission () =
     require (Option.is_none (snd (admit capture))) "Unicode blank %S admitted Save" source;
     let attached = (Journal_capture.Test.step capture (Add_attachment pick)).next in
     require (Journal_capture.can_save attached) "Unicode blank attachment-only disabled Save";
-    match snd (admit attached) with
-    | Some (Journal_graph_request.Capture {command;_}) ->
-      require_string "blank-title.txt" command.source "blank attachment-only title"
-    | _ -> fail "Unicode blank attachment-only did not admit Save") blank_sources;
+    require (Journal_capture.asset_only attached)
+      "Unicode blank attachment-only missed the asset-only path";
+    let admitted =
+      Journal_capture.admit_asset_save attached
+        ~creation_time:(creation_time 543)
+    in
+    (match Journal_capture.asset_import admitted with
+     | Some import ->
+       require (import.journal_day = Some 20260809)
+         "Unicode blank attachment-only lost its creation day";
+       require (import.target
+                = (Logseq_db_types.Graph_types.Uuid.of_string
+                     "00000001-2026-0809-0000-000000000000"
+                   |> Result.get_ok))
+         "Unicode blank attachment-only targeted the wrong journal anchor"
+     | None -> fail "Unicode blank attachment-only did not freeze its asset import")) blank_sources;
   List.iter (fun source ->
     let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 15L; source = "" }) in
     let capture = (Journal_capture.Test.step capture (Replace_source source)).next in
@@ -6122,6 +6398,7 @@ let tests =
   ; ( "direct Capture source and mutation identity"
     , test_direct_capture_preserves_source_and_mutation_identity )
   ; "direct Capture pending attachments", test_direct_capture_pending_attachments
+  ; "single asset entry and detail", test_single_asset_entry_and_detail
   ; ( "direct Capture task intent lifecycle"
     , test_direct_capture_task_intent_survives_edit_failure_and_retry )
   ; "outline branches, append and subtree Undo", test_outline_branches_append_and_delete

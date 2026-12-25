@@ -1370,6 +1370,62 @@ let resolve_waiting_response ~recovery_status (response : Journal_graph_runtime.
     }
   | _ -> response
 ;;
+let asset_operation (import : Logseq_db_types.Asset_import.t) =
+  Logseq_db_types.Graph_types.Uuid.to_string import.operation
+;;
+
+let fail_asset_operation state ~definitive operation message =
+  let direct_capture, direct_changed =
+    match state.direct_capture with
+    | None -> None, false
+    | Some capture ->
+      let next =
+        (Journal_capture.step capture
+           (Asset_failed { operation; message; definitive })).next
+      in
+      Some next, not (next == capture)
+  in
+  let routes =
+    route_state state.routes (Asset_failed { operation; message; definitive })
+  in
+  { state with
+    direct_capture
+  ; routes
+  ; capture_error =
+      (if direct_changed
+       then Some (Local_capture_failure message)
+       else state.capture_error)
+  ; capture_error_owner =
+      (if direct_changed
+       then Some Timeline_composer
+       else state.capture_error_owner)
+  }
+;;
+
+let finish_timeline_asset_capture state =
+  match state.direct_capture with
+  | None -> state
+  | Some capture ->
+    (match Journal_capture.asset_import capture with
+     | None -> state
+     | Some _ ->
+       let next_capture = Journal_capture.finish_submission capture in
+       let clear_error =
+         Option.value state.capture_error_owner ~default:Timeline_composer
+         = Timeline_composer
+       in
+       { state with
+         direct_capture = next_capture
+       ; capture_error = (if clear_error then None else state.capture_error)
+       ; capture_error_owner =
+           (if clear_error then None else state.capture_error_owner)
+       ; modal =
+           (if next_capture = None && state.modal = Capture_sheet
+            then No_modal
+            else state.modal)
+       })
+;;
+
 let apply_child_composer_response routes (response : Journal_graph_runtime.response) =
   match response.payload with
   | Child_waiting { command; _ } ->
@@ -1532,7 +1588,60 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
            (Logseq_db_types.Failure_diagnostic.decode message) in
          {state with timeline_notice=Some(Delete_pending message)}
        | _->state))
-  | Projection_changes _ | Projection_resync | Creator_names_changed _ -> state
+  | Projection_changes windows ->
+    let state =
+      match state.direct_capture with
+      | Some capture ->
+        (match Journal_capture.asset_import capture with
+         | Some import
+           when List.exists
+                  (fun (window : Worker_pure_data.change_window) ->
+                     List.exists
+                       (Logseq_db_types.Graph_types.Uuid.equal import.asset)
+                       window.block_uuids)
+                  windows ->
+           finish_timeline_asset_capture state
+         | Some _ | None -> state)
+      | None -> state
+    in
+    let pending_detail = Journal_routes.has_asset_import state.routes in
+    if not pending_detail
+    then state
+    else (
+      let was_editing =
+        Option.bind (Journal_routes.detail state.routes) Journal_detail.child_capture <> None
+      in
+      let routes =
+        List.fold_left
+          (fun routes (window : Worker_pure_data.change_window) ->
+             List.fold_left
+               (fun routes block ->
+                  route_state routes
+                    (Asset_committed
+                       (Logseq_db_types.Graph_types.Uuid.to_string block)))
+               routes
+               window.block_uuids)
+          state.routes
+          windows
+      in
+      let completed_active =
+        was_editing
+        && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
+      in
+      let state =
+        match state.capture_error_owner with
+        | Some (Detail_composer _ as owner)
+          when composer_capture state owner <> None
+               && composer_capture { state with routes } owner = None ->
+          set_composer_error state owner None
+        | _ -> state
+      in
+      { state with
+        routes
+      ; modal =
+          (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
+      })
+  | Projection_resync | Creator_names_changed _ -> state
   | Task_statuses_changed { items; default_status; complete; error } ->
     if
       Seq.equal ( = ) (Rrbvec.to_seq state.task_catalog.items) (Rrbvec.to_seq items)
@@ -1824,10 +1933,30 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
       ~code:Logseq_db_worker.Error.Unsupported_semantics
       ~recovery:"Reopen this page. If it persists, reopen Journal."
   | Children_reconciled detail ->
+    let was_editing =
+      Option.bind (Journal_routes.detail state.routes) Journal_detail.child_capture
+      <> None
+    in
     let routes =
       route_state state.routes (Children_reconciled detail)
     in
-    { state with routes }
+    let completed_active =
+      was_editing
+      && Option.bind (Journal_routes.detail routes) Journal_detail.child_capture = None
+    in
+    let state =
+      match state.capture_error_owner with
+      | Some (Detail_composer _ as owner)
+        when composer_capture state owner <> None
+             && composer_capture { state with routes } owner = None ->
+        set_composer_error state owner None
+      | _ -> state
+    in
+    { state with
+      routes
+    ; modal =
+        (if state.modal = Append_sheet && completed_active then No_modal else state.modal)
+    }
   | Update_conflict {block=latest;timeline_entry_update} ->
     let routes =
       route_state state.routes (Block_updated latest)
@@ -2104,6 +2233,19 @@ module Root_navigation_machine = struct
       Ok (replace_graph ~discard:(fun _ -> assert false) root_startup_state generation None)
   ;;
 
+  let settle_timeline_asset_capture state =
+    match state.direct_capture with
+    | Some capture ->
+      (match Journal_capture.asset_import capture with
+       | Some import ->
+         let asset_id = Logseq_db_types.Graph_types.Uuid.to_string import.asset in
+         (match block_in_timeline state.timeline asset_id with
+          | None -> state
+          | Some _ -> finish_timeline_asset_capture state)
+       | None -> state)
+    | None -> state
+  ;;
+
   let step_transition ~discard ~record_feed_loaded state event =
     let state =
       match event with
@@ -2349,7 +2491,7 @@ module Root_navigation_machine = struct
         0 feed.days in
       emit (Record_feed_loaded { days = List.length feed.days; entries })
     in
-    let next = step_transition ~discard ~record_feed_loaded state event in
+    let next = step_transition ~discard ~record_feed_loaded state event |> settle_timeline_asset_capture in
     { next; effects = List.rev !reversed }
   ;;
 
@@ -7056,6 +7198,23 @@ let start
              Ok())))
     |_->Error "The destination is not ready for imports."
   in
+  let send_direct_asset_import ~owner ~generation ~staged
+      (import : Logseq_db_types.Asset_import.t) =
+    let operation = asset_operation import in
+    if Hashtbl.mem (!capture_staged_items_cell) operation then Effect.ignore
+    else (
+      Hashtbl.replace (!capture_staged_items_cell) operation
+        { batch_generation = generation
+        ; batch_target = Logseq_db_types.Graph_types.Uuid.to_string import.target
+        ; batch_items = [ staged ]
+        };
+      match send_coordinated_import import (generation, operation, owner) with
+      | Ok () -> Effect.ignore
+      | Error message ->
+        Hashtbl.remove (!capture_staged_items_cell) operation;
+        set_state (fun state ->
+          fail_asset_operation state ~definitive:false operation message))
+  in
   let process_change_signal signal =
       let snapshot = !state_ref in
       let admission_refresh =
@@ -8113,37 +8272,60 @@ let start
                  | None -> Journal_time.of_calendar calendar |> Result.get_ok
                in
                let number = snapshot.next_local_sequence in
-               let admission =
-                 with_block_identity
-                   ~creation_time
-                   ~f:(fun block_id ->
-                     Journal_capture.admit_save
-                       capture
-                       ~mutation_id:(fresh_identity ())
-                       ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string block_id)
-                       ~sibling_order:(sibling_order number)
-                       ~calendar_generation:(Journal_calendar.generation calendar)
-                       ~creation_time)
-                   ()
-               in
-               (match admission with
-                | Error message ->
-                  update (fun state ->
-                    { state with
-                      direct_capture = Some capture
-                    ; capture_error = Some (Local_capture_failure message)
-                    ; capture_error_owner = Some Timeline_composer
-                    })
-                | Ok (_, None) -> Effect.ignore
-                | Ok (capture, Some request) ->
-                  with_direct_request
-                    (step_root
-                       { snapshot with
-                         calendar = Some calendar
-                       ; next_local_sequence = Int64.succ number
-                       }
-                       (Capture_admitted capture))
-                    request)))
+               if Journal_capture.asset_only capture then
+                 let capture =
+                   Journal_capture.admit_asset_save capture ~creation_time
+                 in
+                 (match
+                    ( Journal_capture.asset_import capture
+                    , Journal_capture.pending_attachments capture )
+                  with
+                  | Some import, staged :: _ ->
+                    set_state_and_effect (fun state ->
+                      let state =
+                        step_root
+                          { state with
+                            calendar = Some calendar
+                          ; next_local_sequence = Int64.succ number
+                          }
+                          (Capture_admitted capture)
+                      in
+                      let generation = state.graph_state.generation in
+                      ( state
+                      , send_direct_asset_import ~owner:None ~generation ~staged import ))
+                  | _ -> Effect.ignore)
+               else
+                 let admission =
+                   with_block_identity
+                     ~creation_time
+                     ~f:(fun block_id ->
+                       Journal_capture.admit_save
+                         capture
+                         ~mutation_id:(fresh_identity ())
+                         ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string block_id)
+                         ~sibling_order:(sibling_order number)
+                         ~calendar_generation:(Journal_calendar.generation calendar)
+                         ~creation_time)
+                     ()
+                 in
+                 (match admission with
+                  | Error message ->
+                    update (fun state ->
+                      { state with
+                        direct_capture = Some capture
+                      ; capture_error = Some (Local_capture_failure message)
+                      ; capture_error_owner = Some Timeline_composer
+                      })
+                  | Ok (_, None) -> Effect.ignore
+                  | Ok (capture, Some request) ->
+                    with_direct_request
+                      (step_root
+                         { snapshot with
+                           calendar = Some calendar
+                         ; next_local_sequence = Int64.succ number
+                         }
+                         (Capture_admitted capture))
+                      request)))
     in
     let payload =
       match payload with
@@ -8999,27 +9181,55 @@ let start
           (match Journal_detail.retry detail with
            | detail, Some request -> send_admitted (install detail) request
            | detail, None ->
-             (match Journal_calendar.Sampler.sample calendar_sampler with
-              | Error error -> fail (Journal_calendar.error_message error)
-              | Ok calendar ->
-                let creation_time = Journal_time.of_calendar calendar |> Result.get_ok in
-                let admission =
-                  with_block_identity
-                    ~creation_time
-                    ~f:(fun block_id ->
-                      Journal_detail.admit_child detail
-                        ~mutation_id:(fresh_identity ())
-                        ~calendar_generation:(Journal_calendar.generation calendar)
-                        ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string block_id)
-                        ~sibling_order:(sibling_order number)
-                        ~creation_time)
-                    ()
-                in
-                (match admission with
-                 | Error message -> fail message
-                 | Ok (detail, None) -> install detail, Effect.ignore
-                 | Ok (detail, Some request) ->
-                   send_admitted { (install detail) with calendar = Some calendar } request)))
+             (match Journal_detail.asset_import detail with
+              | Some _ when Journal_detail.mode detail = Journal_detail.Saving_child ->
+                state, Effect.ignore
+              | _ ->
+                (match Journal_calendar.Sampler.sample calendar_sampler with
+                 | Error error -> fail (Journal_calendar.error_message error)
+                 | Ok calendar ->
+                   let creation_time = Journal_time.of_calendar calendar |> Result.get_ok in
+                   if Journal_capture.asset_only capture then
+                     let detail, _, _ =
+                       Journal_detail.admit_asset_child detail
+                     in
+                     (match
+                        ( Journal_detail.asset_import detail
+                        , Option.map Journal_capture.pending_attachments
+                            (Journal_detail.child_capture detail)
+                          |> Option.value ~default:[] )
+                      with
+                      | Some import, staged :: _ ->
+                        let owner_key =
+                          Some (entry_id, Journal_routes.detail_request_generation state.routes)
+                        in
+                        ( { (install detail) with
+                            calendar = Some calendar
+                          ; capture_error = None
+                          ; capture_error_owner = None
+                          ; next_local_sequence = Int64.succ number
+                          }
+                        , send_direct_asset_import ~owner:owner_key
+                            ~generation:state.graph_state.generation ~staged import )
+                      | _ -> install detail, Effect.ignore)
+                   else
+                     let admission =
+                       with_block_identity
+                         ~creation_time
+                         ~f:(fun block_id ->
+                           Journal_detail.admit_child detail
+                             ~mutation_id:(fresh_identity ())
+                             ~calendar_generation:(Journal_calendar.generation calendar)
+                             ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string block_id)
+                             ~sibling_order:(sibling_order number)
+                             ~creation_time)
+                         ()
+                     in
+                     (match admission with
+                      | Error message -> fail message
+                      | Ok (detail, None) -> install detail, Effect.ignore
+                      | Ok (detail, Some request) ->
+                        send_admitted { (install detail) with calendar = Some calendar } request))))
         | _ -> state, Effect.ignore)
     | Timeline_status value ->
       let block_id = value in

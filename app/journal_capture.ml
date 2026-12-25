@@ -109,6 +109,10 @@ type capture_request =
   ; command : Journal_graph_projection.capture
   }
 
+type attempt =
+  | Capture of capture_request
+  | Asset of { import : Logseq_db_types.Asset_import.t }
+
 type input_event =
   | Rebind of int64
   | Replace_source of string
@@ -128,6 +132,7 @@ type input_event =
   | Finish_submission
   | Fail of string
   | Fail_attempt of { mutation_id : string; block_id : string; message : string }
+  | Asset_failed of { operation : string; message : string; definitive : bool }
   | Retain_capture_chain of Journal_graph_mutation_confirmation.Pure_insertion.t
   | Retain_child_chain of
       Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t
@@ -141,7 +146,7 @@ type t =
   ; task_state : Journal_model.task_state
   ; bot_page : Logseq_db_types.Graph_types.bot_page option
   ; phase : phase
-  ; pending : capture_request option
+  ; pending : attempt option
   ; submitted_source : string option
   ; retry_identity_locked : bool
   ; retained_chain : Journal_graph_mutation_confirmation.Pure_insertion.t option
@@ -182,7 +187,11 @@ let bot_page_uuid t =
 let phase t = t.phase
 let retry_identity_locked t = t.retry_identity_locked
 let retained_chain t = t.retained_chain
-let pending_command t = Option.map (fun request -> request.command) t.pending
+let pending_command t =
+  match t.pending with Some (Capture request) -> Some request.command | _ -> None
+
+let asset_import t =
+  match t.pending with Some (Asset { import }) -> Some import | _ -> None
 
 let remount_editor t session_number =
   let session_number =
@@ -227,6 +236,13 @@ let clear_empty_share t =
 
 let can_save t =
   t.phase = Editing && t.submitted_source=None && ((not (source_is_blank (source t))) || t.pending_attachments <> [])
+;;
+
+let asset_only t =
+  source_is_blank (source t)
+  && match t.pending_attachments with
+     | [ _ ] -> t.task_state = Journal_model.No_status && Option.is_none t.bot_page
+     | [] | _ :: _ :: _ -> false
 ;;
 
 let can_reuse_interrupted t =
@@ -292,19 +308,22 @@ let set_task_state t task_state =
   then t
   else if t.retry_identity_locked
   then (
-    let pending =
-      Option.map
-        (fun request ->
-           { request with
-             command =
-               { request.command with
-                 task_state
-               ; status_intent_revision = Int64.succ request.command.status_intent_revision
-               }
-           })
-        t.pending
-    in
-    { t with task_state; pending })
+    match t.pending with
+    | Some (Capture request) ->
+      let pending =
+        Some
+          (Capture
+             { request with
+               command =
+                 { request.command with
+                   task_state
+                 ; status_intent_revision = Int64.succ request.command.status_intent_revision
+                 }
+             })
+      in
+      { t with task_state; pending }
+    | Some (Asset _) -> t
+    | None -> { t with task_state })
   else (
     let t = replace_attempt t in
     { t with task_state })
@@ -321,14 +340,14 @@ let change_editor t edit =
 ;;
 
 let completed_by t block =
-  match t.pending with
-  | Some { command; _ } -> command.block_id = Journal_model.id block
+  match pending_command t with
+  | Some command -> command.block_id = Journal_model.id block
   | None -> false
 ;;
 
 let attachment_imports t =
-  match t.pending, t.pending_attachments with
-  | Some { command; _ }, _ :: _ ->
+  match pending_command t, t.pending_attachments with
+  | Some command, _ :: _ ->
     Some (command.block_id, t.pending_attachments)
   | _ -> None
 ;;
@@ -402,13 +421,30 @@ let step t event =
   | Clear_attachments when t.pending_attachments <> [] ->
     state (clear_empty_share { t with pending_attachments = [] })
   | Save_requested save when can_save t ->
-    let request = make_request t save in
-    { next = { (begin_attempt t) with pending = Some request }
-    ; effects = [ Submit_capture request ]
-    }
+    if asset_only t then
+      (match t.pending_attachments with
+       | [ staged ] ->
+         (match
+            Journal_asset_import.to_journal_import staged
+              ~day:(Journal_time.local_day save.creation_time)
+          with
+          | None -> state t
+          | Some import ->
+            { next =
+                { (begin_attempt t) with
+                  pending = Some (Asset { import })
+                }
+            ; effects = []
+            })
+       | [] | _ :: _ :: _ -> state t)
+    else
+      let request = make_request t save in
+      { next = { (begin_attempt t) with pending = Some (Capture request) }
+      ; effects = [ Submit_capture request ]
+      }
   | Retry_requested ->
     (match t.phase, t.pending with
-     | Failed _, Some request ->
+     | Failed _, Some (Capture request) ->
        { next = { t with phase = Saving }; effects = [ Submit_capture request ] }
      | _ -> state t)
   | Reuse_interrupted when can_reuse_interrupted t ->
@@ -433,6 +469,19 @@ let step t event =
   | Fail message
     when Option.is_some t.pending || Option.is_some t.submitted_source || t.retry_identity_locked ->
     state { t with phase = Failed message; retry_identity_locked = true }
+  | Asset_failed { operation; message; definitive = _ } ->
+    (match t.pending with
+     | Some (Asset { import })
+       when String.equal
+              (Logseq_db_types.Graph_types.Uuid.to_string import.operation)
+              operation
+            && t.phase <> Editing ->
+       state
+         { t with
+           phase = Failed message
+         ; retry_identity_locked = true
+         }
+     | _ -> state t)
   | Fail_attempt { mutation_id; block_id; message } ->
     (match pending_command t with
      | Some command when command.mutation_id = mutation_id && command.block_id = block_id ->
@@ -472,6 +521,7 @@ let show_input_event = function
   | Finish_submission -> "Finish_submission"
   | Fail _ -> "Fail"
   | Fail_attempt _ -> "Fail_attempt"
+  | Asset_failed _ -> "Asset_failed"
   | Retain_capture_chain _ -> "Retain_capture_chain"
   | Retain_child_chain _ -> "Retain_child_chain"
 ;;
@@ -500,7 +550,32 @@ let graph_save_result = function
 let admit_save t ~mutation_id ~block_id ~sibling_order ~calendar_generation ~creation_time =
   step t (Save_requested { mutation_id; block_id; sibling_order; calendar_generation; creation_time })
   |> graph_save_result
-;;
+
+let admit_asset_save t ~creation_time =
+  if can_save t && asset_only t
+  then
+    match t.pending_attachments with
+    | [ staged ] ->
+      (match
+         Journal_asset_import.to_journal_import staged
+           ~day:(Journal_time.local_day creation_time)
+       with
+       | None -> t
+       | Some import ->
+         { (begin_attempt t) with pending = Some (Asset { import }) })
+    | [] | _ :: _ :: _ -> t
+  else t
+
+let admit_asset t ~target =
+  if asset_only t && t.phase = Editing && Option.is_none t.submitted_source
+  then
+    match t.pending_attachments with
+    | [ staged ] ->
+      let import = Journal_asset_import.to_import staged ~target in
+      ( { (begin_attempt t) with pending = Some (Asset { import }) }
+      , Some import )
+    | [] | _ :: _ :: _ -> t, None
+  else t, None
 
 let retry t = step t Retry_requested |> graph_save_result
 
@@ -632,17 +707,21 @@ module Test : Stm_spec.TEST
       in
       if before.phase = Saving || task_state = before.task_state
       then unchanged
-      else
-        let phase, pending =
-          match before.pending with
-          | Some original ->
-            before.phase,
-            Some { original with command =
-              { original.command with task_state
-              ; status_intent_revision = Int64.succ original.command.status_intent_revision } }
-          | None -> (if before.retry_identity_locked then before.phase else Editing), None
-        in
-        only { before with task_state; phase; pending }
+      else (
+        match before.pending with
+        | Some (Asset _) when before.retry_identity_locked -> unchanged
+        | _ ->
+          let phase, pending =
+            match before.pending with
+            | Some (Capture original) ->
+              before.phase,
+              Some (Capture { original with command =
+                { original.command with task_state
+                ; status_intent_revision = Int64.succ original.command.status_intent_revision } })
+            | Some (Asset _) | None ->
+              (if before.retry_identity_locked then before.phase else Editing), None
+          in
+          only { before with task_state; phase; pending })
     | Add_attachment staged ->
       let module Asset = Journal_asset_import in
       let duplicates other =
@@ -667,10 +746,30 @@ module Test : Stm_spec.TEST
       if before.phase <> Editing || Option.is_some before.submitted_source
          || (source_is_blank (source before) && before.pending_attachments = [])
       then unchanged
+      else if asset_only before then
+        let expected =
+          match before.pending_attachments with
+          | [ staged ] ->
+            Journal_asset_import.to_journal_import staged
+              ~day:(Journal_time.local_day save.creation_time)
+          | [] | _ :: _ :: _ -> None
+        in
+        (match expected with
+         | None -> unchanged
+         | Some import ->
+           effects = []
+           && same_state
+                { before with
+                  phase = Saving
+                ; pending = Some (Asset { import })
+                ; submitted_source = Some (source before)
+                ; retry_identity_locked = true
+                }
+                next)
       else
         (match effects with
          | [ Submit_capture ({ command; calendar_generation } as request) ] ->
-           submitted (Some request)
+           submitted (Some (Capture request))
            && calendar_generation = save.calendar_generation
            && command.mutation_id = save.mutation_id
            && command.block_id = save.block_id
@@ -689,7 +788,7 @@ module Test : Stm_spec.TEST
          | _ -> false)
     | Retry_requested ->
       (match before.phase, before.pending with
-       | Failed _, Some request ->
+       | Failed _, Some (Capture request) ->
          effects = [ Submit_capture request ] && same_state { before with phase = Saving } next
        | _ -> unchanged)
     | Reuse_interrupted ->
@@ -725,6 +824,17 @@ module Test : Stm_spec.TEST
            (pending_command before)
       then failed message
       else unchanged
+    | Asset_failed { operation; message; definitive = _ } ->
+      (match before.pending with
+       | Some (Asset { import })
+         when Logseq_db_types.Graph_types.Uuid.to_string import.operation = operation
+              && before.phase <> Editing ->
+         only
+           { before with
+             phase = Failed message
+           ; retry_identity_locked = true
+           }
+       | _ -> unchanged)
     | Retain_capture_chain chain ->
       retained chain
         (Option.exists
