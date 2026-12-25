@@ -31,6 +31,7 @@ type t = private
   ; target : Graph_types.Uuid.t
   ; local_mutation : Graph_types.Uuid.t
   ; metadata_mutation : Graph_types.Uuid.t
+  ; journal_day : int option
   ; phase : phase
   ; revision : int
   }
@@ -62,6 +63,7 @@ module Config : sig
     ; target : Graph_types.Uuid.t
     ; local_mutation : Graph_types.Uuid.t
     ; metadata_mutation : Graph_types.Uuid.t
+    ; journal_day : int option
     }
 end
 
@@ -73,7 +75,9 @@ include
      and type config = Config.t
      and type init_error = string
 
-(** Labeled constructor equivalent to {!initial}. *)
+(** Labeled constructor equivalent to {!initial}. When [journal_day] is present
+    the target is the canonical day anchor and Worker resolves or creates the
+    day page atomically; [None] is a block target. *)
 val prepare
   :  operation_id:Graph_types.Uuid.t
   -> origin:string
@@ -88,6 +92,7 @@ val prepare
   -> target:Graph_types.Uuid.t
   -> local_mutation:Graph_types.Uuid.t
   -> metadata_mutation:Graph_types.Uuid.t
+  -> journal_day:int option
   -> (t, string) result
 
 (** Advance one phase and increment the revision. An incomplete checkpoint may
@@ -98,8 +103,9 @@ val advance : t -> phase -> (t, string) result
     The persisted revision must be at least the number of steps to the phase
     along the normal upload path, or at least one for [Cancelled]. Recovery
     accepts revisions through six plus the maximum number of advances from
-    [Prepared] to the restored phase. This allows older checkpoints to finish
-    uploading while preserving their revision sequence. *)
+    [Prepared] to the restored phase. This preserves the revision sequence for
+    canonical checkpoints of the current shape; bytes missing current fields
+    such as [journal_day] are rejected by [Pure_codec.decode], not migrated. *)
 val restore : t -> phase:phase -> revision:int -> (t, string) result
 
 (** Canonical durable checkpoint bytes. Encoding omits runtime generations.

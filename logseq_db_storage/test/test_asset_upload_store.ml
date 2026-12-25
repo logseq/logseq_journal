@@ -25,7 +25,8 @@ let intent ?(origin = "https://sync.example") ?(graph = uuid 1) ?(account = "use
        ~staged_file:("staged-" ^ string_of_int n)
        ~target:(uuid 4)
        ~local_mutation:(uuid (n + 200))
-       ~metadata_mutation:(uuid (n + 300)))
+       ~metadata_mutation:(uuid (n + 300))
+       ~journal_day:None)
 ;;
 
 let fixture test =
@@ -284,7 +285,7 @@ let input_owner ?(namespace=String.make 64 'a') ?(account="user") () :S.Inputs.o
 let source_input ?(source_file="/isolated-picker/source.png") ?(namespace=String.make 64 'a') prepared =
   let source:Logseq_db_types.Asset_import.t={operation=prepared.I.operation_id;asset=prepared.asset;
     target=prepared.target;replace_reference=prepared.replace_reference;local_mutation=prepared.local_mutation;
-    metadata_mutation=prepared.metadata_mutation;source_file;title=prepared.title;file_type=prepared.version.file_type} in
+    metadata_mutation=prepared.metadata_mutation;source_file;title=prepared.title;file_type=prepared.version.file_type; journal_day=None } in
   Logseq_db_types.Asset_import.Pure_intent.create ~namespace source |> Result.get_ok
 ;;
 
@@ -412,6 +413,60 @@ let input_prepared_atomic_commit_and_ack () =
     Alcotest.(check bool) "ACK retains immutable source and original proof" true(row.acknowledged && row.evidence=Some proof && row.prepared=Some prepared);
     let page=get(R.pending db ~owner:(input_owner()) ~after:None ~maximum_items:1 ~maximum_bytes:32768) in
     Alcotest.(check bool) "ACK hides row only from pending enumeration" true(page.items=[] && page.next=None)))
+;;
+
+
+let input_rejects_mismatched_journal_day_proof () =
+  let module R=S.Inputs in
+  fixture(fun path->with_db path(fun db->
+  let day = 20260809 in
+  let anchor =
+    Option.get (Logseq_db_types.Journal_title.journal_page_anchor ~day)
+  in
+  let mismatched =
+    get
+      (I.prepare
+         ~replace_reference:None
+         ~operation_id:(uuid 861)
+         ~origin:"https://sync.example"
+         ~account:"user"
+         ~graph:(uuid 1)
+         ~asset:(uuid 961)
+         ~version:(get (A.version ~checksum:(String.make 64 'a') ~file_type:"png"))
+         ~title:"Mismatched day proof"
+         ~size:4L
+         ~staged_file:"staged-861"
+         ~target:anchor
+         ~local_mutation:(uuid 1061)
+         ~metadata_mutation:(uuid 1161)
+         ~journal_day:None)
+  in
+  let mismatched_source : Logseq_db_types.Asset_import.t =
+    { operation = mismatched.operation_id
+    ; asset = mismatched.asset
+    ; replace_reference = None
+    ; target = anchor
+    ; local_mutation = mismatched.local_mutation
+    ; metadata_mutation = mismatched.metadata_mutation
+    ; source_file = "/isolated-picker/source.png"
+    ; title = mismatched.title
+    ; file_type = "png"
+    ; journal_day = Some day
+    }
+  in
+  let mismatched_input =
+    match
+      Logseq_db_types.Asset_import.Pure_intent.create
+        ~namespace:(String.make 64 'a')
+        mismatched_source
+    with
+    | Ok input -> input
+    | Error _ -> Alcotest.fail "valid journal input fixture was rejected"
+  in
+  ignore (get (R.reserve db ~owner:(input_owner()) ~input:mismatched_input));
+  Alcotest.(check bool) "adoption rejects mismatched journal_day proof" true
+    (Result.is_error
+       (R.commit_prepared db ~owner:(input_owner()) ~input:mismatched_input mismatched));    ()))
 ;;
 
 let input_recovery_bounds_and_legacy_conflict () =
@@ -560,6 +615,7 @@ let () =
           ; "input read never initializes schema", input_reads_do_not_initialize_schema
           ; "input reservation restart conflict and unknown ACK", input_reservation_restart_conflict_and_unknown_ack
           ; "input Prepared atomic transaction and ACK", input_prepared_atomic_commit_and_ack
+          ; "input rejects mismatched journal_day proof", input_rejects_mismatched_journal_day_proof
           ; "input recovery bounds and legacy conflict", input_recovery_bounds_and_legacy_conflict
           ; "additive input schema and readonly reopen", input_schema_additive_and_readonly_reopen
           ; "retirement capture decode causes", retirement_capture_decode_causes

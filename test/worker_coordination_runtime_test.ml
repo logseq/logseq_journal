@@ -460,7 +460,7 @@ let test_cleanup_transport_causes () =
         asset=uuid "9c000000-0000-4000-8000-000000009922";target=Test_support.authoritative_block_uuid;
         local_mutation=uuid "9c000000-0000-4000-8000-000000009923";
         metadata_mutation=uuid "9c000000-0000-4000-8000-000000009924";
-        replace_reference=None;source_file="/synthetic-missing/import.png";title="Synthetic import";file_type="png"} in
+        replace_reference=None;source_file="/synthetic-missing/import.png";title="Synthetic import";file_type="png"; journal_day=None } in
       let intent=W.asset_import_intent session source |> Result.get_ok in
       imported:=Some intent;
       let _,plan=C.request !state session(W.Import intent) |> Result.get_ok in apply plan)
@@ -1928,7 +1928,7 @@ let test_client_to_typed_read () =
        asset=uuid "9c000000-0000-4000-8000-000000000886";target=Test_support.authoritative_block_uuid;
        replace_reference=None;local_mutation=uuid "9c000000-0000-4000-8000-000000000887";
        metadata_mutation=uuid "9c000000-0000-4000-8000-000000000888";
-       source_file;title="Synthetic typed import";file_type="png"} in
+       source_file;title="Synthetic typed import";file_type="png"; journal_day=None } in
     let import_bytes,original_import_asset=Fun.protect ~finally:(fun()->if Sys.file_exists source_file then Sys.remove source_file)(fun()->
       let intent=W.asset_import_intent session source |> Result.get_ok in
       let imported_ticket,reply=request(W.Import intent) in
@@ -3688,7 +3688,7 @@ let test_service_import_rejects_retired_registration () =
       let source:Logseq_db_types.Asset_import.t={operation=uuid "9c000000-0000-4000-8000-000000001885";
         asset=uuid "9c000000-0000-4000-8000-000000001886";target=Test_support.authoritative_block_uuid;replace_reference=None;
         local_mutation=uuid "9c000000-0000-4000-8000-000000001887";metadata_mutation=uuid "9c000000-0000-4000-8000-000000001888";
-        source_file=path;title="Retired registration import";file_type="png"} in
+        source_file=path;title="Retired registration import";file_type="png"; journal_day=None } in
       let intent=W.asset_import_intent session source |> Result.get_ok in
       let queued=I.request session ~request_id:(W.request_id source.operation)(W.Import intent) |> Result.get_ok in
       ignore(call(Service.Release_coordination raw.registration));
@@ -3727,7 +3727,7 @@ let test_revoked_hidden_lease_blocks_unregister_ack () =
       let source:Logseq_db_types.Asset_import.t={operation=uuid "9c000000-0000-4000-8000-000000003885";
         asset=uuid "9c000000-0000-4000-8000-000000003886";target=Test_support.authoritative_block_uuid;replace_reference=None;
         local_mutation=uuid "9c000000-0000-4000-8000-000000003887";metadata_mutation=uuid "9c000000-0000-4000-8000-000000003888";
-        source_file;title="Retired hidden preview";file_type="png"} in
+        source_file;title="Retired hidden preview";file_type="png"; journal_day=None } in
       let imported=match call(Service.Import_asset_at(owner,source))with
         |Completed(Service.Asset_imported(Ok value))->value|_->failwith "actual hidden import failed" in
       let handle,path=imported.preview |> Option.get in
@@ -3756,7 +3756,7 @@ let test_prepared_import_survives_worker_lifetime () =
          target=Test_support.authoritative_block_uuid;replace_reference=None;
          local_mutation=uuid "9c000000-0000-4000-8000-000000002887";
          metadata_mutation=uuid "9c000000-0000-4000-8000-000000002888";
-         source_file;title="Prepared across actual worker restart";file_type="png"} in
+         source_file;title="Prepared across actual worker restart";file_type="png"; journal_day=None } in
       let lifetime saved =
         let client=start() in
         let replies=Hashtbl.create 16 and baseline=ref None in
@@ -4609,7 +4609,7 @@ let test_host_recovers_only_pending_import_sources () =
         asset=uuid "9f000000-0000-4000-8000-000000004011";target=Test_support.authoritative_block_uuid;
         local_mutation=uuid "9f000000-0000-4000-8000-000000004012";
         metadata_mutation=uuid "9f000000-0000-4000-8000-000000004013";replace_reference=None;
-        source_file;title="Prepared synthetic source";file_type="png"} in
+        source_file;title="Prepared synthetic source";file_type="png"; journal_day=None } in
       let intent=W.asset_import_intent session source |> Result.get_ok in
       let imported=match call(W.Import intent)with W.Imported value->value|_->failwith "source did not prepare" in
       Option.iter(fun lease->ignore(call(W.Release_file lease)))(W.import_preview imported);

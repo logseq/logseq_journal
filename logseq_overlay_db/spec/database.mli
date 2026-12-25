@@ -541,7 +541,9 @@ val local_intent_payload : local_intent -> string
     and original evidence commit together; no intermediate page or partial tree
     is observable. A retry retains the original intent and proof even after ACK
     or reopening. No client children scan or optimistic candidate UUID grants
-    ownership of the resolved page. *)
+    ownership of the resolved page. With [asset = Some metadata], the same
+    atomic mutation inserts the single childless root as the asset block itself
+    (tag, type, checksum and size on that block UUID) without a title parent. *)
 
 (** Outbox publication and immutable original commit evidence share one SQLite
     transaction. Retrying returns that same evidence, including after reopening;

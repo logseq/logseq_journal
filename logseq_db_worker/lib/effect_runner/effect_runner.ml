@@ -1416,7 +1416,7 @@ let local_mutation ?append_title intent =
     let journal_day=Logseq_db_worker_contract.Worker_pure_day.value value.day in
     let title=Option.value append_title ~default:(journal_append_title None journal_day)in
     Worker_pure_data.{blocks=[];pages=[];scopes=[]},Overlay.Append_journal
-      {mutation_id;page=value.page;journal_day;title;root=append_node value.root}
+      {mutation_id;page=value.page;journal_day;title;root=append_node value.root;asset=None}
   |Mutation.Mutation_intent mutation->match Mutation.mutation_command mutation with
     |Mutation.Save_block{block;title;preconditions}->preconditions,Overlay.Save_block{mutation_id;block;title}
     |Insert_blocks{parent;roots;initial_task_status;preconditions}->
@@ -3982,6 +3982,7 @@ let prepare_import_unlocked
       ~target:request.target
       ~local_mutation:request.local_mutation
       ~metadata_mutation:request.metadata_mutation
+      ~journal_day:request.journal_day
       ~title:request.title
       ~version
       ~size
@@ -4020,7 +4021,8 @@ let prepare_import_unlocked
            && intent.version.file_type = request.file_type
            && intent.local_mutation = request.local_mutation
            && intent.replace_reference = request.replace_reference
-           && intent.metadata_mutation = request.metadata_mutation -> Ok intent
+           && intent.metadata_mutation = request.metadata_mutation
+           && intent.journal_day = request.journal_day -> Ok intent
     | Some _,Some _ -> source_error "identityConflict" (Error "This import identity is already in use")
     | None,None ->
       let detail = ref None in

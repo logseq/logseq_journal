@@ -743,7 +743,7 @@ let run_favorites_native_visibility
     let source:A.t={operation=uuid ordinal;asset=uuid(ordinal+100);target=uuid 1;
       local_mutation=uuid(ordinal+200);metadata_mutation=uuid(ordinal+300);replace_reference=None;
       source_file="/isolated-picker/recorded-source.bin";
-      title=(if prepared then "Prepared attachment input" else "Unknown attachment input");file_type="bin"} in
+      title=(if prepared then "Prepared attachment input" else "Unknown attachment input");file_type="bin"; journal_day=None } in
     let namespace=Logseq_db_worker_contract.Worker_pure_mutation.namespace_for_owner
       ~origin:owner.account.managed_sync_origin ~user:owner.account.user_id ~graph:owner.graph_id in
     let input=A.Pure_intent.create ~namespace source |> Result.get_ok |> A.Pure_intent.encode in
@@ -751,7 +751,7 @@ let run_favorites_native_visibility
       ~origin:(Uri.to_string owner.account.managed_sync_origin) ~account:owner.account.user_id ~graph:owner.graph_id
       ~asset:source.asset ~version:(Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"bin" |> Result.get_ok)
       ~title:source.title ~size:4L ~staged_file:"isolated-prepared-input.bin" ~replace_reference:None ~target:source.target
-      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation |> Result.get_ok |> U.Pure_codec.encode) in
+      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation ~journal_day:None |> Result.get_ok |> U.Pure_codec.encode) in
     ({sequence=(if prepared then 1L else 2L);input;prepared=proof;acknowledged=false}:A.Recovery.item) in
   let detail_observes=Atomic.make 0 and detail_releases=Atomic.make 0 in
   let detail_observation_notice : Service.observation_invalidation option Atomic.t=Atomic.make None in

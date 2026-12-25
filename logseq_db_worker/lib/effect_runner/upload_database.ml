@@ -50,16 +50,52 @@ let precondition on_diagnostic = map_error on_diagnostic (function
   | Duplicate_scope_precondition _ -> "preconditionConflict", None)
 ;;
 
-let local (i : I.t) =
-  T.Insert_blocks
-    { mutation_id = i.local_mutation
-    ; parent = i.target
-    ; tree = { uuid = i.asset; title = i.title; children = [] }
-    ; initial_task_status = None
-    ; asset =
-        Some
-          { replace_reference = i.replace_reference; version = i.version; size = i.size }
-    }
+let local_mutation on_diagnostic db (i : I.t) =
+  match i.journal_day with
+  | None ->
+    Ok
+      (T.Insert_blocks
+         { mutation_id = i.local_mutation
+         ; parent = i.target
+         ; tree = { uuid = i.asset; title = i.title; children = [] }
+         ; initial_task_status = None
+         ; asset =
+             Some
+               { replace_reference = i.replace_reference; version = i.version; size = i.size }
+         })
+  | Some day when not (Logseq_db_types.Journal_title.valid_journal_day day) ->
+    reject on_diagnostic "invalidContent" None
+  | Some day ->
+    let* snapshot = read on_diagnostic (D.current_snapshot db) in
+    Fun.protect
+      ~finally:(fun () -> D.release_snapshot snapshot)
+      (fun () ->
+         let* info = read on_diagnostic (D.graph_info snapshot) in
+         match Logseq_db_types.Journal_title.for_journal_day
+                 ~pattern:info.journal_title_format day
+         with
+         | None -> reject on_diagnostic "invalidContent" None
+         | Some title ->
+           Ok
+             (T.Append_journal
+                { mutation_id = i.local_mutation
+                ; page = i.target
+                ; title
+                ; journal_day = day
+                ; root =
+                    { uuid = i.asset
+                    ; title = i.title
+                    ; task_status = None
+                    ; bot_page = None
+                    ; children = Rrbvec.empty
+                    }
+                ; asset =
+                    Some
+                      { replace_reference = i.replace_reference
+                      ; version = i.version
+                      ; size = i.size
+                      }
+                }))
 ;;
 
 let metadata (i : I.t) =
@@ -83,7 +119,8 @@ let rejected = function
 ;;
 
 let inspect ?(on_diagnostic = fun _ -> ()) db (i : I.t) =
-  let* insertion = local_result on_diagnostic (D.inspect_local_mutation db (local i)) in
+  let* mutation = local_mutation on_diagnostic db i in
+  let* insertion = local_result on_diagnostic (D.inspect_local_mutation db mutation) in
   let* publication = local_result on_diagnostic (D.inspect_local_mutation db (metadata i)) in
   if rejected insertion || rejected publication
   then Ok U.Entity_cancelled
@@ -119,7 +156,7 @@ let commit on_diagnostic db mutation expected =
 ;;
 
 let apply_local ?(on_diagnostic = fun _ -> ()) db (i : I.t) =
-  let mutation = local i in
+  let* mutation = local_mutation on_diagnostic db i in
   let* receipt = local_result on_diagnostic (D.inspect_local_mutation db mutation) in
   if applied receipt
   then Ok ()
@@ -127,31 +164,36 @@ let apply_local ?(on_diagnostic = fun _ -> ()) db (i : I.t) =
   then reject on_diagnostic "preconditionConflict" None
   else
     let* expected =
-      snapshot on_diagnostic db (fun s ->
-        let* pages = read on_diagnostic (D.get_pages s [ i.target ]) in
-        let* blocks, pages =
-          match pages with
-          | [ T.Present_page { revision; _ } ] -> Ok ([], [ i.target, revision ])
-          | _ ->
-            let* blocks = read on_diagnostic (D.get_outline_blocks s [ i.target ]) in
-            (match blocks with
-             | [ T.Present_block { revision; _ } ] -> Ok ([ i.target, revision ], [])
-             | _ -> reject on_diagnostic "missingPrecondition" None)
-        in
-        let* structure =
-          read on_diagnostic
-            (D.get_structure
-               s
-               (T.Children { parent = i.target; limit = 1; cursor = None }))
-        in
-        match structure with
-        | T.Children_result { revision_scope; scope_revision; _ } ->
-          precondition on_diagnostic
-            (D.write_precondition
-               ~blocks
-               ~pages
-               ~scopes:[ revision_scope, scope_revision ])
-        | _ -> reject on_diagnostic "invalidContent" None)
+      match i.journal_day with
+      | Some _ ->
+        precondition on_diagnostic
+          (D.write_precondition ~blocks:[] ~pages:[] ~scopes:[])
+      | None ->
+        snapshot on_diagnostic db (fun s ->
+          let* pages = read on_diagnostic (D.get_pages s [ i.target ]) in
+          let* blocks, pages =
+            match pages with
+            | [ T.Present_page { revision; _ } ] -> Ok ([], [ i.target, revision ])
+            | _ ->
+              let* blocks = read on_diagnostic (D.get_outline_blocks s [ i.target ]) in
+              (match blocks with
+               | [ T.Present_block { revision; _ } ] -> Ok ([ i.target, revision ], [])
+               | _ -> reject on_diagnostic "missingPrecondition" None)
+          in
+          let* structure =
+            read on_diagnostic
+              (D.get_structure
+                 s
+                 (T.Children { parent = i.target; limit = 1; cursor = None }))
+          in
+          match structure with
+          | T.Children_result { revision_scope; scope_revision; _ } ->
+            precondition on_diagnostic
+              (D.write_precondition
+                 ~blocks
+                 ~pages
+                 ~scopes:[ revision_scope, scope_revision ])
+          | _ -> reject on_diagnostic "invalidContent" None)
     in
     commit on_diagnostic db mutation expected
 ;;

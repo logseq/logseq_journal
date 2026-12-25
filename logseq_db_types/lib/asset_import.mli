@@ -8,8 +8,8 @@ type t =
   ; source_file : string
   ; title : string
   ; file_type : string
+  ; journal_day : int option
   }
-
 
 (** Complete logical import input. Pure validation and canonical bytes carry no
     execution authority, perform no file access, and never replace source or IDs. *)

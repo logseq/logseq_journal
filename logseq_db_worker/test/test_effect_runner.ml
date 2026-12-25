@@ -823,8 +823,7 @@ let picker_import support ordinal : Logseq_db_types.Asset_import.t =
   ; replace_reference = None
   ; source_file
   ; title = "Cancellation fixture"
-  ; file_type = "bin"
-  }
+  ; file_type = "bin"; journal_day=None }
 ;;
 
 let test_wrapped_local_asset_fallback mode () =
@@ -1936,6 +1935,7 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
       ~target:(uuid 4)
       ~local_mutation:(uuid 5)
       ~metadata_mutation:(uuid 6)
+      ~journal_day:None
     |> Result.get_ok
   in
   let initial ~available =
@@ -2117,8 +2117,7 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
           ; metadata_mutation = uuid 13
           ; source_file
           ; title = "Imported image"
-          ; file_type = "png"
-          }
+          ; file_type = "png"; journal_day=None }
         in
         Alcotest.(check bool)
           "stale import does not stage"
@@ -2257,7 +2256,7 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
               (List.exists (fun detail -> Logseq_db_types.Failure_diagnostic.operation detail = "assetUpload")
                 (failure_details !published));
             Runner.submit runner (Core.Publish (Core.Asset_notice (scope, Core.Upload_status
-              {operation=prepared.operation_id;asset=prepared.asset;target=prepared.target;title=prepared.title;
+              { operation=prepared.operation_id;asset=prepared.asset;target=prepared.target;title=prepared.title;
                status=U.Failed_upload U.Invalid_content})));
             if not closed_stderr then Alcotest.(check bool) "PUT failure has a safe scoped reason" true
               (List.exists (fun detail -> Logseq_db_types.Failure_diagnostic.operation detail = "assetUpload")
@@ -2275,7 +2274,7 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
         Alcotest.(check bool) "token failure keeps authentication result" true
           (List.exists (function Core.Upload_completed (_, U.Failed U.Authentication) -> true | _ -> false) !posted);
         Runner.submit runner (Core.Publish (Core.Asset_notice (scope, Core.Upload_status
-          {operation=prepared.operation_id;asset=prepared.asset;target=prepared.target;title=prepared.title;
+          { operation=prepared.operation_id;asset=prepared.asset;target=prepared.target;title=prepared.title;
            status=U.Failed_upload U.Authentication})));
         Alcotest.(check bool) "exact active request keeps safe token source class" true
           (List.exists (fun detail -> Logseq_db_types.Failure_diagnostic.operation detail="assetUpload"

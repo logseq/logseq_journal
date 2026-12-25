@@ -307,7 +307,7 @@ let test_discarded_asset_result_keeps_actual_lease_owner () =
     "imported acquisition lost its exact lease owner";
   let source:Logseq_db_types.Asset_import.t={operation;asset=asset_uuid 98;replace_reference=None;
     target=asset_uuid 97;local_mutation=asset_uuid 96;metadata_mutation=asset_uuid 95;
-    source_file="/synthetic/source";title="source";file_type="text/plain"} in
+    source_file="/synthetic/source";title="source";file_type="text/plain"; journal_day=None } in
   let asset=Logseq_db_types.Asset_descriptor.create ~uuid:source.asset ~source:(Managed None)
     ~current_checksum:None ~size:None ~dimensions:None |> Result.get_ok in
   let receipt:Logseq_db_worker.import_receipt={operation;graph_generation=scope.graph_generation;

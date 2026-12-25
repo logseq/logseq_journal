@@ -6421,8 +6421,7 @@ module Source_recovery_cases = struct
         ; metadata_mutation = uuid "70000000-0000-4000-9000-000000005594"
         ; source_file = "/isolated/synthetic-source.png"
         ; title = "Synthetic source"
-        ; file_type = "png"
-        }
+        ; file_type = "png"; journal_day=None }
       in
       W.asset_import_intent session source |> Result.get_ok
     in

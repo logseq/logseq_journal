@@ -260,3 +260,19 @@ let for_journal_day ~pattern day =
   let render pattern=format ~pattern ~year:(day/10000) ~month:(day/100 mod 100) ~day:(day mod 100) in
   match Option.bind pattern render with Some _ as title->title |None->render default_format
 ;;
+
+
+let valid_journal_day day =
+  let year = day / 10000 and month = day / 100 mod 100 and date = day mod 100 in
+  let leap = year mod 400 = 0 || (year mod 4 = 0 && year mod 100 <> 0) in
+  let maximum = match month with 2 -> if leap then 29 else 28 | 4 | 6 | 9 | 11 -> 30 | _ -> 31 in
+  year >= 1 && year <= 9999 && month >= 1 && month <= 12 && date >= 1 && date <= maximum
+
+let journal_page_anchor ~day =
+  if not (valid_journal_day day) then None
+  else
+    let digits = Printf.sprintf "%08d" day in
+    Graph_types.Uuid.of_string
+      (Printf.sprintf "00000001-%s-%s-0000-000000000000"
+         (String.sub digits 0 4) (String.sub digits 4 4))
+    |> Result.to_option

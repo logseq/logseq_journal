@@ -679,12 +679,9 @@ let scope_precondition t scope =
 
 
 let journal_uuid day =
-  let text = Printf.sprintf "%08d" day in
-  Graph.Uuid.of_string
-    (Printf.sprintf
-       "00000001-%s-%s-0000-000000000000"
-       (String.sub text 0 4)
-       (String.sub text 4 4))
+  match Logseq_db_types.Journal_title.journal_page_anchor ~day with
+  | Some uuid -> Ok uuid
+  | None -> Error "Invalid journal day"
 ;;
 
 let reject message = responses [ response (Rejected (Projection_failure message)) ]
