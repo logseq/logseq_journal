@@ -776,8 +776,8 @@ let test_rejected_imports_release_capacity_after_fresh_readback () =
   complete first failure;
   let read=request(W.Confirm_import_source original) in
   complete read(W.Answered(Ok None));apply(C.Forget read);
-  check((match C.import_progress(C.view !state)original with Some(W.Import_rejected _)->true|_->false))
-    "first terminal failure did not become an actual rejection";
+  check((match C.import_progress(C.view !state)original with Some(W.Import_failed _)->true|_->false))
+    "dispatched transient failure became a retryable failed import, not a rejection";
   let retry=request(W.Import original) in
   complete retry failure;apply(C.Forget retry);apply(C.Forget first);
   check(C.import_progress(C.view !state)original=Some W.Import_unknown
@@ -5017,7 +5017,8 @@ let test_upload_retry_identity_survives_completed_upload_eviction () =
       asset=upload_id(1000+n);
       target=graph;
       title=Printf.sprintf "Synthetic upload %d" n;
-      status
+      status;
+      local_committed=false
     }) |> Result.get_ok in
   let bump ()=
     sequence:=Int64.succ !sequence;
@@ -5097,6 +5098,86 @@ let test_upload_retry_identity_survives_completed_upload_eviction () =
     "session replacement retained superseded capacity or upload facts"
 ;;
 
+let test_failed_upload_resumes_exact_precommit_operation_not_cached_import () =
+  let module U=Logseq_db_worker_pure_reducer.Asset_upload in
+  let issuer,raw,projection,session=fixture 10402L in
+  let module I=(val issuer:Worker_effect_authority.ISSUER) in
+  let state=ref(ready I.binding projection) in
+  let graph_root=graph in
+  let source:Logseq_db_types.Asset_import.t=
+    { operation=uuid "99000000-0000-4000-8000-000000001100"
+    ; asset=uuid "99000000-0000-4000-8000-000000001101"
+    ; target=graph_root
+    ; replace_reference=None
+    ; local_mutation=uuid "99000000-0000-4000-8000-000000001102"
+    ; metadata_mutation=uuid "99000000-0000-4000-8000-000000001103"
+    ; source_file="/tmp/synthetic-precommit-upload.bin"
+    ; title="Synthetic precommit upload"
+    ; file_type="bin"
+    ; journal_day=None
+    } in
+  let intent=W.asset_import_intent session source |> Result.get_ok in
+  let ticket,planned=C.request !state session(W.Import intent) |> Result.get_ok in
+  let scope=fst(List.hd raw.baseline.state.sync.residents) in
+  let asset=Logseq_db_types.Asset_descriptor.create ~uuid:source.asset ~source:(Managed None)
+    ~current_checksum:(Some(String.make 64 'a')) ~size:(Some 4L) ~dimensions:None |> Result.get_ok in
+  let receipt:Logseq_db_worker.import_receipt=
+    { operation=source.operation; graph_generation=scope.graph_generation; scope
+    ; target=source.target; asset; file_type="bin"
+    ; preview=Some("held-precommit-preview","/tmp/synthetic-precommit-preview.bin") } in
+  let reply=checked_import_reply issuer session ticket intent receipt in
+  (match reply with W.Answered(Ok(W.Imported _))->()|_->failwith "checked import fixture did not answer Imported");
+  state:=(C.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.one))).next;
+  state:=(C.step !state(C.Completed(ticket,reply))).next;
+  state:=(C.step !state(C.Forget ticket)).next;
+  let imported=match C.import_progress(C.view !state)intent with
+    | Some(W.Imported value)->value
+    | _->failwith "fixture did not cache the accepted import receipt" in
+  ignore imported;
+  let status=U.Failed_upload(U.Persistence_failed "disk full") in
+  let notice=
+    I.asset_notice session(S.Upload_status
+      { operation=source.operation; asset=source.asset; target=source.target
+      ; title=source.title; status; local_committed=false })
+    |> Result.get_ok in
+  let deliver notice sequence=
+    let transition=C.step !state(C.Asset_received(notice,Id.Worker.Push_sequence.of_int64 sequence)) in
+    state:=transition.next in
+  deliver notice 1L;
+  let upload=match C.retryable_failed_upload(C.view !state)session source with
+    | Some upload->upload
+    | None->failwith "exact matching precommit failed upload was not selected for retry" in
+  check(Some upload = W.upload_operation notice)
+    "retry selected a different failed upload operation";
+  let mismatches=
+    [ {source with title="Other immutable title"}
+    ; {source with target=client}
+    ; {source with asset=uuid "99000000-0000-4000-8000-000000001199"} ] in
+  List.iter(fun mismatch->
+    check(C.retryable_failed_upload(C.view !state)session mismatch=None)
+      "non-matching import selected a failed upload retry") mismatches;
+  let committed=
+    I.asset_notice session(S.Upload_status
+      { operation=source.operation; asset=source.asset; target=source.target
+      ; title=source.title; status; local_committed=true })
+    |> Result.get_ok in
+  deliver committed 2L;
+  check(C.retryable_failed_upload(C.view !state)session source=None)
+    "post-commit failed upload was offered as a precommit capture retry";
+  deliver notice 3L;
+  check(Result.is_error(C.request !state session(W.Import intent)))
+    "cached Imported receipt was returned instead of resuming a known failed upload";
+  let retry_ticket,retry_planned=C.request !state session(W.Retry_upload upload) |> Result.get_ok in
+  check(List.exists(function
+    |C.Send(_,owner,W.Retry_upload _)->W.equal_session owner session
+    |_->false)retry_planned.effects)
+    "failed upload retry did not plan Wc.Retry_upload for the exact session";
+  (match I.request session ~request_id:(C.ticket_id retry_ticket)(W.Retry_upload upload) with
+   |Ok(S.Asset_command_at(owner,S.Retry_upload operation))->
+     check(W.matches_scope session owner && W.Uuid.equal operation source.operation)
+       "precommit retry did not reach its exact Worker upload operation"
+   |_->failwith "precommit retry did not produce the typed scoped Service Retry_upload effect")
+;;
 
 let () =
   if Array.mem "--sealed-rebind-only" Sys.argv then (test_binding_handover_retires_embedded_continuations();test_continuation_mismatch_preserves_invalid_input();exit 0);
@@ -5113,6 +5194,7 @@ let () =
   test_asset_demand_notice_has_one_registered_owner ();
   test_asset_cleanup_ack_and_shutdown_retry ();
   test_upload_retry_identity_survives_completed_upload_eviction ();
+  test_failed_upload_resumes_exact_precommit_operation_not_cached_import ();
   test_asset_cleanup_round_properties ();
   test_unconfirmed_asset_registration_cleanup ();
   test_import_source_recovery_owner_cursor_and_ack ();

@@ -601,6 +601,74 @@ let test_binding_retains_shared_facts () =
   check(Queue.is_empty q) "late read after account revocation restarted media work"
 ;;
 
+
+let test_direct_capture_preview_owner () =
+  let sent = Queue.create ()
+  and views = Hashtbl.create 4 in
+  let runtime =
+    R.create
+      ~read:(fun request -> Queue.add (Read request) sent; true)
+      ~demand:(resource_ports sent (fun()->true)).demand
+      ~acquire:(resource_ports sent (fun()->true)).acquire
+      ~release_file:(resource_ports sent (fun()->true)).release_file
+      ~release_consumer:(resource_ports sent (fun()->true)).release_consumer
+      ~retry_asset:(resource_ports sent (fun()->true)).retry_asset
+      ~changed:(fun root view -> Hashtbl.replace views root view) ()
+  in
+  R.reset runtime ~graph_generation:(Some 1);
+  let scope = resource_source.Resources.scope in
+  let asset =
+    A.create
+      ~uuid:(uuid 2)
+      ~source:(Managed None)
+      ~current_checksum:(Some (String.make 64 'a'))
+      ~size:None
+      ~dimensions:None
+    |> Result.get_ok
+  in
+  let parent = uuid 1 in
+  let receipt : Logseq_db_worker.import_receipt =
+    { operation = uuid 9
+    ; graph_generation = 1
+    ; scope
+    ; target = parent
+    ; asset
+    ; file_type = "pdf"
+    ; preview = Some ("direct-preview", "/staged/direct.pdf")
+    }
+  in
+  let imported = Resources.imported resource_source receipt in
+  let parent_root = G.Uuid.to_string receipt.target
+  and asset_root = G.Uuid.to_string receipt.asset.uuid in
+  R.root_visible runtime ~root:parent_root true;
+  Queue.clear sent;
+  R.imported runtime ~current:true ~preview_root:receipt.asset.uuid imported;
+  check
+    ((not (Hashtbl.mem views parent_root))
+     || (Hashtbl.find views parent_root).items = [])
+    "direct asset preview leaked onto the insertion parent";
+  let view = Hashtbl.find views asset_root in
+  check
+    (List.length view.items = 1
+     && (List.hd view.items).presentation = Journal_media.File "/staged/direct.pdf")
+    "direct asset preview did not appear once under the asset UUID";
+  (* A late receipt after the composer was cleared still owns the asset group. *)
+  R.imported runtime ~current:true ~preview_root:receipt.asset.uuid imported;
+  check
+    (List.length (Hashtbl.find views asset_root).items = 1)
+    "duplicate late receipt added a second asset preview";
+  let released () =
+    commands sent
+    |> Seq.filter (fun command -> released_handle command = Some "direct-preview")
+    |> Seq.length
+  in
+  check (released () = 0) "live direct preview released early";
+  R.reset runtime ~graph_generation:None;
+  check (released () = 1) "direct asset preview lease was not released exactly once"
+;;
+
+let () = test_direct_capture_preview_owner ()
+
 let () =
   run_cases
     [ ("binding retains media reads",test_binding_retains_media_reads)
@@ -1283,6 +1351,7 @@ let () =
       ; target = receipt.target
       ; title = "fixture"
       ; status = Cancelled
+      ; local_committed = true
       }
   in
   R.imported runtime ~current:true imported;

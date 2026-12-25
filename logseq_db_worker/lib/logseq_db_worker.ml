@@ -119,6 +119,7 @@ type t =
   ; mutable demand_registry : Demand.t
   ; mutable next_asset_command_barrier : int64
   ; asset_command_waiters : (int64,(Effect_runner.asset_cleanup_snapshot,string)result Eio.Promise.u)Hashtbl.t
+  ; upload_failures : (Logseq_db_types.Graph_types.Uuid.t, unit) Hashtbl.t
   }
 
 type create_error = Invalid_create of string
@@ -154,6 +155,16 @@ let dispatch t event =
   let transition = Pure_reducer.step before event in
   observe_unlock before transition event;
   t.state := transition.next;
+  List.iter (function
+    | Pure_reducer.Publish (Pure_reducer.Asset_notice (_, notice)) ->
+      (match notice with
+       | Pure_reducer.Upload_status { operation; status; _ } ->
+         (match status with
+          | Logseq_db_worker_pure_reducer.Asset_upload.Failed_upload _ ->
+            Hashtbl.replace t.upload_failures operation ()
+          | _ -> Hashtbl.remove t.upload_failures operation)
+       | _ -> ())
+    | _ -> ()) transition.effects;
   let state=Pure_reducer.coordination_state transition.next in
   if state<>t.coordination.state then (
     let previous=t.coordination in
@@ -351,7 +362,8 @@ let create ~sw ~config ~runner_dependencies =
          ; coordination_registration=0L;coordination_notify=None;coordination_retirement
          ; host_handoff=Result.get_ok (Host.initial (fresh_host_lifetime()));host_stopped=Eio.Promise.create();host_tasks=Hashtbl.create 2
          ; demand_registry=Result.get_ok (Demand.initial ());next_asset_command_barrier=0L
-         ; asset_command_waiters=Hashtbl.create 16 }
+         ; asset_command_waiters=Hashtbl.create 16
+         ; upload_failures=Hashtbl.create 64 }
        in
        event_sink := route_event t;
        dispatch t Pure_reducer.Start;
@@ -611,7 +623,7 @@ type import_receipt =
   ; preview : (string * string) option
   }
 
-let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation request =
+let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation (request : Logseq_db_types.Asset_import.t) =
   let authorized=current in
   let context=match scope with None->Pure_reducer.import_context !(t.state) ~graph_generation
     |Some (scope:Sync.graph_scope) when scope.graph_generation=graph_generation->Pure_reducer.import_context_for_scope !(t.state) scope
@@ -625,6 +637,9 @@ let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation request =
       match Pure_reducer.import_context_for_scope !(t.state) context.scope with
       | Some latest -> latest.scope = context.scope
       | None -> false
+    in
+    let failed_upload =
+      Hashtbl.mem t.upload_failures request.operation
     in
     Result.bind
       (Effect_runner.prepare_import t.runner ~context request ~current)
@@ -648,11 +663,21 @@ let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation request =
              ~dimensions:None
            |> Result.get_ok
          in
+         let operation = intent.Logseq_db_types.Asset_upload_intent.operation_id in
          dispatch
            t
            (Pure_reducer.Upload_requested_for_scope
-              (context.scope, intent.Logseq_db_types.Asset_upload_intent.operation_id,
+              (context.scope, operation,
                 Logseq_db_worker_pure_reducer.Asset_upload.Restore intent));
+         (* Only an operation whose typed Worker upload state currently
+            records a failure can have failed work to resume. Retry then acts
+            on that same task; a fresh import is never retried unconditionally. *)
+         if failed_upload then
+           dispatch
+             t
+             (Pure_reducer.Upload_requested_for_scope
+                (context.scope, operation,
+                  Logseq_db_worker_pure_reducer.Asset_upload.Retry));
          Ok { operation = intent.operation_id
          ; graph_generation
          ; scope = context.scope

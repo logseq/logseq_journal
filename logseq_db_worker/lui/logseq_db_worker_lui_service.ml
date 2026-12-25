@@ -265,7 +265,7 @@ end
 type account_scope = Logseq_sync_pure_reducer.Core.account_scope
 type asset_scope = Logseq_sync_pure_reducer.Core.graph_scope
 
-type asset_notice = Logseq_db_worker_pure_reducer.Core.asset_notice =
+type asset_notice =
   | Asset_availability of
       { consumer : string
       ; asset : Logseq_db_types.Graph_types.Uuid.t
@@ -281,6 +281,7 @@ type asset_notice = Logseq_db_worker_pure_reducer.Core.asset_notice =
       ; target : Logseq_db_types.Graph_types.Uuid.t
       ; title : string
       ; status : Logseq_db_worker_pure_reducer.Asset_upload.status
+      ; local_committed : bool
       }
 
 type asset_command =
@@ -527,7 +528,7 @@ type push =
   | Graph_state_changed of Db.graph_state
   | Asset_notice of
       Logseq_sync_pure_reducer.Core.graph_scope
-      * Logseq_db_worker_pure_reducer.Core.asset_notice
+      * asset_notice
 
 let invalidation_topic = ID.Worker.Push_topic.of_int 0
 let manager_topic = ID.Worker.Push_topic.of_int 1
@@ -840,7 +841,8 @@ let diagnostic_asset_notice notice =
       | Logseq_db_worker_pure_reducer.Asset_upload.Network -> "networkFailed",None
       | Authentication -> "authenticationFailed",None | Missing_source -> "missingSource",None
       | Size_rejected -> "sizeRejected",None | Revoked_access -> "revokedAccess",None
-      | Invalid_content -> "invalidContent",None | Persistence_failed s -> "persistenceFailed",Some s in
+      | Invalid_content -> "invalidContent",None
+      | Persistence_failed s -> "persistenceFailed",Some s in
     signal "assetUpload" reason source
   | _ -> None
 ;;
@@ -849,6 +851,33 @@ let publish context ~graph_scopes =
   let latest : state option ref = ref None in
   let owner = ref None in
   let reports = ref [] in
+  let upload_committed : (Logseq_db_types.Graph_types.Uuid.t, bool) Hashtbl.t =
+    Hashtbl.create 64
+  in
+  let convert_asset_notice (notice : Logseq_db_worker_pure_reducer.Core.asset_notice) =
+    match notice with
+    | Logseq_db_worker_pure_reducer.Core.Asset_availability
+        { consumer; asset; descriptor; availability } ->
+      Asset_availability { consumer; asset; descriptor; availability }
+    | Asset_demand_accepted consumer -> Asset_demand_accepted consumer
+    | Asset_backpressure consumer -> Asset_backpressure consumer
+    | Asset_capacity_available -> Asset_capacity_available
+    | Upload_status { operation; asset; target; title; status } ->
+      let module U = Logseq_db_worker_pure_reducer.Asset_upload in
+      let committed =
+        match status with
+        | U.Sending | Publishing | Waiting ->
+          Hashtbl.replace upload_committed operation true;
+          true
+        | U.Uploaded | Cancelled ->
+          Hashtbl.remove upload_committed operation;
+          true
+        | U.Failed_upload _ | U.Preparing | U.Cancelling ->
+          Option.value ~default:false (Hashtbl.find_opt upload_committed operation)
+      in
+      Upload_status
+        { operation; asset; target; title; status; local_committed = committed }
+  in
   let with_reports (state : state) =
     let scope = state.snapshot.startup in
     let entries =
@@ -872,7 +901,8 @@ let publish context ~graph_scopes =
     Option.iter emit !latest
   in
   function
-  | Pure.Asset_notice (scope, notice) ->
+  | Pure.Asset_notice (scope, core_notice) ->
+    let notice = convert_asset_notice core_notice in
     (match !latest with
      | Some current when current.snapshot.startup.account_generation=scope.account.account_generation
          && current.snapshot.startup.graph_generation=scope.graph_generation ->

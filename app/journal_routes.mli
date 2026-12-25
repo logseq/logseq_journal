@@ -141,8 +141,14 @@ val child_attachment_imports
   -> parent:Journal_model.t
   -> (string * Journal_asset_import.staged list) option
 
-(** Whether any live Detail composer owns an asset import. *)
+(** Whether any live or retained Detail composer owns an asset import,
+    including a failed or rejected one awaiting projection completion. *)
 val has_asset_import : t -> bool
+
+(** Whether a live or retained Detail asset-only submission is actively
+    awaiting its inserted block confirmation. Scope this to Saving attempts for
+    termination; failed/rejected imports do not retain the Worker lifecycle. *)
+val has_pending_asset_import : t -> bool
 
 module Favorites : sig
   (**

@@ -1483,22 +1483,23 @@ let notice t notice =
        notify t g;
        pump t
      | _ -> ())
-  | Upload_status { operation; asset; target; status = Cancelled; _ } ->
+  | Upload_status { operation; asset; target = _; status = Cancelled; _ } ->
     update_uploading t asset Cancelled;
-    Option.iter
-      (fun g ->
+    Hashtbl.iter
+      (fun _ g ->
          let cancelled, pending =
            List.partition
              (fun (local:local_import) ->
-         let receipt=Worker.import_data local in
+                let receipt = Worker.import_data local in
                 receipt.operation = operation && receipt.scope = scope)
              g.local
          in
-         g.local <- pending;
-         List.iter (release_import t) cancelled;
-         notify t g;
-         pump t)
-      (Hashtbl.find_opt t.groups (G.Uuid.to_string target))
+         if cancelled <> [] then (
+           g.local <- pending;
+           List.iter (release_import t) cancelled;
+           notify t g;
+           pump t))
+      t.groups
   | Upload_status { asset; status; _ } -> update_uploading t asset status
   | Asset_capacity_available ->
     Hashtbl.iter (fun _ (g, c) -> dispatch t g c P.Capacity_available) t.consumers;
@@ -1510,12 +1511,12 @@ let notice t notice =
       (Hashtbl.find_opt t.consumers consumer)
 ;;
 
-let imported_local t ~current local =
+let imported_local t ~current ?preview_root local =
   let receipt=Worker.import_data local in
   if (not current) || t.generation <> Some receipt.graph_generation
   then release_import t local
   else (
-    let root = G.Uuid.to_string receipt.target in
+    let root = G.Uuid.to_string (Option.value preview_root ~default:receipt.target) in
     let group =
       match Hashtbl.find_opt t.groups root with
       | Some g -> Some g
@@ -1617,6 +1618,6 @@ let bind_coordinated_resources ?(upload_notices = fun () -> []) t binding =
   resume_coordinated_previews t
 ;;
 
-let imported t ~current imported=imported_local t ~current imported
+let imported t ~current ?preview_root imported=imported_local t ~current ?preview_root imported
 
 let idle t = t.queued = []

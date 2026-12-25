@@ -49,6 +49,16 @@ let notice t (scope : Service.asset_scope) = function
   | _ -> t
 ;;
 
+let failure_message = function
+  | U.Network -> "Upload interrupted"
+  | Authentication -> "Sign in or unlock the graph to upload"
+  | Persistence_failed _ -> "Could not save upload progress"
+  | Revoked_access -> "Upload access denied"
+  | Missing_source -> "Source file unavailable; attach the file again"
+  | Size_rejected -> "File too large to upload"
+  | Invalid_content -> "File cannot be uploaded; attach the file again"
+;;
+
 let describe = function
   | U.Preparing -> "Saving attachment", true, false
   | Waiting -> "Waiting for connection or graph unlock", false, false
@@ -57,15 +67,7 @@ let describe = function
   | Cancelling -> "Cancelling upload", true, false
   | Uploaded -> "Uploaded", false, false
   | Cancelled -> "Cancelled", false, false
-  | Failed_upload failure ->
-    (match failure with
-     | Network -> "Upload interrupted", false, true
-     | Authentication -> "Sign in or unlock the graph to upload", false, false
-     | Persistence_failed _ -> "Could not save upload progress", false, false
-     | Revoked_access -> "Upload access denied", false, false
-     | Missing_source -> "Source file unavailable; attach the file again", false, false
-     | Size_rejected -> "File too large to upload", false, false
-     | Invalid_content -> "File cannot be uploaded; attach the file again", false, false)
+  | Failed_upload failure -> failure_message failure, false, (failure = U.Network)
 ;;
 
 let rows t =

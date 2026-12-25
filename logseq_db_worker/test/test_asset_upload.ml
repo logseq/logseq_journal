@@ -357,6 +357,24 @@ let failures () =
      | _ -> false)
 ;;
 
+let failed_insert_retry_resumes_same_work () =
+  let t, e = started () in
+  let t, e = persisted t e in
+  let insert = one e in
+  let original_ticket = ticket insert in
+  let t, e = complete t insert (Failed (Persistence_failed "local persistence uncertain")) in
+  Alcotest.(check int) "failed insert issues no immediate duplicate" 0 (List.length e);
+  let t, restore_effects = step t (Restore intent) in
+  Alcotest.(check int) "restore on failed task is a no-op" 0 (List.length restore_effects);
+  let _, retry_effects = step t Retry in
+  Alcotest.(check bool) "retry resumes the same precommit insert" true
+    (match one retry_effects with
+     | U.Apply_local (next_ticket, next_intent) ->
+       next_ticket.U.operation = original_ticket.U.operation
+       && next_ticket.scope = original_ticket.scope
+       && I.Pure_codec.encode next_intent = I.Pure_codec.encode intent
+     | _ -> false)
+;;
 
 let duplicate () =
   let t, put = to_put () in
@@ -506,6 +524,7 @@ let () =
           ; "prepared recovery", recover_prepared
           ; "cancel fences", cancel_fences
           ; "persistence failure", failures
+          ; "failed insert retry resumes", failed_insert_retry_resumes_same_work
           ; "duplicate completion", duplicate
           ; "deleted entity recovery", cancellation_recovery
           ; "paused recovery", paused_recovery

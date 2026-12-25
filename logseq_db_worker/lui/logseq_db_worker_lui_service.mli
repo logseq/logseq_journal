@@ -190,7 +190,7 @@ end
 type account_scope = Logseq_sync_pure_reducer.Core.account_scope
 type asset_scope = Logseq_sync_pure_reducer.Core.graph_scope
 
-type asset_notice = Logseq_db_worker_pure_reducer.Core.asset_notice =
+type asset_notice =
   | Asset_availability of
       { consumer : string
       ; asset : Logseq_db_types.Graph_types.Uuid.t
@@ -206,6 +206,7 @@ type asset_notice = Logseq_db_worker_pure_reducer.Core.asset_notice =
       ; target : Logseq_db_types.Graph_types.Uuid.t
       ; title : string
       ; status : Logseq_db_worker_pure_reducer.Asset_upload.status
+      ; local_committed : bool
       }
 
 type asset_command =
@@ -435,7 +436,7 @@ type push =
   | Graph_state_changed of Logseq_db_worker.graph_state
   | Asset_notice of
       Logseq_sync_pure_reducer.Core.graph_scope
-      * Logseq_db_worker_pure_reducer.Core.asset_notice
+      * asset_notice
 
 val invalidation_topic : Journal_worker_ids.Worker.Push_topic.t
 val manager_topic : Journal_worker_ids.Worker.Push_topic.t

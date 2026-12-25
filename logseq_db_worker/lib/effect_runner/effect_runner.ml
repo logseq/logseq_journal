@@ -3206,12 +3206,12 @@ let run_upload t (context : Sync.asset_context) instruction =
       (Upload_notice ticket.Upload.operation) ticket.id detail in
   let database ticket f =
     if not (current ticket)
-    then Error Upload.Invalid_content
+    then Error (Upload.Persistence_failed "Upload owner retired")
     else (
       match attached_session t ticket.Upload.scope with
       | None ->
         on_diagnostic ticket (failure_detail ~operation:"assetUpload" ~reason:"databaseClosed" ());
-        Error Upload.Invalid_content
+        Error (Upload.Persistence_failed "Database closed")
       | Some session -> f session.database)
   in
   let finish ticket result success =
@@ -3358,7 +3358,7 @@ let submit_upload t (context : Sync.asset_context) instruction =
     if t.upload_current ticket && not (Hashtbl.mem t.upload_operations ticket)
     then (
       match reserve_writer t context.scope with
-      |Error _->t.post(Core.Upload_completed(ticket,Upload.Failed Upload.Invalid_content))
+      |Error _->t.post(Core.Upload_completed(ticket,Upload.Failed (Upload.Persistence_failed "Upload owner retired")))
       |Ok job->
         clear_notice_diagnostic t context.scope (Upload_notice ticket.operation);
         let cancelled, resolve = Eio.Promise.create () in

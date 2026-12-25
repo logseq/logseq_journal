@@ -111,7 +111,7 @@ type capture_request =
 
 type attempt =
   | Capture of capture_request
-  | Asset of { import : Logseq_db_types.Asset_import.t }
+  | Asset of { import : Logseq_db_types.Asset_import.t; rejected : bool }
 
 type input_event =
   | Rebind of int64
@@ -191,7 +191,10 @@ let pending_command t =
   match t.pending with Some (Capture request) -> Some request.command | _ -> None
 
 let asset_import t =
-  match t.pending with Some (Asset { import }) -> Some import | _ -> None
+  match t.pending with Some (Asset { import; _ }) -> Some import | _ -> None
+
+let asset_rejected t =
+  match t.pending with Some (Asset { rejected; _ }) -> rejected | _ -> false
 
 let remount_editor t session_number =
   let session_number =
@@ -236,7 +239,6 @@ let clear_empty_share t =
 
 let can_save t =
   t.phase = Editing && t.submitted_source=None && ((not (source_is_blank (source t))) || t.pending_attachments <> [])
-;;
 
 let asset_only t =
   source_is_blank (source t)
@@ -245,13 +247,17 @@ let asset_only t =
      | [] | _ :: _ :: _ -> false
 ;;
 
+let can_retry t =
+  match t.phase, t.pending with
+  | Failed _, Some _ -> true
+  | _ -> false
+
 let can_reuse_interrupted t =
   t.retry_identity_locked
-  && Option.is_none t.pending
-  && Option.is_none t.submitted_source
-  && match t.phase with
-     | Failed _ -> true
-     | Editing | Saving -> false
+  && match t.phase, t.pending with
+     | Failed _, None -> Option.is_none t.submitted_source
+     | Failed _, Some (Asset _) -> false
+     | Failed _, Some (Capture _) | Editing, _ | Saving, _ -> false
 ;;
 
 let replace_attempt t =
@@ -259,6 +265,7 @@ let replace_attempt t =
   | Failed _ -> { t with phase = Editing; pending = None }
   | Editing | Saving -> t
 ;;
+
 
 let select_bot t bot_page =
   if t.phase = Saving || t.retry_identity_locked || t.bot_page = bot_page
@@ -352,6 +359,7 @@ let attachment_imports t =
   | _ -> None
 ;;
 
+
 let begin_attempt t =
   { t with submitted_source = Some (source t); phase = Saving; retry_identity_locked = true }
 ;;
@@ -432,7 +440,7 @@ let step t event =
           | Some import ->
             { next =
                 { (begin_attempt t) with
-                  pending = Some (Asset { import })
+                  pending = Some (Asset { import; rejected = false })
                 }
             ; effects = []
             })
@@ -446,11 +454,15 @@ let step t event =
     (match t.phase, t.pending with
      | Failed _, Some (Capture request) ->
        { next = { t with phase = Saving }; effects = [ Submit_capture request ] }
+     | Failed _, Some (Asset { import; _ }) ->
+       { next = { t with phase = Saving; pending = Some (Asset { import; rejected = false }) }; effects = [] }
      | _ -> state t)
   | Reuse_interrupted when can_reuse_interrupted t ->
     state
       { t with
         phase = Editing
+      ; pending = None
+      ; submitted_source = None
       ; retry_identity_locked = false
       ; retained_chain = None
       }
@@ -469,9 +481,9 @@ let step t event =
   | Fail message
     when Option.is_some t.pending || Option.is_some t.submitted_source || t.retry_identity_locked ->
     state { t with phase = Failed message; retry_identity_locked = true }
-  | Asset_failed { operation; message; definitive = _ } ->
+  | Asset_failed { operation; message; definitive } ->
     (match t.pending with
-     | Some (Asset { import })
+     | Some (Asset { import; _ })
        when String.equal
               (Logseq_db_types.Graph_types.Uuid.to_string import.operation)
               operation
@@ -480,6 +492,7 @@ let step t event =
          { t with
            phase = Failed message
          ; retry_identity_locked = true
+         ; pending = Some (Asset { import; rejected = definitive })
          }
      | _ -> state t)
   | Fail_attempt { mutation_id; block_id; message } ->
@@ -501,6 +514,7 @@ let step t event =
   | Add_attachment _ | Remove_attachment _ | Clear_attachments | Save_requested _
   | Await_confirmation | Fail _ -> state t
 ;;
+
 
 let show_input_event = function
   | Rebind _ -> "Rebind"
@@ -562,9 +576,24 @@ let admit_asset_save t ~creation_time =
        with
        | None -> t
        | Some import ->
-         { (begin_attempt t) with pending = Some (Asset { import }) })
+         { (begin_attempt t) with pending = Some (Asset { import; rejected = false }) })
     | [] | _ :: _ :: _ -> t
   else t
+
+type retry =
+  | Retry_capture of Journal_graph_request.t
+  | Retry_asset of Logseq_db_types.Asset_import.t
+
+let retry_attempt t =
+  match step t Retry_requested with
+  | { next; effects = [] } ->
+    (match t.pending with
+     | Some (Asset { import; _ }) when next.phase = Saving ->
+       next, Some (Retry_asset import)
+     | _ -> next, None)
+  | { next; effects = [ Submit_capture { calendar_generation; command } ] } ->
+    next, Some (Retry_capture (Journal_graph_request.Capture { calendar_generation; command }))
+  | _ -> assert false
 
 let admit_asset t ~target =
   if asset_only t && t.phase = Editing && Option.is_none t.submitted_source
@@ -572,12 +601,10 @@ let admit_asset t ~target =
     match t.pending_attachments with
     | [ staged ] ->
       let import = Journal_asset_import.to_import staged ~target in
-      ( { (begin_attempt t) with pending = Some (Asset { import }) }
+      ( { (begin_attempt t) with pending = Some (Asset { import; rejected = false }) }
       , Some import )
     | [] | _ :: _ :: _ -> t, None
   else t, None
-
-let retry t = step t Retry_requested |> graph_save_result
 
 module Test : Stm_spec.TEST
   with type t = t
@@ -652,7 +679,8 @@ module Test : Stm_spec.TEST
     in
     let released ?(shared_draft = before.shared_draft) attachments bot_page =
       only
-        { before with phase = Editing; pending = None; retained_chain = None
+        { before with phase = Editing; pending = None
+        ; retained_chain = None
         ; submitted_source = None; retry_identity_locked = false
         ; pending_attachments = attachments; bot_page; shared_draft }
     in
@@ -722,6 +750,7 @@ module Test : Stm_spec.TEST
               (if before.retry_identity_locked then before.phase else Editing), None
           in
           only { before with task_state; phase; pending })
+
     | Add_attachment staged ->
       let module Asset = Journal_asset_import in
       let duplicates other =
@@ -761,7 +790,7 @@ module Test : Stm_spec.TEST
            && same_state
                 { before with
                   phase = Saving
-                ; pending = Some (Asset { import })
+                ; pending = Some (Asset { import; rejected = false })
                 ; submitted_source = Some (source before)
                 ; retry_identity_locked = true
                 }
@@ -790,6 +819,11 @@ module Test : Stm_spec.TEST
       (match before.phase, before.pending with
        | Failed _, Some (Capture request) ->
          effects = [ Submit_capture request ] && same_state { before with phase = Saving } next
+       | Failed _, Some (Asset { import; _ }) ->
+         effects = []
+         && same_state
+              { before with phase = Saving; pending = Some (Asset { import; rejected = false }) }
+              next
        | _ -> unchanged)
     | Reuse_interrupted ->
       if can_reuse_interrupted before
@@ -798,6 +832,8 @@ module Test : Stm_spec.TEST
         && only
              { before with
                phase = Editing
+             ; pending = None
+             ; submitted_source = None
              ; retry_identity_locked = false
              ; retained_chain = None
              }
@@ -824,15 +860,16 @@ module Test : Stm_spec.TEST
            (pending_command before)
       then failed message
       else unchanged
-    | Asset_failed { operation; message; definitive = _ } ->
+    | Asset_failed { operation; message; definitive } ->
       (match before.pending with
-       | Some (Asset { import })
+       | Some (Asset { import; _ })
          when Logseq_db_types.Graph_types.Uuid.to_string import.operation = operation
               && before.phase <> Editing ->
          only
            { before with
              phase = Failed message
            ; retry_identity_locked = true
+           ; pending = Some (Asset { import; rejected = definitive })
            }
        | _ -> unchanged)
     | Retain_capture_chain chain ->
@@ -927,8 +964,27 @@ module Test : Stm_spec.TEST
           Fail_attempt { mutation_id = command.mutation_id; block_id = command.block_id; message = "Failed" }
           :: Fail_attempt { mutation_id = "stale"; block_id = command.block_id; message = "Stale" }
           :: candidates
-        | None, _ when t.retry_identity_locked -> Fail "Interrupted" :: candidates
-        | None, _ -> candidates
+        | None, _ -> (
+          match t.pending with
+          | Some (Asset { import; _ }) ->
+            Asset_failed
+              { operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation
+              ; message = "Asset failed"
+              ; definitive = false
+              }
+            :: Asset_failed
+                 { operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation
+                 ; message = "Asset rejected"
+                 ; definitive = true
+                 }
+            :: Asset_failed { operation = "stale"; message = "Stale asset"; definitive = false }
+            :: (match t.phase with
+                | Failed _ -> Retry_requested
+                | Editing | Saving -> Await_confirmation)
+            :: candidates
+          | Some (Capture _) -> candidates
+          | None when t.retry_identity_locked -> Fail "Interrupted" :: candidates
+          | None -> candidates)
       in
       oneof_list (List.filter (precond t) candidates)
     in
