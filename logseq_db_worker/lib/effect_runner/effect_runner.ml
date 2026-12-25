@@ -400,6 +400,13 @@ type writer_job={writer_operation:Core.Writer_fence.operation;writer_scope:Sync.
   writer_finished:unit Eio.Promise.t;writer_resolve:unit Eio.Promise.u}
 module Cleanup_ids=Set.Make(Int64)
 
+type local_import_entry=
+  |Import_pending of Graph.Uuid.t
+  |Import_published of Logseq_db_types.Asset_descriptor.version
+type local_import_source=
+  |Staged_import of Logseq_db_types.Asset_upload_intent.t
+  |Published_import of Logseq_db_types.Asset_descriptor.version
+
 type host_copy={mutable copy_handoff:Graph.Uuid.t;copy_registration:int64;copy_owner:Sync.account_scope;
   copy_graph:Graph.Uuid.t;copy_retirement:Sync.retirement_id;
   copy_preparation:Database.prepared_mirror_deletion;copy_generation:Overlay.mirror_generation;
@@ -417,7 +424,7 @@ type t =
   ; mutable next_asset_operation : int64
   ; upload_staging_lock : Eio.Mutex.t
   ; mutable staging_reconciled : Sync.graph_scope list
-  ; local_imports : (Sync.graph_scope * Graph.Uuid.t * string, Graph.Uuid.t) Hashtbl.t
+  ; local_imports : (Sync.graph_scope * Graph.Uuid.t * string, local_import_entry) Hashtbl.t
   ; recovery_current : Core.upload_recovery_ticket -> bool
   ; upload_current : Upload.ticket -> bool
   ; asset_current : Logseq_sync_pure_reducer.Asset_transfer.ticket -> bool
@@ -816,7 +823,8 @@ let reconcile_staging t (scope : Sync.graph_scope) ~current =
                         let module I = Logseq_db_types.Asset_upload_intent in
                         if intent.I.phase <> I.Cancelled then
                           Hashtbl.replace t.local_imports
-                            (scope, intent.asset, intent.version.checksum) intent.operation_id;
+                            (scope, intent.asset, intent.version.checksum)
+                            (Import_pending intent.operation_id);
                         intent.staged_file :: files)
                      reversed
                      intents
@@ -3258,7 +3266,28 @@ let run_upload t (context : Sync.asset_context) instruction =
        Result.bind can_release (fun () ->
          asset_unit ~on_failure ~on_diagnostic t ~scope:context.scope (Sync.Release_staged_file intent.staged_file))
      with
-     | Ok () -> ()
+     | Ok () ->
+       let namespace =
+         Logseq_db_worker_contract.Worker_pure_mutation.namespace_for_owner
+           ~origin:context.scope.account.managed_sync_origin
+           ~user:context.scope.account.user_id
+           ~graph:context.scope.graph_id
+       in
+       (match
+          with_upload_store t (fun db ->
+            Logseq_db_storage.Asset_upload_store.delete_terminal db ~expected:intent ~namespace)
+        with
+        | Ok () ->
+          let key = (context.scope, intent.asset, intent.version.checksum) in
+          (match Hashtbl.find_opt t.local_imports key with
+           | Some (Import_pending operation)
+             when Logseq_db_types.Graph_types.Uuid.equal operation intent.operation_id ->
+             if intent.phase = Logseq_db_types.Asset_upload_intent.Cancelled
+             then Hashtbl.remove t.local_imports key
+             else Hashtbl.replace t.local_imports key (Import_published intent.version)
+           | Some (Import_pending _ | Import_published _) | None -> ())
+        | Error _ ->
+          report_warning "journal: phase=cleanup operation=cleanupTerminalUpload code=cleanupPending recovery=reopen\n")
      | Error source ->
        let detail = Option.value !detail ~default:(failure_detail ~source ~operation:"assetRelease" ~reason:"cleanupFailed" ()) in
        if Logseq_db_types.Failure_diagnostic.reason detail <> "cancelled" then
@@ -3391,7 +3420,8 @@ let local_import t ~(scope : Sync.graph_scope) ~asset ~checksum ~current =
     let* () = reconcile_staging t scope ~current in
     match Hashtbl.find_opt t.local_imports (scope, asset, checksum) with
     | None -> Ok None
-    | Some operation ->
+    | Some (Import_published version) -> Ok (Some (Published_import version))
+    | Some (Import_pending operation) ->
       let* intent =
         with_upload_store t (fun db ->
           Logseq_db_storage.Asset_upload_store.read db ~operation)
@@ -3407,7 +3437,7 @@ let local_import t ~(scope : Sync.graph_scope) ~asset ~checksum ~current =
              && i.asset = asset
              && i.version.checksum = checksum
              && i.phase <> Logseq_db_types.Asset_upload_intent.Cancelled
-           then Some i
+           then Some (Staged_import i)
            else None)))
 ;;
 
@@ -3417,7 +3447,12 @@ let lookup_local_asset t ~scope ~asset ~checksum ~current ~diagnostic call =
     if current () then report_source_failure t scope "assetMetadata" "persistenceFailed" source;
     Error Sync.Asset_cancelled
   | Ok None -> Ok (Sync.Asset_cached None)
-  | Ok (Some intent) ->
+  | Ok (Some (Published_import version)) ->
+    (match call (Sync.Check_asset_cache (asset, version)) with
+     | Ok (Sync.Asset_cached (Some _) as value) -> Ok value
+     | Error _ as error -> error
+     | Ok _ -> Ok (Sync.Asset_cached None))
+  | Ok (Some (Staged_import intent)) ->
     (match call (Sync.Check_asset_cache (asset, intent.version)) with
      | Ok (Sync.Asset_cached (Some _) as value) -> Ok value
      | Error _ as error -> error
@@ -4106,7 +4141,7 @@ let prepare_import_unfenced t ~(context : Sync.asset_context) request ~current =
          Hashtbl.replace
            t.local_imports
            (context.scope, intent.asset, intent.version.checksum)
-           intent.operation_id;
+           (Import_pending intent.operation_id);
          if intent.phase <> Logseq_db_types.Asset_upload_intent.Cancelled && current ()
          then
            (let detail = ref None in

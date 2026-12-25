@@ -290,6 +290,87 @@ let source_input ?(source_file="/isolated-picker/source.png") ?(namespace=String
   Logseq_db_types.Asset_import.Pure_intent.create ~namespace source |> Result.get_ok
 ;;
 
+let strip_json_field key source =
+  let needle = "\"" ^ key ^ "\":" in
+  let n = String.length needle and length = String.length source in
+  let rec find i =
+    if i + n > length then source
+    else if String.sub source i n = needle then remove i
+    else find (i + 1)
+  and remove i =
+    let value_start = i + n in
+    let value_end =
+      if value_start + 4 <= length && String.sub source value_start 4 = "null" then value_start + 4
+      else if value_start < length && source.[value_start] = '"' then
+        let rec quote j = if source.[j] = '"' then j + 1 else quote (j + 1) in
+        quote (value_start + 1)
+      else
+        let rec plain j =
+          if j >= length || source.[j] = ',' || source.[j] = '}' then j else plain (j + 1)
+        in plain value_start
+    in
+    if i > 0 && source.[i - 1] = ','
+    then String.sub source 0 (i - 1) ^ String.sub source value_end (length - value_end)
+    else if value_end < length && source.[value_end] = ','
+    then String.sub source 0 i ^ String.sub source (value_end + 1) (length - value_end - 1)
+    else String.sub source 0 i
+  in
+  find 0
+;;
+
+let strip_json_fields keys bytes = List.fold_left (fun text key -> strip_json_field key text) bytes keys
+
+let input_legacy_paging_uses_last_visible_cursor () =
+  let module R = S.Inputs in
+  fixture (fun path -> with_db path (fun db ->
+    let first = intent 950 and second = intent 951 in
+    let owner = input_owner () in
+    let seed (prepared : I.t) =
+      let input = source_input prepared in
+      ignore (get (R.reserve db ~owner ~input));
+      ignore (get (R.commit_prepared db ~owner ~input prepared))
+    in
+    seed first;
+    let legacy = intent 952 in
+    let old_input = strip_json_fields ["journal_day"] (Logseq_db_types.Asset_import.Pure_intent.encode (source_input legacy)) in
+    let old_proof = strip_json_fields ["journal_day"; "journal_title"] (I.Pure_codec.encode legacy) in
+    let stmt = Sqlite3.prepare db "INSERT INTO overlay_intents_v1(namespace,mutation_id,payload,evidence) VALUES(?,?,?,?)" in
+    Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+      Sqlite3.Rc.check (Sqlite3.bind_values stmt
+        [ Sqlite3.Data.TEXT owner.namespace
+        ; Sqlite3.Data.TEXT (U.to_string legacy.operation_id)
+        ; Sqlite3.Data.BLOB old_input; Sqlite3.Data.BLOB old_proof ]);
+      Sqlite3.Rc.check (Sqlite3.step stmt));
+    seed second;
+    let page = get (R.pending db ~owner ~after:None ~maximum_items:2 ~maximum_bytes:32768) in
+    Alcotest.(check bool) "skipped trailing legacy row returns last visible cursor" true
+      (match page.items with
+       | [row] -> Logseq_db_types.Asset_import.Pure_intent.operation row.input = first.operation_id
+                  && page.next = Some row.sequence
+       | _ -> false);
+    let next = get (R.pending db ~owner ~after:page.next ~maximum_items:2 ~maximum_bytes:32768) in
+    Alcotest.(check bool) "next page skips legacy and reaches visible end" true
+      (match next.items with
+       | [row] -> Logseq_db_types.Asset_import.Pure_intent.operation row.input = second.operation_id
+                  && next.next = None
+       | _ -> false);
+    let one = get (R.pending db ~owner ~after:None ~maximum_items:1 ~maximum_bytes:32768) in
+    Alcotest.(check bool) "limit one returns only a visible item with its own cursor" true
+      (match one.items with
+       | [row] -> Logseq_db_types.Asset_import.Pure_intent.operation row.input = first.operation_id
+                  && one.next = Some row.sequence
+       | _ -> false);
+    let tail = get (R.pending db ~owner ~after:(Some (List.hd one.items).sequence) ~maximum_items:1 ~maximum_bytes:32768) in
+    Alcotest.(check bool) "limit one tail skips leading legacy to next visible item" true
+      (match tail.items with
+       | [row] -> Logseq_db_types.Asset_import.Pure_intent.operation row.input = second.operation_id
+                  && tail.next = None
+       | _ -> false);
+    let tail_end = get (R.pending db ~owner ~after:(Some (List.hd tail.items).sequence) ~maximum_items:1 ~maximum_bytes:32768) in
+    Alcotest.(check bool) "limit one tail reaches complete empty" true
+      (tail_end.items = [] && tail_end.next = None)))
+;;
+
 let account_cleanup_retires_complete_inputs () =
   let module R = S.Inputs in
   fixture (fun path ->
@@ -562,6 +643,177 @@ let legacy_capture_never_captures_new_input_rows () =
       (Option.is_some(get(R.read db ~owner ~operation:(uuid 887))))))
 ;;
 
+let terminal_cleanup_both_orders_and_idempotent () =
+  let module R = S.Inputs in
+  fixture (fun path -> with_db path (fun db ->
+    let complete = intent 700 and cancelled = intent 701 and active = intent 702 in
+    let prepare (prepared : I.t) =
+      let input = source_input prepared in
+      ignore (get (R.reserve db ~owner:(input_owner()) ~input));
+      let row = get (R.commit_prepared db ~owner:(input_owner()) ~input prepared) in
+      let proof = Option.get row.evidence in
+      input, proof
+    in
+    let complete_input, complete_proof = prepare complete in
+    let cancelled_input, _ = prepare cancelled in
+    let active_input, active_proof = prepare active in
+    get (S.save db ~expected:(Some 0) (get (I.advance complete Local_committed)));
+    let complete =
+      List.fold_left (fun previous phase ->
+        let next = get (I.advance previous phase) in
+        get (S.save db ~expected:(Some previous.I.revision) next); next)
+        (get (I.advance complete Local_committed))
+        [ I.Uploading; I.Remote_stored; I.Metadata_pending; I.Complete ]
+    in
+    let cancelled = get (I.advance cancelled Cancelled) in
+    get (S.save db ~expected:(Some 0) cancelled);
+    let namespace = (input_owner ()).namespace in
+    (* ACK first keeps the active proof, then terminal cleanup retires both. *)
+    get (R.acknowledge db ~owner:(input_owner()) ~input:complete_input ~evidence:complete_proof);
+    get (S.delete_terminal db ~expected:complete ~namespace);
+    get (S.delete_terminal db ~expected:complete ~namespace);
+    Alcotest.(check bool) "ACK-first terminal removes record and proof" true
+      (get (S.read db ~operation:complete.operation_id) = None
+       && get (R.read db ~owner:(input_owner()) ~operation:complete.operation_id) = None);
+    (* Terminal first: proof is retired without waiting for a production ACK. *)
+    get (S.delete_terminal db ~expected:cancelled ~namespace);
+    Alcotest.(check bool) "terminal-first removes unacknowledged proof" true
+      (get (S.read db ~operation:cancelled.operation_id) = None
+       && get (R.read db ~owner:(input_owner()) ~operation:cancelled.operation_id) = None);
+    (* Late ACK after cleanup is an idempotent no-op and cannot resurrect rows. *)
+    get (R.acknowledge db ~owner:(input_owner()) ~input:cancelled_input ~evidence:"late evidence");
+    Alcotest.(check bool) "late ACK leaves cleaned rows absent" true
+      (get (S.read db ~operation:cancelled.operation_id) = None
+       && get (R.read db ~owner:(input_owner()) ~operation:cancelled.operation_id) = None);
+    Alcotest.(check bool) "nonterminal record cannot be retired as terminal" true
+      (Result.is_error (S.delete_terminal db ~expected:active ~namespace));
+    Alcotest.(check bool) "changed checkpoint is not deleted" true
+      (Result.is_error (S.delete_terminal db ~expected:(get (I.advance active Cancelled)) ~namespace)
+       && get (S.read db ~operation:complete.operation_id) = None
+       && get (S.read db ~operation:active.operation_id) = Some active
+       && Option.is_some (get (R.read db ~owner:(input_owner()) ~operation:active.operation_id)));
+    (* Active unacknowledged proof remains intact for recovery/replay. *)
+    Alcotest.(check bool) "active checkpoint and proof survive terminal cleanup" true
+      (get (S.read db ~operation:active.operation_id) = Some active
+       && get (R.read db ~owner:(input_owner()) ~operation:active.operation_id) <> None);
+    ignore active_input;
+    ignore active_proof))
+;;
+
+let legacy_upgrade_discards_legacy_preserves_compatible_and_corruption () =
+  let module R = S.Inputs in
+  let module M = Logseq_db_storage.Mutation_effect_store in
+  fixture (fun path ->
+    let compatible = intent 800 and compatible_terminal = intent 801
+    and legacy = intent 810 and old_proof_intent = intent 811 in
+    let owner = input_owner () in
+    let namespace = owner.namespace in
+    let strip = strip_json_fields in
+    let legacy_input = source_input legacy in
+    let old_input_bytes = strip ["journal_day"] (Logseq_db_types.Asset_import.Pure_intent.encode legacy_input) in
+    let old_proof_bytes = strip ["journal_day"; "journal_title"] (I.Pure_codec.encode legacy) in
+    let old_unknown_bytes = strip ["journal_day"] (Logseq_db_types.Asset_import.Pure_intent.encode (source_input old_proof_intent)) in
+    let compatible_input = source_input compatible in
+    let compatible_terminal_input = source_input compatible_terminal in
+    with_db path (fun db ->
+      ignore (get (R.reserve db ~owner ~input:compatible_input));
+      ignore (get (R.commit_prepared db ~owner ~input:compatible_input compatible));
+      ignore (get (R.reserve db ~owner ~input:compatible_terminal_input));
+      ignore (get (R.commit_prepared db ~owner ~input:compatible_terminal_input compatible_terminal));
+      ignore (List.fold_left (fun previous phase ->
+        let next = get (I.advance previous phase) in
+        get (S.save db ~expected:(Some previous.I.revision) next); next)
+        compatible_terminal [ I.Local_committed; I.Uploading; I.Remote_stored; I.Metadata_pending; I.Complete ]);
+      ignore (Result.get_ok (M.prepare db ~namespace:(String.make 64 'c') ~mutation_id:(uuid 890) ~payload:"unrelated opaque bytes"));
+      Sqlite3.Rc.check (Sqlite3.exec db "CREATE TABLE unrelated_kv(k TEXT PRIMARY KEY,v TEXT); INSERT INTO unrelated_kv VALUES('keep','yes')");
+      let insert_legacy_intent (prepared : I.t) payload =
+        let stmt = Sqlite3.prepare db "INSERT INTO asset_upload_intents(operation,origin,account,graph,revision,payload) VALUES(?,?,?,?,?,?)" in
+        Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+          Sqlite3.Rc.check (Sqlite3.bind_values stmt
+            [ Sqlite3.Data.TEXT (U.to_string prepared.operation_id); Sqlite3.Data.TEXT prepared.origin; Sqlite3.Data.TEXT prepared.account;
+              Sqlite3.Data.TEXT (U.to_string prepared.graph); Sqlite3.Data.INT (Int64.of_int prepared.revision); Sqlite3.Data.TEXT payload ]);
+          Sqlite3.Rc.check (Sqlite3.step stmt))
+      in
+      let old_intent_payload = strip ["journal_day"; "journal_title"] (I.Pure_codec.encode legacy) in
+      insert_legacy_intent legacy old_intent_payload;
+      let corrupt = intent 813 in
+      insert_legacy_intent corrupt "not historical legacy corruption";
+      let insert_overlay namespace mutation_id payload evidence =
+        let stmt = Sqlite3.prepare db
+          "INSERT INTO overlay_intents_v1(namespace,mutation_id,payload,evidence) VALUES(?,?,?,?)" in
+        Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+          Sqlite3.Rc.check (Sqlite3.bind_values stmt
+            [ Sqlite3.Data.TEXT namespace
+            ; Sqlite3.Data.TEXT (U.to_string mutation_id)
+            ; Sqlite3.Data.BLOB payload
+            ; (match evidence with None -> Sqlite3.Data.NULL | Some bytes -> Sqlite3.Data.BLOB bytes) ]);
+          Sqlite3.Rc.check (Sqlite3.step stmt))
+      in
+      insert_overlay namespace legacy.operation_id old_input_bytes (Some old_proof_bytes);
+      insert_overlay namespace old_proof_intent.operation_id old_unknown_bytes None;
+      insert_overlay namespace (uuid 812) old_input_bytes (Some old_proof_bytes);
+      ignore (Result.get_ok (M.prepare db ~namespace:(String.make 64 'c') ~mutation_id:(uuid 891) ~payload:"unrelated corrupt json {"));
+      Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA user_version = 0"));
+    let db = Sqlite3.db_open ~mode:`READONLY path in
+    Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
+      let count table =
+        let stmt = Sqlite3.prepare db ("SELECT count(*) FROM " ^ table) in
+        Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+          ignore (Sqlite3.step stmt); Sqlite3.column_int stmt 0)
+      in
+      let intents_before = count "asset_upload_intents" and inputs_before = count "overlay_intents_v1" in
+      Alcotest.(check bool) "readonly pre-init skips legacy rows without failing" true
+        (match R.pending db ~owner ~after:None ~maximum_items:8 ~maximum_bytes:32768 with
+         | Ok page ->
+           let operations = List.map (fun (row : R.record) -> Logseq_db_types.Asset_import.Pure_intent.operation row.input) page.items in
+           page.next = None
+           && List.mem compatible.operation_id operations
+           && not (List.mem legacy.operation_id operations)
+         | Error _ -> false);
+      Alcotest.(check bool) "readonly pre-init preserves legacy rows" true
+        (count "asset_upload_intents" = intents_before && count "overlay_intents_v1" = inputs_before);
+      Alcotest.(check bool) "compatible readonly confirmation still works before init" true
+        (match get (R.read db ~owner ~operation:compatible.operation_id) with Some _ -> true | None -> false);
+      Alcotest.(check bool) "legacy readonly read is treated as absent before init" true
+        (get (R.read db ~owner ~operation:legacy.operation_id) = None));
+    with_db path (fun db ->
+      let count table =
+        let stmt = Sqlite3.prepare db ("SELECT count(*) FROM " ^ table) in
+        Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+          ignore (Sqlite3.step stmt); Sqlite3.column_int stmt 0)
+      in
+      Alcotest.(check bool) "legacy intents discarded, compatible and terminal rows kept" true
+        (get (S.read db ~operation:legacy.operation_id) = None
+         && get (S.read db ~operation:compatible.operation_id) = Some compatible
+         && get (S.read db ~operation:compatible_terminal.operation_id) <> None);
+      Alcotest.(check bool) "unrelated corrupt checkpoint still reports its error" true
+        (Result.is_error (S.read db ~operation:(uuid 813)));
+      Alcotest.(check bool) "legacy proofs discarded with their rows" true
+        (get (R.read db ~owner ~operation:legacy.operation_id) = None
+         && get (R.read db ~owner ~operation:old_proof_intent.operation_id) = None
+         && get (R.read db ~owner ~operation:(uuid 812)) = None);
+      Alcotest.(check bool) "compatible unacknowledged proof preserved" true
+        (match get (R.read db ~owner ~operation:compatible.operation_id) with
+         | Some row -> not row.acknowledged && row.evidence = Some (I.Pure_codec.encode compatible)
+         | None -> false);
+      Alcotest.(check bool) "unrelated opaque overlay row preserved" true
+        (Option.is_some (Result.get_ok (M.read db ~namespace:(String.make 64 'c') ~mutation_id:(uuid 890)))
+         && Option.is_some (Result.get_ok (M.read db ~namespace:(String.make 64 'c') ~mutation_id:(uuid 891))));
+      Alcotest.(check bool) "unrelated table preserved" true
+        (let stmt = Sqlite3.prepare db "SELECT v FROM unrelated_kv WHERE k='keep'" in
+         Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+           ignore (Sqlite3.step stmt); Sqlite3.column_text stmt 0 = "yes"));
+      Alcotest.(check bool) "compatible input recovery still complete and bounded" true
+        (let page = get (R.pending db ~owner ~after:None ~maximum_items:8 ~maximum_bytes:32768) in
+         List.exists (fun (row : R.record) ->
+           Logseq_db_types.Asset_import.Pure_intent.operation row.input = compatible.operation_id) page.items);
+      ignore (count "overlay_intents_v1"));
+    with_db path (fun db ->
+      Alcotest.(check bool) "upgrade cleanup is idempotent on restart" true
+        (get (S.read db ~operation:compatible.operation_id) = Some compatible
+         && get (S.read db ~operation:legacy.operation_id) = None)))
+;;
+
 let checkpoint_field_error_survives () =
   let module D = Logseq_db_types.Failure_diagnostic in
   let payload = I.Pure_codec.encode (intent 991) in
@@ -588,6 +840,9 @@ let () =
       , List.map
           (fun (n, f) -> Alcotest.test_case n `Quick f)
           [ "checkpoint field cause", checkpoint_field_error_survives
+          ; "terminal cleanup both orders and idempotence", terminal_cleanup_both_orders_and_idempotent
+          ; "legacy upgrade discards only legacy rows", legacy_upgrade_discards_legacy_preserves_compatible_and_corruption
+          ; "legacy paging uses last visible cursor", input_legacy_paging_uses_last_visible_cursor
           ; "account cleanup rollback", account_cleanup_rolls_back_on_checkpoint_failure
           ; "account cleanup retires complete inputs", account_cleanup_retires_complete_inputs
           ; "foreign persisted input evidence rejected", input_persisted_foreign_evidence_is_not_adoption

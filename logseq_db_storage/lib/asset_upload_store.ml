@@ -19,6 +19,85 @@ let input_store_error=function
   |Identity_conflict->"Import input identity is already bound to different bytes"
 ;;
 
+let statement db sql f =
+  protect (fun () ->
+    let stmt = Sqlite3.prepare db sql in
+    Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () -> f stmt))
+;;
+
+let bind stmt values = Sqlite3.Rc.check (Sqlite3.bind_values stmt values)
+
+let transact db action =
+  let* () = check db (Sqlite3.exec db "BEGIN IMMEDIATE") in
+  match protect action with
+  | Ok value ->
+    (match check db (Sqlite3.exec db "COMMIT") with
+     | Ok () -> Ok value
+     | Error _ as error -> ignore (Sqlite3.exec db "ROLLBACK"); error)
+  | Error _ as error -> ignore (Sqlite3.exec db "ROLLBACK"); error
+;;
+
+let namespace_valid namespace =
+  String.length namespace = 64
+  && String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) namespace
+;;
+
+let json_fields bytes =
+  try
+    match Yojson.Safe.from_string bytes with
+    | `Assoc fields -> Some fields
+    | _ -> None
+  with _ -> None
+;;
+
+let legacy_input_bytes bytes =
+  match json_fields bytes with
+  | Some fields ->
+    List.mem_assoc "namespace" fields
+    && List.mem_assoc "operation" fields
+    && List.mem_assoc "source_file" fields
+    && List.mem_assoc "file_type" fields
+    && not (List.mem_assoc "journal_day" fields)
+  | None -> false
+;;
+
+let legacy_checkpoint_bytes bytes =
+  match json_fields bytes with
+  | Some fields ->
+    List.mem_assoc "format_version" fields
+    && List.mem_assoc "operation_id" fields
+    && (not (List.mem_assoc "journal_day" fields)
+        || not (List.mem_assoc "journal_title" fields))
+  | None -> false
+;;
+
+let register_upload_predicates db =
+  let predicate name test =
+    Sqlite3.create_fun1 db name (function
+      | Sqlite3.Data.TEXT bytes | Sqlite3.Data.BLOB bytes ->
+        Sqlite3.Data.INT (if test bytes then 1L else 0L)
+      | _ -> Sqlite3.Data.INT 0L)
+  in
+  predicate "legacy_upload_input" legacy_input_bytes;
+  predicate "legacy_upload_checkpoint" legacy_checkpoint_bytes
+;;
+
+let purge_incompatible_upload_data db =
+  register_upload_predicates db;
+  let* () =
+    statement db
+      "DELETE FROM overlay_intents_v1 WHERE \
+       legacy_upload_input(payload) \
+       OR (evidence IS NOT NULL AND legacy_upload_checkpoint(evidence)) \
+       OR mutation_id IN (SELECT operation FROM asset_upload_intents \
+                          WHERE legacy_upload_checkpoint(payload))"
+      (fun stmt -> check db (Sqlite3.step stmt))
+  in
+  statement db
+    "DELETE FROM asset_upload_intents WHERE legacy_upload_checkpoint(payload)"
+    (fun stmt -> check db (Sqlite3.step stmt))
+;;
+
 let initialize_database db =
   protect (fun () ->
     let* () =
@@ -36,16 +115,22 @@ let initialize_database db =
          db
          "CREATE INDEX IF NOT EXISTS asset_upload_scope ON asset_upload_intents(origin, \
           account, graph, operation)") in
-    Mutation_effect_store.initialize_database db |> Result.map_error input_store_error)
+    let* () = Mutation_effect_store.initialize_database db |> Result.map_error input_store_error in
+    let* version =
+      statement db "PRAGMA user_version" (fun stmt ->
+        match Sqlite3.step stmt with
+        | ROW -> Ok (Sqlite3.column_int stmt 0)
+        | rc ->
+          let* () = check db rc in
+          Error "Unexpected upload schema version result")
+    in
+    if version >= 1
+    then Ok ()
+    else
+      transact db (fun () ->
+        let* () = purge_incompatible_upload_data db in
+        check db (Sqlite3.exec db "PRAGMA user_version = 1")))
 ;;
-
-let statement db sql f =
-  protect (fun () ->
-    let stmt = Sqlite3.prepare db sql in
-    Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () -> f stmt))
-;;
-
-let bind stmt values = Sqlite3.Rc.check (Sqlite3.bind_values stmt values)
 
 let read db ~operation =
   statement db "SELECT payload FROM asset_upload_intents WHERE operation = ?" (fun stmt ->
@@ -150,19 +235,8 @@ let list db ~origin ~account ~graph ~after ~limit =
          rows [])
 ;;
 
-let transact db action =
-  let* () = check db (Sqlite3.exec db "BEGIN IMMEDIATE") in
-  match protect action with
-  | Ok value ->
-    (match check db (Sqlite3.exec db "COMMIT") with
-     | Ok () -> Ok value
-     | Error _ as error -> ignore (Sqlite3.exec db "ROLLBACK"); error)
-  | Error _ as error -> ignore (Sqlite3.exec db "ROLLBACK"); error
-;;
-
 let delete_account db ~origin ~account ~input_namespaces =
-  let valid namespace = String.length namespace=64
-    && String.for_all (function '0'..'9'|'a'..'f' -> true | _ -> false) namespace in
+  let valid namespace = namespace_valid namespace in
   transact db (fun () ->
     let* () = statement db "DELETE FROM overlay_intents_v1 WHERE namespace=?" (fun stmt ->
       Seq.fold_left (fun result namespace ->
@@ -175,6 +249,37 @@ let delete_account db ~origin ~account ~input_namespaces =
     statement db "DELETE FROM asset_upload_intents WHERE origin=? AND account=?" (fun stmt ->
       bind stmt [TEXT origin; TEXT account];
       check db (Sqlite3.step stmt)))
+;;
+
+let delete_terminal db ~expected ~namespace =
+  let terminal = expected.Intent.phase = Complete || expected.Intent.phase = Cancelled in
+  if not terminal then Error "Only terminal upload cleanup can retire an upload record"
+  else if not (namespace_valid namespace) then Error "Terminal upload cleanup has an invalid namespace"
+  else
+    transact db (fun () ->
+      let* current = read db ~operation:expected.Intent.operation_id in
+      match current with
+      | None -> Ok ()
+      | Some current when current = expected ->
+        let* () =
+          statement
+            db
+            "DELETE FROM asset_upload_intents WHERE operation=? AND payload=?"
+            (fun stmt ->
+               bind
+                 stmt
+                 [ TEXT (Uuid.to_string expected.operation_id); TEXT (encode expected) ];
+               let* () = check db (Sqlite3.step stmt) in
+               if Sqlite3.changes db = 1 then Ok ()
+               else Error "Terminal upload changed concurrently")
+        in
+        statement
+          db
+          "DELETE FROM overlay_intents_v1 WHERE namespace=? AND mutation_id=?"
+          (fun stmt ->
+             bind stmt [ TEXT namespace; TEXT (Uuid.to_string expected.operation_id) ];
+             check db (Sqlite3.step stmt))
+      | Some _ -> Error "Terminal upload changed before cleanup")
 ;;
 
 module Inputs = struct
@@ -202,11 +307,20 @@ module Inputs = struct
     if row.namespace<>owner.namespace then Error "Stored import input namespace does not match its owner" else
     decode_fields ~owner ~operation:row.mutation_id
     ~sequence:row.sequence ~payload:row.payload ~evidence:row.evidence ~acknowledged:row.acknowledged
+  let legacy_row (row:Store.record)=
+    legacy_input_bytes row.payload
+    || Option.exists legacy_checkpoint_bytes row.evidence
   let read_checkpoint=read
   let read db ~(owner:owner) ~operation=
     let namespace=owner.namespace in
     let* row=error(Store.read db ~namespace ~mutation_id:operation) in
-    match row with None->Ok None|Some row->Result.map Option.some(decode_record ~owner row)
+    match row with
+    |None->Ok None
+    |Some row->
+      (match decode_record ~owner row with
+       |Ok value->Ok(Some value)
+       |Error _ when legacy_row row->Ok None
+       |Error _ as error->error)
   let reserve db ~(owner:owner) ~input=
     if Input.namespace input<>owner.namespace then Error "Import input namespace does not match its authoritative owner" else
     let namespace=Input.namespace input and mutation_id=Input.operation input in
@@ -236,27 +350,35 @@ module Inputs = struct
   let acknowledge db ~(owner:owner) ~input ~evidence=
     if Input.namespace input<>owner.namespace then Error "Import input namespace does not match its authoritative owner" else
     let namespace=Input.namespace input and mutation_id=Input.operation input in
-    let* row=read db ~owner ~operation:mutation_id in
-    match row with
-    |Some row when Input.encode row.input=Input.encode input && row.prepared<>None && row.evidence=Some evidence->
-      error(Store.acknowledge db ~namespace ~mutation_id ~evidence)
-    |_->Error "Only exact stored original Prepared evidence can acknowledge an import input"
+    transact db(fun()->
+      let* row=read db ~owner ~operation:mutation_id in
+      match row with
+      |None->Ok()
+      |Some row when Input.encode row.input=Input.encode input && row.prepared<>None && row.evidence=Some evidence->
+        error(Store.acknowledge db ~namespace ~mutation_id ~evidence)
+      |_->Error "Only exact stored original Prepared evidence can acknowledge an import input")
   let encoded_bytes row=Logseq_db_types.Asset_import.Recovery.item_encoded_bytes
     {sequence=row.sequence;input=Input.encode row.input;prepared=row.evidence;acknowledged=row.acknowledged}
   let pending db ~(owner:owner) ~after ~maximum_items ~maximum_bytes=
     let namespace=owner.namespace in
     if maximum_items<1 || maximum_items>200 || maximum_bytes<Logseq_db_types.Asset_import.Recovery.maximum_page_overhead || maximum_bytes>4194304
     then Error "Invalid import input recovery bounds" else
-    let* page=error(Store.pending db ~namespace ~after ~limit:maximum_items) in
-    let rec collect reversed bytes last=function
-      |[]->Ok{items=List.rev reversed;next=page.next}
-      |row::rest->let* value=decode_record ~owner row in
-        let cost=encoded_bytes value in
-        if bytes+cost+1>maximum_bytes then
-          if reversed=[] then Error "Import recovery byte budget cannot contain its first input"
-          else Ok{items=List.rev reversed;next=last}
-        else collect(value::reversed)(bytes+cost+1)(Some row.sequence)rest in
-    collect [] Logseq_db_types.Asset_import.Recovery.maximum_page_overhead None page.items
+    let rec read after=
+      let* page=error(Store.pending db ~namespace ~after ~limit:maximum_items) in
+      let rec collect reversed bytes last=function
+        |[]->(match page.next with
+          |Some next when reversed=[]->read (Some next)
+          |Some _->Ok{items=List.rev reversed;next=last}
+          |None->Ok{items=List.rev reversed;next=None})
+        |row::rest when legacy_row row->collect reversed bytes last rest
+        |row::rest->let* value=decode_record ~owner row in
+          let cost=encoded_bytes value in
+          if bytes+cost+1>maximum_bytes then
+            if reversed=[] then Error "Import recovery byte budget cannot contain its first input"
+            else Ok{items=List.rev reversed;next=last}
+          else collect(value::reversed)(bytes+cost+1)(Some row.sequence)rest in
+      collect [] Logseq_db_types.Asset_import.Recovery.maximum_page_overhead None page.items in
+    read after
 end
 
 module Captured_rows = Map.Make (struct type t = Uuid.t let compare = Uuid.compare end)
