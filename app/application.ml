@@ -1817,7 +1817,15 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
        }
      | _ -> state)
   | Detail_loaded { request_generation; detail } ->
-    open_detail_state state detail request_generation
+    let was_editing =
+      Option.bind (Journal_routes.detail state.routes) Journal_detail.child_capture <> None
+    in
+    let next = open_detail_state state detail request_generation in
+    if next == state
+    then state
+    else
+      finish_detail_route_update { state with timeline = next.timeline }
+        ~was_editing next.routes
   | Detail_failed { request_generation; block_id; missing; stale_cursor; failure } ->
     let routes =
       route_state state.routes (Detail_failed
@@ -1905,6 +1913,9 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
           timeline_entry_update
     }
   | Block_updated { block; timeline_entry_update } ->
+    let was_editing =
+      Option.bind (Journal_routes.detail state.routes) Journal_detail.child_capture <> None
+    in
     let pending_status, timeline_notice =
       match state.pending_status with
       | Some pending when settling && String.equal pending.block_id (Journal_model.id block) ->
@@ -1918,19 +1929,20 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
     let routes =
       route_state state.routes (Block_updated block)
     in
-    { state with
-      routes
-    ; pending_status
-    ; timeline_notice
-    ; timeline =
-        Option.fold
-          ~none:
-            (if Journal_model.journal_day_opt block = None
-             then state.timeline
-             else advance_timeline state.timeline (Replace_block block))
-          ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
-          timeline_entry_update
-    }
+    finish_detail_route_update
+      { state with
+        pending_status
+      ; timeline_notice
+      ; timeline =
+          Option.fold
+            ~none:
+              (if Journal_model.journal_day_opt block = None
+               then state.timeline
+               else advance_timeline state.timeline (Replace_block block))
+            ~some:(fun entry -> advance_timeline state.timeline (Replace_timeline_entry entry))
+            timeline_entry_update
+      }
+      ~was_editing routes
   | Block_removed { block_id } -> commit_deleted ~discard state block_id
   | Block_observed_missing { block_id } ->
     favorites_event
@@ -7070,7 +7082,10 @@ let start
             ~graph_open:(snapshot.graph_state.phase = Graph_open)
         ])
   in
-  let reconcile_failed_asset_import ~generation ~operation ~import ~message =
+  let reconcile_failed_asset_import ~generation ~operation
+      ~(import : Logseq_db_types.Asset_import.t) ~message =
+    Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+      ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset);
     let failure_message host intent message =
       match Coordination.import_progress (Coordination_host.view host) intent with
       | Some (Wc.Import_rejected error | Wc.Import_failed error) ->
@@ -7256,6 +7271,11 @@ let start
   let send_asset_import ~owner ~generation ~staged
       (import : Logseq_db_types.Asset_import.t) =
     let operation = asset_operation import in
+    (match owner with
+     | Some _ ->
+       Journal_graph_runtime.watch_detail_block (!graph_runtime_cell)
+         ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+     | None -> ());
     if Hashtbl.mem (!capture_staged_items_cell) operation then Effect.ignore
     else
       let failed_upload =
@@ -7273,6 +7293,8 @@ let start
       | Some (live_owner, host, session, upload) ->
         (match Coordination_host.request host session (Wc.Retry_upload upload) with
          | Error error ->
+           Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+             ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset);
            set_state (fun state ->
              fail_asset_operation state ~definitive:false operation
                (coordinated_error_message error))
@@ -7284,6 +7306,8 @@ let start
              | _ ->
                if runtime_owner_is_live !state_ref live_owner then
                  run_owned (Some live_owner) (fun () ->
+                   Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+                     ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset);
                    set_state (fun state ->
                      fail_asset_operation state ~definitive:false operation
                        (Coordination_host.reply_error_message
@@ -7304,6 +7328,11 @@ let start
          | Ok () -> Effect.ignore
          | Error message ->
            Hashtbl.remove (!capture_staged_items_cell) operation;
+           (match owner with
+            | Some _ ->
+              Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+                ~block_id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+            | None -> ());
            set_state (fun state ->
              fail_asset_operation state ~definitive:false operation message))
   in
@@ -7433,8 +7462,16 @@ let start
                       | Authentication | Revoked_access -> state
                       | Persistence_failed _ | Missing_source | Size_rejected
                       | Invalid_content ->
-                        fail_asset_operation state ~definitive:false
-                          (Logseq_db_types.Graph_types.Uuid.to_string operation)
+                        let operation =
+                          Logseq_db_types.Graph_types.Uuid.to_string operation
+                        in
+                        (match Hashtbl.find_opt (!capture_staged_items_cell) operation with
+                         | Some { direct_asset = Some import; _ } ->
+                           Journal_graph_runtime.forget_detail_block (!graph_runtime_cell)
+                             ~block_id:
+                               (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+                         | Some _ | None -> ());
+                        fail_asset_operation state ~definitive:false operation
                           (Journal_uploads.failure_message failure))
                  | _ -> state)
               state notices)

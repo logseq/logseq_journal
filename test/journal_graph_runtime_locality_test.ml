@@ -5796,6 +5796,172 @@ let page_detail_seed runtime children =
     | Detail_loaded {detail;_} -> Some detail | _ -> None) |> Option.get
 ;;
 
+let test_detail_changed_child_hydrates_by_uuid_beyond_first_page () =
+  let runtime = Runtime.create () in
+  let children =
+    List.init 128 (fun index ->
+      copy_child
+        (uuid (Printf.sprintf "a1000000-0000-4000-9100-%012x" (index + 1)))
+        page_uuid
+        (Printf.sprintf "Existing child %d" index))
+  in
+  let detail = page_detail_seed runtime children in
+  Alcotest.(check int) "first detail page" 128
+    (List.length detail.children.blocks);
+  let asset_uuid = uuid "a1000000-0000-4000-9000-0000000000a1" in
+  Runtime.watch_detail_block runtime ~block_id:(Graph.Uuid.to_string asset_uuid);
+  let output =
+    changed runtime
+      (window ~blocks:[ asset_uuid; unrelated_uuid ] ~pages:[ page_uuid ]
+         ~scopes:[ Worker_pure_data.V2_children_interest page_uuid ] ())
+  in
+  let hydration = hydration_requests runtime output in
+  Alcotest.(check bool) "unwatched changed block is not read" false
+    (List.exists
+       (fun (request : Graph.Uuid.t) ->
+          match Runtime.worker_read runtime request with
+          | Some (Runtime.Read { query = W.Outline_block { uuid; revision = None }; _ }) ->
+            Graph.Uuid.equal uuid unrelated_uuid
+          | _ -> false)
+       hydration);
+  let block_request =
+    List.find
+      (fun (request : Graph.Uuid.t) ->
+         match Runtime.worker_read runtime request with
+         | Some (Runtime.Read { query = W.Outline_block { uuid; revision = None }; _ })
+           when Graph.Uuid.equal uuid asset_uuid -> true
+         | _ -> false)
+      hydration
+  in
+  let children_request =
+    List.find
+      (fun (request : Graph.Uuid.t) ->
+         match Runtime.worker_read runtime request with
+         | Some (Runtime.Read { query = W.Child_members { parent; _ }; _ })
+           when Graph.Uuid.equal parent page_uuid -> true
+         | _ -> false)
+      hydration
+  in
+  let refreshed =
+    deliver_sample runtime
+      (sample children_request (copy_children page_uuid children))
+    |> fun output ->
+    List.find_map
+      (fun (response : Runtime.response) ->
+         match response.payload with
+         | Children_reconciled detail -> Some detail
+         | _ -> None)
+      output.responses
+    |> Option.get
+  in
+  Alcotest.(check bool) "refreshed first 128 still omits appended child" false
+    (List.exists
+       (fun child -> Journal_model.id child = Graph.Uuid.to_string asset_uuid)
+       refreshed.children.blocks);
+  let asset_child =
+    { record with
+      block =
+        { block with
+          uuid = asset_uuid
+        ; parent = page_uuid
+        ; page = page_uuid
+        ; title = "Committed attachment"
+        ; order = "zzzz"
+        }
+    }
+  in
+  let hydrated =
+    deliver_sample runtime
+      (sample block_request
+         ((query_sample (fun (Read.Read_query (budget, query)) ->
+             let module F = Read.For_worker in
+             let value =
+               Ok
+                 (Worker_pure_data.V2_present_block
+                    { value = asset_child; revision = "asset-1" })
+             in
+             match query with
+             | Read.Outline_block _ -> F.answer budget query value
+             | _ -> failwith "Synthetic sample query family mismatch"))))
+  in
+  let updated =
+    List.find_map
+      (fun (response : Runtime.response) ->
+         match response.payload with
+         | Block_updated { block; timeline_entry_update = None } -> Some block
+         | _ -> None)
+      hydrated.responses
+    |> Option.get
+  in
+  Alcotest.(check string) "targeted hydration returns committed child"
+    (Graph.Uuid.to_string asset_uuid) (Journal_model.id updated);
+  Alcotest.(check string) "targeted hydration preserves child content"
+    "Committed attachment" (Journal_model.source updated)
+;;
+
+let test_detail_watched_block_failure_and_forget () =
+  let runtime = Runtime.create () in
+  ignore (page_detail_seed runtime []);
+  let block_request uuid output =
+    List.find_opt
+      (fun (request : Graph.Uuid.t) ->
+         match Runtime.worker_read runtime request with
+         | Some (Runtime.Read { query = W.Outline_block { uuid = actual; revision = None }; _ }) ->
+           Graph.Uuid.equal actual uuid
+         | _ -> false)
+      (hydration_requests runtime output)
+  in
+  let asset_uuid = uuid "a1000000-0000-4000-9000-0000000000a2" in
+  Runtime.watch_detail_block runtime ~block_id:(Graph.Uuid.to_string asset_uuid);
+  let first =
+    changed runtime
+      (window ~blocks:[ asset_uuid ] ~pages:[ page_uuid ]
+         ~scopes:[ Worker_pure_data.V2_children_interest page_uuid ] ())
+  in
+  let read = Option.get (block_request asset_uuid first) in
+  ignore (Runtime.fail_request runtime read ~message:"Temporary hydration failure");
+  let retried =
+    changed runtime
+      (window ~blocks:[ asset_uuid ] ~pages:[ page_uuid ]
+         ~scopes:[ Worker_pure_data.V2_children_interest page_uuid ] ())
+  in
+  let read = Option.get (block_request asset_uuid retried) in
+  let missing =
+    deliver_sample runtime
+      (sample read
+         ((query_sample (fun (Read.Read_query (budget, query)) ->
+             let module F = Read.For_worker in
+             let value =
+               Ok
+                 (Worker_pure_data.V2_missing_block
+                    { uuid = asset_uuid; revision = "missing" })
+             in
+             match query with
+             | Read.Outline_block _ -> F.answer budget query value
+             | _ -> failwith "Synthetic sample query family mismatch"))))
+  in
+  Alcotest.(check bool) "missing watched block is reported" true
+    (List.exists
+       (fun (response : Runtime.response) ->
+          match response.payload with
+          | Block_removed { block_id } -> block_id = Graph.Uuid.to_string asset_uuid
+          | _ -> false)
+       missing.responses);
+  let after_missing =
+    changed runtime (window ~blocks:[ asset_uuid ] ())
+  in
+  Alcotest.(check bool) "missing watched block clears its watch" true
+    (Option.is_none (block_request asset_uuid after_missing));
+  let forgotten_uuid = uuid "a1000000-0000-4000-9000-0000000000a3" in
+  Runtime.watch_detail_block runtime ~block_id:(Graph.Uuid.to_string forgotten_uuid);
+  Runtime.forget_detail_block runtime ~block_id:(Graph.Uuid.to_string forgotten_uuid);
+  let after_forget =
+    changed runtime (window ~blocks:[ forgotten_uuid ] ())
+  in
+  Alcotest.(check bool) "forgotten pending import issues no hydration" true
+    (Option.is_none (block_request forgotten_uuid after_forget))
+;;
+
 let test_page_detail_root_and_append () =
   List.iter (fun children ->
     let runtime=Runtime.create () in
@@ -9946,6 +10112,14 @@ let () =
             "retain child cursor"
             `Quick
             test_detail_forwards_child_cursor
+        ; Alcotest.test_case
+            "changed child hydrates by UUID beyond first page"
+            `Quick
+            test_detail_changed_child_hydrates_by_uuid_beyond_first_page
+        ; Alcotest.test_case
+            "watched block failure retries and forget/missing clear"
+            `Quick
+            test_detail_watched_block_failure_and_forget
         ] )
     ; ( "read conversion"
       , [ Alcotest.test_case

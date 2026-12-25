@@ -6316,6 +6316,156 @@ let test_child_known_rejection_is_terminal () =
 ;;
 
 
+let test_detail_asset_commit_reveals_only_materialized_child () =
+  let asset_id = "70000000-0000-4000-a000-00000000a001" in
+  let pick =
+    staged_pick ~operation:"70000000-0000-4000-a000-00000000a040"
+      ~path:"/tmp/reveal.png" ~title:"reveal.png" ~file_type:"png"
+  in
+  let admit detail =
+    let detail =
+      (Journal_detail.step detail (Edit_child_source "")).next
+      |> fun detail ->
+      Journal_detail.map_child_capture detail ~f:(fun capture ->
+        (Journal_capture.step capture (Add_attachment pick)).next)
+    in
+    let saving, request, import = Journal_detail.admit_asset_child detail in
+    require (request = None) "Detail asset admission emitted a wrapper request";
+    saving, Option.get import
+  in
+  let normal_root = block ~id:"70000000-0000-4000-a000-00000000a050" ~child_count:0 () in
+  let normal =
+    Result.get_ok
+      (Journal_detail.Test.initial
+         { session_number = 71L; projection = { root = normal_root; children = { blocks = []; continuation = None } } })
+  in
+  let saving, import = admit normal in
+  let committed = (Journal_detail.Test.step saving (Asset_committed asset_id)).next in
+  require (committed == saving)
+    "normal asset commit changed state before child hydration";
+  require (Journal_detail.reveal_id committed = None)
+    "normal asset commit revealed an absent row";
+  let normal_child =
+    block ~id:asset_id ~parent_id:(Some (Journal_model.id normal_root))
+      ~source:"reveal.png" ~task_state:Journal_model.No_status ~child_count:0
+      ~revision:"asset" ()
+  in
+  let normal_parent = block ~id:(Journal_model.id normal_root) ~child_count:1 () in
+  let completed =
+    (Journal_detail.Test.step committed (Child_created { child = normal_child; parent = normal_parent })).next
+  in
+  let token = Option.get (Journal_detail.reveal_token completed) in
+  require (Journal_detail.reveal_id completed = Some asset_id)
+    "normal child materialization did not request its reveal";
+  require (Journal_detail.child_capture completed = None)
+    "normal child materialization retained the submitted asset draft";
+  require (List.map Journal_model.id (Journal_detail.children completed) = [ asset_id ])
+    "normal child materialization lost the root branch row";
+  require
+    ((Journal_detail.Test.step completed (Child_created { child = normal_child; parent = normal_parent })).next
+     == completed
+     && (Journal_detail.Test.step completed (Asset_committed asset_id)).next == completed)
+    "duplicate commit hydration issued another reveal";
+  require (Journal_detail.reveal_token completed = Some token)
+    "duplicate commit hydration replaced the active reveal";
+  let failed =
+    (Journal_detail.Test.step saving
+       (Asset_failed { operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation
+                     ; message = "disk full"; definitive = false })).next
+  in
+  require (Journal_detail.mode failed = Journal_detail.Failed "disk full")
+    "asset failure fixture lost Failed mode";
+  require
+    ((Journal_detail.Test.step failed (Asset_committed asset_id)).next == failed)
+    "commit before hydration discarded recoverable failure state";
+  (* Paginated root: refreshed first page omits the appended child; the later page reveals it. *)
+  let root_id = "79000000-0000-4000-a000-000000000001" in
+  let child_id index = Printf.sprintf "79000000-0000-4000-a000-%012d" index in
+  let first_children =
+    List.init 128 (fun index ->
+      block ~id:(child_id (100 + index)) ~parent_id:(Some root_id)
+        ~order:(Printf.sprintf "%06d" (index + 1)) ~child_count:0 ())
+  in
+  let last_child = List.hd (List.rev first_children) in
+  let cursor : Journal_graph_projection.block_cursor =
+    { after_sibling_order = Journal_model.sibling_order last_child
+    ; after_block_id = Journal_model.id last_child
+    ; protocol_cursor = None
+    }
+  in
+  let root = block ~id:root_id ~child_count:129 ~revision:"root-page" () in
+  let initial : Journal_graph_projection.detail =
+    { root; children = { blocks = first_children; continuation = Some cursor } }
+  in
+  let routes = Result.get_ok (Journal_routes.Test.initial ()) in
+  let routes = open_detail_fixture routes ~block_id:root_id ~request_generation:72L in
+  let first_page : Journal_graph_projection.detail =
+    { root; children = { blocks = []; continuation = None } }
+  in
+  let routes = (Journal_routes.Test.step routes (Detail_loaded (72L, first_page))).next in
+  let saving, pagination_import =
+    admit
+      (Result.get_ok
+         (Journal_detail.Test.initial { session_number = 73L; projection = initial }))
+  in
+  let routes = (Journal_routes.Test.step routes (Update_detail { entry_id = None; detail = saving })).next in
+  let committed_routes =
+    (Journal_routes.Test.step routes (Asset_committed asset_id)).next
+  in
+  let committed_detail = Option.get (Journal_routes.detail committed_routes) in
+  require (committed_detail == saving && Journal_detail.reveal_id committed_detail = None)
+    "route asset commit changed Detail or revealed an absent paginated row";
+  let refreshed_routes =
+    (Journal_routes.Test.step committed_routes (Children_reconciled initial)).next
+  in
+  let refreshed = Option.get (Journal_routes.detail refreshed_routes) in
+  require (Journal_detail.reveal_id refreshed = None
+           && Journal_detail.asset_import refreshed = Some pagination_import
+           && List.length (Journal_detail.children refreshed) = 128)
+    "first-page hydration retired the asset or revealed outside the page";
+  let more = Journal_detail.step refreshed (Load_more root_id) in
+  let generation =
+    match more.effects with
+    | [ Journal_graph_request.Load_detail { block_id; after = Some actual; request_generation; _ } ] ->
+      require (block_id = root_id && actual = cursor)
+        "paginated asset refresh lost its continuation";
+      request_generation
+    | _ -> fail "paginated asset refresh did not require one next page"
+  in
+  let loading_routes =
+    (Journal_routes.Test.step refreshed_routes
+       (Update_detail { entry_id = None; detail = more.next })).next
+  in
+  let asset_child =
+    block ~id:asset_id ~parent_id:(Some root_id) ~order:"999999"
+      ~source:"reveal.png" ~task_state:Journal_model.No_status ~child_count:0
+      ~revision:"asset-page" ()
+  in
+  let page : Journal_graph_projection.detail =
+    { root; children = { blocks = [ asset_child ]; continuation = None } }
+  in
+  let loaded_routes =
+    (Journal_routes.Test.step loading_routes (Detail_loaded (generation, page))).next
+  in
+  let loaded = Option.get (Journal_routes.detail loaded_routes) in
+  require (Journal_detail.reveal_id loaded = Some asset_id)
+    "later page hydration did not reveal the materialized asset child";
+  require (Journal_detail.child_capture loaded = None)
+    "later page hydration retained the submitted asset draft";
+  require
+    (Journal_detail.find_block loaded ~block_id:asset_id = Some asset_child
+     && List.length (Journal_detail.children loaded) = 129
+     && List.mem asset_id (List.map Journal_model.id (Journal_detail.children loaded)))
+    "later page hydration lost the committed child or root branch row";
+  let loaded_token = Option.get (Journal_detail.reveal_token loaded) in
+  let replayed =
+    (Journal_routes.Test.step loaded_routes (Detail_loaded (generation, page))).next
+  in
+  require (replayed == loaded_routes
+           && Journal_detail.reveal_token (Option.get (Journal_routes.detail replayed)) = Some loaded_token)
+    "replayed page hydration issued a second reveal"
+;;
+
 let tests =
   [ "Detail stateful reducer contract", test_detail_machine_generated_traces
   ; "Child generated lifecycle traces",(fun ()->test_child_chain_generated_traces ())
@@ -6435,6 +6585,8 @@ let tests =
     , test_direct_capture_preserves_source_and_mutation_identity )
   ; "direct Capture pending attachments", test_direct_capture_pending_attachments
   ; "single asset entry and detail", test_single_asset_entry_and_detail
+  ; ( "detail asset commit reveals only materialized child"
+    , test_detail_asset_commit_reveals_only_materialized_child )
   ; "single asset import codec", test_single_asset_import_codec
   ; ( "direct Capture task intent lifecycle"
     , test_direct_capture_task_intent_survives_edit_failure_and_retry )
@@ -7694,14 +7846,31 @@ let test_asset_missing_source_and_detail_edits () =
     "editing during asset Saving dropped the input";
   require (Journal_detail.asset_import edited = Some import)
     "editing during asset Saving replaced the frozen import";
-  let completed =
+  let committed =
     (Journal_detail.Test.step edited (Asset_committed (Logseq_db_types.Graph_types.Uuid.to_string import.asset))).next
+  in
+  require (committed == edited)
+    "commit retired the attempt before its child row was present";
+  require (Journal_detail.reveal_id committed = None)
+    "commit requested a reveal for an absent row";
+  require (Option.map Journal_capture.source (Journal_detail.child_capture committed)
+           = Some "typed during save")
+    "commit before hydration dropped the edited input";
+  let edited_child =
+    block ~id:(Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+      ~parent_id:(Some (Journal_model.id root)) ~source:"edit.png"
+      ~task_state:Journal_model.No_status ~child_count:0 ~revision:"asset" ()
+  in
+  let completed =
+    (Journal_detail.Test.step committed (Child_created { child = edited_child; parent = root })).next
   in
   require (Journal_detail.mode completed = Journal_detail.Reading)
     "completion after editing during Saving was hidden";
   require (Option.map Journal_capture.source (Journal_detail.child_capture completed)
            = Some "typed during save")
     "completion after editing during Saving dropped the input";
+  require (Journal_detail.reveal_id completed = Some (Journal_model.id edited_child))
+    "completion after editing during Saving did not reveal the materialized child";
   (* Termination predicate only counts actively saving asset attempts. *)
   let routes = Result.get_ok (Journal_routes.Test.initial ()) in
   let routes = open_detail_fixture routes ~block_id:(Journal_model.id root) ~request_generation:51L in

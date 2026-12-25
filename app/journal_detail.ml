@@ -923,6 +923,19 @@ let complete_child (t : t) ~child ~parent =
   else t
 ;;
 
+let complete_asset_capture (t : t) =
+  match t.child_capture with
+  | None -> t
+  | Some capture ->
+    (match Journal_capture.asset_import capture with
+     | None -> t
+     | Some import ->
+       let asset = Logseq_db_types.Graph_types.Uuid.to_string import.asset in
+       (match Blocks.find_opt asset t.blocks with
+        | Some child -> complete_child t ~child ~parent:(root t)
+        | None -> t))
+;;
+
 let row_key = function
   | Block { block; _ } -> "block:" ^ Journal_model.id block
   | More { parent_id; _ } -> "more:" ^ parent_id
@@ -970,32 +983,20 @@ let step (t : t) = function
      | None -> no_effect t)
   | Admit_asset_child -> start_asset_child t
   | Asset_committed asset ->
-    (match t.child_capture with
-     | Some capture ->
-       (match Journal_capture.asset_import capture with
-        | Some import
-          when String.equal
-                 (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
-                 asset
-               && (t.mode = Saving_child || match t.mode with Failed _ -> true | _ -> false) ->
-          let next_capture = Journal_capture.finish_submission capture in
-          no_effect
-            { t with
-              mode = Reading
-            ; pending = None
-            ; child_capture = next_capture
-            ; child_error = None
-            ; composer_revision = Int64.succ t.composer_revision
-            ; session_number =
-                Int64.succ
-                  (ID.Text_input.Session_id.to_int64 (Journal_capture.session_id capture))
-            ; reveal_id = Some asset
-            ; reveal_token = Some (Int64.succ t.scroll_revision)
-            ; reveal_outcome = None
-            ; scroll_revision = Int64.succ t.scroll_revision
-            }
-        | _ -> no_effect t)
-     | None -> no_effect t)
+    let matched =
+      Option.exists
+        (fun capture ->
+           match Journal_capture.asset_import capture with
+           | Some import ->
+             String.equal
+               (Logseq_db_types.Graph_types.Uuid.to_string import.asset)
+               asset
+             && (t.mode = Saving_child
+                 || match t.mode with Failed _ -> true | _ -> false)
+           | None -> false)
+        t.child_capture
+    in
+    no_effect (if matched then complete_asset_capture t else t)
   | Edit_child_source source -> no_effect (replace_child_source t source)
   | Edit_child edit -> no_effect (accept_child_edit t edit)
   | Set_child_task task_state -> no_effect (choose_child_task t task_state)
@@ -1202,9 +1203,17 @@ let admit_asset_child t =
 
 let apply_block (t : t) block =
   let id = Journal_model.id block in
-  if Blocks.mem id t.blocks
-  then invalidate_rows { t with blocks = Blocks.add id block t.blocks }
-  else t
+  let t =
+    if Blocks.mem id t.blocks
+    then invalidate_rows { t with blocks = Blocks.add id block t.blocks }
+    else t
+  in
+  match t.child_capture with
+  | Some capture
+    when matching_asset_capture capture ~root_id:t.root_id ~child:block
+           ~parent:(root t) ->
+    complete_child t ~child:block ~parent:(root t)
+  | _ -> t
 ;;
 
 let reconcile_children (t : t) (detail : Journal_graph_projection.detail) =
@@ -1251,7 +1260,8 @@ let reconcile_children (t : t) (detail : Journal_graph_projection.detail) =
             ; error = None
             }
             t.branches
-      })
+      }
+    |> complete_asset_capture)
 ;;
 
 let cancel_initial_reads (t : t) =
@@ -1786,14 +1796,20 @@ struct
   let postcond t event { next; effects } =
     let unchanged = next == t && effects = [] in
     t.root_id = next.root_id
-    && (match event with Child_created _ -> true | _ -> t.session_number = next.session_number)
+    && (match event with
+        | Child_created _ | Asset_committed _ -> true
+        | _ -> t.session_number = next.session_number)
     && (match event with Observe_visible_range _ -> true | _ -> t.visible_range = next.visible_range)
     && (match event with Observe_bottom _ -> true | _ -> t.at_bottom = next.at_bottom)
     && (match event with Request_bottom -> true | _ -> t.bottom_scroll = next.bottom_scroll)
-    && (match event with Request_bottom | Child_created _ -> true | _ -> t.scroll_revision = next.scroll_revision)
-    && (match event with Child_created _ -> true | _ -> t.reveal_token = next.reveal_token)
     && (match event with
-        | Toggle_bot_reply _ | Child_created _ -> true
+        | Request_bottom | Child_created _ | Asset_committed _ -> true
+        | _ -> t.scroll_revision = next.scroll_revision)
+    && (match event with
+        | Child_created _ | Asset_committed _ -> true
+        | _ -> t.reveal_token = next.reveal_token)
+    && (match event with
+        | Toggle_bot_reply _ | Child_created _ | Asset_committed _ -> true
         | _ -> t.bot_reply_expansions == next.bot_reply_expansions)
     && (match event with
         | Observe_visible_range (first, last) ->
@@ -1937,16 +1953,13 @@ struct
                  | None -> false)
               t.child_capture
           in
-          if matched
-          then
-            effects = []
-            && next.mode = Reading
-            && next.pending = None
-            && next.child_error = None
-            && next.composer_revision = Int64.succ t.composer_revision
-            && next.reveal_id = Some asset
-            && other_branches_unchanged t next t.root_id
-          else unchanged
+          if not matched
+          then unchanged
+          else
+            (match find_block t ~block_id:asset with
+             | Some child ->
+               effects = [] && check_completion t next ~child ~parent:(root t)
+             | None -> unchanged)
         | Retry_child ->
           (match t.pending, t.child_capture with
            | Some request, _ when can_retry t ->
