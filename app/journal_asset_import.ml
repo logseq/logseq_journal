@@ -112,6 +112,22 @@ let to_import (staged : staged) ~target : Logseq_db_types.Asset_import.t =
   ; file_type = staged.file_type
   ; journal_day = None
   }
+
+let to_journal_import (staged : staged) ~day : Logseq_db_types.Asset_import.t option =
+  Logseq_db_types.Journal_title.journal_page_anchor ~day
+  |> Option.map (fun target ->
+    ( { operation = staged.operation
+      ; asset = staged.asset
+      ; target
+      ; replace_reference = None
+      ; local_mutation = staged.local_mutation
+      ; metadata_mutation = staged.metadata_mutation
+      ; source_file = staged.source_file
+      ; title = staged.title
+      ; file_type = staged.file_type
+      ; journal_day = Some day
+      }
+      : Logseq_db_types.Asset_import.t ))
 ;;
 
 let decode ~target payload =

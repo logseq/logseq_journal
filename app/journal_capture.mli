@@ -48,6 +48,7 @@ type input_event =
   | Finish_submission
   | Fail of string
   | Fail_attempt of { mutation_id : string; block_id : string; message : string }
+  | Asset_failed of { operation : string; message : string; definitive : bool }
   | Retain_capture_chain of Journal_graph_mutation_confirmation.Pure_insertion.t
   | Retain_child_chain of
       Journal_graph_projection.create_child * Journal_graph_mutation_confirmation.Pure_insertion.t
@@ -77,6 +78,25 @@ val select_bot : t -> Logseq_db_types.Graph_types.bot_page option -> t
 
 (** Exact draft text, or the first attachment's friendly title for a blank draft. *)
 val submission_source : t -> string
+
+(** Blank Unicode text with exactly one pending attachment, no task status and
+    no Bot page: save must persist only that asset block, never a title parent. *)
+val asset_only : t -> bool
+
+(** Complete asset import intent frozen for an asset-only submission. It uses
+    the host pick's asset/local/metadata IDs as the block identity. *)
+val asset_import : t -> Logseq_db_types.Asset_import.t option
+
+(** Admit an asset-only Detail submission under [target]. No candidate block or
+    capture mutation identity is allocated. *)
+val admit_asset
+  :  t
+  -> target:Logseq_db_types.Graph_types.Uuid.t
+  -> t * Logseq_db_types.Asset_import.t option
+
+(** Freeze a Timeline asset-only save at its creation day without allocating a
+    wrapper block, mutation or sibling order. *)
+val admit_asset_save : t -> creation_time:Journal_time.t -> t
 
 (** Whether the draft can accept another attachment. A submission may lock
     attachment ownership even after the attempt reports a failure. *)

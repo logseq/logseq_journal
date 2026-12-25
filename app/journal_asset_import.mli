@@ -33,6 +33,13 @@ val to_import
   -> target:Logseq_db_types.Graph_types.Uuid.t
   -> Logseq_db_types.Asset_import.t
 
+(** Single-asset Capture import targeting the canonical journal day. The target
+    anchor is only a fallback; the Worker resolves or creates the page by day. *)
+val to_journal_import
+  :  staged
+  -> day:int
+  -> Logseq_db_types.Asset_import.t option
+
 val decode
   :  target:Logseq_db_types.Graph_types.Uuid.t
   -> string
