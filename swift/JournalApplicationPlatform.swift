@@ -73,9 +73,9 @@ import AppKit
     layout = JournalGraphInitialPresentation()
   }
 
-  func ready(page: String, nonce: UUID) {
+  func ready(nonce: UUID) {
     guard phase != .pickerRequested, phase != .finished else { return }
-    layout.ready(page: page, nonce: nonce)
+    layout.ready(nonce: nonce)
   }
   #endif
 

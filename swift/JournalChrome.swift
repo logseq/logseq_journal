@@ -25,11 +25,8 @@ struct JournalGraphInitialPresentation {
   func covers(page: String?, visible: Bool, loading: Bool, cold: Bool) -> Bool {
     return page != nil && visible && !loading && !cold && !finished
   }
-  mutating func ready(page: String, nonce: UUID) {
+  mutating func ready(nonce: UUID) {
     guard nonce == self.nonce else { return }
-    finished = true
-  }
-  mutating func cancel(page: String?) {
     finished = true
   }
 }
@@ -1028,13 +1025,13 @@ struct JournalSheetDismissButton: SwiftUI.View {
       let coldMotion:JournalGraphColdMotion
       let coldNonce:UUID?
       let initialNonce:UUID?
-      let initialReady:@MainActor @Sendable (String,UUID)->Void
+      let initialReady:@MainActor @Sendable (UUID)->Void
       let loading:Bool
       private var presentationReady:(@MainActor @Sendable (String)->Void)? {
         guard coldNonce != nil || initialNonce != nil else{return nil}
         return {page in
           if let coldNonce {coldMotion.ready(page:page,nonce:coldNonce)}
-          if let initialNonce {initialReady(page,initialNonce)}
+          if let initialNonce {initialReady(initialNonce)}
         }
       }
 
@@ -1296,7 +1293,7 @@ struct JournalSheetDismissButton: SwiftUI.View {
               interactive:current && properties.visible==true && !(settling && committing) && !covered && !initialCover,
               coldMotion:coldMotion,coldNonce:coldNonce,
               initialNonce:(current && initialCover) || covered ? startupClock?.layout.nonce : nil,
-              initialReady:{page,nonce in startupClock?.ready(page:page,nonce:nonce)},loading:(properties.loadingPageIDs ?? []).contains(slot.owner))
+              initialReady:{nonce in startupClock?.ready(nonce:nonce)},loading:(properties.loadingPageIDs ?? []).contains(slot.owner))
               .frame(width:bounds.size.width,height:bounds.size.height)
               .offset(x:current ? (ownsMotion ? translation : 0) : incoming ? translation-bounds.size.width : -bounds.size.width)
               .opacity(shown ? 1 : 0)
