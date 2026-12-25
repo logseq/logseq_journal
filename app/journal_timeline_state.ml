@@ -21,8 +21,6 @@ type input_event =
   | Apply_feed of { generation : int64; feed : Journal_graph_projection.feed }
   | Refresh_feed of
       { generation : int64; complete : bool; feed : Journal_graph_projection.feed }
-  | Apply_timeline_entry_page of
-      { generation : int64; value : Journal_graph_projection.timeline_entry_page }
   | Fail_feed_request of { generation : int64 }
   | Fail_day_request of
       { generation : int64; day : int; stale_cursor : bool; message : string }
@@ -2098,8 +2096,6 @@ let step state event =
       apply_feed state ~generation feed |> refresh_visible_demand |> resume_after_completion
     | Refresh_feed { generation; complete; feed } ->
       refresh_feed state ~generation ~complete feed |> refresh_visible_demand
-    | Apply_timeline_entry_page { generation; value } ->
-      resume_after_completion (apply_timeline_entry_page state ~generation value)
     | Fail_feed_request { generation } -> fail_feed_request state ~generation
     | Fail_day_request { generation; day; stale_cursor; message } ->
       fail_day_request state ~generation ~day ~stale_cursor ~message
@@ -2133,8 +2129,6 @@ let show_input_event = function
   | Apply_feed { generation; _ } -> Printf.sprintf "Apply_feed(%Ld)" generation
   | Refresh_feed { generation; complete; _ } ->
     Printf.sprintf "Refresh_feed(%Ld, complete=%b)" generation complete
-  | Apply_timeline_entry_page { generation; _ } ->
-    Printf.sprintf "Apply_timeline_entry_page(%Ld)" generation
   | Fail_feed_request { generation } -> Printf.sprintf "Fail_feed_request(%Ld)" generation
   | Fail_day_request { generation; stale_cursor; _ } ->
     Printf.sprintf "Fail_day_request(%Ld, stale_cursor=%b)" generation stale_cursor
@@ -2241,7 +2235,7 @@ module Test = struct
     let valid_scroll =
       match event with
       | Request_top | Request_jump_down | Cancel_scroll | Complete_scroll _ | Prepend_timeline_entry _ -> true
-      | Apply_feed _ | Apply_timeline_entry_page _ | Replace_timeline_entry_page _ ->
+      | Apply_feed _ | Replace_timeline_entry_page _ ->
         same_scroll state next
         || (match state.jump_day, scroll_target state, scroll_target next with
             | Some day, None, Some (token, section, key, anchor, true) ->
@@ -2272,13 +2266,12 @@ module Test = struct
          (match pending with
           | Some (active, Feed { cursor = None }) when active = generation -> idle
           | _ -> next == state)
-       | Apply_feed { generation; _ }
-       | Apply_timeline_entry_page { generation; _ } ->
-         (match pending, event with
-          | Some (active, Feed { cursor = None }), Apply_feed _ when active = generation -> idle
-          | Some (active, (Feed _ as request)), Apply_feed _ when active = generation ->
+       | Apply_feed { generation; _ } ->
+         (match pending with
+          | Some (active, Feed { cursor = None }) when active = generation -> idle
+          | Some (active, (Feed _ as request)) when active = generation ->
             if retains_continuation state request then idle else next == state
-          | Some (active, (Day { day; _ } as request)), _ when active = generation ->
+          | Some (active, (Day { day; _ } as request)) when active = generation ->
             let can_complete =
               match state.recovery with
               | Some recovery -> recovery.day = day
@@ -2405,6 +2398,30 @@ module Test = struct
     }
   ;;
 
+  let day_completion_feed state (value : Journal_graph_projection.timeline_entry_page) =
+    let day =
+      match pending_request state with
+      | Some (_, Day { day; _ }) -> day
+      | Some (_, Feed _) | None -> today state
+    in
+    let continuation =
+      match retained_slot state (retained_slot_count state - 1) with
+      | Some (Feed_continuation { cursor }) -> Some cursor
+      | Some _ | None -> None
+    in
+    { Journal_graph_projection.days =
+        [ { page = { fixture_page with day }
+          ; entries = value.entries
+          ; has_more_entries = Option.is_some value.continuation
+          ; continuation = value.continuation
+          }
+        ]
+    ; slot_count = 1 + List.length value.entries
+    ; continuation
+    ; prioritized_day = None
+    }
+  ;;
+
   let arb_input_event state =
     let open QCheck in
     let first = fixture_entry 1 in
@@ -2450,7 +2467,7 @@ module Test = struct
         in
         let value = { Journal_graph_projection.entries; continuation = None } in
         supersede generation
-          [ Apply_timeline_entry_page { generation; value }
+          [ Apply_feed { generation; feed = day_completion_feed state value }
           ; Fail_day_request { generation; day; stale_cursor = true; message = "Fixture failure" }
           ; Fail_day_request
               { generation = Int64.pred generation; day; stale_cursor = false; message = "Fixture failure" }

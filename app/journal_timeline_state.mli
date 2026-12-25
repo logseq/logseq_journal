@@ -17,8 +17,6 @@ type input_event =
   | Apply_feed of { generation : int64; feed : Journal_graph_projection.feed }
   | Refresh_feed of
       { generation : int64; complete : bool; feed : Journal_graph_projection.feed }
-  | Apply_timeline_entry_page of
-      { generation : int64; value : Journal_graph_projection.timeline_entry_page }
   | Fail_feed_request of { generation : int64 }
   | Fail_day_request of
       { generation : int64; day : int; stale_cursor : bool; message : string }
@@ -119,10 +117,17 @@ val slot_key : slot -> string
 val first_visible_index : t -> int
 
 module Test :
-  Stm_spec.TEST
-  with type t = t
-   and type config = config
-   and type init_error = init_error
-   and type input_event = input_event
-   and type output_instruction = output_instruction
-   and type transition = transition
+  sig
+    include
+      Stm_spec.TEST
+      with type t = t
+       and type config = config
+       and type init_error = init_error
+       and type input_event = input_event
+       and type output_instruction = output_instruction
+       and type transition = transition
+
+    (** Build a single-day feed that preserves the retained feed cursor. *)
+    val day_completion_feed :
+      t -> Journal_graph_projection.timeline_entry_page -> Journal_graph_projection.feed
+  end

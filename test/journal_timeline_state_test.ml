@@ -9,7 +9,7 @@ module Timeline = struct
   let refresh_feed state ~generation ~complete feed =
     advance state (Refresh_feed { generation; complete; feed })
   let apply_timeline_entry_page state ~generation value =
-    advance state (Apply_timeline_entry_page { generation; value })
+    apply_feed state ~generation (Test.day_completion_feed state value)
   let fail_feed_request state ~generation = advance state (Fail_feed_request { generation })
   let fail_day_request state ~generation ~day ~stale_cursor ~message =
     advance state (Fail_day_request { generation; day; stale_cursor; message })
@@ -1703,7 +1703,8 @@ let test_initial_feed_resumes_waiting_jump () =
          (Timeline.Test.show replaced)
          (Timeline.Test.show transition.next))
     [ Timeline.Apply_feed { generation = 1L; feed = feed [] }
-    ; Timeline.Apply_timeline_entry_page { generation = 2L; value = timeline_page [] }
+    ; Timeline.Fail_day_request
+        { generation = 2L; day = 20260809; stale_cursor = false; message = "wrong-kind" }
     ];
   let event =
     Timeline.Apply_feed { generation = 1L; feed = feed [ day_feed day "Today" [ first; last ] ] }
