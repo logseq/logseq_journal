@@ -403,6 +403,9 @@ let worker_effect_scope = function
 let translate_sync transition state =
   let resident_mode=state.resident_mode || (Sync.state transition.Sync.next).snapshot.resident_graphs<>[] in
   let state = { (remember_graph state) with sync_core = transition.Sync.next;resident_mode } in
+  let state = match Sync.admitted_graph_scope transition.Sync.next with
+    | Some scope when not resident_mode && state.active_scope <> Some scope -> load_graph state scope
+    | _ -> state in
   let rec loop state reversed = function
     | [] -> { next = remember_graph state; effects = List.rev reversed }
     | Sync.Run sync_effect :: rest -> loop state (Run_sync sync_effect :: reversed) rest
@@ -1158,7 +1161,10 @@ let step_resident state event =
     | _ -> scope_of_event state event in
   let owner=Option.bind owner (fun scope->if admitted scope || state.active_scope=Some scope
     || List.exists(fun session->session.owner=scope) state.graph_sessions then Some scope else None) in
-  let state=match owner with Some scope when known->load_graph state scope | _->state in
+  let state=match owner with
+    | Some scope when known || (state.active_scope<>Some scope
+        && List.exists(fun session->session.owner=scope) state.graph_sessions)->load_graph state scope
+    | _->state in
   let event=match event with
     | Graph_request_for_scope {scope;id;read} ->
       if Sync.scope_for_graph state.sync_core ~graph_id:scope.graph_id = Some scope
@@ -1205,7 +1211,7 @@ let step_resident state event =
     || session.saved_pending<>[] || session.saved_deferred_detach<>None) next.graph_sessions} in
   let next=if next.graph.phase=Graph_closed && next.database=None && List.filter graph_pending next.pending=[]
     then {next with active_scope=None} else next in
-  {next=(if known || (Sync.state next.sync_core).snapshot.resident_graphs<>[] then restore_visible_graph next else next);effects}
+  {next=restore_visible_graph next;effects}
 
 let reduce_event state = function
   | Sync_event (Sync.IO_fence_completed (id, scope, result)) ->
