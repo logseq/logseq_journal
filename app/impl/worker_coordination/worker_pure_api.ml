@@ -320,10 +320,13 @@ let append_intent ?bot_page (session:session) ~mutation_id ~block_id ~day ~title
   let root:Worker_pure_data.append_node={block_id;title;task_status;bot_page;children} in
   if not(Worker_pure_data.valid_append_node root) then Error(Invalid_input "Invalid bounded Append tree")
   else
-    let digits=Printf.sprintf "%08d" (For_worker.journal_day_value day) in
-    let page=Uuid.of_string(Printf.sprintf "00000001-%s-%s-0000-000000000000"
-      (String.sub digits 0 4)(String.sub digits 4 4)) |> Result.get_ok in
-    Mutation.create_append ~mutation_id ~page ~day ~root ~origin:(Uri.of_string (For_worker.binding_origin (For_worker.session_binding session))) ~user:(For_worker.binding_user (For_worker.session_binding session)) ~graph:(graph_id session)
+    match
+      Logseq_db_types.Journal_title.journal_page_anchor
+        ~day:(For_worker.journal_day_value day)
+    with
+    | None -> Error (Invalid_input "Invalid journal day")
+    | Some page ->
+      Mutation.create_append ~mutation_id ~page ~day ~root ~origin:(Uri.of_string (For_worker.binding_origin (For_worker.session_binding session))) ~user:(For_worker.binding_user (For_worker.session_binding session)) ~graph:(graph_id session)
 
     |> Result.map_error(fun message->Invalid_input message)
 ;;

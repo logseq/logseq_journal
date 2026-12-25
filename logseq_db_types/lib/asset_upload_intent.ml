@@ -22,6 +22,7 @@ type t =
   ; target : Graph_types.Uuid.t
   ; local_mutation : Graph_types.Uuid.t
   ; metadata_mutation : Graph_types.Uuid.t
+  ; journal_day : int option
   ; phase : phase
   ; revision : int
   }
@@ -45,6 +46,7 @@ module Config = struct
     ; target : Graph_types.Uuid.t
     ; local_mutation : Graph_types.Uuid.t
     ; metadata_mutation : Graph_types.Uuid.t
+    ; journal_day : int option
     }
 end
 
@@ -79,6 +81,7 @@ module Machine = struct
         ; target
         ; local_mutation
         ; metadata_mutation
+        ; journal_day
         } : config)
     =
     if
@@ -96,6 +99,14 @@ module Machine = struct
       || staged_file = ".."
       || replace_reference = Some asset
       || Graph_types.Uuid.equal local_mutation metadata_mutation
+      || (match journal_day with
+          | None -> false
+          | Some day ->
+            replace_reference <> None
+            || (not (Journal_title.valid_journal_day day))
+            || (match Journal_title.journal_page_anchor ~day with
+                | Some anchor -> not (Graph_types.Uuid.equal anchor target)
+                | None -> true))
     then Error "Invalid asset upload intent"
     else
       Ok
@@ -112,6 +123,7 @@ module Machine = struct
         ; target
         ; local_mutation
         ; metadata_mutation
+        ; journal_day
         ; phase = Prepared
         ; revision = 0
         }
@@ -188,6 +200,7 @@ let prepare
       ~target
       ~local_mutation
       ~metadata_mutation
+      ~journal_day
   =
   initial
     { operation_id
@@ -203,6 +216,7 @@ let prepare
     ; target
     ; local_mutation
     ; metadata_mutation
+    ; journal_day
     }
 ;;
 
@@ -306,6 +320,7 @@ type checkpoint =
   ; target : Uuid.t
   ; local_mutation : Uuid.t
   ; metadata_mutation : Uuid.t
+  ; journal_day : int option
   ; phase : phase
   ; revision : int
   }
@@ -327,6 +342,7 @@ let encode (i : Intent.t) =
     ; target = i.target
     ; local_mutation = i.local_mutation
     ; metadata_mutation = i.metadata_mutation
+    ; journal_day = i.journal_day
     ; phase = i.phase
     ; revision = i.revision
     }
@@ -338,10 +354,15 @@ let decode payload =
     if String.length payload > 8192
     then Error "Upload checkpoint exceeds size limit"
     else
+      let json = Yojson.Safe.from_string payload in
+      let () = match json with
+        | `Assoc fields when List.mem_assoc "journal_day" fields -> ()
+        | _ -> raise (Failure "missing journal_day")
+      in
       let* value =
         Json_codec.decode
           checkpoint_of_yojson
-          (Yojson.Safe.from_string payload)
+          json
         |> Result.map_error (fun source ->
           let diagnostic = Failure_diagnostic.of_source
               ~operation:"restoreUploads" ~reason:"invalidContent" source in
@@ -373,6 +394,7 @@ let decode payload =
             ~target:value.target
             ~local_mutation:value.local_mutation
             ~metadata_mutation:value.metadata_mutation
+            ~journal_day:value.journal_day
           |> Result.map_error (fun _ -> "Upload checkpoint intent is invalid")
         in
         Intent.restore prepared ~phase:value.phase ~revision:value.revision

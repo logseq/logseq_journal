@@ -2,6 +2,7 @@ let server_cursor_of_int value =
   Logseq_db_types.Server_cursor.of_int64 (Int64.of_int value) |> Result.get_ok
 ;;
 
+module Rrbvec = Rrbvec
 module Database = Logseq_overlay_db.Database
 module Graph = Logseq_db_types.Graph_types
 module Types = Logseq_overlay_db.Types

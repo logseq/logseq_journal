@@ -296,6 +296,11 @@ type local_mutation =
       ; title : string
       ; journal_day : int
       ; root : append_node
+      ; asset : asset_metadata option
+        (** Optional asset root. Requires one childless root without task or Bot
+            status and [replace_reference = None]. The root block UUID is the
+            asset identity; the canonical journal page is resolved or created
+            atomically by [journal_day]. *)
       }
   | Delete_blocks of
       { mutation_id : Graph.Uuid.t

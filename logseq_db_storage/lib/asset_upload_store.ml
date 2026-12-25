@@ -191,6 +191,7 @@ module Inputs = struct
     && prepared.target=source.target && prepared.replace_reference=source.replace_reference
     && prepared.local_mutation=source.local_mutation && prepared.metadata_mutation=source.metadata_mutation
     && prepared.title=source.title && prepared.version.file_type=source.file_type
+    && prepared.journal_day=source.journal_day
   let decode_fields ~(owner:owner) ~operation ~sequence ~payload ~evidence ~acknowledged=
     let* (value:Logseq_db_types.Asset_import.Recovery.checked)=Logseq_db_types.Asset_import.Recovery.decode
       ~owner:{namespace=owner.namespace;origin=owner.origin;account=owner.account;graph=owner.graph}

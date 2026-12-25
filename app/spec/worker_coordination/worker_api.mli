@@ -593,6 +593,11 @@ val import_source_proof_id : import_source_proof -> Uuid.t
 
 type asset_import_intent = Worker_effect_authority.asset_import_intent
 
+(** Complete immutable import input. A block target inserts the asset as a
+    child under that existing block (Detail root or capture parent). When
+    [journal_day] is present, the target is only the canonical fallback page
+    anchor: Worker resolves or creates the journal day page atomically and
+    inserts the asset block directly at journal root. *)
 val asset_import_intent
   :  session
   -> Logseq_db_types.Asset_import.t

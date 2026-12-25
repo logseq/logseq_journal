@@ -1,0 +1,68 @@
+[
+  {
+    "append_create": true,
+    "acceptance_barrier": null,
+    "attempt_count": 0,
+    "blocked_prior_state": null,
+    "blocked_reason": null,
+    "fingerprint": "a3a4f72d7fc8dae194f89b8d8128c2029d8ffe15f1aa63312f5003fe8affc5eb",
+    "format_version": 18,
+    "intent_time_ms": 1704067200000,
+    "planned_tx": 536870918,
+    "sequence": 1,
+    "dependency_shadows": {
+      "blocks": [],
+      "pages": []
+    },
+    "effect_footprint": {
+      "blocks": [
+        "90000000-0000-4000-8000-000000009502"
+      ],
+      "pages": [
+        "90000000-0000-4000-8000-000000009501"
+      ],
+      "structures": [
+        [
+          "Children_interest",
+          "90000000-0000-4000-8000-000000009501"
+        ],
+        [
+          "Page_tree_interest",
+          "90000000-0000-4000-8000-000000009501"
+        ],
+        [
+          "Journal_index_interest"
+        ]
+      ]
+    },
+    "delete_artifacts": null,
+    "mutation": [
+      "Append_journal",
+      {
+        "mutation_id": "90000000-0000-4000-8000-000000009500",
+        "page": "90000000-0000-4000-8000-000000009501",
+        "title": "Legacy day",
+        "journal_day": 20261102,
+        "root": {
+          "uuid": "90000000-0000-4000-8000-000000009502",
+          "title": "Legacy queued capture",
+          "task_status": null,
+          "children": []
+        }
+      }
+    ],
+    "normalized_transaction": "[[\"~:db/add\",\"overlay-page:90000000-0000-4000-8000-000000009501\",\"~:block/uuid\",\"~u90000000-0000-4000-8000-000000009501\"],[\"~:db/add\",\"overlay-page:90000000-0000-4000-8000-000000009501\",\"~:block/title\",\"Legacy day\"],[\"~:db/add\",\"overlay-page:90000000-0000-4000-8000-000000009501\",\"~:block/name\",\"legacy day\"],[\"~:db/add\",\"overlay-page:90000000-0000-4000-8000-000000009501\",\"~:block/created-at\",1704067200000],[\"~:db/add\",\"overlay-page:90000000-0000-4000-8000-000000009501\",\"~:block/updated-at\",1704067200000],[\"~:db/add\",\"overlay-page:90000000-0000-4000-8000-000000009501\",\"~:block/journal-day\",20261102],[\"~:db/add\",\"overlay-page:90000000-0000-4000-8000-000000009501\",\"~:block/tags\",\"~:logseq.class/Journal\"],[\"~:db/add\",\"overlay-insert:90000000-0000-4000-8000-000000009502\",\"~:block/uuid\",\"~u90000000-0000-4000-8000-000000009502\"],[\"~:db/add\",\"overlay-insert:90000000-0000-4000-8000-000000009502\",\"~:block/title\",\"Legacy queued capture\"],[\"~:db/add\",\"overlay-insert:90000000-0000-4000-8000-000000009502\",\"~:block/parent\",\"overlay-page:90000000-0000-4000-8000-000000009501\"],[\"~:db/add\",\"overlay-insert:90000000-0000-4000-8000-000000009502\",\"~:block/page\",\"overlay-page:90000000-0000-4000-8000-000000009501\"],[\"~:db/add\",\"overlay-insert:90000000-0000-4000-8000-000000009502\",\"~:block/order\",\"a0\"],[\"~:db/add\",\"overlay-insert:90000000-0000-4000-8000-000000009502\",\"~:block/created-at\",1704067200000],[\"~:db/add\",\"overlay-insert:90000000-0000-4000-8000-000000009502\",\"~:block/updated-at\",1704067200000]]",
+    "protected_transaction": null,
+    "state": [
+      "Queued"
+    ],
+    "same_id_retry_eligible": false,
+    "submission_t_before": null,
+    "submission_ordinal": null,
+    "submission_count": null,
+    "observed_origin_cursor": null,
+    "stale_earliest_conflict_cursor": null,
+    "stale_conflicts": [],
+    "sync_revision": 0
+  }
+]

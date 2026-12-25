@@ -110,6 +110,7 @@ let to_import (staged : staged) ~target : Logseq_db_types.Asset_import.t =
   ; source_file = staged.source_file
   ; title = staged.title
   ; file_type = staged.file_type
+  ; journal_day = None
   }
 ;;
 

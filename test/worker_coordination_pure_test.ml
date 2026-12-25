@@ -388,13 +388,13 @@ let test_import_source_recovery_owner_cursor_and_ack () =
   let source:Logseq_db_types.Asset_import.t={operation=uuid "96000000-0000-4000-8000-000000008881";
     asset=uuid "96000000-0000-4000-8000-000000008882";target=uuid "96000000-0000-4000-8000-000000008883";
     local_mutation=uuid "96000000-0000-4000-8000-000000008884";metadata_mutation=uuid "96000000-0000-4000-8000-000000008885";
-    replace_reference=None;source_file="/isolated-picker/persisted.png";title="Original staged input";file_type="png"} in
+    replace_reference=None;source_file="/isolated-picker/persisted.png";title="Original staged input";file_type="png"; journal_day=None } in
   let intent=W.asset_import_intent session source |> Result.get_ok in
   let prepared=U.prepare ~operation_id:source.operation ~origin:(Uri.to_string scope.account.managed_sync_origin)
       ~account:scope.account.user_id ~graph:scope.graph_id ~asset:source.asset
       ~version:(Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"png" |> Result.get_ok)
       ~title:source.title ~size:4L ~staged_file:"isolated-prepared.bin" ~replace_reference:None ~target:source.target
-      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation |> Result.get_ok in
+      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation ~journal_day:None |> Result.get_ok in
   let row:R.item={sequence=1L;input=Bytes.to_string(W.encode_asset_import_intent intent);
     prepared=Some(U.Pure_codec.encode prepared);acknowledged=false} in
   let input_id=uuid "96000000-0000-4000-8000-000000008886" in
@@ -472,13 +472,13 @@ let test_import_recovery_pure_original_proof_owner () =
   let source:Logseq_db_types.Asset_import.t={operation=uuid "96000000-0000-4000-8000-000000007101";
     asset=uuid "96000000-0000-4000-8000-000000007102";target=uuid "96000000-0000-4000-8000-000000007103";
     local_mutation=uuid "96000000-0000-4000-8000-000000007104";metadata_mutation=uuid "96000000-0000-4000-8000-000000007105";
-    replace_reference=None;source_file="/isolated-picker/original.png";title="Pure original source";file_type="png"} in
+    replace_reference=None;source_file="/isolated-picker/original.png";title="Pure original source";file_type="png"; journal_day=None } in
   let input=P.create ~namespace source |> Result.get_ok in
   let prepared ?(account=owner.account) ?(graph=owner.graph) ?(target=source.target) ()=
     I.prepare ~operation_id:source.operation ~origin:owner.origin ~account ~graph ~asset:source.asset
       ~version:(Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:source.file_type |> Result.get_ok)
       ~title:source.title ~size:4L ~staged_file:"isolated-original.bin" ~replace_reference:None ~target
-      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation |> Result.get_ok in
+      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation ~journal_day:None |> Result.get_ok in
   let original=prepared() in
   let row:R.item={sequence=1L;input=P.encode input;prepared=Some(I.Pure_codec.encode original);acknowledged=false} in
   check(I.Pure_codec.decode(I.Pure_codec.encode original)=Ok original)"pure checkpoint codec lost original fields";
@@ -517,12 +517,11 @@ let test_import_intent_preserves_complete_source () =
      asset=uuid "98000000-0000-4000-8000-000000000886";target=graph;replace_reference=None;
      local_mutation=uuid "98000000-0000-4000-8000-000000000887";
      metadata_mutation=uuid "98000000-0000-4000-8000-000000000888";
-     source_file="/tmp/synthetic-picker-885.png";title="Synthetic attachment";file_type="png"} in
+     source_file="/tmp/synthetic-picker-885.png";title="Synthetic attachment";file_type="png"; journal_day=None } in
   let intent=W.asset_import_intent session source |> Result.get_ok in
   let encoded=W.encode_asset_import_intent intent in
-  (* cbe942a's persisted flat Import_json encoding is the compatibility fixture. *)
-  check(Bytes.to_string encoded={golden|{"asset":"98000000-0000-4000-8000-000000000886","file_type":"png","local_mutation":"98000000-0000-4000-8000-000000000887","metadata_mutation":"98000000-0000-4000-8000-000000000888","namespace":"fb8d27f50b99fca49665bdb748e7c3518017a82099d540b8d62ead3c96ba2e48","operation":"98000000-0000-4000-8000-000000000885","replace_reference":null,"schema":1,"source_file":"/tmp/synthetic-picker-885.png","target":"98000000-0000-4000-8000-000000000001","title":"Synthetic attachment"}|golden})
-    "shared pure import codec changed a previously persisted intent identity";
+  check(Bytes.to_string encoded={golden|{"asset":"98000000-0000-4000-8000-000000000886","file_type":"png","journal_day":null,"local_mutation":"98000000-0000-4000-8000-000000000887","metadata_mutation":"98000000-0000-4000-8000-000000000888","namespace":"fb8d27f50b99fca49665bdb748e7c3518017a82099d540b8d62ead3c96ba2e48","operation":"98000000-0000-4000-8000-000000000885","replace_reference":null,"source_file":"/tmp/synthetic-picker-885.png","target":"98000000-0000-4000-8000-000000000001","title":"Synthetic attachment"}|golden})
+    "single canonical import codec changed its current intent identity";
   check(W.asset_import_intent_id intent=source.operation) "import minted a replacement operation identity";
   let _,_,_,restarted=fixture ~graph_generation:99 886L in
   let restored=W.restore_asset_import_intent restarted encoded |> Result.get_ok in
@@ -534,7 +533,7 @@ let test_import_intent_preserves_complete_source () =
   check(Result.is_error(W.asset_import_intent session {source with source_file=""})) "import omitted source ownership";
   let changed=W.asset_import_intent session {source with target=client} |> Result.get_ok in
   check(W.encode_asset_import_intent changed<>encoded) "same operation's changed target had identical immutable bytes";
-  check(Result.is_error(W.restore_asset_import_intent restarted(Bytes.of_string "{\"schema\":1,\"schema\":1}")))
+  check(Result.is_error(W.restore_asset_import_intent restarted(Bytes.of_string "{\"operation\":1,\"operation\":1}")))
     "import accepted duplicate JSON ownership fields"
 ;;
 
@@ -546,7 +545,7 @@ let test_import_preview_late_result_is_cleanup_owned () =
      asset=uuid "98000000-0000-4000-8000-000000000886";target=graph;replace_reference=None;
      local_mutation=uuid "98000000-0000-4000-8000-000000000887";
      metadata_mutation=uuid "98000000-0000-4000-8000-000000000888";
-     source_file="/tmp/synthetic-import-888.png";title="Synthetic preview";file_type="png"} in
+     source_file="/tmp/synthetic-import-888.png";title="Synthetic preview";file_type="png"; journal_day=None } in
   let intent=W.asset_import_intent session source |> Result.get_ok in
   let ticket,planned=C.request(ready I.binding projection)session(W.Import intent) |> Result.get_ok in
   let changed=W.asset_import_intent session {source with target=client} |> Result.get_ok in
@@ -595,7 +594,7 @@ let test_import_cancelled_preview_properties () =
       asset=uuid "98000000-0000-4000-8000-000000000892";target=graph;replace_reference=None;
       local_mutation=uuid "98000000-0000-4000-8000-000000000893";
       metadata_mutation=uuid "98000000-0000-4000-8000-000000000894";
-      source_file="/tmp/synthetic-property-import.png";title="Synthetic property import";file_type="png"} in
+      source_file="/tmp/synthetic-property-import.png";title="Synthetic property import";file_type="png"; journal_day=None } in
     let intent=W.asset_import_intent session source |> Result.get_ok in
     let ticket,planned=C.request(ready I.binding projection)session(W.Import intent) |> Result.get_ok in
     let owner=fst(List.hd raw.baseline.state.sync.residents) in
@@ -649,7 +648,7 @@ let test_completed_imports_release_active_recovery_capacity () =
   let id n=uuid(Printf.sprintf "98000000-0000-4000-8000-%012d" n) in
   let source n:Logseq_db_types.Asset_import.t={operation=id(9000+4*n);asset=id(9001+4*n);target=graph;replace_reference=None;
     local_mutation=id(9002+4*n);metadata_mutation=id(9003+4*n);source_file="/tmp/synthetic-capacity.png";
-    title="Synthetic capacity import";file_type="png"} in
+    title="Synthetic capacity import";file_type="png"; journal_day=None } in
   let owner=fst(List.hd raw.baseline.state.sync.residents) in
   for n=0 to 8199 do
     let source=source n in let intent=W.asset_import_intent session source |> Result.get_ok in
@@ -679,7 +678,7 @@ let test_rejected_imports_release_capacity_after_fresh_readback () =
   let source n=
     {Logseq_db_types.Asset_import.operation=id(4*n);asset=id(4*n+1);target=graph;replace_reference=None;
      local_mutation=id(4*n+2);metadata_mutation=id(4*n+3);source_file="/tmp/synthetic-oversized.bin";
-     title="Synthetic oversized input";file_type="bin"} in
+     title="Synthetic oversized input";file_type="bin"; journal_day=None } in
   let intent n=W.asset_import_intent session(source n) |> Result.get_ok in
   let scope,_=List.hd raw.baseline.state.residents in
   let readback ticket original prepared=
@@ -743,7 +742,7 @@ let test_rejected_imports_release_capacity_after_fresh_readback () =
     ~origin:(Uri.to_string scope.account.managed_sync_origin) ~account:scope.account.user_id ~graph:scope.graph_id
     ~asset:prepared_source.asset ~version:(Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"bin" |> Result.get_ok)
     ~title:prepared_source.title ~size:4L ~staged_file:"synthetic-prepared.bin" ~replace_reference:None ~target:prepared_source.target
-    ~local_mutation:prepared_source.local_mutation ~metadata_mutation:prepared_source.metadata_mutation |> Result.get_ok in
+    ~local_mutation:prepared_source.local_mutation ~metadata_mutation:prepared_source.metadata_mutation ~journal_day:None |> Result.get_ok in
   let late_absent=request(W.Confirm_import_source original) in
   complete read(readback read original(Some(Logseq_db_types.Asset_upload_intent.Pure_codec.encode prepared)));
   apply(C.Forget read);
@@ -792,7 +791,7 @@ let test_new_host_source_proof_retires_only_identical_unknown () =
   let source:Logseq_db_types.Asset_import.t={operation=uuid "98000000-0000-4000-8000-000000001891";
     asset=uuid "98000000-0000-4000-8000-000000001892";target=graph;replace_reference=None;
     local_mutation=uuid "98000000-0000-4000-8000-000000001893";metadata_mutation=uuid "98000000-0000-4000-8000-000000001894";
-    source_file="/tmp/synthetic-original-owned-source.png";title="Synthetic source ownership";file_type="png"} in
+    source_file="/tmp/synthetic-original-owned-source.png";title="Synthetic source ownership";file_type="png"; journal_day=None } in
   let intent=W.asset_import_intent session source |> Result.get_ok in
   let ticket,planned=C.request(ready I.binding projection)session(W.Import intent) |> Result.get_ok in
   let old=(C.step planned.next(C.Admitted(ticket,Id.Worker.Request_id.one))).next in
@@ -839,7 +838,7 @@ let test_import_proof_consumption_properties () =
     let id n=uuid(Printf.sprintf "98000000-0000-4000-8000-%012d" n) in
     let source:Logseq_db_types.Asset_import.t={operation=id 18931;asset=id 18932;target=graph;replace_reference=None;
       local_mutation=id 18933;metadata_mutation=id 18934;source_file="/tmp/synthetic-cross-host-input.png";
-      title="Synthetic source proof";file_type="png"} in
+      title="Synthetic source proof";file_type="png"; journal_day=None } in
     let intent=W.asset_import_intent session source |> Result.get_ok in
     let pending client_id=
       let initial=(C.step(C.initial ~client_id)(C.Worker_bound I.binding)).next in
@@ -5097,6 +5096,7 @@ let test_upload_retry_identity_survives_completed_upload_eviction () =
     && C.session_asset_notices(C.view !state)next_session=[])
     "session replacement retained superseded capacity or upload facts"
 ;;
+
 
 let () =
   if Array.mem "--sealed-rebind-only" Sys.argv then (test_binding_handover_retires_embedded_continuations();test_continuation_mismatch_preserves_invalid_input();exit 0);
