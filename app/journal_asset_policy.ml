@@ -95,11 +95,6 @@ type 'cursor event =
       ; asset : Graph.Uuid.t
       ; availability : Transfer.availability
       }
-  | Visible of
-      { consumer : string
-      ; assets : Asset.t list
-      }
-  | Hidden of string
   | Shutdown
 
 type progress =
@@ -195,13 +190,6 @@ type 'cursor scan =
   ; stale_assets_retried : bool
   }
 
-type visible =
-  { name : string
-  ; consumer : string
-  ; assets : Asset.t list
-  ; pressured : bool
-  }
-
 module Consumers = Map.Make (String)
 
 module Versions = Map.Make (struct
@@ -221,7 +209,6 @@ type 'cursor t =
   ; revision : int
   ; serial : int
   ; scans : 'cursor scan list
-  ; visible : visible list
   ; residency : residency Versions.t Consumers.t
   ; ready_owners : int Versions.t
   }
@@ -232,7 +219,6 @@ let empty =
   ; revision = 0
   ; serial = 0
   ; scans = []
-  ; visible = []
   ; residency = Consumers.empty
   ; ready_owners = Versions.empty
   }
@@ -398,11 +384,7 @@ let scope_releases state =
       Names.empty
       state.scans
   in
-  releases
-    (List.fold_left
-       (fun consumers (visible : visible) -> Names.add visible.consumer consumers)
-       consumers
-       state.visible)
+  releases consumers
 ;;
 
 let discard_staged scan =
@@ -593,7 +575,6 @@ let step_policy state = function
       ; graph_generation = Some graph_generation
       ; revision = state.revision + 1
       ; scans = []
-      ; visible = (if same_scope then state.visible else [])
       }
     in
     List.fold_left
@@ -816,15 +797,7 @@ let step_policy state = function
             | _ -> false)
          state.scans
      with
-     | None ->
-       ( { state with
-           visible =
-             List.map
-               (fun (v : visible) ->
-                  if v.consumer = consumer then { v with pressured = false } else v)
-               state.visible
-         }
-       , [] )
+     | None -> state, []
      | Some scan when scan.dirty -> restart state scan
      | Some scan ->
        (match scan.phase with
@@ -835,15 +808,6 @@ let step_policy state = function
            | _ -> continue_scan_roots state scan)
         | _ -> assert false))
   | Backpressure consumer ->
-    let state =
-      { state with
-        visible =
-          List.map
-            (fun (v : visible) ->
-               if v.consumer = consumer then { v with pressured = true } else v)
-            state.visible
-      }
-    in
     List.fold_left
       (fun (state, instructions) scan ->
          match scan.phase with
@@ -857,22 +821,6 @@ let step_policy state = function
       (state, [])
       state.scans
   | Capacity_available ->
-    let visible_instructions =
-      List.filter_map
-        (fun (v : visible) ->
-           if v.pressured
-           then
-             Some
-               (Demand { consumer = v.consumer; priority = Foreground; assets = v.assets })
-           else None)
-        state.visible
-    in
-    let state =
-      { state with
-        visible =
-          List.map (fun (v : visible) -> { v with pressured = false }) state.visible
-      }
-    in
     List.fold_left
       (fun (state, instructions) scan ->
          match scan.phase with
@@ -880,30 +828,9 @@ let step_policy state = function
            ( with_scan state { scan with phase = Awaiting pending }
            , instructions @ [ demand pending ] )
          | _ -> state, instructions)
-      (state, visible_instructions)
+      (state, [])
       state.scans
   | Availability _ -> state, []
-  | Visible { consumer = name; assets } ->
-    (match state.graph_generation with
-     | None -> state, []
-     | Some generation ->
-       let consumer = Printf.sprintf "asset-visible:%d:%s" generation name in
-       let assets = managed assets in
-       let visible =
-         { name; consumer; assets; pressured = false }
-         :: List.filter (fun (v : visible) -> v.name <> name) state.visible
-       in
-       { state with visible }, [ Demand { consumer; priority = Foreground; assets } ])
-  | Hidden name ->
-    let selected, visible =
-      List.partition (fun (v : visible) -> v.name = name) state.visible
-    in
-    ( { state with visible }
-    , releases
-        (List.fold_left
-           (fun consumers (v : visible) -> Names.add v.consumer consumers)
-           Names.empty
-           selected) )
 ;;
 
 let update_ready_owners ready_owners versions delta =
@@ -1072,7 +999,7 @@ let affected_reasons state event =
            (match scan.phase with Reading expected -> expected = ticket | _ -> false)
          | Demand_accepted consumer | Backpressure consumer ->
            (match scan.phase with Awaiting p | Pressured p -> p.consumer = consumer | _ -> false)
-         | Capacity_available | Availability _ | Visible _ | Hidden _ -> false
+         | Capacity_available | Availability _ -> false
        in
        if affected then Some scan.reason else None)
     state.scans
@@ -1126,18 +1053,15 @@ module Make (Cursor : sig type t end) = struct
     | Backpressure _ -> "Backpressure"
     | Capacity_available -> "Capacity_available"
     | Availability _ -> "Availability"
-    | Visible _ -> "Visible"
-    | Hidden _ -> "Hidden"
     | Shutdown -> "Shutdown"
   ;;
 
   let show state =
     Printf.sprintf
-      "Asset policy (configured=%b, revision=%d, scans=%d, visible=%d)"
+      "Asset policy (configured=%b, revision=%d, scans=%d)"
       (Option.is_some state.configuration)
       state.revision
       (List.length state.scans)
-      (List.length state.visible)
   ;;
 
   let completed_deferred_reads state { next; _ } = completed_deferred_reads state ~next
@@ -1168,10 +1092,6 @@ module Make (Cursor : sig type t end) = struct
         state.scans
     ;;
 
-    let visible_owner state consumer =
-      List.find_opt (fun (visible : visible) -> visible.consumer = consumer) state.visible
-    ;;
-
     let resident_asset state consumer asset =
       Option.bind (Consumers.find_opt consumer state.residency) (Versions.find_opt asset)
     ;;
@@ -1188,7 +1108,6 @@ module Make (Cursor : sig type t end) = struct
       | Read_failed ticket | Retry_stale_assets ticket -> Option.is_some (current state ticket)
       | Demand_accepted consumer | Backpressure consumer ->
         Option.is_some (scan_for_consumer state consumer)
-        || Option.is_some (visible_owner state consumer)
       | Availability { consumer; asset; _ } ->
         Option.is_some (resident_asset state consumer asset)
       | Roots_changed roots ->
@@ -1196,8 +1115,6 @@ module Make (Cursor : sig type t end) = struct
           (fun scan -> List.exists (fun root -> Uuids.mem root scan.known_roots) roots)
           state.scans
       | Index_changed reason -> List.exists (fun scan -> scan.enabled && scan.reason = reason) state.scans
-      | Visible _ -> Option.is_some state.graph_generation
-      | Hidden name -> List.exists (fun (visible : visible) -> visible.name = name) state.visible
       | Refresh _ | Resync | Dependencies_unavailable | Capacity_available | Shutdown -> true
     ;;
 
@@ -1228,10 +1145,7 @@ module Make (Cursor : sig type t end) = struct
                      (match scan_for_consumer next consumer with
                       | Some { phase = Awaiting pending; _ } -> pending.assets = assets
                       | _ -> false)
-                   | Foreground ->
-                     (match visible_owner next consumer with
-                      | Some visible -> visible.assets = assets
-                      | None -> false)))
+                   | Foreground -> false))
            effects
     ;;
 
@@ -1245,7 +1159,6 @@ module Make (Cursor : sig type t end) = struct
           (fun scan ->
              Names.for_all released scan.committed && Names.for_all released scan.staged)
           state.scans
-        && List.for_all (fun (visible : visible) -> released visible.consumer) state.visible
       in
       let rec releases_before_reads = function
         | Release _ :: rest -> releases_before_reads rest
@@ -1275,7 +1188,6 @@ module Make (Cursor : sig type t end) = struct
             next.configuration = None
             && next.graph_generation = None
             && next.scans = []
-            && next.visible = []
             && Consumers.is_empty next.residency
             && Versions.is_empty next.ready_owners
             && retired_owned_demands ()
@@ -1359,7 +1271,7 @@ module Make (Cursor : sig type t end) = struct
                      not (ready || failed))
                 | _ -> false)
           | Roots_loaded _ | Assets_loaded _ | Resync | Roots_changed _ | Index_changed _
-          | Capacity_available | Visible _ | Hidden _ -> true)
+          | Capacity_available -> true)
     ;;
 
     let arb_input_event state =
@@ -1393,8 +1305,6 @@ module Make (Cursor : sig type t end) = struct
         | Some (graph_generation, today, settings) ->
           [ refresh graph_generation today settings
           ; refresh graph_generation today (if settings = 0 then default_settings else 0)
-          ; map (fun assets -> Visible { consumer = "preview"; assets })
-              (list_size (int_range 0 2) sample_asset)
           ]
       in
       let feedback consumer = [ return (Demand_accepted consumer); return (Backpressure consumer) ] in
@@ -1426,11 +1336,6 @@ module Make (Cursor : sig type t end) = struct
         in
         phase @ index @ changes
       in
-      let visibility =
-        List.concat_map
-          (fun (visible : visible) -> return (Hidden visible.name) :: feedback visible.consumer)
-          state.visible
-      in
       let availability =
         Consumers.bindings state.residency
         |> List.filter_map (fun (consumer, versions) ->
@@ -1445,7 +1350,7 @@ module Make (Cursor : sig type t end) = struct
             (Versions.min_binding_opt versions))
       in
       let events =
-        control @ configured @ List.concat_map scan_events state.scans @ visibility @ availability
+        control @ configured @ List.concat_map scan_events state.scans @ availability
       in
       QCheck.make ~print:show_input_event (oneof events)
     ;;
