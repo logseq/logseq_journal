@@ -159,5 +159,6 @@
   (melange-transit-native (= 0.1.2))
   (uri (= 4.4.0))
   (base64 (= 3.5.2))
+  (mirage-crypto (and :with-test (= 2.2.0)))
   (yojson (= 3.0.0))
   ))

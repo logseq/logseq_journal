@@ -131,13 +131,9 @@ jobs:
           JOURNAL_TEST_SWITCH: ${{ github.workspace }}
           PYTHONDONTWRITEBYTECODE: 1
         run: |
-          test_venv="$(mktemp -d "${RUNNER_TEMP}/journal-test-python.XXXXXX")"
-          trap 'rm -rf "$test_venv"' EXIT
-          python3 -m venv "$test_venv"
-          "$test_venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: 'cryptography==46.0.5'
           (
             opam exec -- dune build @all app/native_embed.exe.o &&
-            PATH="$test_venv/bin:$PATH" opam exec -- dune runtest --force
+            opam exec -- dune runtest --force
           ) &
           regression_pid=$!
           result=0
