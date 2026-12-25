@@ -264,29 +264,28 @@ let on_event t event =
               let result =
                 match outcome with
                 | Completed response ->
+                  let register_observation
+                    : type a.
+                      a Worker.observed Core.ticket
+                      -> a Worker.observed Worker.request
+                      -> unit
+                    =
+                    fun ticket request ->
+                    match
+                      I.observation_registration
+                        session
+                        ~request_id:(Core.ticket_id ticket)
+                        request
+                        response
+                    with
+                    | Ok (handle, epoch) ->
+                      t.post
+                        (Core.Observation_registered (ticket, handle, epoch))
+                    | Error _ -> ()
+                  in
                   (match request with
-                   | Worker.Observe _ ->
-                     (match
-                        I.observation_registration
-                          session
-                          ~request_id:(Core.ticket_id ticket)
-                          request
-                          response
-                      with
-                      | Ok (handle, epoch) ->
-                        t.post (Core.Observation_registered (ticket, handle, epoch))
-                      | Error _ -> ())
-                   | Worker.Refresh _ ->
-                     (match
-                        I.observation_registration
-                          session
-                          ~request_id:(Core.ticket_id ticket)
-                          request
-                          response
-                      with
-                      | Ok (handle, epoch) ->
-                        t.post (Core.Observation_registered (ticket, handle, epoch))
-                      | Error _ -> ())
+                   | Worker.Observe _ -> register_observation ticket request
+                   | Worker.Refresh _ -> register_observation ticket request
                    | _ -> ());
                   (match
                      I.reply session ~request_id:(Core.ticket_id ticket) request response
