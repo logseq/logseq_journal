@@ -106,7 +106,11 @@ val import_asset
     successful local insertion or inspection of locally present content. The
     fact survives post-commit checkpoint failures and is never inferred from a
     presentation status. *)
-val upload_local_committed : t -> Logseq_db_types.Graph_types.Uuid.t -> bool
+val upload_local_committed
+  :  t
+  -> scope:Logseq_sync_pure_reducer.Core.graph_scope
+  -> Logseq_db_types.Graph_types.Uuid.t
+  -> bool
 
 val retain_imported_file
   :  t

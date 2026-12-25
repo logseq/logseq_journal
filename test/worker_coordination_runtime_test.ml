@@ -4826,8 +4826,9 @@ let test_asset_journal_title_format_recovery ~change_format () =
             (match call(I.bootstrap_request() |> Result.get_ok) with
              | Completed(Service.Coordination_registered value)->remember_baseline baseline value
              | _->failwith "probe bootstrap failed");
-            wait "graph open" (fun()->Option.exists(fun value->List.exists(fun(_,graph)->
-              graph.Logseq_db_worker.phase=Graph_open)value.Service.baseline.state.residents)!baseline);
+            wait "graph open" (fun()->Option.exists(fun value->List.exists(fun((scope:Sync.graph_scope),graph)->
+              scope.graph_id=Test_support.graph_uuid
+              && graph.Logseq_db_worker.phase=Graph_open)value.Service.baseline.state.residents)!baseline);
             let projection=match I.bootstrap(Service.Coordination_registered(Option.get !baseline)) with
               | Ok(W.Ready value)->value|_->failwith "probe baseline invalid" in
             let session=(List.find(fun resident->W.graph_id resident.W.session=Test_support.graph_uuid)(W.residents projection)).session in
@@ -4967,8 +4968,9 @@ let test_upload_checkpoint_commit_ownership () =
           (match call(Authority.bootstrap_request() |> Result.get_ok) with
            | Completed(Service.Coordination_registered value)->remember_baseline baseline value
            | _->failwith "upload commit bootstrap failed");
-          wait "graph open" (fun()->Option.exists(fun value->List.exists(fun(_,graph)->
-            graph.Logseq_db_worker.phase=Graph_open)value.Service.baseline.state.residents)!baseline);
+          wait "graph open" (fun()->Option.exists(fun value->List.exists(fun((scope:Sync.graph_scope),graph)->
+            scope.graph_id=Test_support.graph_uuid
+            && graph.Logseq_db_worker.phase=Graph_open)value.Service.baseline.state.residents)!baseline);
           let projection=match Authority.bootstrap(Service.Coordination_registered(Option.get !baseline)) with
             | Ok(W.Ready value)->value|_->failwith "upload commit baseline invalid" in
           let session=(List.find(fun resident->W.graph_id resident.W.session=Test_support.graph_uuid)(W.residents projection)).session in
@@ -4983,7 +4985,15 @@ let test_upload_checkpoint_commit_ownership () =
             | _->failwith "upload commit request interrupted" in
           let budget=W.read_budget session ~maximum_items:8 ~maximum_bytes:65536 |> Result.get_ok in
           let children()=match request(W.Query(budget,W.Children{parent=source.target;after=None})) with
-            | W.Answered(Ok value)->value.items|_->failwith "upload commit children query failed" in
+            | W.Answered(Ok value)->value.items
+            | W.Answered(Error(W.Service_failed message))->failwith("upload commit children query failed: "^message)
+            | W.Answered(Error error)->failwith("upload commit children query rejected role="^role^": "^match error with
+                | W.Revoked_session->"revoked" | W.Invalid_input m->"invalid "^m | W.Response_budget_exceeded->"budget"
+                | W.Stale_read m->"stale "^m | W.Resync_required m->"resync "^m | W.Host_change_in_progress->"host"
+                | W.Protocol_mismatch m->"protocol "^m | W.Db_error error->"db "^Logseq_db_worker.Error.message error
+                | W.Service_failed m->"service "^m | W.Unsupported_operation m->"unsupported "^m)
+            | W.Interrupted _->failwith "upload commit children query interrupted"
+            | _->failwith "upload commit children query failed" in
           require (not(List.exists(fun block->W.block_uuid block=source.asset)(children())))
             "fixture asset existed before import";
           let intent=W.asset_import_intent session source |> Result.get_ok in
@@ -5026,6 +5036,9 @@ let () =
   if Array.mem "--physical-outbox-cause-only" Sys.argv then (
     test_physical_outbox_failure_carries_unknown_reason (); exit 0);
   test_physical_outbox_failure_carries_unknown_reason ();
+  test_upload_checkpoint_commit_ownership ();
+  test_asset_journal_title_format_recovery ~change_format:false ();
+  test_asset_journal_title_format_recovery ~change_format:true ();
   if Array.mem "--typed-read-only" Sys.argv then (
     test_client_to_typed_read ();
     print_endline "Worker coordination real typed client/read passed (1 test)"; exit 0);

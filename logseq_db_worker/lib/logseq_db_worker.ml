@@ -121,7 +121,9 @@ type t =
   ; mutable next_asset_command_barrier : int64
   ; asset_command_waiters : (int64,(Effect_runner.asset_cleanup_snapshot,string)result Eio.Promise.u)Hashtbl.t
   ; upload_failures : (Logseq_db_types.Graph_types.Uuid.t, unit) Hashtbl.t
-  ; upload_committed : (Logseq_db_types.Graph_types.Uuid.t, unit) Hashtbl.t
+  ; upload_committed :
+      ((Logseq_db_types.Graph_types.Uuid.t * Logseq_db_types.Graph_types.Uuid.t), Sync.graph_scope)
+      Hashtbl.t
   }
 
 type create_error = Invalid_create of string
@@ -151,41 +153,61 @@ let step_host t event =
   t.host_handoff <- next;
   effects
 
-let record_upload_commit_fact t event =
-  let module Intent = Logseq_db_types.Asset_upload_intent in
-  let mark operation = Hashtbl.replace t.upload_committed operation () in
-  let committed_phase = function
-    | Intent.Local_committed | Uploading | Remote_stored | Metadata_pending | Complete -> true
-    | Prepared | Cancelled -> false
-  in
-  match event with
-  | Pure_reducer.Upload_completed (ticket, completion) ->
-    (match completion with
-     | Upload.Local_applied | Upload.Put_succeeded
-     | Upload.Metadata_applied | Upload.Publication_acked
-     | Upload.Inspected
-         (Upload.Local_present | Upload.Metadata_present | Upload.Publication_acknowledged) ->
-       mark ticket.Upload.operation
-     | Upload.Persisted | Upload.Failed _
-     | Upload.Inspected (Upload.Absent | Upload.Entity_cancelled) -> ())
-  | Pure_reducer.Upload_requested { operation; event = Upload.Restore intent; _ }
-  | Pure_reducer.Upload_requested_for_scope (_, operation, Upload.Restore intent) ->
-    if committed_phase intent.Intent.phase then mark operation
-  | Pure_reducer.Uploads_loaded (_, Ok intents) ->
-    List.iter
-      (fun (intent : Intent.t) ->
-         if committed_phase intent.phase then mark intent.operation_id)
-      intents
-  | _ -> ()
+let upload_committed_key (scope : Sync.graph_scope) operation = (operation, scope.graph_id)
+
+let upload_local_committed t ~(scope : Sync.graph_scope) operation =
+  match Hashtbl.find_opt t.upload_committed (upload_committed_key scope operation) with
+  | Some actual -> actual = scope
+  | None -> false
 ;;
 
 let dispatch t event =
-  record_upload_commit_fact t event;
   let refused_deletion=ref None in
   let before = !(t.state) in
   let transition = Pure_reducer.step before event in
   observe_unlock before transition event;
   t.state := transition.next;
+  let mark scope operation =
+    Hashtbl.replace t.upload_committed (upload_committed_key scope operation) scope
+  in
+  let forget scope operation =
+    Hashtbl.remove t.upload_committed (upload_committed_key scope operation)
+  in
+  let forget_scope scope =
+    Hashtbl.filter_map_inplace
+      (fun _ actual -> if actual = scope then None else Some actual)
+      t.upload_committed
+  in
+  let committed_phase = function
+    | Logseq_db_types.Asset_upload_intent.Local_committed
+    | Uploading | Remote_stored | Metadata_pending | Complete -> true
+    | Prepared | Cancelled -> false
+  in
+  List.iter (function
+    | Pure_reducer.Run_upload (context, instruction) ->
+      let scope = context.Sync.scope in
+      (match instruction with
+       | Upload.Release_staging intent ->
+         if intent.Logseq_db_types.Asset_upload_intent.phase = Complete
+            || intent.phase = Cancelled
+         then forget scope intent.operation_id
+       | Upload.Persist (_, intent, _)
+       | Upload.Inspect (_, intent)
+       | Upload.Apply_local (_, intent)
+       | Upload.Put (_, intent)
+       | Upload.Apply_metadata (_, intent)
+       | Upload.Await_publication (_, intent) ->
+         if committed_phase intent.Logseq_db_types.Asset_upload_intent.phase
+         then mark scope intent.operation_id
+       | Upload.Cancel_operation _ -> ())
+    | Pure_reducer.Close_asset_scope scope -> forget_scope scope
+    | Pure_reducer.Publish
+        (Pure_reducer.Asset_notice
+           (scope, Pure_reducer.Upload_status { operation; status; _ })) ->
+      (match status with
+       | Upload.Uploaded | Upload.Cancelled -> forget scope operation
+       | _ -> ())
+    | _ -> ()) transition.effects;
   List.iter (function
     | Pure_reducer.Publish (Pure_reducer.Asset_notice (_, notice)) ->
       (match notice with
@@ -193,9 +215,6 @@ let dispatch t event =
          (match status with
           | Upload.Failed_upload _ ->
             Hashtbl.replace t.upload_failures operation ()
-          | Upload.Uploaded | Upload.Cancelled ->
-            Hashtbl.remove t.upload_committed operation;
-            Hashtbl.remove t.upload_failures operation
           | _ -> Hashtbl.remove t.upload_failures operation)
        | _ -> ())
     | _ -> ()) transition.effects;
@@ -722,8 +741,6 @@ let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation (request : 
          ; preview
          }))
 ;;
-
-let upload_local_committed t operation = Hashtbl.mem t.upload_committed operation
 
 let retain_imported_file t ~scope ~operation =
   if t.stopped || not (Pure_reducer.asset_scope_current !(t.state) scope)
