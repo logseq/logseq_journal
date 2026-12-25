@@ -283,10 +283,10 @@ let input_owner ?(namespace=String.make 64 'a') ?(account="user") () :S.Inputs.o
   {namespace;origin="https://sync.example";account;graph=uuid 1}
 ;;
 
-let source_input ?(source_file="/isolated-picker/source.png") ?(namespace=String.make 64 'a') prepared =
+let source_input ?(source_file="/isolated-picker/source.png") ?(namespace=String.make 64 'a') ?(journal_day=None) prepared =
   let source:Logseq_db_types.Asset_import.t={operation=prepared.I.operation_id;asset=prepared.asset;
     target=prepared.target;replace_reference=prepared.replace_reference;local_mutation=prepared.local_mutation;
-    metadata_mutation=prepared.metadata_mutation;source_file;title=prepared.title;file_type=prepared.version.file_type; journal_day=None } in
+    metadata_mutation=prepared.metadata_mutation;source_file;title=prepared.title;file_type=prepared.version.file_type; journal_day } in
   Logseq_db_types.Asset_import.Pure_intent.create ~namespace source |> Result.get_ok
 ;;
 
@@ -443,28 +443,7 @@ let input_rejects_mismatched_journal_day_proof () =
          ~journal_day:None
          ~journal_title:None)
   in
-  let mismatched_source : Logseq_db_types.Asset_import.t =
-    { operation = mismatched.operation_id
-    ; asset = mismatched.asset
-    ; replace_reference = None
-    ; target = anchor
-    ; local_mutation = mismatched.local_mutation
-    ; metadata_mutation = mismatched.metadata_mutation
-    ; source_file = "/isolated-picker/source.png"
-    ; title = mismatched.title
-    ; file_type = "png"
-    ; journal_day = Some day
-    }
-  in
-  let mismatched_input =
-    match
-      Logseq_db_types.Asset_import.Pure_intent.create
-        ~namespace:(String.make 64 'a')
-        mismatched_source
-    with
-    | Ok input -> input
-    | Error _ -> Alcotest.fail "valid journal input fixture was rejected"
-  in
+  let mismatched_input = source_input ~journal_day:(Some day) mismatched in
   ignore (get (R.reserve db ~owner:(input_owner()) ~input:mismatched_input));
   Alcotest.(check bool) "adoption rejects mismatched journal_day proof" true
     (Result.is_error

@@ -569,64 +569,47 @@ let test_single_asset_entry_and_detail () =
       ~creation_time:(creation_time 543)
   in
   (* Preserved controls: multiple assets, typed text plus asset, selected status and bot. *)
-  let multi =
-    timeline "" [ pick1; pick2 ]
+  let check_timeline ?picks ?bot ?(status=false) ~title label draft =
+    require (not (Journal_capture.asset_only draft))
+      "%s was treated as asset-only" label;
+    let saved, request = admit_timeline draft in
+    (match request with
+     | Some (Journal_graph_request.Capture { command; _ }) ->
+       require_string title command.source (label ^ " wrapper title");
+       Option.iter
+         (fun picks ->
+            require
+              (Journal_capture.attachment_imports saved = Some (command.block_id, picks))
+              "%s wrapper lost ordered attachments" label)
+         picks;
+       if status then
+         require command.status_confirmation "%s lost status confirmation" label;
+       Option.iter
+         (fun (bot_uuid : Logseq_db_types.Graph_types.Uuid.t) ->
+            require (command.bot_page = Some bot_uuid) "%s lost its bot page" label)
+         bot
+     | Some _ -> fail "%s did not emit a Capture request" label
+     | None -> fail "%s lost the wrapper control" label);
+    require (Journal_capture.asset_import saved = None)
+      "%s froze an asset-only import" label
   in
-  require (not (Journal_capture.asset_only multi))
-    "multiple attachments were treated as asset-only";
-  let saved, request = admit_timeline multi in
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require_string "one.png" command.source "multi-asset wrapper title";
-     require (Journal_capture.attachment_imports saved
-              = Some (command.block_id, [ pick1; pick2 ]))
-       "multi-asset wrapper lost ordered attachments"
-   | Some _ -> fail "multiple assets did not emit a Capture request"
-   | None -> fail "multiple assets lost the wrapper control");
+  let bot =
+    { Logseq_db_types.Graph_types.uuid = uuid "70000000-0000-4000-a000-0000000001b0"
+    ; title = "Bot"
+    }
+  in
+  let multi = timeline "" [ pick1; pick2 ] in
+  check_timeline ~picks:[ pick1; pick2 ] ~title:"one.png" "multi-asset" multi;
   let typed = timeline "typed 中文" [ pick2 ] in
-  let saved, request = admit_timeline typed in
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require_string "typed 中文" command.source "typed attachment wrapper source";
-     require (Journal_capture.attachment_imports saved
-              = Some (command.block_id, [ pick2 ]))
-       "typed attachment wrapper lost its import"
-   | Some _ -> fail "typed text plus asset did not emit a Capture request"
-   | None -> fail "typed text plus asset lost the wrapper control");
-  require (Journal_capture.asset_import saved = None)
-    "typed attachment draft froze an asset-only import";
+  check_timeline ~picks:[ pick2 ] ~title:"typed 中文" "typed attachment" typed;
   let status =
     (Journal_capture.Test.step (timeline "" [ pick1 ]) Toggle_task_intent).next
   in
-  require (not (Journal_capture.asset_only status))
-    "status-selected single attachment was treated as asset-only";
-  let saved, request = admit_timeline status in
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require command.status_confirmation
-       "status-selected single attachment lost status confirmation";
-     require_string "one.png" command.source "status attachment wrapper title"
-   | Some _ -> fail "status-selected single attachment did not emit a Capture request"
-   | None -> fail "status-selected single attachment lost wrapper control");
-  require (Journal_capture.asset_import saved = None)
-    "status-selected single attachment froze an asset-only import";
-  let bot = { Logseq_db_types.Graph_types.uuid = uuid "70000000-0000-4000-a000-0000000001b0"
-            ; title = "Bot" } in
+  check_timeline ~status:true ~title:"one.png" "status-selected" status;
   let with_bot =
     Journal_capture.select_bot (timeline "" [ pick1 ]) (Some bot)
   in
-  require (not (Journal_capture.asset_only with_bot))
-    "bot-addressed single attachment was treated as asset-only";
-  let saved, request = admit_timeline with_bot in
-  (match request with
-   | Some (Journal_graph_request.Capture { command; _ }) ->
-     require (command.bot_page = Some bot.uuid)
-       "bot-addressed attachment lost its bot page";
-     require_string "one.png" command.source "bot attachment wrapper title"
-   | Some _ -> fail "bot-addressed single attachment did not emit a Capture request"
-   | None -> fail "bot-addressed single attachment lost wrapper control");
-  require (Journal_capture.asset_import saved = None)
-    "bot-addressed single attachment froze an asset-only import";
+  check_timeline ~bot:bot.uuid ~title:"one.png" "bot-addressed" with_bot;
   (* Detail entry and controls. *)
   let root = block () in
   let detail =
@@ -649,6 +632,20 @@ let test_single_asset_entry_and_detail () =
       ~block_id:"70000000-0000-4000-a000-000000000104"
       ~sibling_order:"000000000104"
       ~creation_time:(creation_time 543)
+  in
+  let check_detail ?title ?(status=false) label draft =
+    let admitted, request = admit_detail draft in
+    (match request with
+     | Some (Journal_graph_request.Create_child command) ->
+       Option.iter
+         (fun title -> require_string title command.source (label ^ " wrapper source"))
+         title;
+       if status then
+         require command.status_confirmation "%s lost status confirmation" label;
+       require (Journal_detail.asset_import admitted = None)
+         "%s froze an asset-only import" label
+     | Some _ -> fail "%s emitted a non-Create_child request" label
+     | None -> fail "%s lost wrapper control" label)
   in
   let admitted, request, _ =
     let detail, request, _ =
@@ -716,35 +713,23 @@ let test_single_asset_entry_and_detail () =
     "Detail asset confirmation kept the submitted draft";
   require (Journal_detail.reveal_id completed = Some (Journal_model.id child))
     "Detail asset confirmation did not reveal the inserted block";
-  let detail_multi, request = admit_detail (draft detail "" [ pick1; pick2 ]) in
-  (match request with
-   | Some (Journal_graph_request.Create_child command) ->
-     require_string "one.png" command.source "Detail multi-asset wrapper title";
-     require (Journal_detail.asset_import detail_multi = None)
-       "Detail multi-asset draft froze an asset-only import"
-   | Some _ -> fail "Detail multiple assets emitted a non-Create_child request"
-   | None -> fail "Detail multiple assets lost wrapper control");
-  let detail_typed, request = admit_detail (draft detail "typed text" [ pick1 ]) in
-  (match request with
-   | Some (Journal_graph_request.Create_child command) ->
-     require_string "typed text" command.source "Detail typed wrapper source";
-     require (Journal_detail.asset_import detail_typed = None)
-       "Detail typed draft froze an asset-only import"
-   | Some _ -> fail "Detail typed plus asset emitted a non-Create_child request"
-   | None -> fail "Detail typed plus asset lost wrapper control");
-  let detail_status =
-    (Journal_detail.step (draft detail "" [ pick1 ])
-       (Set_child_task Journal_model.Default_status)).next
+  check_detail ~title:"one.png" "multi-asset"
+    (draft detail "" [ pick1; pick2 ]);
+  check_detail ~title:"typed text" "typed" (draft detail "typed text" [ pick1 ]);
+  check_detail ~status:true "status-selected"
+    ((Journal_detail.step (draft detail "" [ pick1 ])
+        (Set_child_task Journal_model.Default_status)).next);
+;;
+
+let test_single_asset_import_codec () =
+  let uuid text = Logseq_db_types.Graph_types.Uuid.of_string text |> Result.get_ok in
+  let pick1 =
+    staged_pick
+      ~operation:"70000000-0000-4000-9000-000000000101"
+      ~path:"/tmp/one.png"
+      ~title:"one.png"
+      ~file_type:"png"
   in
-  let detail_status, request = admit_detail detail_status in
-  (match request with
-   | Some (Journal_graph_request.Create_child command) ->
-     require command.status_confirmation
-       "Detail status-selected attachment lost status confirmation";
-     require (Journal_detail.asset_import detail_status = None)
-       "Detail status-selected attachment froze an asset-only import"
-   | Some _ -> fail "Detail status-selected attachment emitted a non-Create_child request"
-   | None -> fail "Detail status-selected attachment lost wrapper control");
   (* Complete asset import validation keeps journal-day target and exact bytes. *)
   let namespace = String.make 64 'a' in
   let journal_import =
@@ -6450,6 +6435,7 @@ let tests =
     , test_direct_capture_preserves_source_and_mutation_identity )
   ; "direct Capture pending attachments", test_direct_capture_pending_attachments
   ; "single asset entry and detail", test_single_asset_entry_and_detail
+  ; "single asset import codec", test_single_asset_import_codec
   ; ( "direct Capture task intent lifecycle"
     , test_direct_capture_task_intent_survives_edit_failure_and_retry )
   ; "outline branches, append and subtree Undo", test_outline_branches_append_and_delete
