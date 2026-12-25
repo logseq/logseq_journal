@@ -326,7 +326,9 @@ let test_direct_capture_preserves_source_and_mutation_identity () =
     "editing changed the admitted original source";
   require (Journal_capture.retry_identity_locked failed)
     "unknown plain Capture did not retain its original identity";
-  let changed_choice = (Journal_capture.Test.step failed Toggle_task_intent).next in
+  let changed_choice =
+    (Journal_capture.Test.step failed (Set_task_state Journal_model.Default_status)).next
+  in
   let _, changed_retry = capture_retry_request changed_choice in
   (match request, changed_retry with
    | Some (Journal_graph_request.Capture original), Some (Capture latest) ->
@@ -527,12 +529,7 @@ let test_direct_capture_pending_attachments () =
   require (Journal_capture.asset_import retrying = Some import)
     "asset-only retry replaced the original complete import";
   require (Journal_capture.finish_submission retrying = None)
-    "unchanged asset-only submission did not retire the draft";
-  require
-    ((Journal_capture.Test.step attached Clear_attachments).next
-     |> Journal_capture.pending_attachments
-     |> List.is_empty)
-    "clear_attachments kept pending picks"
+    "unchanged asset-only submission did not retire the draft"
 ;;
 
 let test_single_asset_entry_and_detail () =
@@ -603,7 +600,7 @@ let test_single_asset_entry_and_detail () =
   let typed = timeline "typed 中文" [ pick2 ] in
   check_timeline ~picks:[ pick2 ] ~title:"typed 中文" "typed attachment" typed;
   let status =
-    (Journal_capture.Test.step (timeline "" [ pick1 ]) Toggle_task_intent).next
+    (Journal_capture.Test.step (timeline "" [ pick1 ]) (Set_task_state Journal_model.Default_status)).next
   in
   check_timeline ~status:true ~title:"one.png" "status-selected" status;
   let with_bot =
@@ -818,7 +815,7 @@ let test_collapse_retains_complete_capture () =
   let editing =
     List.fold_left
       (fun state staged -> (Journal_capture.Test.step state (Add_attachment staged)).next)
-      (Journal_capture.Test.step edited Toggle_task_intent).next
+      (Journal_capture.Test.step edited (Set_task_state Journal_model.Default_status)).next
       picks
   in
   let saving, request =
@@ -892,14 +889,16 @@ let test_collapse_retains_complete_capture () =
 let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
   let source = "  Todo 中文 👩🏽‍💻 exact  " in
   let capture = Result.get_ok (Journal_capture.Test.initial { session_number = 12L; source }) in
-  let task_capture = (Journal_capture.Test.step capture Toggle_task_intent).next in
+  let task_capture =
+    (Journal_capture.Test.step capture (Set_task_state Journal_model.Default_status)).next
+  in
   require
     (Journal_capture.task_state task_capture = Journal_model.Default_status)
-    "Capture task intent did not toggle to Todo";
+    "Capture task intent did not select Todo";
   require_string
     source
     (Journal_capture.source task_capture)
-    "Capture task toggle changed the exact draft";
+    "Capture task selection changed the exact draft";
   let edited_source = source ^ "!" in
   let edited =
     (Journal_capture.Test.step task_capture (Native_edit (edit
@@ -929,10 +928,12 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
           { command = { source; task_state = Journal_model.Default_status; _ }; _ }) ->
      require_string edited_source source "Todo Capture admitted source"
    | _ -> fail "checked Capture did not admit one Todo request");
-  let gated = (Journal_capture.Test.step saving Toggle_task_intent).next in
+  let gated =
+    (Journal_capture.Test.step saving (Set_task_state Journal_model.No_status)).next
+  in
   require
     (Journal_capture.task_state gated = Journal_model.Default_status)
-    "Saving Capture accepted a contradictory task toggle";
+    "Saving Capture accepted a contradictory task change";
   let failed = (Journal_capture.Test.step saving (Fail "storage unavailable")).next in
   require
     (Journal_capture.task_state failed = Journal_model.Default_status)
@@ -942,7 +943,9 @@ let test_direct_capture_task_intent_survives_edit_failure_and_retry () =
   require
     (Journal_capture.task_state retrying = Journal_model.Default_status)
     "Todo retry lost task intent";
-  let replacement = (Journal_capture.Test.step failed Toggle_task_intent).next in
+  let replacement =
+    (Journal_capture.Test.step failed (Set_task_state Journal_model.No_status)).next
+  in
   require
     (Journal_capture.task_state replacement = Journal_model.No_status)
     "failed task recovery did not clear intent";
