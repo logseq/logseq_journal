@@ -4898,7 +4898,127 @@ let test_asset_journal_title_format_recovery ~change_format () =
           require (submissions_after=submissions_before) "restart/retry mutated durable outbox identity")))
 ;;
 
+
+(* Regression: Worker ownership of a failed upload uses the actual local commit
+   fact. Post-insert checkpoint failure writing Local_committed or Uploading must
+   keep local_committed=true; a persistence failure before local insertion keeps
+   local_committed=false. *)
+let test_upload_checkpoint_commit_ownership () =
+  let run_case ~role ~fault ~expected_committed ~expected_reason =
+    let serial = match fault with `Precommit_missing_target -> 1 | `Local_committed -> 2 | `Uploading -> 3 in
+    let source:Logseq_db_types.Asset_import.t =
+      { operation = uuid (Printf.sprintf "9e100000-0000-4000-8000-%012d" (100 + serial))
+      ; asset = uuid (Printf.sprintf "9e100000-0000-4000-8000-%012d" (200 + serial))
+      ; target = (match fault with `Precommit_missing_target -> uuid "9e100000-0000-4000-8000-000000009999" | _ -> Test_support.authoritative_block_uuid)
+      ; replace_reference = None
+      ; local_mutation = uuid (Printf.sprintf "9e100000-0000-4000-8000-%012d" (300 + serial))
+      ; metadata_mutation = uuid (Printf.sprintf "9e100000-0000-4000-8000-%012d" (400 + serial))
+      ; source_file = (let path = Filename.temp_file ("upload-commit-" ^ role ^ "-") ".png" in
+          Out_channel.with_open_bin path (fun output -> output_string output "synthetic checkpoint attachment bytes");
+          path)
+      ; title = "Synthetic checkpoint attachment"
+      ; file_type = "png"
+      ; journal_day = None
+      }
+    in
+    let prepare support =
+      match fault with
+      | `Precommit_missing_target -> ()
+      | `Local_committed ->
+        Test_support.set_asset_upload_checkpoint_rejection
+          (Filename.concat support "asset-upload-intents.sqlite") ~minimum_revision:(Some 0)
+      | `Uploading ->
+        Test_support.set_asset_upload_checkpoint_rejection
+          (Filename.concat support "asset-upload-intents.sqlite") ~minimum_revision:(Some 1)
+    in
+    Fun.protect ~finally:(fun()->if Sys.file_exists source.source_file then Sys.remove source.source_file)(fun()->
+      with_service_fixture ~prepare (fun deps config ->
+        let client = Runtime.start ~runtime_epoch:(Id.Runtime.Epoch.of_int64 9199L)
+            (Service.create ~dependencies:deps) config |> Result.get_ok in
+        Fun.protect ~finally:(fun()->Runtime.stop client)(fun()->
+          let replies=Hashtbl.create 16 and baseline=ref None and statuses=ref [] in
+          Mailbox.on_event client (fun event->
+            match event with
+            | Mailbox.Response{request_id;outcome;_}->Hashtbl.replace replies request_id outcome
+            | Mailbox.Push push->
+              (match push.payload with
+               | Service.Coordination_updates updates->
+                 List.iter(function Service.Coordination_snapshot value->remember_baseline baseline value|_->()) updates
+               | Service.Asset_notice _ | Service.Asset_notices _->
+                 List.iter(fun (_,notice)->match notice with
+                   | Service.Upload_status value->statuses:=(value.operation,notice)::!statuses
+                   | _->())(Service.asset_notices push.payload)
+               | _->())
+            | _->());
+          let wait label predicate=
+            let deadline=Unix.gettimeofday()+.8. in
+            while not(predicate()) && Unix.gettimeofday()<deadline do
+              Mailbox.Private.deliver client ~max_events:64;Thread.delay 0.001 done;
+            require (predicate()) (Printf.sprintf "upload commit role=%s timed out at %s" role label)
+          in
+          let call request=
+            let id=match Mailbox.send client request with Accepted id->id|_->failwith "upload commit admission" in
+            wait "reply" (fun()->Hashtbl.mem replies id);Hashtbl.find replies id
+          in
+          ignore(call(Service.Client_command(Restore_local_account{user_id="user-1"})));
+          let issuer=Worker_effect_authority.issuer ~managed_origin:"https://api.logseq.io" ~user_id:"user-1"
+              ~runtime_epoch:(Mailbox.runtime_epoch client) ~worker_generation:(Mailbox.worker_generation client) |> Result.get_ok in
+          let module Authority=(val issuer:Worker_effect_authority.ISSUER) in
+          (match call(Authority.bootstrap_request() |> Result.get_ok) with
+           | Completed(Service.Coordination_registered value)->remember_baseline baseline value
+           | _->failwith "upload commit bootstrap failed");
+          wait "graph open" (fun()->Option.exists(fun value->List.exists(fun(_,graph)->
+            graph.Logseq_db_worker.phase=Graph_open)value.Service.baseline.state.residents)!baseline);
+          let projection=match Authority.bootstrap(Service.Coordination_registered(Option.get !baseline)) with
+            | Ok(W.Ready value)->value|_->failwith "upload commit baseline invalid" in
+          let session=(List.find(fun resident->W.graph_id resident.W.session=Test_support.graph_uuid)(W.residents projection)).session in
+          let sequence=ref 0 in
+          let request : type a. a W.request -> a W.reply = fun operation->
+            incr sequence;
+            let request_id=W.request_id(uuid(Printf.sprintf "9e900000-0000-4000-8000-%012d" (1000 + serial * 100 + !sequence))) in
+            let raw=Authority.request session ~request_id operation |> Result.get_ok in
+            match call raw with
+            | Completed response->Authority.reply session ~request_id operation response |> Result.get_ok
+            | Failed message->failwith("upload commit request failed: "^message)
+            | _->failwith "upload commit request interrupted" in
+          let budget=W.read_budget session ~maximum_items:8 ~maximum_bytes:65536 |> Result.get_ok in
+          let children()=match request(W.Query(budget,W.Children{parent=source.target;after=None})) with
+            | W.Answered(Ok value)->value.items|_->failwith "upload commit children query failed" in
+          require (not(List.exists(fun block->W.block_uuid block=source.asset)(children())))
+            "fixture asset existed before import";
+          let intent=W.asset_import_intent session source |> Result.get_ok in
+          let imported=match request(W.Import intent) with
+            | W.Answered(Ok(W.Imported value))->value
+            | W.Answered(Error(W.Service_failed message))->failwith("upload commit import failed: "^message)
+            | _->failwith "upload commit import did not settle" in
+          let failed_notice()=List.find_map(fun(op,notice)->if op=source.operation then
+            Option.map(fun signal->notice,signal)(Service.diagnostic_asset_notice notice) else None)!statuses in
+          wait "failed upload notice" (fun()->Option.is_some(failed_notice()));
+          let (notice,signal)=Option.get(failed_notice()) in
+          let reported_committed=match notice with Service.Upload_status{local_committed;_}->local_committed|_->assert false in
+          let module Diagnostic=Logseq_db_types.Failure_diagnostic in
+          let prefix=Diagnostic.signal_prefix in
+          require (String.starts_with ~prefix signal) "failed upload lost its typed diagnostic";
+          let detail=match Diagnostic.decode(String.sub signal (String.length prefix)(String.length signal-String.length prefix)) with
+            | Some detail->detail|None->failwith "failed upload diagnostic was undecodable" in
+          require (Diagnostic.reason detail=expected_reason)
+            (Printf.sprintf "role=%s checkpoint fault reached reason=%s" role (Diagnostic.reason detail));
+          require (reported_committed=expected_committed)
+            (Printf.sprintf "role=%s reported local_committed=%b expected=%b" role reported_committed expected_committed);
+          require (List.exists(fun block->W.block_uuid block=source.asset)(children())=expected_committed)
+            (Printf.sprintf "role=%s local insertion did not match expected commit fact" role);
+          Option.iter(fun lease->match request(W.Release_file lease) with
+            | W.Answered _->()|_->failwith "upload commit preview release failed") (W.import_preview imported))))
+  in
+  run_case ~role:"precommit" ~fault:`Precommit_missing_target ~expected_committed:false ~expected_reason:"invalidContent";
+  run_case ~role:"local_committed" ~fault:`Local_committed ~expected_committed:true ~expected_reason:"persistenceFailed";
+  run_case ~role:"uploading" ~fault:`Uploading ~expected_committed:true ~expected_reason:"persistenceFailed"
+;;
+
 let () =
+  if Array.mem "--upload-commit-ownership-only" Sys.argv then (
+    test_upload_checkpoint_commit_ownership ();
+    print_endline "Upload checkpoint commit ownership regression passed"; exit 0);
   if Array.mem "--journal-title-recovery-only" Sys.argv then (
     test_asset_journal_title_format_recovery ~change_format:false ();
     test_asset_journal_title_format_recovery ~change_format:true ();

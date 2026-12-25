@@ -1,6 +1,7 @@
 module Config = Logseq_db_worker_contract.Config
 module Error = Logseq_db_worker_contract.Error
 module Pure_reducer = Logseq_db_worker_pure_reducer.Core
+module Upload = Logseq_db_worker_pure_reducer.Asset_upload
 module Retirement = Pure_reducer.Registration_retirement
 module Effect_runner = Logseq_db_worker_effect_runner.Effect_runner
 module Demand = Pure_reducer.Demand_registry
@@ -120,6 +121,7 @@ type t =
   ; mutable next_asset_command_barrier : int64
   ; asset_command_waiters : (int64,(Effect_runner.asset_cleanup_snapshot,string)result Eio.Promise.u)Hashtbl.t
   ; upload_failures : (Logseq_db_types.Graph_types.Uuid.t, unit) Hashtbl.t
+  ; upload_committed : (Logseq_db_types.Graph_types.Uuid.t, unit) Hashtbl.t
   }
 
 type create_error = Invalid_create of string
@@ -149,7 +151,36 @@ let step_host t event =
   t.host_handoff <- next;
   effects
 
+let record_upload_commit_fact t event =
+  let module Intent = Logseq_db_types.Asset_upload_intent in
+  let mark operation = Hashtbl.replace t.upload_committed operation () in
+  let committed_phase = function
+    | Intent.Local_committed | Uploading | Remote_stored | Metadata_pending | Complete -> true
+    | Prepared | Cancelled -> false
+  in
+  match event with
+  | Pure_reducer.Upload_completed (ticket, completion) ->
+    (match completion with
+     | Upload.Local_applied | Upload.Put_succeeded
+     | Upload.Metadata_applied | Upload.Publication_acked
+     | Upload.Inspected
+         (Upload.Local_present | Upload.Metadata_present | Upload.Publication_acknowledged) ->
+       mark ticket.Upload.operation
+     | Upload.Persisted | Upload.Failed _
+     | Upload.Inspected (Upload.Absent | Upload.Entity_cancelled) -> ())
+  | Pure_reducer.Upload_requested { operation; event = Upload.Restore intent; _ }
+  | Pure_reducer.Upload_requested_for_scope (_, operation, Upload.Restore intent) ->
+    if committed_phase intent.Intent.phase then mark operation
+  | Pure_reducer.Uploads_loaded (_, Ok intents) ->
+    List.iter
+      (fun (intent : Intent.t) ->
+         if committed_phase intent.phase then mark intent.operation_id)
+      intents
+  | _ -> ()
+;;
+
 let dispatch t event =
+  record_upload_commit_fact t event;
   let refused_deletion=ref None in
   let before = !(t.state) in
   let transition = Pure_reducer.step before event in
@@ -160,8 +191,11 @@ let dispatch t event =
       (match notice with
        | Pure_reducer.Upload_status { operation; status; _ } ->
          (match status with
-          | Logseq_db_worker_pure_reducer.Asset_upload.Failed_upload _ ->
+          | Upload.Failed_upload _ ->
             Hashtbl.replace t.upload_failures operation ()
+          | Upload.Uploaded | Upload.Cancelled ->
+            Hashtbl.remove t.upload_committed operation;
+            Hashtbl.remove t.upload_failures operation
           | _ -> Hashtbl.remove t.upload_failures operation)
        | _ -> ())
     | _ -> ()) transition.effects;
@@ -363,7 +397,8 @@ let create ~sw ~config ~runner_dependencies =
          ; host_handoff=Result.get_ok (Host.initial (fresh_host_lifetime()));host_stopped=Eio.Promise.create();host_tasks=Hashtbl.create 2
          ; demand_registry=Result.get_ok (Demand.initial ());next_asset_command_barrier=0L
          ; asset_command_waiters=Hashtbl.create 16
-         ; upload_failures=Hashtbl.create 64 }
+         ; upload_failures=Hashtbl.create 64
+         ; upload_committed=Hashtbl.create 64 }
        in
        event_sink := route_event t;
        dispatch t Pure_reducer.Start;
@@ -687,6 +722,8 @@ let import_asset ?scope ?(current=(fun()->true)) t ~graph_generation (request : 
          ; preview
          }))
 ;;
+
+let upload_local_committed t operation = Hashtbl.mem t.upload_committed operation
 
 let retain_imported_file t ~scope ~operation =
   if t.stopped || not (Pure_reducer.asset_scope_current !(t.state) scope)

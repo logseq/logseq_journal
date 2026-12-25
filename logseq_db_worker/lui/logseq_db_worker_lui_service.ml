@@ -847,13 +847,10 @@ let diagnostic_asset_notice notice =
   | _ -> None
 ;;
 
-let publish context ~graph_scopes =
+let publish context ~graph_scopes ~upload_local_committed =
   let latest : state option ref = ref None in
   let owner = ref None in
   let reports = ref [] in
-  let upload_committed : (Logseq_db_types.Graph_types.Uuid.t, bool) Hashtbl.t =
-    Hashtbl.create 64
-  in
   let convert_asset_notice (notice : Logseq_db_worker_pure_reducer.Core.asset_notice) =
     match notice with
     | Logseq_db_worker_pure_reducer.Core.Asset_availability
@@ -866,14 +863,8 @@ let publish context ~graph_scopes =
       let module U = Logseq_db_worker_pure_reducer.Asset_upload in
       let committed =
         match status with
-        | U.Sending | Publishing | Waiting ->
-          Hashtbl.replace upload_committed operation true;
-          true
-        | U.Uploaded | Cancelled ->
-          Hashtbl.remove upload_committed operation;
-          true
-        | U.Failed_upload _ | U.Preparing | U.Cancelling ->
-          Option.value ~default:false (Hashtbl.find_opt upload_committed operation)
+        | U.Uploaded | Cancelled -> true
+        | _ -> upload_local_committed operation
       in
       Upload_status
         { operation; asset; target; title; status; local_committed = committed }
@@ -1200,6 +1191,8 @@ let build_service ?cognito ~(dependencies : dependencies) () =
       let asset_diagnostic_sink =
         ref (fun ~scope:_ ~operation:_ ~request_operation:_
                  (_ : Logseq_db_types.Failure_diagnostic.t) -> ()) in
+      let upload_local_committed =
+        ref (fun (_ : Logseq_db_types.Graph_types.Uuid.t) -> false) in
 
       let authenticated_user = ref None in
       let token_cache =
@@ -1296,7 +1289,8 @@ let build_service ?cognito ~(dependencies : dependencies) () =
                 ~config
                 ~overlay:dependencies.overlay
                 ~sync_runner:selected_sync_runner
-                ~publish:(publish context ~graph_scopes:(fun () -> !graph_scopes ()))
+                ~publish:(publish context ~graph_scopes:(fun () -> !graph_scopes ())
+                  ~upload_local_committed:(fun operation -> !upload_local_committed operation))
             with
             | Error error -> Error (worker_dependency_error_message error)
             | Ok runner_dependencies ->
@@ -1306,6 +1300,7 @@ let build_service ?cognito ~(dependencies : dependencies) () =
                  event_sink := Db.post worker;
                  graph_scopes := (fun () -> Db.graph_scopes worker);
                  asset_diagnostic_sink := Db.report_asset_diagnostic worker;
+                 upload_local_committed := Db.upload_local_committed worker;
                  let auth_seen = ref false in
                  let auth_sequence = ref 0
                  and auth_enqueued_sequence = ref 0 in
