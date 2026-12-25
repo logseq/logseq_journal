@@ -597,6 +597,7 @@ module Test :
       ~local_mutation:(uuid 4)
       ~metadata_mutation:(uuid 5)
       ~journal_day:None
+      ~journal_title:None
     |> Result.to_option
   ;;
 

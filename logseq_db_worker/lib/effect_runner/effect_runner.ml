@@ -3971,7 +3971,7 @@ let prepare_import_unlocked
   let ( let* ) = Result.bind in
   let source_error reason result = Result.map_error (fun source ->
     on_diagnostic (failure_detail ~source ~operation:"assetMetadata" ~reason ()); source) result in
-  let prepare version size staged_file =
+  let prepare version size staged_file journal_title =
     I.prepare
       ~replace_reference:request.replace_reference
       ~operation_id:request.operation
@@ -3983,13 +3983,15 @@ let prepare_import_unlocked
       ~local_mutation:request.local_mutation
       ~metadata_mutation:request.metadata_mutation
       ~journal_day:request.journal_day
+      ~journal_title
       ~title:request.title
       ~version
       ~size
       ~staged_file
   in
   let* version = source_error "invalidRequest" (A.version ~checksum:(String.make 64 '0') ~file_type:request.file_type) in
-  let* _ = source_error "invalidRequest" (prepare version 0L "validation.bin") in
+  let* _ = source_error "invalidRequest"
+      (prepare version 0L "validation.bin" (Option.map (fun _ -> "journal") request.journal_day)) in
   let namespace=Logseq_db_worker_contract.Worker_pure_mutation.namespace_for_owner
     ~origin:context.scope.account.managed_sync_origin ~user:context.scope.account.user_id ~graph:context.scope.graph_id in
   let input_owner:Logseq_db_storage.Asset_upload_store.Inputs.owner={namespace;
@@ -4045,10 +4047,34 @@ let prepare_import_unlocked
           Error (asset_failure_message failure)
         | Ok _ -> source_error "invalidContent" (Error "Unexpected staging completion")
       in
+      let resolve_journal_title () =
+        match request.journal_day with
+        | None -> Ok None
+        | Some day ->
+          (match attached_session t context.scope with
+           | None -> Error "The graph is unavailable for journal title resolution"
+           | Some session ->
+             let* snapshot =
+               match Database.current_snapshot session.database with
+               | Ok snapshot -> Ok snapshot
+               | Error _ -> Error "The graph could not be read for journal title resolution"
+             in
+             Fun.protect
+               ~finally:(fun () -> Database.release_snapshot snapshot)
+               (fun () ->
+                  match Database.graph_info snapshot with
+                  | Error _ -> Error "The graph could not be read for journal title resolution"
+                  | Ok info ->
+                    (match Logseq_db_types.Journal_title.for_journal_day
+                             ~pattern:info.journal_title_format day with
+                     | Some title -> Ok (Some title)
+                     | None -> Error "The journal title format could not render this day")))
+      in
       let persistence_attempted = ref false in
       let result =
         let* version = source_error "invalidRequest" (A.version ~checksum ~file_type:request.file_type) in
-        let* intent = source_error "invalidRequest" (prepare version size file) in
+        let* journal_title = source_error "persistenceFailed" (resolve_journal_title ()) in
+        let* intent = source_error "invalidRequest" (prepare version size file journal_title) in
         if (not (current ())) || t.stopped
         then Error "The selected graph is no longer active"
         else (

@@ -394,7 +394,7 @@ let test_import_source_recovery_owner_cursor_and_ack () =
       ~account:scope.account.user_id ~graph:scope.graph_id ~asset:source.asset
       ~version:(Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"png" |> Result.get_ok)
       ~title:source.title ~size:4L ~staged_file:"isolated-prepared.bin" ~replace_reference:None ~target:source.target
-      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation ~journal_day:None |> Result.get_ok in
+      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation ~journal_day:None ~journal_title:None |> Result.get_ok in
   let row:R.item={sequence=1L;input=Bytes.to_string(W.encode_asset_import_intent intent);
     prepared=Some(U.Pure_codec.encode prepared);acknowledged=false} in
   let input_id=uuid "96000000-0000-4000-8000-000000008886" in
@@ -478,7 +478,7 @@ let test_import_recovery_pure_original_proof_owner () =
     I.prepare ~operation_id:source.operation ~origin:owner.origin ~account ~graph ~asset:source.asset
       ~version:(Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:source.file_type |> Result.get_ok)
       ~title:source.title ~size:4L ~staged_file:"isolated-original.bin" ~replace_reference:None ~target
-      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation ~journal_day:None |> Result.get_ok in
+      ~local_mutation:source.local_mutation ~metadata_mutation:source.metadata_mutation ~journal_day:None ~journal_title:None |> Result.get_ok in
   let original=prepared() in
   let row:R.item={sequence=1L;input=P.encode input;prepared=Some(I.Pure_codec.encode original);acknowledged=false} in
   check(I.Pure_codec.decode(I.Pure_codec.encode original)=Ok original)"pure checkpoint codec lost original fields";
@@ -742,7 +742,7 @@ let test_rejected_imports_release_capacity_after_fresh_readback () =
     ~origin:(Uri.to_string scope.account.managed_sync_origin) ~account:scope.account.user_id ~graph:scope.graph_id
     ~asset:prepared_source.asset ~version:(Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"bin" |> Result.get_ok)
     ~title:prepared_source.title ~size:4L ~staged_file:"synthetic-prepared.bin" ~replace_reference:None ~target:prepared_source.target
-    ~local_mutation:prepared_source.local_mutation ~metadata_mutation:prepared_source.metadata_mutation ~journal_day:None |> Result.get_ok in
+    ~local_mutation:prepared_source.local_mutation ~metadata_mutation:prepared_source.metadata_mutation ~journal_day:None ~journal_title:None |> Result.get_ok in
   let late_absent=request(W.Confirm_import_source original) in
   complete read(readback read original(Some(Logseq_db_types.Asset_upload_intent.Pure_codec.encode prepared)));
   apply(C.Forget read);

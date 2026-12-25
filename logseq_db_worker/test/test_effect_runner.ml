@@ -1936,6 +1936,7 @@ let test_upload_checkpoint_io ?(closed_stderr = false) () =
       ~local_mutation:(uuid 5)
       ~metadata_mutation:(uuid 6)
       ~journal_day:None
+      ~journal_title:None
     |> Result.get_ok
   in
   let initial ~available =

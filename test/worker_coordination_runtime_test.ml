@@ -4719,7 +4719,190 @@ let test_physical_outbox_failure_carries_unknown_reason () =
       | _ -> false) "same immutable intent did not recover after physical fault removal")
 ;;
 
+
+(* Regression: a single-asset journal upload freezes its original page title with
+   the durable upload intent before local append. The title survives later
+   authoritative journal-format changes through upload, inspection, retry and restart. *)
+let write_journal_title_format support ~cursor format =
+  let module D=Logseq_overlay_db.Database in
+  let module J=Transit_core.Json in
+  Eio_main.run(fun _->Eio.Switch.run(fun sw->
+    let inspection=D.inspect_mirror ~application_support_directory:support ~graph_id:Test_support.graph_uuid |> Result.get_ok in
+    let database=D.open_ ~sw (Test_support.dependencies ~behavior:"journal title format fixture") inspection ~graph_name:"journal title format fixture" |> Result.get_ok in
+    Fun.protect ~finally:(fun()->ignore(D.close database))(fun()->
+      Test_support.apply_test_transaction database ~cursor
+        [Test_support.status_add (J.Keyword "logseq.class/Journal")
+           "logseq.property.journal/title-format" (J.String format)])))
+
+let read_journal_asset_projection support ~asset ~page =
+  let module D=Logseq_overlay_db.Database in
+  let module Ty=Logseq_overlay_db.Types in
+  Eio_main.run(fun _->Eio.Switch.run(fun sw->
+    let inspection=D.inspect_mirror ~application_support_directory:support ~graph_id:Test_support.graph_uuid |> Result.get_ok in
+    let database=D.open_ ~sw (Test_support.dependencies ~behavior:"journal title format fixture") inspection ~graph_name:"journal title format probe" |> Result.get_ok in
+    Fun.protect ~finally:(fun()->ignore(D.close database))(fun()->
+      let snapshot=D.current_snapshot database |> Result.get_ok in
+      Fun.protect ~finally:(fun()->D.release_snapshot snapshot)(fun()->
+        let info=D.graph_info snapshot |> Result.get_ok in
+        let asset_title=match D.get_outline_blocks snapshot [asset] |> Result.get_ok with
+          | [Ty.Present_block{value;_}]->Some value.block.title | _->None in
+        let page_title=match D.get_pages snapshot [page] |> Result.get_ok with
+          | [Ty.Present_page{value;_}]->Some value.page.title | _->None in
+        let sync=D.inspect_sync database |> Result.get_ok in
+        let submissions=List.map(fun (s:Ty.submission_descriptor)->
+          (Logseq_db_types.Graph_types.Uuid.to_string s.mutation_id,
+           Ty.Mutation_fingerprint.to_string s.fingerprint))(Ty.sync_view_submissions sync) in
+        (info.journal_title_format,asset_title,page_title,submissions)))))
+
+let journal_contains text part =
+  let n=String.length text and m=String.length part in
+  let rec loop i = i+m<=n && (String.sub text i m=part || loop(i+1)) in
+  loop 0
+
+let test_asset_journal_title_format_recovery ~change_format () =
+  let role = if change_format then "changed" else "control" in
+  let initial_format="yyyy-MM-dd" and changed_format="EEEE, MMM do, yyyy" and day=20260809 in
+  let source:Logseq_db_types.Asset_import.t=
+    {operation=uuid "9e000000-0000-4000-8000-000000000001";
+     asset=uuid "9e000000-0000-4000-8000-000000000002";
+     target=(match Logseq_db_types.Journal_title.journal_page_anchor ~day with Some value->value|None->failwith "invalid synthetic journal day");
+     replace_reference=None;
+     local_mutation=uuid "9e000000-0000-4000-8000-000000000003";
+     metadata_mutation=uuid "9e000000-0000-4000-8000-000000000004";
+     source_file=(let path=Filename.temp_file "journal-title-format-" ".png" in
+       Out_channel.with_open_bin path(fun output->output_string output "synthetic title format attachment bytes");
+       path);
+     title="Synthetic journal attachment";file_type="png";journal_day=Some day}
+  in
+  let old_title=Option.get(Logseq_db_types.Journal_title.for_journal_day ~pattern:(Some initial_format) day) in
+  let expected_format=if change_format then changed_format else initial_format in
+  Fun.protect ~finally:(fun()->if Sys.file_exists source.source_file then Sys.remove source.source_file)(fun()->
+    with_service_fixture ~prepare:(fun support->write_journal_title_format support ~cursor:1 initial_format)
+      (fun deps config ->
+        let support=config.Logseq_db_worker.Config.application_support_directory in
+        let current=ref None and epoch=ref 9099L in
+        let stop()=Option.iter Runtime.stop !current;current:=None in
+        let start()=
+          stop();epoch:=Int64.succ !epoch;
+          let client=Runtime.start ~runtime_epoch:(Id.Runtime.Epoch.of_int64 !epoch)
+              (Service.create ~dependencies:deps) config |> Result.get_ok in
+          current:=Some client;client in
+        Fun.protect ~finally:stop(fun()->
+          let startup tag =
+            let client=start() in
+            let replies=Hashtbl.create 16 and baseline=ref None in
+            let statuses=ref [] and diagnostics=ref [] in
+            Mailbox.on_event client (fun event->
+              match event with
+              | Mailbox.Response{request_id;outcome;_}->Hashtbl.replace replies request_id outcome
+              | Mailbox.Push push->
+                (match push.payload with
+                 | Service.Coordination_updates updates->
+                   List.iter(function Service.Coordination_snapshot value->remember_baseline baseline value|_->()) updates
+                 | Service.Asset_notice _ | Service.Asset_notices _->
+                   List.iter(fun (_,notice)->match notice with
+                     | Service.Upload_status{operation;local_committed;_}->
+                       statuses:=(operation,local_committed)::!statuses
+                     | _->())(Service.asset_notices push.payload)
+                 | Service.Client_state_changed state->
+                   List.iter(fun (group:Service.diagnostic_group)->
+                     List.iter(fun (key,value)->diagnostics:=(key,value)::!diagnostics) group.entries)
+                     state.diagnostics.groups
+                 | _->())
+              | _->());
+            let wait label predicate=
+              let deadline=Unix.gettimeofday()+.8. in
+              while not(predicate()) && Unix.gettimeofday()<deadline do
+                Mailbox.Private.deliver client ~max_events:64;Thread.delay 0.001 done;
+              require (predicate()) (Printf.sprintf "%s role=%s phase=%s timeout" label role tag)
+            in
+            let call request=
+              let id=match Mailbox.send client request with Accepted id->id|_->failwith "probe admission" in
+              wait "reply" (fun()->Hashtbl.mem replies id);Hashtbl.find replies id in
+            ignore(call(Service.Client_command(Restore_local_account{user_id="user-1"})));
+            let issuer=Worker_effect_authority.issuer ~managed_origin:"https://api.logseq.io" ~user_id:"user-1"
+                ~runtime_epoch:(Mailbox.runtime_epoch client) ~worker_generation:(Mailbox.worker_generation client) |> Result.get_ok in
+            let module I=(val issuer:Worker_effect_authority.ISSUER) in
+            (match call(I.bootstrap_request() |> Result.get_ok) with
+             | Completed(Service.Coordination_registered value)->remember_baseline baseline value
+             | _->failwith "probe bootstrap failed");
+            wait "graph open" (fun()->Option.exists(fun value->List.exists(fun(_,graph)->
+              graph.Logseq_db_worker.phase=Graph_open)value.Service.baseline.state.residents)!baseline);
+            let projection=match I.bootstrap(Service.Coordination_registered(Option.get !baseline)) with
+              | Ok(W.Ready value)->value|_->failwith "probe baseline invalid" in
+            let session=(List.find(fun resident->W.graph_id resident.W.session=Test_support.graph_uuid)(W.residents projection)).session in
+            let sequence=ref 0 in
+            let request : type a. a W.request -> a W.reply = fun operation->
+              incr sequence;
+              let base=if tag="before" then 1000 else 2000 in
+              let request_id=W.request_id(uuid(Printf.sprintf "9e000000-0000-4000-8000-%012d" (base + !sequence))) in
+              let raw=I.request session ~request_id operation |> Result.get_ok in
+              match call raw with
+              | Completed response->I.reply session ~request_id operation response |> Result.get_ok
+              | Failed message->failwith("probe request failed: "^message)
+              | _->failwith "probe request interrupted" in
+            let budget=W.read_budget session ~maximum_items:8 ~maximum_bytes:65536 |> Result.get_ok in
+            let graph_info()=match request(W.Query(budget,W.Graph_info)) with
+              | W.Answered(Ok value)->value|_->failwith "probe graph info failed" in
+            let summary()=match request(W.Query(budget,W.Block_summary{block=source.asset;after=None})) with
+              | W.Answered(Ok value)->value|_->failwith "probe block summary failed" in
+            let import source =
+              let intent=W.asset_import_intent session source |> Result.get_ok in
+              match request(W.Import intent) with
+              | W.Answered(Ok(W.Imported value))->value
+              | W.Answered(Error(W.Service_failed message))->failwith("probe import failed: "^message)
+              | _->failwith "probe import did not settle"
+            in
+            let release preview =
+              Option.iter(fun lease->match request(W.Release_file lease) with
+                | W.Answered(Ok())->()|_->failwith "probe preview release failed") (W.import_preview preview)
+            in
+            (statuses,diagnostics,wait,call,graph_info,summary,import,release)
+          in
+          let (statuses1,_,wait1,call1,graph_info1,summary1,import1,release1) = startup "before" in
+          let imported=import1 source in release1 imported;
+          wait1 "first local commit" (fun()->List.exists(fun(op,committed)->op=source.operation && committed) !statuses1);
+          let info_before=graph_info1() and summary_before=summary1() in
+          let asset_before,page_before=match summary_before.lookup,summary_before.page with
+            | Worker_pure_data.V2_present_block{value;_},Some(Worker_pure_data.V2_present_page{page;_})->(value.block.title,Some page.title)
+            | _->failwith "initial committed asset projection missing" in
+          require (info_before.journal_title_format=Some initial_format && asset_before=source.title && page_before=Some old_title)
+            "original committed format/asset/page title mismatch";
+          ignore(call1(Service.Client_command(Acknowledge_local_feed)));
+          stop();
+          if change_format then write_journal_title_format support ~cursor:2 changed_format;
+          let (format,stored_asset,stored_page,submissions_before)=read_journal_asset_projection support ~asset:source.asset ~page:source.target in
+          require (format=Some expected_format && stored_asset=Some source.title && stored_page=Some old_title)
+            (Printf.sprintf "role=%s stored durable title/format changed" role);
+          let (statuses2,diagnostics2,wait2,_,graph_info2,summary2,import2,release2) = startup "after" in
+          wait2 "recovery inspection" (fun()->List.exists(fun(op,committed)->op=source.operation && committed) !statuses2
+            || List.exists(fun(k,v)->journal_contains k "identityConflict" || journal_contains v "identityConflict") !diagnostics2);
+          let info_after=graph_info2() and summary_after=summary2() in
+          let asset_after,page_after=match summary_after.lookup,summary_after.page with
+            | Worker_pure_data.V2_present_block{value;_},Some(Worker_pure_data.V2_present_page{page;_})->(value.block.title,Some page.title)
+            | _->failwith "recovered asset projection missing" in
+          require (info_after.journal_title_format=Some expected_format) "restart saw wrong authoritative format";
+          require (asset_after=source.title && page_after=Some old_title) "restart did not retain original committed titles";
+          require (List.exists(fun(op,committed)->op=source.operation && committed) !statuses2)
+            (Printf.sprintf "role=%s recovery did not observe Local_present" role);
+          require (not (List.exists(fun(k,v)->journal_contains k "identityConflict" || journal_contains v "identityConflict") !diagnostics2))
+            (Printf.sprintf "role=%s recovery reported identityConflict" role);
+          let retried=import2 source in release2 retried;
+          require ((W.import_data retried).operation=source.operation && (W.import_data retried).target=source.target)
+            "retry changed original import identity";
+          require ((graph_info2()).journal_title_format=Some expected_format) "retry saw wrong authoritative format";
+          stop();
+          let (final_format,final_asset,final_page,submissions_after)=read_journal_asset_projection support ~asset:source.asset ~page:source.target in
+          require (final_format=Some expected_format && final_asset=Some source.title && final_page=Some old_title)
+            "final stored title/format changed";
+          require (submissions_after=submissions_before) "restart/retry mutated durable outbox identity")))
+;;
+
 let () =
+  if Array.mem "--journal-title-recovery-only" Sys.argv then (
+    test_asset_journal_title_format_recovery ~change_format:false ();
+    test_asset_journal_title_format_recovery ~change_format:true ();
+    print_endline "Journal asset title recovery paired regression passed"; exit 0);
   if Array.mem "--physical-outbox-cause-only" Sys.argv then (
     test_physical_outbox_failure_carries_unknown_reason (); exit 0);
   test_physical_outbox_failure_carries_unknown_reason ();

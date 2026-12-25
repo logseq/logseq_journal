@@ -67,7 +67,7 @@ let precondition on_diagnostic = function
      | Duplicate_scope_precondition _ -> reject on_diagnostic "preconditionConflict" None)
 ;;
 
-let local_mutation on_diagnostic db (i : I.t) =
+let local_mutation on_diagnostic _db (i : I.t) =
   match i.journal_day with
   | None ->
     Ok
@@ -83,36 +83,29 @@ let local_mutation on_diagnostic db (i : I.t) =
   | Some day when not (Logseq_db_types.Journal_title.valid_journal_day day) ->
     reject on_diagnostic "invalidContent" None
   | Some day ->
-    let* snapshot = read on_diagnostic (D.current_snapshot db) in
-    Fun.protect
-      ~finally:(fun () -> D.release_snapshot snapshot)
-      (fun () ->
-         let* info = read on_diagnostic (D.graph_info snapshot) in
-         match Logseq_db_types.Journal_title.for_journal_day
-                 ~pattern:info.journal_title_format day
-         with
-         | None -> reject on_diagnostic "invalidContent" None
-         | Some title ->
-           Ok
-             (T.Append_journal
-                { mutation_id = i.local_mutation
-                ; page = i.target
-                ; title
-                ; journal_day = day
-                ; root =
-                    { uuid = i.asset
-                    ; title = i.title
-                    ; task_status = None
-                    ; bot_page = None
-                    ; children = Rrbvec.empty
-                    }
-                ; asset =
-                    Some
-                      { replace_reference = i.replace_reference
-                      ; version = i.version
-                      ; size = i.size
-                      }
-                }))
+    (match i.journal_title with
+     | None -> reject on_diagnostic "invalidContent" None
+     | Some title ->
+       Ok
+         (T.Append_journal
+            { mutation_id = i.local_mutation
+            ; page = i.target
+            ; title
+            ; journal_day = day
+            ; root =
+                { uuid = i.asset
+                ; title = i.title
+                ; task_status = None
+                ; bot_page = None
+                ; children = Rrbvec.empty
+                }
+            ; asset =
+                Some
+                  { replace_reference = i.replace_reference
+                  ; version = i.version
+                  ; size = i.size
+                  }
+            }))
 ;;
 
 let metadata (i : I.t) =

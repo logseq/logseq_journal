@@ -26,7 +26,8 @@ let intent ?(origin = "https://sync.example") ?(graph = uuid 1) ?(account = "use
        ~target:(uuid 4)
        ~local_mutation:(uuid (n + 200))
        ~metadata_mutation:(uuid (n + 300))
-       ~journal_day:None)
+       ~journal_day:None
+       ~journal_title:None)
 ;;
 
 let fixture test =
@@ -439,7 +440,8 @@ let input_rejects_mismatched_journal_day_proof () =
          ~target:anchor
          ~local_mutation:(uuid 1061)
          ~metadata_mutation:(uuid 1161)
-         ~journal_day:None)
+         ~journal_day:None
+         ~journal_title:None)
   in
   let mismatched_source : Logseq_db_types.Asset_import.t =
     { operation = mismatched.operation_id

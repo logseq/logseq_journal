@@ -741,6 +741,7 @@ let test_upload_session () =
       ~local_mutation:(id 4)
       ~metadata_mutation:(id 5)
       ~journal_day:None
+      ~journal_title:None
     |> Result.get_ok
   in
   let requested =
@@ -867,6 +868,7 @@ let recovery_intent (scope : Sync.graph_scope) n =
     ~local_mutation:(id (n + 200))
     ~metadata_mutation:(id (n + 300))
     ~journal_day:None
+    ~journal_title:None
   |> Result.get_ok
 ;;
 
