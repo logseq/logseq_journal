@@ -1577,6 +1577,93 @@ let pre_uuid_status_outbox_preserves_identity () =
       "opening legacy outbox changed operation fingerprints")
 ;;
 
+let legacy_append_without_asset_outbox () =
+  let behavior = "legacy Append_journal without asset survives upgrade" in
+  T.with_temp_directory "overlay-legacy-append-" (fun support ->
+    let path = T.seed_mirror support in
+    let fixture =
+      Yojson.Safe.from_file
+        (Filename.concat T.root "logseq_overlay_db/test/fixtures/legacy-append-format18.json")
+      |> Yojson.Safe.Util.to_list
+      |> List.map Yojson.Safe.to_string
+    in
+    let fingerprint_of source =
+      Yojson.Safe.Util.(Yojson.Safe.from_string source |> member "fingerprint" |> to_string)
+    in
+    let legacy_fingerprint = fingerprint_of (List.hd fixture) in
+    let sqlite = Sqlite3.db_open ~mode:`NO_CREATE path in
+    Sqlite3.Rc.check
+      (Sqlite3.exec
+         sqlite
+         "CREATE TABLE IF NOT EXISTS sync_outbox(position INTEGER PRIMARY KEY,record \
+          TEXT NOT NULL)");
+    Logseq_db_storage.Sync_outbox_store.replace_database sqlite fixture
+    |> T.require_ok ~behavior;
+    T.require (Sqlite3.db_close sqlite) "legacy append fixture connection did not close";
+    let dependencies, _location, inspection = location_and_inspection support behavior in
+    let mutation_id = T.mutation_uuid 9500 in
+    let root = T.mutation_uuid 9502 in
+    let legacy =
+      Append_journal
+        { mutation_id; page = T.mutation_uuid 9501; title = "Legacy day"
+        ; journal_day = 20261102
+        ; root = { uuid = root; title = "Legacy queued capture"; task_status = None
+                 ; bot_page = None; children = Rrbvec.empty }
+        ; asset = None }
+    in
+    let expected =
+      Database.write_precondition ~blocks:[] ~pages:[] ~scopes:[]
+      |> T.require_ok ~behavior
+    in
+    let check database =
+      let snapshot = Database.current_snapshot database |> T.require_ok ~behavior in
+      Fun.protect
+        ~finally:(fun () -> Database.release_snapshot snapshot)
+        (fun () ->
+           match Database.get_outline_blocks snapshot [ root ] |> T.require_ok ~behavior with
+           | [ Present_block { value; _ } ]
+             when value.block.title = "Legacy queued capture"
+                  && Graph.Uuid.equal value.block.uuid root -> ()
+           | _ -> Alcotest.fail "legacy append content changed or missing");
+      let sync = Database.inspect_sync database |> T.require_ok ~behavior in
+      (match sync_view_submissions sync with
+       | [ descriptor ]
+         when Graph.Uuid.equal descriptor.mutation_id mutation_id
+              && descriptor.operation = Append_journal_operation
+              && descriptor.state = Queued
+              && Types.Mutation_fingerprint.to_string descriptor.fingerprint
+                 = "mutation-fingerprint:v1:" ^ legacy_fingerprint -> ()
+       | _ -> Alcotest.fail "legacy append identity changed or missing");
+      match Database.commit_local database ~expected legacy |> T.require_ok ~behavior with
+      | Local_existing _ -> ()
+      | _ -> Alcotest.fail "legacy append retry was not an existing identity"
+    in
+    Eio_main.run (fun _ ->
+      Eio.Switch.run (fun sw ->
+        let open_database () =
+          Database.open_ ~sw dependencies inspection ~graph_name:"synthetic"
+          |> T.require_ok ~behavior
+        in
+        let database = open_database () in
+        Fun.protect
+          ~finally:(fun () -> Database.close database |> T.require_ok ~behavior)
+          (fun () -> check database);
+        let reopened = open_database () in
+        Fun.protect
+          ~finally:(fun () -> Database.close reopened |> T.require_ok ~behavior)
+          (fun () -> check reopened)));
+    let sqlite = Sqlite3.db_open ~mode:`READONLY path in
+    let after =
+      Logseq_db_storage.Sync_outbox_store.read_database sqlite |> T.require_ok ~behavior
+    in
+    T.require (Sqlite3.db_close sqlite) "legacy append verification connection did not close";
+    T.require
+      (List.exists
+         (fun source -> String.equal (fingerprint_of source) legacy_fingerprint)
+         after)
+      "legacy append fingerprint was lost")
+;;
+
 let noncanonical_outbox_payload_fails_closed ?(payload="tampered") () =
   let behavior = "noncanonical durable outbox payload fails closed" in
   T.with_temp_directory "overlay-noncanonical-outbox-" (fun support ->
@@ -3928,6 +4015,10 @@ let () =
             "format 17 status and dependency shadows"
             `Quick
             pre_uuid_status_outbox_preserves_identity
+        ; Alcotest.test_case
+            "prior Append_journal without asset loads, retries and roundtrips"
+            `Quick
+            legacy_append_without_asset_outbox
         ] )
     ; ( "receipt history"
       , [ Alcotest.test_case "bounded opening and fail-closed validation" `Quick receipt_history_open_is_bounded

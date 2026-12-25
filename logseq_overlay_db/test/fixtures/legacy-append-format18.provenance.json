@@ -1,0 +1,5 @@
+{
+  "producer_source_commit": "a9d2a2c48c0b3223016b1d71c353127da360785b",
+  "generated_by": "Unmodified pre-change public Database and Test_support API: committed one queued Append_journal without asset through sync_outbox. No real graph.",
+  "fixture_sha256": "79735070124917de778e64014be6217dbdecdbd80434c9ec6816c41073b73529"
+}
