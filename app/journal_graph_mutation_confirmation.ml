@@ -353,7 +353,6 @@ module Insertion_machine = struct
     ; failure : Worker.error option
     ; current : Worker.presentation option
     ; applied : Worker.presentation option
-    ; origin : Worker.session option
     ; read_recovered : bool
     ; recovery : recovery option
     ; backoff : int
@@ -464,7 +463,7 @@ module Insertion_machine = struct
     if command.status_intent_revision<0L || not(choice_matches command.task_state resolved_status)
     then Error "The initial child payload does not match its admitted business command."
     else Ok({command;page;append_day;capture=None;desired;stages=Rrbvec.singleton value;phase=Writing 0;round=1L;
-      canonical=None;failure=None;current=None;applied=None;origin=None;read_recovered=false;recovery=None;backoff=0;
+      canonical=None;failure=None;current=None;applied=None;read_recovered=false;recovery=None;backoff=0;
       paused=None;automatic_recoveries=0})
   let start ~(command:Journal_graph_projection.create_child) ~page ~resolved_status ~(insert:Worker.mutation_command) =
     let valid=match insert with
@@ -546,13 +545,14 @@ module Insertion_machine = struct
     match t.phase with
     | Writing expected when expected=index && round=t.round ->
       let current=stage t index in
-      let same_origin=Option.fold ~none:true ~some:(fun previous->Worker.same_logical_graph
-        previous (Worker.presentation_session presentation)) t.origin in
+      let session=Worker.presentation_session presentation in
+      let same_origin=Option.for_all (fun previous->Worker.same_logical_graph
+        (Worker.presentation_session previous) session) t.current in
       if not same_origin then Error (Worker.Invalid_input "The child presentation belongs to another logical graph.") else
-      (match stage_intent (Worker.presentation_session presentation) current with
+      (match stage_intent session current with
        | Error error -> Error error
        | Ok expected when Worker.encode_durable_intent expected=Worker.encode_durable_intent intent ->
-         Ok {(replace_stage t index {current with payload=Bound(intent,presentation);acknowledged=false}) with current=Some presentation;origin=Some(Worker.presentation_session presentation)}
+         Ok {(replace_stage t index {current with payload=Bound(intent,presentation);acknowledged=false}) with current=Some presentation}
        | Ok _ -> Error (Worker.Invalid_input "The child intent does not match its admitted payload."))
     | _ -> Error (Worker.Invalid_input "The child attempt no longer owns this stage and round.")
   let exact_child t (summary:Worker.block_summary) =
