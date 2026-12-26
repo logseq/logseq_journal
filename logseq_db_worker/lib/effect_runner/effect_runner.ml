@@ -469,7 +469,7 @@ let dependencies ~runtime ~config ~overlay ~sync_runner ~publish =
   Ok { runtime; config; overlay; sync_runner; publish }
 ;;
 
-let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_current =
+let create_runner ~sw dependencies ~post ~recovery_current ~upload_current ~asset_current =
   let orphan_cleanup =
     match Orphan_cleanup.initial () with
     | Ok state -> state
@@ -526,28 +526,26 @@ let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_curre
     }
 ;;
 
+let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_current =
+  match
+    Logseq_db_storage.App_migrations.run
+      ~application_support_directory:dependencies.config.application_support_directory
+  with
+  | Error message -> Error (Invalid_create ("App migrations failed: " ^ message))
+  | Ok () ->
+    create_runner ~sw dependencies ~post ~recovery_current ~upload_current ~asset_current
+;;
+
 let with_upload_store t action =
   let root = t.dependencies.config.application_support_directory in
   let path = Filename.concat root "asset-upload-intents.sqlite" in
-  let migration_path = Filename.concat root "migration.sqlite" in
   try
-    let prepare_file file =
-      let fd = Unix.openfile file [ Unix.O_RDWR; Unix.O_CREAT ] 0o600 in
-      Unix.close fd;
-      Unix.chmod file 0o600
-    in
-    prepare_file path;
-    prepare_file migration_path;
     Result.bind
-      (Logseq_db_storage.Asset_upload_store.migrate ~migration_path ~database_path:path)
-      (fun () ->
-         let db = Sqlite3.db_open path in
+      (Logseq_db_storage.Asset_upload_store.open_writable ~database_path:path)
+      (fun db ->
          Fun.protect
            ~finally:(fun () -> (if not (Sqlite3.db_close db) then report_warning "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n" ))
-           (fun () ->
-              Result.bind
-                (Logseq_db_storage.Asset_upload_store.initialize_database db)
-                (fun () -> action db)))
+           (fun () -> action db))
     |> Result.map (fun value ->
       let fd = Unix.openfile root [ Unix.O_RDONLY ] 0 in
       Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> Unix.fsync fd);

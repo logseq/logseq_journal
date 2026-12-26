@@ -31,7 +31,7 @@ let intent ?(origin = "https://sync.example") ?(graph = uuid 1) ?(account = "use
 ;;
 
 let migration_name = "asset-upload-intents-journal-format-v1"
-let migration_path path = path ^ "-migrations.sqlite"
+let migration_path path = Filename.concat (Filename.dirname path) "migration.sqlite"
 
 let remove_database path =
   List.iter
@@ -41,12 +41,22 @@ let remove_database path =
     [ ""; "-journal"; "-wal"; "-shm" ]
 ;;
 
+let rec remove_tree path =
+  if Sys.file_exists path then
+    if Sys.is_directory path then (
+      Sys.readdir path |> Array.iter (fun name -> remove_tree (Filename.concat path name));
+      Sys.rmdir path)
+    else Sys.remove path
+;;
+
 let fixture test =
   let path = Filename.temp_file "asset-upload" ".sqlite" in
+  Sys.remove path;
+  let directory = path ^ "-dir" in
+  Sys.mkdir directory 0o700;
+  let path = Filename.concat directory "asset-upload-intents.sqlite" in
   Fun.protect
-    ~finally:(fun () ->
-      remove_database path;
-      remove_database (migration_path path))
+    ~finally:(fun () -> remove_tree directory)
     (fun () -> test path)
 ;;
 
@@ -82,7 +92,18 @@ let stored_payload db operation =
 ;;
 
 let migrate path =
-  get (S.migrate ~migration_path:(migration_path path) ~database_path:path)
+  get
+    (Logseq_db_storage.App_migrations.run
+       ~application_support_directory:(Filename.dirname path))
+;;
+
+let contains text needle =
+  let length = String.length needle in
+  let rec loop offset =
+    offset + length <= String.length text
+    && (String.sub text offset length = needle || loop (offset + 1))
+  in
+  loop 0
 ;;
 
 let with_schema_db path f =
@@ -91,9 +112,12 @@ let with_schema_db path f =
     f db)
 ;;
 
-let with_db path f =
-  migrate path;
-  with_schema_db path f
+let with_open_writable path f =
+  let db = get (S.open_writable ~database_path:path) in
+  Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () -> f db)
+;;
+
+let with_db path f = with_open_writable path f
 ;;
 
 let insert_upload_row db (checkpoint : I.t) payload =
@@ -855,6 +879,7 @@ let legacy_upgrade_discards_legacy_preserves_compatible_and_corruption () =
         (match get (R.read db ~owner ~operation:compatible.operation_id) with Some _ -> true | None -> false);
       Alcotest.(check bool) "legacy readonly read is treated as absent before init" true
         (get (R.read db ~owner ~operation:legacy.operation_id) = None));
+    migrate path;
     with_db path (fun db ->
       let count table =
         let stmt = Sqlite3.prepare db ("SELECT count(*) FROM " ^ table) in
@@ -889,6 +914,7 @@ let legacy_upgrade_discards_legacy_preserves_compatible_and_corruption () =
          List.exists (fun (row : R.record) ->
            Logseq_db_types.Asset_import.Pure_intent.operation row.input = compatible.operation_id) page.items);
       ignore (count "overlay_intents_v1"));
+    migrate path;
     with_db path (fun db ->
       Alcotest.(check bool) "upgrade cleanup is idempotent on restart" true
         (get (S.read db ~operation:compatible.operation_id) = Some compatible
@@ -902,29 +928,38 @@ let legacy_upgrade_discards_legacy_preserves_compatible_and_corruption () =
 let named_migration_fresh_database () =
   fixture (fun path ->
     migrate path;
+    Alcotest.(check bool) "fresh migration leaves missing upload store missing" false
+      (Sys.file_exists path);
     with_open_db (migration_path path) (fun ledger ->
       Alcotest.(check int) "fresh ledger version" 1
         (scalar ledger "PRAGMA user_version");
       Alcotest.(check int) "fresh run records migration" 1
         (scalar ledger
            ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'")));
-    with_open_db path (fun db ->
-      Alcotest.(check int) "fresh store creates upload schema" 2
+    let checkpoint = intent 1001 in
+    let legacy_payload = legacy_checkpoint_payload checkpoint in
+    with_open_writable path (fun db ->
+      Alcotest.(check int) "fresh writable store creates upload schema" 2
         (scalar db
            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN \
             ('asset_upload_intents','overlay_intents_v1')");
-      Alcotest.(check int) "fresh store sets migration marker" 1
-        (scalar db "PRAGMA user_version"));
-    let checkpoint = intent 1001 in
-    with_db path (fun db -> get (S.save db ~expected:None checkpoint));
+      Alcotest.(check int) "fresh writable store sets current marker" 1
+        (scalar db "PRAGMA user_version");
+      insert_upload_row db checkpoint legacy_payload);
+    (* Ledger loss must not replay a purge over a fresh writable store. *)
+    remove_database (migration_path path);
     migrate path;
+    with_open_db path (fun db ->
+      Alcotest.(check int) "ledger retry preserves fresh store marker" 1
+        (scalar db "PRAGMA user_version");
+      Alcotest.(check int) "ledger retry does not purge fresh store rows" 1
+        (scalar db "SELECT count(*) FROM asset_upload_intents");
+      Alcotest.(check (option string)) "fresh row payload unchanged" (Some legacy_payload)
+        (stored_payload db checkpoint.operation_id));
     with_open_db (migration_path path) (fun ledger ->
-      Alcotest.(check int) "repeat run keeps one ledger row" 1
+      Alcotest.(check int) "ledger retry records migration again" 1
         (scalar ledger
-           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'")));
-    with_db path (fun db ->
-      Alcotest.(check bool) "fresh checkpoint survives repeat run" true
-        (get (S.read db ~operation:checkpoint.operation_id) = Some checkpoint)))
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'"))))
 ;;
 
 let named_migration_preserves_existing_versioned_store () =
@@ -997,7 +1032,7 @@ let named_migration_failed_purge_rolls_back () =
       exec db "PRAGMA user_version = 0");
     Alcotest.(check bool) "failed purge reports error" true
       (Result.is_error
-         (S.migrate ~migration_path:(migration_path path) ~database_path:path));
+         (Logseq_db_storage.App_migrations.run ~application_support_directory:(Filename.dirname path)));
     with_open_db path (fun db ->
       Alcotest.(check int) "failed purge leaves migration marker" 0
         (scalar db "PRAGMA user_version");
@@ -1047,7 +1082,8 @@ let named_migration_record_failure_retries_committed_purge () =
         "CREATE TRIGGER deny_migration_record BEFORE INSERT ON migrations BEGIN \
          SELECT RAISE(FAIL, 'synthetic ledger failure'); END");
     let failed =
-      S.migrate ~migration_path:(migration_path path) ~database_path:path
+      Logseq_db_storage.App_migrations.run
+        ~application_support_directory:(Filename.dirname path)
     in
     Alcotest.(check bool) "ledger record failure reported" true (Result.is_error failed);
     with_open_db path (fun db ->
@@ -1078,6 +1114,67 @@ let named_migration_record_failure_retries_committed_purge () =
            ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'"))))
 ;;
 
+let app_migrations_registry_order_add_and_failure_retry () =
+  fixture (fun path ->
+    let root = Filename.dirname path in
+    let trace = ref [] in
+    let template = List.hd Logseq_db_storage.App_migrations.registry in
+    let step name action =
+      let renamed = { template with name } in
+      { renamed with
+        run =
+          (fun env ->
+             ignore env.Logseq_db_storage.App_migrations.application_support_directory;
+             trace := name :: !trace;
+             action ())
+      }
+    in
+    let first = step "test-first" (fun () -> Ok ()) in
+    let second = step "test-second" (fun () -> Ok ()) in
+    let failing = ref true in
+    let third =
+      step "test-third" (fun () -> if !failing then Error "synthetic failure" else Ok ())
+    in
+    let fourth = step "test-fourth" (fun () -> Ok ()) in
+    let run steps =
+      Logseq_db_storage.App_migrations.run_steps
+        ~application_support_directory:root steps
+    in
+    (match run [ first; second; third; fourth ] with
+     | Ok () -> Alcotest.fail "failing registry step did not stop execution"
+     | Error message ->
+       Alcotest.(check bool) "failure names failing step" true (contains message "test-third");
+       Alcotest.(check bool) "failure preserves callback cause" true
+         (contains message "synthetic failure"));
+    Alcotest.(check (list string)) "callbacks run in registry order and stop at failure"
+      [ "test-third"; "test-second"; "test-first" ] !trace;
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "earlier successes recorded, failed step absent" 2
+        (scalar ledger "SELECT count(*) FROM migrations");
+      Alcotest.(check int) "successful first step recorded" 1
+        (scalar ledger "SELECT count(*) FROM migrations WHERE name='test-first'");
+      Alcotest.(check int) "later step never started" 0
+        (scalar ledger "SELECT count(*) FROM migrations WHERE name='test-fourth'"));
+    failing := false;
+    trace := [];
+    run [ first; second; third; fourth ] |> get;
+    Alcotest.(check (list string)) "retry skips recorded steps and finishes remaining"
+      [ "test-fourth"; "test-third" ] !trace;
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "failed step recorded after successful retry" 1
+        (scalar ledger "SELECT count(*) FROM migrations WHERE name='test-third'"));
+    trace := [];
+    let fifth = step "test-fifth" (fun () -> Ok ()) in
+    run [ first; second; third; fourth; fifth ] |> get;
+    Alcotest.(check (list string)) "adding a later step runs only the new callback"
+      [ "test-fifth" ] !trace;
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "registry additions append ledger rows" 5
+        (scalar ledger "SELECT count(*) FROM migrations");
+      Alcotest.(check int) "registry ledger version remains one" 1
+        (scalar ledger "PRAGMA user_version")))
+;;
+
 let checkpoint_field_error_survives () =
   let module D = Logseq_db_types.Failure_diagnostic in
   let payload = I.Pure_codec.encode (intent 991) in
@@ -1105,6 +1202,7 @@ let () =
           (fun (n, f) -> Alcotest.test_case n `Quick f)
           [ "checkpoint field cause", checkpoint_field_error_survives
           ; "fresh named migration ledger", named_migration_fresh_database
+          ; "registry order, add later and failure retry", app_migrations_registry_order_add_and_failure_retry
           ; "existing versioned store preserves checkpoints", named_migration_preserves_existing_versioned_store
           ; "failed upload purge rolls back", named_migration_failed_purge_rolls_back
           ; "ledger record failure retries committed purge", named_migration_record_failure_retries_committed_purge

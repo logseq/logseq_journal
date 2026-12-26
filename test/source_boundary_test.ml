@@ -703,11 +703,13 @@ let forbid_worker_storage_access root relative =
   let contents = read_file (path root relative) in
   let permitted =
     if relative = "logseq_db_worker/lib/effect_runner/effect_runner.ml"
-    then count_occurrences contents "Logseq_db_storage.Asset_upload_store."
+    then
+      count_occurrences contents "Logseq_db_storage.Asset_upload_store."
+      + count_occurrences contents "Logseq_db_storage.App_migrations."
     else 0
   in
   if count_occurrences contents "Logseq_db_storage" <> permitted
-  then fail "worker accesses storage outside its upload intent store: %s" relative
+  then fail "worker accesses storage outside its upload intent store or app migrations: %s" relative
 ;;
 
 let test_worker_owned_overlay_orchestration root =
@@ -747,6 +749,10 @@ let test_worker_owned_overlay_orchestration root =
     "logseq_db_worker/lib/effect_runner/effect_runner.ml"
     [ "Logseq_db_worker_engine"; "Engine."; "Logseq_db_types.Mutation"; "Datascript." ];
   forbid_worker_storage_access root "logseq_db_worker/lib/effect_runner/effect_runner.ml";
+  require_text
+    root
+    "logseq_db_worker/lib/effect_runner/effect_runner.ml"
+    [ "Logseq_db_storage.App_migrations.run" ];
   require_text
     root
     "logseq_db_worker/lui/logseq_db_worker_lui_service.ml"

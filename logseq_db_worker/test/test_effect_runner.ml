@@ -627,10 +627,11 @@ type asset_bridge_fixture =
   ; fixture_asset : Sync.asset_action -> Sync.asset_value
   }
 
-let with_asset_bridge ?(asynchronous=false) ?(asynchronous_io=false) ?(pending_budget_bytes=16L) run =
+let with_asset_bridge ?(asynchronous=false) ?(asynchronous_io=false) ?(pending_budget_bytes=16L) ?(prepare=fun _ -> ()) run =
   T.with_managed (fun fixture ->
     Eio_main.run (fun env ->
       Eio.Switch.run (fun sw ->
+        prepare fixture.config.application_support_directory;
         let graph_id =
           Logseq_db_types.Graph_types.Uuid.of_string
             "22000000-0000-4000-8000-000000000001"
@@ -988,6 +989,8 @@ let test_import_input_readonly_recovery_and_proof_ack () =
       (Runner.confirm_import_input fixture.runner ~scope ~input ~current:(fun()->true)=Ok None);
     Alcotest.(check bool) "readonly lookup cannot create store" false(Sys.file_exists store);
     ignore(Runner.prepare_import fixture.runner ~context:fixture.context source ~current:(fun()->true) |> Result.get_ok);
+    Alcotest.(check int) "fresh writable upload store permissions" 0o600
+      ((Unix.stat store).st_perm land 0o777);
     let actions= !(fixture.actions) and modified=(Unix.stat store).st_mtime in
     let page=recover() in
     let row=match page.items with [row]->row|_->Alcotest.fail "missing complete prepared source recovery" in
@@ -1010,17 +1013,140 @@ let test_import_input_readonly_recovery_and_proof_ack () =
 ;;
 
 let test_legacy_upload_upgrade_and_readonly () =
-  with_asset_bridge (fun fixture ->
-    let module S = Logseq_db_storage.Asset_upload_store in
-    let module P = Logseq_db_types.Asset_import.Pure_intent in
-    let module W = Logseq_db_worker_contract.Worker_pure_mutation in
-    let module I = Logseq_db_types.Asset_upload_intent in
+  let module S = Logseq_db_storage.Asset_upload_store in
+  let module P = Logseq_db_types.Asset_import.Pure_intent in
+  let module W = Logseq_db_worker_contract.Worker_pure_mutation in
+  let module I = Logseq_db_types.Asset_upload_intent in
+  let graph_id =
+    Logseq_db_types.Graph_types.Uuid.of_string
+      "22000000-0000-4000-8000-000000000001"
+    |> Result.get_ok
+  in
+  let prepare support =
+    let store = Filename.concat support "asset-upload-intents.sqlite" in
+    let source = picker_import support 930 in
+    let origin = Uri.of_string "https://api.logseq.io" in
+    let account = "user-1" in
+    let version =
+      Logseq_db_types.Asset_descriptor.version
+        ~checksum:(String.make 64 'a') ~file_type:"bin"
+      |> Result.get_ok
+    in
+    let prepared =
+      I.prepare ~replace_reference:None ~operation_id:source.operation
+        ~origin:(Uri.to_string origin) ~account ~graph:graph_id ~asset:source.asset
+        ~version ~title:source.title ~size:4L ~staged_file:"legacy-staged-placeholder"
+        ~target:source.target ~local_mutation:source.local_mutation
+        ~metadata_mutation:source.metadata_mutation ~journal_day:None ~journal_title:None
+      |> Result.get_ok
+    in
+    let strip keys bytes =
+      match Yojson.Safe.from_string bytes with
+      | `Assoc fields ->
+        `Assoc (List.filter (fun (key, _) -> not (List.mem key keys)) fields)
+        |> Yojson.Safe.to_string
+      | _ -> assert false
+    in
+    let legacy_checkpoint =
+      strip [ "journal_day"; "journal_title" ] (I.Pure_codec.encode prepared)
+    in
+    let namespace =
+      W.namespace_for_owner ~origin ~user:account ~graph:graph_id
+    in
+    let legacy_input =
+      strip [ "journal_day" ]
+        (P.encode (P.create ~namespace source |> Result.get_ok))
+    in
+    let db = Sqlite3.db_open store in
+    ignore (S.initialize_database db |> Result.get_ok);
+    Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA user_version = 0");
+    let stmt =
+      Sqlite3.prepare db
+        "INSERT INTO asset_upload_intents(operation,origin,account,graph,revision,payload) \
+         VALUES(?,?,?,?,?,?)"
+    in
+    Fun.protect
+      ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+      (fun () ->
+         Sqlite3.Rc.check
+           (Sqlite3.bind_values
+              stmt
+              [ Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string source.operation)
+              ; Sqlite3.Data.TEXT (Uri.to_string origin)
+              ; Sqlite3.Data.TEXT account
+              ; Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string graph_id)
+              ; Sqlite3.Data.INT 1L
+              ; Sqlite3.Data.TEXT legacy_checkpoint
+              ]);
+         Sqlite3.Rc.check (Sqlite3.step stmt));
+    let input =
+      Sqlite3.prepare db
+        "INSERT INTO overlay_intents_v1(namespace,mutation_id,payload,evidence) \
+         VALUES(?,?,?,?)"
+    in
+    Fun.protect
+      ~finally:(fun () -> ignore (Sqlite3.finalize input))
+      (fun () ->
+         Sqlite3.Rc.check
+           (Sqlite3.bind_values
+              input
+              [ Sqlite3.Data.TEXT namespace
+              ; Sqlite3.Data.TEXT
+                  (Logseq_db_types.Graph_types.Uuid.to_string source.operation)
+              ; Sqlite3.Data.BLOB legacy_input
+              ; Sqlite3.Data.BLOB legacy_checkpoint
+              ]);
+         Sqlite3.Rc.check (Sqlite3.step input));
+    ignore (Sqlite3.db_close db)
+  in
+  with_asset_bridge ~prepare (fun fixture ->
     let store = Filename.concat fixture.support "asset-upload-intents.sqlite" in
     let scope = fixture.context.scope in
+    let counts () =
+      let db = Sqlite3.db_open ~mode:`READONLY store in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.db_close db))
+        (fun () ->
+           let one sql =
+             let stmt = Sqlite3.prepare db sql in
+             Fun.protect
+               ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+               (fun () ->
+                  ignore (Sqlite3.step stmt);
+                  Sqlite3.column_int stmt 0)
+           in
+           ( one "SELECT count(*) FROM asset_upload_intents"
+           , one "SELECT count(*) FROM overlay_intents_v1"
+           , one "PRAGMA user_version" ))
+    in
+    let after_init = counts () in
+    Alcotest.(check bool) "startup migration purges legacy rows and sets marker" true
+      (let intents, inputs, version = after_init in
+       intents = 0 && inputs = 0 && version = 1);
+    Alcotest.(check bool) "startup migration creates named ledger beside store" true
+      (Sys.file_exists (Filename.concat fixture.support "migration.sqlite"));
+    Alcotest.(check int) "migrated upload store permissions" 0o600
+      ((Unix.stat store).st_perm land 0o777);
+    Alcotest.(check int) "migration ledger permissions" 0o600
+      ((Unix.stat (Filename.concat fixture.support "migration.sqlite")).st_perm land 0o777);
+    let recovered =
+      Runner.recover_import_inputs fixture.runner ~scope ~after:None ~maximum_items:8
+        ~maximum_bytes:32768 ~current:(fun () -> true)
+    in
+    Alcotest.(check bool) "readonly recovery after migration reports empty without failing" true
+      (match recovered with Ok page -> page.items = [] && page.next = None | Error _ -> false);
+    Alcotest.(check bool) "readonly recovery leaves migrated store unchanged" true
+      (counts () = after_init);
     let source = picker_import fixture.support 930 in
     let file =
-      match fixture.fixture_asset (Sync.Stage_asset_file
-        { operation = source.operation; file_type = source.file_type; source_file = source.source_file }) with
+      match
+        fixture.fixture_asset
+          (Sync.Stage_asset_file
+             { operation = source.operation
+             ; file_type = source.file_type
+             ; source_file = source.source_file
+             })
+      with
       | Sync.Asset_staged { file; _ } -> file
       | _ -> Alcotest.fail "legacy staging failed"
     in
@@ -1030,73 +1156,20 @@ let test_legacy_upload_upgrade_and_readonly () =
       | _ -> Alcotest.fail "legacy staged path unavailable"
     in
     ignore (fixture.fixture_asset (Sync.Release_asset_file lease));
-    let version = Logseq_db_types.Asset_descriptor.version ~checksum:(String.make 64 'a') ~file_type:"bin" |> Result.get_ok in
-    let prepared =
-      I.prepare ~replace_reference:None ~operation_id:source.operation
-        ~origin:(Uri.to_string scope.account.managed_sync_origin) ~account:scope.account.user_id
-        ~graph:scope.graph_id ~asset:source.asset ~version ~title:source.title ~size:4L
-        ~staged_file:file ~target:source.target ~local_mutation:source.local_mutation
-        ~metadata_mutation:source.metadata_mutation ~journal_day:None ~journal_title:None |> Result.get_ok
-    in
-    let strip keys bytes =
-      match Yojson.Safe.from_string bytes with
-      | `Assoc fields ->
-        `Assoc (List.filter (fun (key, _) -> not (List.mem key keys)) fields) |> Yojson.Safe.to_string
-      | _ -> assert false
-    in
-    let legacy_checkpoint = strip ["journal_day"; "journal_title"] (I.Pure_codec.encode prepared) in
-    let legacy_input = strip ["journal_day"] (P.encode (P.create ~namespace:(W.namespace_for_owner
-      ~origin:scope.account.managed_sync_origin ~user:scope.account.user_id ~graph:scope.graph_id) source |> Result.get_ok)) in
-    let namespace = W.namespace_for_owner ~origin:scope.account.managed_sync_origin
-        ~user:scope.account.user_id ~graph:scope.graph_id in
-    let db = Sqlite3.db_open store in
-    ignore (S.initialize_database db |> Result.get_ok);
-    Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA user_version = 0");
-    let insert_intent () =
-      let stmt = Sqlite3.prepare db "INSERT INTO asset_upload_intents(operation,origin,account,graph,revision,payload) VALUES(?,?,?,?,?,?)" in
-      Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
-        Sqlite3.Rc.check (Sqlite3.bind_values stmt
-          [ Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string source.operation)
-          ; Sqlite3.Data.TEXT prepared.origin; Sqlite3.Data.TEXT prepared.account
-          ; Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string prepared.graph)
-          ; Sqlite3.Data.INT 1L; Sqlite3.Data.TEXT legacy_checkpoint ]);
-        Sqlite3.Rc.check (Sqlite3.step stmt))
-    in
-    insert_intent ();
-    let stmt = Sqlite3.prepare db "INSERT INTO overlay_intents_v1(namespace,mutation_id,payload,evidence) VALUES(?,?,?,?)" in
-    Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
-      Sqlite3.Rc.check (Sqlite3.bind_values stmt
-        [ Sqlite3.Data.TEXT namespace
-        ; Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string source.operation)
-        ; Sqlite3.Data.BLOB legacy_input; Sqlite3.Data.BLOB legacy_checkpoint ]);
-      Sqlite3.Rc.check (Sqlite3.step stmt));
-    ignore (Sqlite3.db_close db);
-    let counts () =
-      let db = Sqlite3.db_open ~mode:`READONLY store in
-      Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () ->
-        let one sql = let stmt = Sqlite3.prepare db sql in
-          Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
-            ignore (Sqlite3.step stmt); Sqlite3.column_int stmt 0) in
-        one "SELECT count(*) FROM asset_upload_intents", one "SELECT count(*) FROM overlay_intents_v1",
-        one "PRAGMA user_version")
-    in
-    let before = counts () in
-    let recovered = Runner.recover_import_inputs fixture.runner ~scope ~after:None ~maximum_items:8
-        ~maximum_bytes:32768 ~current:(fun () -> true) in
-    Alcotest.(check bool) "readonly pre-init skips old records without failing" true
-      (match recovered with Ok page -> page.items = [] && page.next = None | Error _ -> false);
-    Alcotest.(check bool) "readonly pre-init preserves rows and legacy staging" true
-      (counts () = before && Sys.file_exists path);
     let fresh = picker_import fixture.support 931 in
-    let prepared_fresh = Runner.prepare_import fixture.runner ~context:fixture.context fresh ~current:(fun () -> true) |> Result.get_ok in
-    Alcotest.(check bool) "upgrade keeps new preparation usable" true (prepared_fresh.I.phase = I.Prepared);
+    let prepared_fresh =
+      Runner.prepare_import fixture.runner ~context:fixture.context fresh
+        ~current:(fun () -> true)
+      |> Result.get_ok
+    in
+    Alcotest.(check bool) "upgrade keeps new preparation usable" true
+      (prepared_fresh.I.phase = I.Prepared);
     let after = counts () in
-    Alcotest.(check bool) "upgrade discards old rows and sets marker" true
+    Alcotest.(check bool) "fresh preparation after migration keeps marker and rows" true
       (let intents, inputs, version = after in
        intents = 1 && inputs = 1 && version = 1);
-    Alcotest.(check bool) "upgrade creates named migration ledger beside store" true
-      (Sys.file_exists (Filename.concat fixture.support "migration.sqlite"));
-    Alcotest.(check bool) "legacy stale staging is pruned by reconciliation" false (Sys.file_exists path);
+    Alcotest.(check bool) "stale staging is pruned by reconciliation" false
+      (Sys.file_exists path);
     ignore (fixture.fixture_result (Sync.Release_staged_file prepared_fresh.staged_file)))
 ;;
 

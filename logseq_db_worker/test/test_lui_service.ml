@@ -1979,6 +1979,150 @@ let test_observation_invalidations_are_bounded_latest_facts () =
     "coalescing modified an earlier immutable batch"
 ;;
 
+let sqlite_scalar db sql =
+  let stmt = Sqlite3.prepare db sql in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+    (fun () ->
+       match Sqlite3.step stmt with
+       | Sqlite3.Rc.ROW -> Sqlite3.column_int stmt 0
+       | _ -> T.fail "fixture scalar query returned no row")
+;;
+
+let test_app_migrations_fresh_install_initialization () =
+  T.with_managed (fun fixture ->
+    let support = fixture.config.application_support_directory in
+    let ledger = Filename.concat support "migration.sqlite" in
+    let store = Filename.concat support "asset-upload-intents.sqlite" in
+    with_client fixture.config (fun client ->
+      let id = Worker.send client Service.Get_graph_state |> accepted in
+      (match await_response client id with
+       | Service.Graph_state _ -> ()
+       | _ -> T.fail "worker did not start after app migration initialization");
+      T.require (Sys.file_exists ledger) "app initialization did not create migration ledger";
+      T.require (not (Sys.file_exists store))
+        "fresh app initialization created the absent upload store";
+      T.require ((Unix.stat ledger).st_perm land 0o777 = 0o600)
+        "migration ledger permissions are not 0600";
+      let db = Sqlite3.db_open ~mode:`READONLY ledger in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.db_close db))
+        (fun () ->
+           T.require (sqlite_scalar db "PRAGMA user_version" = 1)
+             "migration ledger is not version 1";
+           T.require
+             (sqlite_scalar db
+                "SELECT count(*) FROM migrations WHERE \
+                 name='asset-upload-intents-journal-format-v1'" = 1)
+             "app initialization did not record upload migration")))
+;;
+
+let test_app_migrations_existing_install_failure_and_retry () =
+  T.with_managed (fun fixture ->
+    let support = fixture.config.application_support_directory in
+    let ledger = Filename.concat support "migration.sqlite" in
+    let store = Filename.concat support "asset-upload-intents.sqlite" in
+    let legacy =
+      Logseq_db_types.Graph_types.Uuid.of_string
+        "00000000-0000-4000-8000-000000005001"
+      |> Result.get_ok
+    in
+    let legacy_payload =
+      Printf.sprintf
+        {|{"format_version":1,"operation_id":"%s","title":"legacy"}|}
+        (Logseq_db_types.Graph_types.Uuid.to_string legacy)
+    in
+    let db = Sqlite3.db_open store in
+    ignore (Logseq_db_storage.Asset_upload_store.initialize_database db |> Result.get_ok);
+    Sqlite3.Rc.check (Sqlite3.exec db "PRAGMA user_version = 0");
+    let stmt =
+      Sqlite3.prepare db
+        "INSERT INTO asset_upload_intents(operation,origin,account,graph,revision,payload) \
+         VALUES(?,?,?,?,?,?)"
+    in
+    Fun.protect
+      ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+      (fun () ->
+         Sqlite3.Rc.check
+           (Sqlite3.bind_values
+              stmt
+              [ Sqlite3.Data.TEXT (Logseq_db_types.Graph_types.Uuid.to_string legacy)
+              ; Sqlite3.Data.TEXT "https://api.logseq.io"
+              ; Sqlite3.Data.TEXT "user-1"
+              ; Sqlite3.Data.TEXT "22000000-0000-4000-8000-000000000001"
+              ; Sqlite3.Data.INT 1L
+              ; Sqlite3.Data.TEXT legacy_payload
+              ]);
+         Sqlite3.Rc.check (Sqlite3.step stmt));
+    ignore (Sqlite3.db_close db);
+    let ledger_db = Sqlite3.db_open ledger in
+    Fun.protect
+      ~finally:(fun () -> ignore (Sqlite3.db_close ledger_db))
+      (fun () ->
+         Sqlite3.Rc.check
+           (Sqlite3.exec ledger_db
+              "CREATE TABLE migrations (name TEXT PRIMARY KEY NOT NULL)");
+         Sqlite3.Rc.check (Sqlite3.exec ledger_db "PRAGMA user_version = 1");
+         Sqlite3.Rc.check
+           (Sqlite3.exec ledger_db
+              "CREATE TRIGGER deny_migration_record BEFORE INSERT ON migrations BEGIN \
+               SELECT RAISE(FAIL, 'synthetic ledger failure'); END"));
+    let service = Service.create ~dependencies in
+    let failed =
+      Worker_runtime.start
+        ~runtime_epoch:(ID.Runtime.Epoch.of_int64 5001L)
+        service fixture.config
+    in
+    T.require (Result.is_error failed)
+      "app initialization did not propagate migration ledger failure";
+    let check_committed_business_write () =
+      let db = Sqlite3.db_open ~mode:`READONLY store in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.db_close db))
+        (fun () ->
+           T.require (sqlite_scalar db "PRAGMA user_version" = 1)
+             "business migration marker was not committed";
+           T.require (sqlite_scalar db "SELECT count(*) FROM asset_upload_intents" = 0)
+             "legacy upload row was not purged")
+    in
+    check_committed_business_write ();
+    T.require ((Unix.stat store).st_perm land 0o777 = 0o600)
+      "migrated upload store permissions are not 0600";
+    let ledger_db = Sqlite3.db_open ledger in
+    Fun.protect
+      ~finally:(fun () -> ignore (Sqlite3.db_close ledger_db))
+      (fun () ->
+         T.require (sqlite_scalar ledger_db "SELECT count(*) FROM migrations" = 0)
+           "failed ledger record was stored";
+         Sqlite3.Rc.check
+           (Sqlite3.exec ledger_db "DROP TRIGGER deny_migration_record"));
+    let client =
+      Worker_runtime.start
+        ~runtime_epoch:(ID.Runtime.Epoch.of_int64 5002L)
+        service fixture.config
+      |> Result.fold ~ok:Fun.id ~error:(fun message -> T.fail "%s" message)
+    in
+    Fun.protect
+      ~finally:(fun () -> Worker_runtime.stop client)
+      (fun () ->
+         let id = Worker.send client Service.Get_graph_state |> accepted in
+         (match await_response client id with
+          | Service.Graph_state _ -> ()
+          | _ -> T.fail "worker did not start on migration retry");
+         let ledger_db = Sqlite3.db_open ~mode:`READONLY ledger in
+         Fun.protect
+           ~finally:(fun () -> ignore (Sqlite3.db_close ledger_db))
+           (fun () ->
+              T.require
+                (sqlite_scalar ledger_db
+                   "SELECT count(*) FROM migrations WHERE \
+                    name='asset-upload-intents-journal-format-v1'" = 1)
+                "retry did not record the completed upload migration");
+         T.require ((Unix.stat ledger).st_perm land 0o777 = 0o600)
+           "retried ledger permissions are not 0600";
+         check_committed_business_write ()))
+;;
+
 let test_push_delivery_order_across_batches () =
   let service =
     Worker.Service.create
@@ -2112,5 +2256,11 @@ let () =
         test_managed_worker_starts_without_query_authority
     ; T.case "ignored unlock is diagnosed without secrets" test_unlock_ignored_logging
     ; T.case "managed client command is accepted" test_managed_client_command_is_accepted
+    ; T.case
+        "fresh app initialization runs migrations before worker logic"
+        test_app_migrations_fresh_install_initialization
+    ; T.case
+        "existing app migration failure commits then retries safely"
+        test_app_migrations_existing_install_failure_and_retry
     ]
 ;;

@@ -42,8 +42,6 @@ let namespace_valid namespace =
   && String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) namespace
 ;;
 
-let migration_name = "asset-upload-intents-journal-format-v1"
-
 let json_fields bytes =
   try
     match Yojson.Safe.from_string bytes with
@@ -142,27 +140,55 @@ let migrate_legacy_upload_data db =
         check db (Sqlite3.exec db "PRAGMA user_version = 1")))
 ;;
 
-let migration_error = function
-  | Named_migrations.Invalid_name name -> "Invalid migration name: " ^ name
-  | Duplicate_name name -> "Duplicate migration name: " ^ name
-  | Storage_error message -> "Migration ledger failed: " ^ message
-  | Migration_failed { name; message } ->
-    "Migration failed (" ^ name ^ "): " ^ message
+let with_db_exn f =
+  try f () with exn -> Error (Printexc.to_string exn)
 ;;
 
-let migrate ~migration_path ~database_path =
-  let apply () =
-    protect (fun () ->
-      let db = Sqlite3.db_open database_path in
+let migrate_legacy_format_v1 ~database_path =
+  with_db_exn (fun () ->
+    match Unix.stat database_path with
+    | { Unix.st_kind = Unix.S_REG; _ } ->
+      Unix.chmod database_path 0o600;
+      let db = Sqlite3.db_open ~mode:`NO_CREATE database_path in
       Fun.protect
         ~finally:(fun () -> ignore (Sqlite3.db_close db))
-        (fun () -> migrate_legacy_upload_data db))
-  in
-  Named_migrations.run
-    ~path:migration_path
-    ~env:()
-    [ { Named_migrations.name = migration_name; run = apply } ]
-  |> Result.map_error migration_error
+        (fun () -> migrate_legacy_upload_data db)
+    | _ -> Error "Upload checkpoint store is not a regular file"
+    | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Ok ())
+;;
+
+let open_writable ~database_path =
+  with_db_exn (fun () ->
+    let fresh =
+      match Unix.stat database_path with
+      | stat -> stat.st_size = 0
+      | exception Unix.Unix_error (Unix.ENOENT, _, _) -> true
+    in
+    let fd = Unix.openfile database_path [ Unix.O_RDWR; Unix.O_CREAT ] 0o600 in
+    Unix.close fd;
+    Unix.chmod database_path 0o600;
+    let db = Sqlite3.db_open database_path in
+    let closed = ref false in
+    let close () =
+      if not !closed then (
+        closed := true;
+        ignore (Sqlite3.db_close db))
+    in
+    let mark =
+      if fresh
+      then transact db (fun () -> check db (Sqlite3.exec db "PRAGMA user_version = 1"))
+      else Ok ()
+    in
+    match mark with
+    | Error _ as error ->
+      close ();
+      error
+    | Ok () ->
+      (match initialize_database db with
+       | Ok () -> Ok db
+       | Error _ as error ->
+         close ();
+         error))
 ;;
 
 let read db ~operation =

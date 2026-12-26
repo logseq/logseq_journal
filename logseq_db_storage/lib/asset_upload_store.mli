@@ -4,11 +4,17 @@
     legacy migration marker or deleting existing rows. *)
 val initialize_database : Sqlite3.db -> (unit, string) result
 
-val migrate : migration_path:string -> database_path:string -> (unit, string) result
-(** Run the named migration ledger at [migration_path] before opening the
-    checkpoint store at [database_path]. Existing stores with [PRAGMA
-    user_version >= 1] keep their marker and checkpoints without replaying the
-    legacy purge. Repeated runs are idempotent; a failed migration is retried. *)
+val open_writable : database_path:string -> (Sqlite3.db, string) result
+(** Open or create the writable checkpoint store with 0600 permissions. A new
+    or empty store gets the current schema and historical [user_version = 1]
+    marker. Existing rows are never purged here. The caller closes the returned
+    handle. *)
+
+val migrate_legacy_format_v1 : database_path:string -> (unit, string) result
+(** Historical installation migration callback. A missing store is left
+    missing. Existing stores with [PRAGMA user_version >= 1] keep their marker
+    and rows without replaying the legacy purge. An existing legacy store is
+    initialized, purged in one transaction, and marked version 1. *)
 
 val save
   :  Sqlite3.db
