@@ -39,6 +39,7 @@ pin-depends: [
   "git+https://github.com/logseq/persistent-sorted-set-ocaml.git#main"
 ]
   ["rrbvec.dev" "git+https://github.com/logseq/rrbvec.git#main"]
+  ["named_migrations.0.1.0" "git+https://github.com/logseq/named_migrations.git#699fdc4903de770fd921cfa9756f90b411a9a0ef"]
 ]
 depends: [
   "qcheck-core" {= "0.91"}
@@ -128,5 +129,4 @@ depends: [
   "uunf" {= "17.0.0"}
   "uutf" {= "1.0.4"}
   "yojson" {= "3.0.0"}
-  ["named_migrations.0.1.0" "git+https://github.com/logseq/named_migrations.git#699fdc4903de770fd921cfa9756f90b411a9a0ef"]
 ]
