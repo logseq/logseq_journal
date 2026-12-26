@@ -8,6 +8,7 @@
   logseq_db_types
   melange-transit-core
   melange-transit-native
+  named_migrations
   persistent_sorted_set_ocaml
   qcheck-core
   sqlite3

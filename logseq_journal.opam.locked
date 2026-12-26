@@ -54,6 +54,7 @@ pin-depends: [
     "git+https://github.com/logseq/persistent-sorted-set-ocaml.git#main"
   ]
   ["rrbvec.dev" "git+https://github.com/logseq/rrbvec.git#main"]
+  ["named_migrations.0.1.0" "git+https://github.com/logseq/named_migrations.git#699fdc4903de770fd921cfa9756f90b411a9a0ef"]
 ]
 depends: [
   "qcheck-core" {= "0.91"}
@@ -147,6 +148,7 @@ depends: [
   "menhirGLR" {= "20260209"}
   "menhirLib" {= "20260209"}
   "menhirSdk" {= "20260209"}
+  "named_migrations" {= "0.1.0"}
   "merlin-extend" {= "0.6.2"}
   "mirage-crypto" {= "2.2.0"}
   "mirage-crypto-ec" {= "2.2.0"}

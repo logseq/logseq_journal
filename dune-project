@@ -33,6 +33,7 @@
   (datascript_ocaml (= dev))
   (datascript-ocaml-native (= dev))
   (melange-transit-native (= 0.1.2))
+  (named_migrations (= 0.1.0))
   (persistent_sorted_set_ocaml (= dev))
   (sqlite3 (= 5.4.0))
   (yojson (= 3.0.0))

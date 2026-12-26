@@ -107,6 +107,8 @@ jobs:
           opam-repositories: |
             default: ${{ env.CI_OPAM_REPOSITORY }}
           cache: false
+      - name: Configure official opam archive mirror
+        run: opam option --global archive-mirrors='[ "https://opam.ocaml.org/cache" ]'
       - name: Pin resolved checkouts after cache restoration
         run: python3 .agents/skills/journal-build/scripts/prepare_ci_dependencies.py --pin
       - name: Verify native system dependencies on the fresh runner

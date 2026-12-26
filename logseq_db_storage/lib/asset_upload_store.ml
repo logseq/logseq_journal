@@ -116,20 +116,79 @@ let initialize_database db =
          "CREATE INDEX IF NOT EXISTS asset_upload_scope ON asset_upload_intents(origin, \
           account, graph, operation)") in
     let* () = Mutation_effect_store.initialize_database db |> Result.map_error input_store_error in
-    let* version =
-      statement db "PRAGMA user_version" (fun stmt ->
-        match Sqlite3.step stmt with
-        | ROW -> Ok (Sqlite3.column_int stmt 0)
-        | rc ->
-          let* () = check db rc in
-          Error "Unexpected upload schema version result")
-    in
+    Ok ())
+;;
+
+let legacy_version db =
+  statement db "PRAGMA user_version" (fun stmt ->
+    match Sqlite3.step stmt with
+    | ROW -> Ok (Sqlite3.column_int stmt 0)
+    | rc ->
+      let* () = check db rc in
+      Error "Unexpected upload schema version result")
+;;
+
+let migrate_legacy_upload_data db =
+  protect (fun () ->
+    let* () = initialize_database db in
+    let* version = legacy_version db in
     if version >= 1
     then Ok ()
     else
       transact db (fun () ->
         let* () = purge_incompatible_upload_data db in
         check db (Sqlite3.exec db "PRAGMA user_version = 1")))
+;;
+
+let with_db_exn f =
+  try f () with exn -> Error (Printexc.to_string exn)
+;;
+
+let migrate_legacy_format_v1 ~database_path =
+  with_db_exn (fun () ->
+    match Unix.stat database_path with
+    | { Unix.st_kind = Unix.S_REG; _ } ->
+      Unix.chmod database_path 0o600;
+      let db = Sqlite3.db_open ~mode:`NO_CREATE database_path in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.db_close db))
+        (fun () -> migrate_legacy_upload_data db)
+    | _ -> Error "Upload checkpoint store is not a regular file"
+    | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Ok ())
+;;
+
+let open_writable ~database_path =
+  with_db_exn (fun () ->
+    let fresh =
+      match Unix.stat database_path with
+      | stat -> stat.st_size = 0
+      | exception Unix.Unix_error (Unix.ENOENT, _, _) -> true
+    in
+    let fd = Unix.openfile database_path [ Unix.O_RDWR; Unix.O_CREAT ] 0o600 in
+    Unix.close fd;
+    Unix.chmod database_path 0o600;
+    let db = Sqlite3.db_open database_path in
+    let closed = ref false in
+    let close () =
+      if not !closed then (
+        closed := true;
+        ignore (Sqlite3.db_close db))
+    in
+    let mark =
+      if fresh
+      then transact db (fun () -> check db (Sqlite3.exec db "PRAGMA user_version = 1"))
+      else Ok ()
+    in
+    match mark with
+    | Error _ as error ->
+      close ();
+      error
+    | Ok () ->
+      (match initialize_database db with
+       | Ok () -> Ok db
+       | Error _ as error ->
+         close ();
+         error))
 ;;
 
 let read db ~operation =
