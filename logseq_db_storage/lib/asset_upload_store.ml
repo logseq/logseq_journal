@@ -42,6 +42,8 @@ let namespace_valid namespace =
   && String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) namespace
 ;;
 
+let migration_name = "asset-upload-intents-journal-format-v1"
+
 let json_fields bytes =
   try
     match Yojson.Safe.from_string bytes with
@@ -116,20 +118,51 @@ let initialize_database db =
          "CREATE INDEX IF NOT EXISTS asset_upload_scope ON asset_upload_intents(origin, \
           account, graph, operation)") in
     let* () = Mutation_effect_store.initialize_database db |> Result.map_error input_store_error in
-    let* version =
-      statement db "PRAGMA user_version" (fun stmt ->
-        match Sqlite3.step stmt with
-        | ROW -> Ok (Sqlite3.column_int stmt 0)
-        | rc ->
-          let* () = check db rc in
-          Error "Unexpected upload schema version result")
-    in
+    Ok ())
+;;
+
+let legacy_version db =
+  statement db "PRAGMA user_version" (fun stmt ->
+    match Sqlite3.step stmt with
+    | ROW -> Ok (Sqlite3.column_int stmt 0)
+    | rc ->
+      let* () = check db rc in
+      Error "Unexpected upload schema version result")
+;;
+
+let migrate_legacy_upload_data db =
+  protect (fun () ->
+    let* () = initialize_database db in
+    let* version = legacy_version db in
     if version >= 1
     then Ok ()
     else
       transact db (fun () ->
         let* () = purge_incompatible_upload_data db in
         check db (Sqlite3.exec db "PRAGMA user_version = 1")))
+;;
+
+let migration_error = function
+  | Named_migrations.Invalid_name name -> "Invalid migration name: " ^ name
+  | Duplicate_name name -> "Duplicate migration name: " ^ name
+  | Storage_error message -> "Migration ledger failed: " ^ message
+  | Migration_failed { name; message } ->
+    "Migration failed (" ^ name ^ "): " ^ message
+;;
+
+let migrate ~migration_path ~database_path =
+  let apply () =
+    protect (fun () ->
+      let db = Sqlite3.db_open database_path in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.db_close db))
+        (fun () -> migrate_legacy_upload_data db))
+  in
+  Named_migrations.run
+    ~path:migration_path
+    ~env:()
+    [ { Named_migrations.name = migration_name; run = apply } ]
+  |> Result.map_error migration_error
 ;;
 
 let read db ~operation =

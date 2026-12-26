@@ -94,6 +94,7 @@ depends: [
   "menhirGLR" {= "20260209"}
   "menhirLib" {= "20260209"}
   "menhirSdk" {= "20260209"}
+  "named_migrations" {= "0.1.0"}
   "mtime" {= "2.1.0"}
   "num" {= "1.6"}
   "ocaml" {= "5.5.2"}
@@ -127,4 +128,5 @@ depends: [
   "uunf" {= "17.0.0"}
   "uutf" {= "1.0.4"}
   "yojson" {= "3.0.0"}
+  ["named_migrations.0.1.0" "git+https://github.com/logseq/named_migrations.git#699fdc4903de770fd921cfa9756f90b411a9a0ef"]
 ]

@@ -1094,6 +1094,8 @@ let test_legacy_upload_upgrade_and_readonly () =
     Alcotest.(check bool) "upgrade discards old rows and sets marker" true
       (let intents, inputs, version = after in
        intents = 1 && inputs = 1 && version = 1);
+    Alcotest.(check bool) "upgrade creates named migration ledger beside store" true
+      (Sys.file_exists (Filename.concat fixture.support "migration.sqlite"));
     Alcotest.(check bool) "legacy stale staging is pruned by reconciliation" false (Sys.file_exists path);
     ignore (fixture.fixture_result (Sync.Release_staged_file prepared_fresh.staged_file)))
 ;;

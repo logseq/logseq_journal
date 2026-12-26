@@ -30,18 +30,93 @@ let intent ?(origin = "https://sync.example") ?(graph = uuid 1) ?(account = "use
        ~journal_title:None)
 ;;
 
+let migration_name = "asset-upload-intents-journal-format-v1"
+let migration_path path = path ^ "-migrations.sqlite"
+
+let remove_database path =
+  List.iter
+    (fun suffix ->
+      let file = path ^ suffix in
+      if Sys.file_exists file then Sys.remove file)
+    [ ""; "-journal"; "-wal"; "-shm" ]
+;;
+
 let fixture test =
   let path = Filename.temp_file "asset-upload" ".sqlite" in
-  Fun.protect ~finally:(fun () -> Sys.remove path) (fun () -> test path)
+  Fun.protect
+    ~finally:(fun () ->
+      remove_database path;
+      remove_database (migration_path path))
+    (fun () -> test path)
+;;
+
+let with_open_db path f =
+  let db = Sqlite3.db_open path in
+  Fun.protect ~finally:(fun () -> ignore (Sqlite3.db_close db)) (fun () -> f db)
+;;
+
+let exec db sql = Sqlite3.Rc.check (Sqlite3.exec db sql)
+
+let scalar db sql =
+  let stmt = Sqlite3.prepare db sql in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+    (fun () ->
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW -> Sqlite3.column_int stmt 0
+      | _ -> Alcotest.fail ("query returned no row: " ^ sql))
+;;
+
+let stored_payload db operation =
+  let stmt =
+    Sqlite3.prepare db "SELECT payload FROM asset_upload_intents WHERE operation=?"
+  in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+    (fun () ->
+      Sqlite3.Rc.check (Sqlite3.bind_text stmt 1 (U.to_string operation));
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW -> Some (Sqlite3.column_text stmt 0)
+      | Sqlite3.Rc.DONE -> None
+      | _ -> Alcotest.fail "upload payload query failed")
+;;
+
+let migrate path =
+  get (S.migrate ~migration_path:(migration_path path) ~database_path:path)
+;;
+
+let with_schema_db path f =
+  with_open_db path (fun db ->
+    get (S.initialize_database db);
+    f db)
 ;;
 
 let with_db path f =
-  let db = Sqlite3.db_open path in
+  migrate path;
+  with_schema_db path f
+;;
+
+let insert_upload_row db (checkpoint : I.t) payload =
+  let stmt =
+    Sqlite3.prepare
+      db
+      "INSERT INTO asset_upload_intents(operation,origin,account,graph,revision,payload) \
+       VALUES(?,?,?,?,?,?)"
+  in
   Fun.protect
-    ~finally:(fun () -> ignore (Sqlite3.db_close db))
+    ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
     (fun () ->
-       get (S.initialize_database db);
-       f db)
+      Sqlite3.Rc.check
+        (Sqlite3.bind_values
+           stmt
+           [ Sqlite3.Data.TEXT (U.to_string checkpoint.operation_id)
+           ; Sqlite3.Data.TEXT checkpoint.origin
+           ; Sqlite3.Data.TEXT checkpoint.account
+           ; Sqlite3.Data.TEXT (U.to_string checkpoint.graph)
+           ; Sqlite3.Data.INT (Int64.of_int checkpoint.revision)
+           ; Sqlite3.Data.TEXT payload
+           ]);
+      Sqlite3.Rc.check (Sqlite3.step stmt))
 ;;
 
 let restart () =
@@ -319,6 +394,10 @@ let strip_json_field key source =
 ;;
 
 let strip_json_fields keys bytes = List.fold_left (fun text key -> strip_json_field key text) bytes keys
+
+let legacy_checkpoint_payload checkpoint =
+  strip_json_fields [ "journal_day"; "journal_title" ] (I.Pure_codec.encode checkpoint)
+;;
 
 let input_legacy_paging_uses_last_visible_cursor () =
   let module R = S.Inputs in
@@ -715,7 +794,7 @@ let legacy_upgrade_discards_legacy_preserves_compatible_and_corruption () =
     let old_unknown_bytes = strip ["journal_day"] (Logseq_db_types.Asset_import.Pure_intent.encode (source_input old_proof_intent)) in
     let compatible_input = source_input compatible in
     let compatible_terminal_input = source_input compatible_terminal in
-    with_db path (fun db ->
+    with_schema_db path (fun db ->
       ignore (get (R.reserve db ~owner ~input:compatible_input));
       ignore (get (R.commit_prepared db ~owner ~input:compatible_input compatible));
       ignore (get (R.reserve db ~owner ~input:compatible_terminal_input));
@@ -782,6 +861,8 @@ let legacy_upgrade_discards_legacy_preserves_compatible_and_corruption () =
         Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
           ignore (Sqlite3.step stmt); Sqlite3.column_int stmt 0)
       in
+      Alcotest.(check int) "legacy purge sets migration marker" 1
+        (scalar db "PRAGMA user_version");
       Alcotest.(check bool) "legacy intents discarded, compatible and terminal rows kept" true
         (get (S.read db ~operation:legacy.operation_id) = None
          && get (S.read db ~operation:compatible.operation_id) = Some compatible
@@ -811,7 +892,190 @@ let legacy_upgrade_discards_legacy_preserves_compatible_and_corruption () =
     with_db path (fun db ->
       Alcotest.(check bool) "upgrade cleanup is idempotent on restart" true
         (get (S.read db ~operation:compatible.operation_id) = Some compatible
-         && get (S.read db ~operation:legacy.operation_id) = None)))
+         && get (S.read db ~operation:legacy.operation_id) = None));
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "legacy purge step recorded once" 1
+        (scalar ledger
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'"))))
+;;
+
+let named_migration_fresh_database () =
+  fixture (fun path ->
+    migrate path;
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "fresh ledger version" 1
+        (scalar ledger "PRAGMA user_version");
+      Alcotest.(check int) "fresh run records migration" 1
+        (scalar ledger
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'")));
+    with_open_db path (fun db ->
+      Alcotest.(check int) "fresh store creates upload schema" 2
+        (scalar db
+           "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN \
+            ('asset_upload_intents','overlay_intents_v1')");
+      Alcotest.(check int) "fresh store sets migration marker" 1
+        (scalar db "PRAGMA user_version"));
+    let checkpoint = intent 1001 in
+    with_db path (fun db -> get (S.save db ~expected:None checkpoint));
+    migrate path;
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "repeat run keeps one ledger row" 1
+        (scalar ledger
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'")));
+    with_db path (fun db ->
+      Alcotest.(check bool) "fresh checkpoint survives repeat run" true
+        (get (S.read db ~operation:checkpoint.operation_id) = Some checkpoint)))
+;;
+
+let named_migration_preserves_existing_versioned_store () =
+  fixture (fun path ->
+    let kept = intent 1002 in
+    let legacy_shaped = intent 1003 in
+    let legacy_payload = legacy_checkpoint_payload legacy_shaped in
+    with_schema_db path (fun db ->
+      get (S.save db ~expected:None kept);
+      insert_upload_row db legacy_shaped legacy_payload;
+      exec db "PRAGMA user_version = 1");
+    migrate path;
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "existing versioned store records migration" 1
+        (scalar ledger
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'")));
+    let check_preserved () =
+      with_open_db path (fun db ->
+        Alcotest.(check int) "existing migration marker unchanged" 1
+          (scalar db "PRAGMA user_version");
+        Alcotest.(check bool) "current checkpoint preserved" true
+          (get (S.read db ~operation:kept.operation_id) = Some kept);
+        Alcotest.(check int) "versioned store rows not purged" 2
+          (scalar db "SELECT count(*) FROM asset_upload_intents");
+        Alcotest.(check (option string)) "versioned row payload unchanged"
+          (Some legacy_payload)
+          (stored_payload db legacy_shaped.operation_id))
+    in
+    check_preserved ();
+    migrate path;
+    check_preserved ())
+;;
+
+let named_migration_failed_purge_rolls_back () =
+  fixture (fun path ->
+    let kept = intent 1004 in
+    let legacy = intent 1005 in
+    let legacy_payload = legacy_checkpoint_payload legacy in
+    let legacy_input =
+      Printf.sprintf
+        {|{"namespace":"%s","operation":"%s","source_file":"/isolated-picker/legacy.png","file_type":"png"}|}
+        (String.make 64 'a')
+        (U.to_string legacy.operation_id)
+    in
+    with_schema_db path (fun db ->
+      get (S.save db ~expected:None kept);
+      insert_upload_row db legacy legacy_payload;
+      let stmt =
+        Sqlite3.prepare
+          db
+          "INSERT INTO overlay_intents_v1(namespace,mutation_id,payload,evidence) \
+           VALUES(?,?,?,?)"
+      in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+        (fun () ->
+          Sqlite3.Rc.check
+            (Sqlite3.bind_values
+               stmt
+               [ Sqlite3.Data.TEXT (String.make 64 'a')
+               ; Sqlite3.Data.TEXT (U.to_string legacy.operation_id)
+               ; Sqlite3.Data.BLOB legacy_input
+               ; Sqlite3.Data.NULL
+               ]);
+          Sqlite3.Rc.check (Sqlite3.step stmt));
+      exec db
+        "CREATE TRIGGER deny_legacy_upload_purge BEFORE DELETE ON \
+         asset_upload_intents BEGIN SELECT RAISE(FAIL, 'synthetic purge failure'); \
+         END";
+      exec db "PRAGMA user_version = 0");
+    Alcotest.(check bool) "failed purge reports error" true
+      (Result.is_error
+         (S.migrate ~migration_path:(migration_path path) ~database_path:path));
+    with_open_db path (fun db ->
+      Alcotest.(check int) "failed purge leaves migration marker" 0
+        (scalar db "PRAGMA user_version");
+      Alcotest.(check int) "failed purge rolls back asset delete" 2
+        (scalar db "SELECT count(*) FROM asset_upload_intents");
+      Alcotest.(check int) "failed purge rolls back overlay delete" 1
+        (scalar db "SELECT count(*) FROM overlay_intents_v1");
+      Alcotest.(check bool) "compatible checkpoint preserved after failure" true
+        (get (S.read db ~operation:kept.operation_id) = Some kept);
+      Alcotest.(check (option string)) "legacy payload unchanged after failure"
+        (Some legacy_payload)
+        (stored_payload db legacy.operation_id));
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "failed step not recorded" 0
+        (scalar ledger
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'")));
+    with_open_db path (fun db -> exec db "DROP TRIGGER deny_legacy_upload_purge");
+    migrate path;
+    with_open_db path (fun db ->
+      Alcotest.(check int) "retry sets migration marker" 1
+        (scalar db "PRAGMA user_version");
+      Alcotest.(check int) "retry removes legacy upload row" 1
+        (scalar db "SELECT count(*) FROM asset_upload_intents");
+      Alcotest.(check int) "retry removes legacy overlay row" 0
+        (scalar db "SELECT count(*) FROM overlay_intents_v1");
+      Alcotest.(check bool) "retry keeps compatible checkpoint" true
+        (get (S.read db ~operation:kept.operation_id) = Some kept));
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "retry records migration" 1
+        (scalar ledger
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'"))))
+;;
+
+let named_migration_record_failure_retries_committed_purge () =
+  fixture (fun path ->
+    let kept = intent 1006 in
+    let legacy = intent 1007 in
+    let legacy_payload = legacy_checkpoint_payload legacy in
+    with_schema_db path (fun db ->
+      get (S.save db ~expected:None kept);
+      insert_upload_row db legacy legacy_payload;
+      exec db "PRAGMA user_version = 0");
+    with_open_db (migration_path path) (fun ledger ->
+      exec ledger "CREATE TABLE migrations (name TEXT PRIMARY KEY NOT NULL)";
+      exec ledger "PRAGMA user_version = 1";
+      exec ledger
+        "CREATE TRIGGER deny_migration_record BEFORE INSERT ON migrations BEGIN \
+         SELECT RAISE(FAIL, 'synthetic ledger failure'); END");
+    let failed =
+      S.migrate ~migration_path:(migration_path path) ~database_path:path
+    in
+    Alcotest.(check bool) "ledger record failure reported" true (Result.is_error failed);
+    with_open_db path (fun db ->
+      Alcotest.(check int) "callback purge committed before record failure" 1
+        (scalar db "PRAGMA user_version");
+      Alcotest.(check int) "committed purge retains only compatible row" 1
+        (scalar db "SELECT count(*) FROM asset_upload_intents");
+      Alcotest.(check bool) "compatible checkpoint retained after record failure" true
+        (get (S.read db ~operation:kept.operation_id) = Some kept));
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "failed ledger record not stored" 0
+        (scalar ledger "SELECT count(*) FROM migrations");
+      exec ledger "DROP TRIGGER deny_migration_record");
+    migrate path;
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "retry records committed migration" 1
+        (scalar ledger
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'")));
+    with_open_db path (fun db ->
+      Alcotest.(check int) "retry keeps single retained row" 1
+        (scalar db "SELECT count(*) FROM asset_upload_intents");
+      Alcotest.(check bool) "retry keeps checkpoint" true
+        (get (S.read db ~operation:kept.operation_id) = Some kept));
+    migrate path;
+    with_open_db (migration_path path) (fun ledger ->
+      Alcotest.(check int) "later run leaves ledger unchanged" 1
+        (scalar ledger
+           ("SELECT count(*) FROM migrations WHERE name='" ^ migration_name ^ "'"))))
 ;;
 
 let checkpoint_field_error_survives () =
@@ -840,6 +1104,10 @@ let () =
       , List.map
           (fun (n, f) -> Alcotest.test_case n `Quick f)
           [ "checkpoint field cause", checkpoint_field_error_survives
+          ; "fresh named migration ledger", named_migration_fresh_database
+          ; "existing versioned store preserves checkpoints", named_migration_preserves_existing_versioned_store
+          ; "failed upload purge rolls back", named_migration_failed_purge_rolls_back
+          ; "ledger record failure retries committed purge", named_migration_record_failure_retries_committed_purge
           ; "terminal cleanup both orders and idempotence", terminal_cleanup_both_orders_and_idempotent
           ; "legacy upgrade discards only legacy rows", legacy_upgrade_discards_legacy_preserves_compatible_and_corruption
           ; "legacy paging uses last visible cursor", input_legacy_paging_uses_last_visible_cursor

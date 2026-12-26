@@ -147,6 +147,7 @@ depends: [
   "menhirGLR" {= "20260209"}
   "menhirLib" {= "20260209"}
   "menhirSdk" {= "20260209"}
+  "named_migrations" {= "0.1.0"}
   "merlin-extend" {= "0.6.2"}
   "mirage-crypto" {= "2.2.0"}
   "mirage-crypto-ec" {= "2.2.0"}
@@ -199,4 +200,5 @@ depends: [
   "x509" {= "1.1.1"}
   "yojson" {= "3.0.0"}
   "zarith" {= "1.14"}
+  ["named_migrations.0.1.0" "git+https://github.com/logseq/named_migrations.git#699fdc4903de770fd921cfa9756f90b411a9a0ef"]
 ]

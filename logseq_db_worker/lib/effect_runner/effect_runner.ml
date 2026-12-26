@@ -529,17 +529,25 @@ let create ~sw dependencies ~post ~recovery_current ~upload_current ~asset_curre
 let with_upload_store t action =
   let root = t.dependencies.config.application_support_directory in
   let path = Filename.concat root "asset-upload-intents.sqlite" in
+  let migration_path = Filename.concat root "migration.sqlite" in
   try
-    let fd = Unix.openfile path [ Unix.O_RDWR; Unix.O_CREAT ] 0o600 in
-    Unix.close fd;
-    let db = Sqlite3.db_open path in
-    Fun.protect
-      ~finally:(fun () -> (if not (Sqlite3.db_close db) then report_warning "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n" ))
+    let prepare_file file =
+      let fd = Unix.openfile file [ Unix.O_RDWR; Unix.O_CREAT ] 0o600 in
+      Unix.close fd;
+      Unix.chmod file 0o600
+    in
+    prepare_file path;
+    prepare_file migration_path;
+    Result.bind
+      (Logseq_db_storage.Asset_upload_store.migrate ~migration_path ~database_path:path)
       (fun () ->
-         Unix.chmod path 0o600;
-         Result.bind
-           (Logseq_db_storage.Asset_upload_store.initialize_database db)
-           (fun () -> action db))
+         let db = Sqlite3.db_open path in
+         Fun.protect
+           ~finally:(fun () -> (if not (Sqlite3.db_close db) then report_warning "journal: phase=cleanup operation=closeSqlite scope=temporaryStorageHandle code=closePending recovery=reopen\n" ))
+           (fun () ->
+              Result.bind
+                (Logseq_db_storage.Asset_upload_store.initialize_database db)
+                (fun () -> action db)))
     |> Result.map (fun value ->
       let fd = Unix.openfile root [ Unix.O_RDONLY ] 0 in
       Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> Unix.fsync fd);

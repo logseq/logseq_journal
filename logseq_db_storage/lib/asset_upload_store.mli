@@ -1,5 +1,14 @@
 (** Upload checkpoints are durable local worker state, never synchronized datoms. *)
+
+(** Create missing upload checkpoint and input tables without changing the
+    legacy migration marker or deleting existing rows. *)
 val initialize_database : Sqlite3.db -> (unit, string) result
+
+val migrate : migration_path:string -> database_path:string -> (unit, string) result
+(** Run the named migration ledger at [migration_path] before opening the
+    checkpoint store at [database_path]. Existing stores with [PRAGMA
+    user_version >= 1] keep their marker and checkpoints without replaying the
+    legacy purge. Repeated runs are idempotent; a failed migration is retried. *)
 
 val save
   :  Sqlite3.db
