@@ -35,6 +35,11 @@ type input_event =
   | Set_task_state of Journal_model.task_state
   | Add_attachment of Journal_asset_import.staged
   | Remove_attachment of string
+  | Replace_attachment of { token : string; staged : Journal_asset_import.staged }
+      (** Atomically replace the pending item with [token] in its ordered slot.
+          The replacement must carry a fresh token and path, keep the original
+          source identity, and not duplicate another pending item. Rejected
+          while Saving, retry-locked or after submission was admitted. *)
   | Save_requested of save
   | Retry_requested
   | Reuse_interrupted

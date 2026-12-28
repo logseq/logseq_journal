@@ -28,6 +28,21 @@ val staged_title : staged -> string
 val staged_type : staged -> string
 val staged_source_identity : staged -> string option
 
+(** Images staged from camera or Photos may be edited in Capture. Documents,
+    Files attachments and non-image types keep the locked attachment preview. *)
+val staged_editable_image : staged -> bool
+
+(** Host-driven image edit request. [id] fences stale host dismissals and
+    completions; [source_identity] keeps picker duplicate prevention across an
+    edited replacement. *)
+type edit_request =
+  { id : int
+  ; token : string
+  ; path : string
+  ; title : string
+  ; source_identity : string option
+  }
+
 val maximum_staged_bytes : int64
 
 (** Pre-dispatch validation of the owned staged file. Definite absence or a
@@ -57,6 +72,10 @@ val decode
 type event =
   | Picked of staged * int option (** the pick and the request id that armed it *)
   | Picked_batch of staged list * int option * string option
+  | Edited of { token : string; staged : staged; request_id : int option }
+      (** The native host flattened an edited image into a fresh staged pick.
+          [token] names the pending item the editor opened. *)
+  | Edit_dismissed of int option
   | Removed of string
   | Dismissed
   | Picker_dismissed of int option
@@ -72,8 +91,14 @@ val discard_staged_file : ?on_failure:(string -> unit) -> staged -> unit
 
 val is_dismissal : string -> bool
 
+(** [edit] carries the fenced Capture image editor request through the existing
+    import host alongside the picker request. It is only supplied while the
+    selected pending item is editable and does not depend on picker [enabled]
+    (editing stays available at the attachment limit). The host keeps the
+    picker lifecycle unchanged and dismisses the editor when [edit] is absent. *)
 val view
-  :  key:Journal_view.Key.t
+  :  ?edit:edit_request
+  -> key:Journal_view.Key.t
   -> enabled:bool
   -> completion:(string * string option) option
   -> request:request

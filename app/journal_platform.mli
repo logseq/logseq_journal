@@ -56,7 +56,10 @@ val decode_authenticated_scope : bytes -> (Logseq_db_worker_lui.Logseq_db_worker
     per account. Media is copied into private owned storage (32 MiB per file).
     Before manifest rename, failed saves preserve the last complete snapshot.
     Rename publishes the replacement; directory synchronization confirms its
-    restart durability. A synchronization error after publication is explicitly
+    restart durability. Only camera and Photos source identity is retained in an
+    optional forward-compatible draft field so duplicate picker prevention
+    survives recovery; Files URLs are never persisted and restored execution
+    identities are fresh. A synchronization error after publication is explicitly
     reported as an unknown durable outcome, not a rollback, and must prevent
     mutation dispatch. Old media is retained in that case. After confirmed
     publication, orphan cleanup is best-effort and cannot turn success into an

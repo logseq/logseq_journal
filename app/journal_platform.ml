@@ -267,12 +267,14 @@ module Draft_store = struct
   module Wire = struct
     module Graph = Logseq_db_types.Graph_types
     type asset = { name : string; title : string; kind : string } [@@deriving yojson]
+    type source_identity = { media : string; identity : string } [@@deriving yojson]
     type share = { id : string; time : int64; day : int; minute : int } [@@deriving yojson]
     type draft =
       { graph : string; parent : string option; source : string; task : string option
       ; bot_page : Graph.bot_page option [@default None]
       ; share : share option [@default None]
-      ; interrupted : bool; assets : asset list }
+      ; interrupted : bool; assets : asset list
+      ; source_identities : source_identity list [@default []] }
     [@@deriving yojson { strict = false }]
     type snapshot = { version : int; origin : string; user : string; drafts : draft list }
     [@@deriving yojson]
@@ -373,7 +375,13 @@ module Draft_store = struct
         then fail "Draft task identity is invalid.")draft.task;
       List.iter(fun(asset:Wire.asset)->
         if not(media_name asset.name) || String.length asset.title>4096 || String.length asset.kind>256
-        then fail "Draft attachment metadata is invalid.")draft.assets)drafts
+        then fail "Draft attachment metadata is invalid.")draft.assets;
+      List.iter(fun(identity:Wire.source_identity)->
+        if not(media_name identity.media) || String.length identity.identity>8192
+           || not(String.starts_with ~prefix:"photos:" identity.identity
+                  || String.starts_with ~prefix:"camera:" identity.identity)
+           || not(List.exists(fun(asset:Wire.asset)->asset.name=identity.media)draft.assets)
+        then fail "Draft attachment identity is invalid.")draft.source_identities)drafts
   let snapshot t drafts = Wire.{version=1;origin=t.binding.managed_sync_origin;user=t.binding.user_id;drafts}
   let read_snapshot t =
     let path=Filename.concat(directory t)"state.json" in
@@ -425,10 +433,19 @@ module Draft_store = struct
     let copies=ref [] in
     let wire=List.map(fun (draft:draft)->
       let capture=draft.capture in
+      let media_name staged =
+        Digest.to_hex(Digest.string(Journal_asset_import.staged_token staged)) ^ ".media" in
       let assets=List.map(fun staged->
-        let name=Digest.to_hex(Digest.string(Journal_asset_import.staged_token staged)) ^ ".media" in
+        let name=media_name staged in
         copies:=(Journal_asset_import.staged_path staged,name)::!copies;
         Wire.{name;title=Journal_asset_import.staged_title staged;kind=Journal_asset_import.staged_type staged})
+        (Journal_capture.pending_attachments capture) in
+      let source_identities=List.filter_map(fun staged->
+        match Journal_asset_import.staged_source_identity staged with
+        | Some identity when String.starts_with ~prefix:"photos:" identity
+                         || String.starts_with ~prefix:"camera:" identity ->
+          Some Wire.{media=media_name staged; identity}
+        | Some _ | None -> None)
         (Journal_capture.pending_attachments capture) in
       let task=match Journal_capture.task_state capture with
         |Journal_model.No_status->None |Default_status->Some "default"
@@ -438,7 +455,8 @@ module Draft_store = struct
           minute=Journal_time.local_minute_of_day time}) (Journal_capture.shared_draft capture) in
       Wire.{graph=draft.graph;parent=draft.parent;source=Journal_capture.source capture;task;share;
         bot_page=Journal_capture.bot_page capture;
-        interrupted=Journal_capture.retry_identity_locked capture || Journal_capture.phase capture=Saving;assets})drafts in
+        interrupted=Journal_capture.retry_identity_locked capture || Journal_capture.phase capture=Saving;assets;
+        source_identities})drafts in
     validate wire;
     let encoded=Yojson.Safe.to_string(Wire.snapshot_to_yojson(snapshot t wire)) in
     if String.length encoded>maximum_metadata then fail "Draft metadata exceeds 2 MiB.";
@@ -471,10 +489,15 @@ module Draft_store = struct
     let hex=String.concat "" (List.init 16(fun index->Printf.sprintf "%02x" (Char.code bytes.[index]))) in
     Printf.sprintf "%s-%s-4%s-8%s-%s" (String.sub hex 0 8)(String.sub hex 8 4)
       (String.sub hex 13 3)(String.sub hex 17 3)(String.sub hex 20 12)
-  let staged_file ~title ~kind ~path =
-    let selection=`Assoc["operation",`String(fresh_uuid());"asset",`String(fresh_uuid());
-      "localMutation",`String(fresh_uuid());"metadataMutation",`String(fresh_uuid());
-      "path",`String path;"title",`String title;"type",`String kind] in
+  let staged_file ~source_identity ~title ~kind ~path =
+    let fields =
+      [ "operation",`String(fresh_uuid());"asset",`String(fresh_uuid());
+        "localMutation",`String(fresh_uuid());"metadataMutation",`String(fresh_uuid());
+        "path",`String path;"title",`String title;"type",`String kind]
+      @ (match source_identity with
+         | Some identity -> ["sourceIdentity",`String identity]
+         | None -> []) in
+    let selection=`Assoc fields in
     let payload=Yojson.Safe.to_string(`Assoc["action",`String "picked";"selection",selection]) in
     match Journal_asset_import.decode_event payload with
     |Ok(Picked(staged,_))->staged
@@ -505,7 +528,12 @@ module Draft_store = struct
           let temporary=Filename.temp_file "journal-import-recovered-" ".tmp" in
           staged_files:=temporary::!staged_files;
           copy(Filename.concat(directory t)asset.name)temporary;
-          let staged = staged_file ~title:asset.title ~kind:asset.kind ~path:temporary in
+          let source_identity =
+            List.find_map(fun(identity:Wire.source_identity)->
+              if identity.media=asset.name then Some identity.identity else None)
+              draft.source_identities in
+          let staged = staged_file ~source_identity
+            ~title:asset.title ~kind:asset.kind ~path:temporary in
           (Journal_capture.step capture (Add_attachment staged)).next)capture draft.assets in
         let capture =
           if draft.interrupted then
@@ -675,7 +703,7 @@ module Share_inbox = struct
         let path = Filename.temp_file "journal-import-shared-" ("." ^ image.kind) in
         paths := path :: !paths;
         Draft_store.copy (Filename.concat (Filename.concat root item.id) image.name) path;
-        let staged = Draft_store.staged_file ~title:image.title ~kind:image.kind ~path in
+        let staged = Draft_store.staged_file ~source_identity:None ~title:image.title ~kind:image.kind ~path in
         (Journal_capture.step capture (Add_attachment staged)).next) capture item.contents.images in
       Journal_capture.with_shared_draft capture ~id:item.id ~time:item.time)
     in

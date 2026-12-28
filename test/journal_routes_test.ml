@@ -395,6 +395,132 @@ let staged_pick ~operation ~path ~title ~file_type =
   | _ -> fail "staged pick did not decode"
 ;;
 
+let staged_fixture ?operation ?(file_type = "png") ?source_identity n path title =
+  let uuid offset =
+    Printf.sprintf "73000000-0000-4000-a000-%012x" (n + offset)
+  in
+  let operation = Option.value operation ~default:(uuid 0) in
+  let selection =
+    `Assoc
+      ([ "operation", `String operation
+       ; "asset", `String (uuid 1000)
+       ; "localMutation", `String (uuid 2000)
+       ; "metadataMutation", `String (uuid 3000)
+       ; "path", `String path
+       ; "title", `String title
+       ; "type", `String file_type
+       ]
+       @
+       match source_identity with
+       | Some value -> [ "sourceIdentity", `String value ]
+       | None -> [])
+  in
+  match
+    Journal_asset_import.decode_event
+      (Yojson.Safe.to_string
+         (`Assoc [ "action", `String "picked"; "selection", selection ]))
+  with
+  | Ok (Picked (staged, _)) -> staged
+  | _ -> fail "staged fixture did not decode"
+;;
+
+(* Private fixture for edited-draft storage tests: one temporary directory,
+   account binding, staged-file lifetime and removal helper shared by the
+   recovery, active-writer and save-rejection cases. *)
+module Edited_draft_fixture = struct
+  type t =
+    { root : string
+    ; binding : Journal_platform.local_account_binding
+    ; staged_files : string list ref
+    }
+
+  let rec remove_tree path =
+    if Sys.is_directory path then (
+      Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+      Unix.rmdir path)
+    else Unix.unlink path
+  ;;
+
+  let create ~user_id =
+    let root = Filename.temp_file "journal-edit-draft-test-" "" in
+    Unix.unlink root;
+    Unix.mkdir root 0o700;
+    { root
+    ; binding : Journal_platform.local_account_binding =
+        { user_id; managed_sync_origin = "https://api.logseq.io" }
+    ; staged_files = ref []
+    }
+  ;;
+
+  let cleanup fixture =
+    List.iter
+      (fun path -> if Sys.file_exists path then Unix.unlink path)
+      !(fixture.staged_files);
+    remove_tree fixture.root
+  ;;
+
+  let with_fixture ~user_id f =
+    let fixture = create ~user_id in
+    Fun.protect ~finally:(fun () -> cleanup fixture) (fun () -> f fixture)
+  ;;
+
+  let write_staged fixture bytes ext =
+    let path = Filename.temp_file "journal-import-draft-" ("." ^ ext) in
+    Out_channel.with_open_bin path (fun channel -> output_string channel bytes);
+    fixture.staged_files := path :: !(fixture.staged_files);
+    path
+  ;;
+
+  let sparse_staged fixture size ext =
+    let path = Filename.temp_file "journal-import-draft-" ("." ^ ext) in
+    fixture.staged_files := path :: !(fixture.staged_files);
+    let descriptor = Unix.openfile path [ Unix.O_RDWR; Unix.O_TRUNC ] 0o600 in
+    Fun.protect
+      ~finally:(fun () -> Unix.close descriptor)
+      (fun () -> Unix.LargeFile.ftruncate descriptor size);
+    path
+  ;;
+
+  let store fixture =
+    Journal_platform.Draft_store.create
+      ~directory:fixture.root ~binding:fixture.binding
+  ;;
+
+  let account_dir fixture =
+    let drafts_root = Filename.concat fixture.root "JournalDrafts-v1" in
+    Filename.concat drafts_root (Array.get (Sys.readdir drafts_root) 0)
+  ;;
+
+  let media_name staged =
+    Digest.to_hex (Digest.string (Journal_asset_import.staged_token staged)) ^ ".media"
+  ;;
+
+  let media_path fixture staged =
+    Filename.concat (account_dir fixture) (media_name staged)
+  ;;
+
+  let read_file path = In_channel.with_open_bin path In_channel.input_all
+
+  let draft ~graph capture =
+    Journal_platform.Draft_store.{ graph; parent = None; capture }
+  ;;
+
+  let initial_capture () =
+    Result.get_ok (Journal_capture.Test.initial { session_number = 1L; source = "" })
+  ;;
+
+  let add capture staged =
+    (Journal_capture.Test.step capture (Add_attachment staged)).next
+  ;;
+
+  let replace capture previous staged =
+    (Journal_capture.Test.step capture
+       (Replace_attachment
+          { token = Journal_asset_import.staged_token previous; staged }))
+      .next
+  ;;
+end
+
 let test_normal_attachment_pick_needs_no_replacement_metadata () =
   let target =
     Logseq_db_types.Graph_types.Uuid.of_string "70000000-0000-4000-a000-00000000a011"
@@ -7973,3 +8099,850 @@ let test_asset_missing_source_and_detail_edits () =
   ()
 ;;
 let () = test_asset_missing_source_and_detail_edits ()
+
+let test_capture_image_replacement_owner () =
+  let module Capture = Journal_capture in
+  let step capture event = (Capture.Test.step capture event).next in
+  let blank () =
+    Result.get_ok (Capture.Test.initial { session_number = 71L; source = "" })
+  in
+  let a = staged_fixture ~source_identity:"photos:a" 1 "/tmp/photo-a.png" "photo.png" in
+  let b = staged_fixture ~file_type:"jpg" ~source_identity:"camera:b" 2 "/tmp/camera-b.jpg" "camera.jpg" in
+  let c = staged_fixture ~file_type:"pdf" ~source_identity:"files:c" 3 "/tmp/document-c.pdf" "document.pdf" in
+  let files_image = staged_fixture ~source_identity:"files:d" 4 "/tmp/files-d.png" "files.png" in
+  require (Journal_asset_import.staged_editable_image a) "Photos image was not editable";
+  require (Journal_asset_import.staged_editable_image b) "camera image was not editable";
+  require (not (Journal_asset_import.staged_editable_image c)) "document became editable";
+  require (not (Journal_asset_import.staged_editable_image files_image)) "Files image became editable";
+  let capture =
+    blank ()
+    |> fun capture -> step capture (Add_attachment a)
+    |> fun capture -> step capture (Add_attachment b)
+    |> fun capture -> step capture (Add_attachment c)
+  in
+  require (List.map Journal_asset_import.staged_token (Capture.pending_attachments capture)
+           = [ Journal_asset_import.staged_token a
+             ; Journal_asset_import.staged_token b
+             ; Journal_asset_import.staged_token c
+             ])
+    "initial attachment order changed";
+  let edited_b =
+    staged_fixture ~source_identity:"camera:b" 20 "/tmp/camera-b-edited.png" "camera.png"
+  in
+  let old_b_token = Journal_asset_import.staged_token b in
+  let replaced =
+    step capture (Replace_attachment { token = old_b_token; staged = edited_b })
+  in
+  require (Capture.pending_attachments replaced = [ a; edited_b; c ])
+    "replacement did not stay in the original ordered slot";
+  require (Journal_asset_import.staged_token edited_b <> old_b_token)
+    "replacement reused the old token";
+  require
+    (Journal_asset_import.staged_path edited_b <> Journal_asset_import.staged_path b
+     && edited_b <> b)
+    "replacement reused old bytes path";
+  require
+    (Journal_asset_import.staged_source_identity edited_b = Some "camera:b"
+     && Journal_asset_import.staged_title edited_b = "camera.png"
+     && Journal_asset_import.staged_type edited_b = "png")
+    "replacement lost identity or edited extension";
+  let rejected events =
+    List.iter
+      (fun (label, event) ->
+         require ((step replaced event) == replaced)
+           "%s changed rejected replacement state" label)
+      events
+  in
+  rejected
+    [ ( "unknown token"
+      , Replace_attachment
+          { token = "not-a-token"
+          ; staged = staged_fixture ~source_identity:"camera:b" 21 "/tmp/x.png" "x.png"
+          } )
+    ; ( "duplicate existing token"
+      , Replace_attachment
+          { token = old_b_token
+          ; staged =
+              staged_fixture
+                ~operation:(Journal_asset_import.staged_token a)
+                ~source_identity:"camera:b" 22 "/tmp/x.png" "x.png"
+          } )
+    ; ( "duplicate old token"
+      , Replace_attachment
+          { token = old_b_token
+          ; staged =
+              staged_fixture
+                ~operation:old_b_token ~source_identity:"camera:b" 23 "/tmp/x.png" "x.png"
+          } )
+    ; ( "reused pending path"
+      , Replace_attachment
+          { token = old_b_token
+          ; staged =
+              staged_fixture ~source_identity:"camera:b" 24
+                (Journal_asset_import.staged_path a) "x.png"
+          } )
+    ; ( "changed source identity"
+      , Replace_attachment
+          { token = old_b_token
+          ; staged = staged_fixture ~source_identity:"photos:other" 25 "/tmp/x.png" "x.png"
+          } )
+    ; ( "duplicate source identity of sibling"
+      , Replace_attachment
+          { token = old_b_token
+          ; staged = staged_fixture ~source_identity:"photos:a" 26 "/tmp/x.png" "x.png"
+          } )
+    ; ( "missing source identity"
+      , Replace_attachment
+          { token = old_b_token
+          ; staged = staged_fixture 27 "/tmp/x.png" "x.png"
+          } )
+    ];
+  let replaced_first =
+    step capture
+      (Replace_attachment
+         { token = Journal_asset_import.staged_token a
+         ; staged =
+             staged_fixture ~file_type:"jpg" ~source_identity:"photos:a" 28
+               "/tmp/photo-a.jpg" "photo.jpg"
+         })
+  in
+  require
+    (List.map Journal_asset_import.staged_type (Capture.pending_attachments replaced_first)
+     = [ "jpg"; "jpg"; "pdf" ])
+    "first slot replacement changed order or extension";
+  let old_a = a in
+  let new_a =
+    staged_fixture ~file_type:"jpg" ~source_identity:"photos:a" 30
+      "/tmp/photo-a-edited.jpg" "photo.jpg"
+  in
+  let single =
+    blank ()
+    |> fun capture -> step capture (Add_attachment old_a)
+    |> fun capture ->
+    step capture
+      (Replace_attachment { token = Journal_asset_import.staged_token old_a; staged = new_a })
+  in
+  require (Capture.pending_attachments single = [ new_a ])
+    "single replacement did not replace atomically";
+  require (Capture.asset_only single) "edited single image lost asset-only status";
+  let saving = Capture.admit_asset_save single ~creation_time:(creation_time 545) in
+  let import = Option.get (Capture.asset_import saving) in
+  let expected_import =
+    Option.get (Journal_asset_import.to_journal_import new_a ~day:20260809)
+  in
+  require
+    (Logseq_db_types.Graph_types.Uuid.to_string import.operation
+     = Journal_asset_import.staged_token new_a
+     && import = expected_import)
+    "asset import did not freeze fresh edited identities";
+  require
+    (import.source_file = Journal_asset_import.staged_path new_a
+     && import.title = "photo.jpg"
+     && import.file_type = "jpg"
+     && import.journal_day = Some 20260809
+     && import.replace_reference = None)
+    "asset import did not freeze edited bytes descriptor";
+  let blocked =
+    [ Capture.Replace_attachment
+        { token = Journal_asset_import.staged_token new_a
+        ; staged = staged_fixture ~source_identity:"photos:a" 31 "/tmp/fresh.png" "photo.png"
+        }
+    ; Capture.Remove_attachment (Journal_asset_import.staged_token new_a)
+    ]
+  in
+  List.iter
+    (fun event ->
+       require ((Capture.Test.step saving event).next == saving)
+         "Saving accepted attachment mutation")
+    blocked;
+  let failed =
+    step saving
+      (Asset_failed
+         { operation = Logseq_db_types.Graph_types.Uuid.to_string import.operation
+         ; message = "failed"
+         ; definitive = false
+         })
+  in
+  require
+    ((step failed
+        (Replace_attachment
+           { token = Journal_asset_import.staged_token new_a
+           ; staged = staged_fixture ~source_identity:"photos:a" 32 "/tmp/retry.png" "photo.png"
+           }))
+     == failed)
+    "retry-locked failure accepted edited replacement";
+  let retrying, retried = Capture.retry_attempt failed in
+  require
+    (match retried with
+     | Some (Retry_asset actual) -> actual = import
+     | _ -> false)
+    "retry did not repeat the frozen edited import";
+  require (Capture.phase retrying = Capture.Saving) "edited retry did not resume Saving";
+  let locked =
+    blank ()
+    |> fun capture -> step capture (Add_attachment old_a)
+    |> fun capture -> step capture Lock_for_retry
+  in
+  require
+    ((step locked
+        (Replace_attachment
+           { token = Journal_asset_import.staged_token old_a
+           ; staged = staged_fixture ~source_identity:"photos:a" 33 "/tmp/locked.png" "photo.png"
+           }))
+     == locked)
+    "recovered retry lock accepted replacement"
+;;
+let () = test_capture_image_replacement_owner ()
+
+let test_asset_import_edit_contract () =
+  let pick =
+    {|{"operation":"74000000-0000-4000-a000-000000000010","asset":"74000000-0000-4000-a000-000000000011","localMutation":"74000000-0000-4000-a000-000000000012","metadataMutation":"74000000-0000-4000-a000-000000000013","path":"/tmp/journal-import-edit.png","title":"photo.png","type":"png","sourceIdentity":"photos:asset"}|}
+  in
+  let edited =
+    Printf.sprintf
+      {|{"action":"edited","token":"old-token","selection":%s,"request":{"id":7}}|}
+      pick
+  in
+  (match Journal_asset_import.decode_event edited with
+   | Ok (Edited { token; staged; request_id }) ->
+     require (token = "old-token" && request_id = Some 7)
+       "edited event lost its fence or target token";
+     require
+       (Journal_asset_import.staged_path staged = "/tmp/journal-import-edit.png"
+        && Journal_asset_import.staged_title staged = "photo.png"
+        && Journal_asset_import.staged_type staged = "png"
+        && Journal_asset_import.staged_source_identity staged = Some "photos:asset")
+       "edited event changed staged pick fields";
+     require (Journal_asset_import.staged_editable_image staged)
+       "edited Photos image lost editability"
+   | _ -> fail "valid edited event did not decode");
+  require
+    (Result.is_error
+       (Journal_asset_import.decode_event
+          (Printf.sprintf
+             {|{"action":"edited","selection":%s,"request":{"id":7}}|} pick)))
+    "edited event without target token decoded";
+  require
+    (Result.is_error
+       (Journal_asset_import.decode_event
+          {|{"action":"edited","token":"old-token","request":{"id":7}}|}))
+    "edited event without fresh pick decoded";
+  require
+    (Journal_asset_import.decode_event {|{"action":"edit-dismissed","request":{"id":9}}|}
+     = Ok (Edit_dismissed (Some 9)))
+    "edit dismissal lost its request fence";
+  require
+    (Journal_asset_import.decode_event {|{"action":"edit-dismissed"}|}
+     = Ok (Edit_dismissed None))
+    "unscoped edit dismissal changed"
+;;
+let () = test_asset_import_edit_contract ()
+
+let test_capture_image_edit_root_flow () =
+  let module R = Root_state in
+  let failures = ref [] in
+  let check name f =
+    try f () with error -> failures := (name, Printexc.to_string error) :: !failures
+  in
+  let paths items = List.map Journal_asset_import.staged_path items in
+  let expect expected plan =
+    let actual =
+      List.map
+        (function
+          | Root_state.Cleanup (Application.Discard_staged_file staged) ->
+            Journal_asset_import.staged_path staged
+          | Record_feed_loaded _ -> failwith "unexpected telemetry")
+        plan
+    in
+    require (actual = paths expected) "expected cleanup [%s], got [%s]"
+      (String.concat ";" (paths expected)) (String.concat ";" actual)
+  in
+  let fresh () = R.step (R.create ~graph_generation:1) Capture_opened in
+  let own state items =
+    let capture =
+      List.fold_left
+        (fun capture item ->
+           (Journal_capture.Test.step capture (Add_attachment item)).next)
+        (Option.get (R.capture state)) items
+    in
+    R.step state (Capture_admitted capture)
+  in
+  let a = staged_fixture ~source_identity:"photos:a" 60 "/pure-fixture/edit-a.heic" "edit-a.heic" in
+  let b = staged_fixture ~source_identity:"camera:b" 61 "/pure-fixture/edit-b.jpg" "edit-b.jpg" in
+  check "request, replacement, stale fence and slot order" (fun () ->
+    let state = own (fresh ()) [ a; b ] in
+    require (R.capture_edit_request state = None) "fresh draft had an edit request";
+    let requested, plan =
+      R.step_with_cleanup state (Capture_attachment_edit (Journal_asset_import.staged_token a))
+    in
+    expect [] plan;
+    let request = Option.get (R.capture_edit_request requested) in
+    require
+      (request.token = Journal_asset_import.staged_token a
+       && request.path = Journal_asset_import.staged_path a
+       && request.title = Journal_asset_import.staged_title a
+       && request.source_identity = Some "photos:a")
+      "edit request lost selected item details";
+    let closed_wrong =
+      R.step requested (Capture_attachment_edit_closed (Some (request.id + 1)))
+    in
+    require (R.capture_edit_request closed_wrong = Some request)
+      "stale dismissal cleared current edit request";
+    let closed = R.step requested (Capture_attachment_edit_closed (Some request.id)) in
+    require (R.capture_edit_request closed = None) "matching dismissal kept edit request";
+    let requested2 =
+      R.step closed (Capture_attachment_edit (Journal_asset_import.staged_token a))
+    in
+    let request2 = Option.get (R.capture_edit_request requested2) in
+    require (request2.id > request.id) "edit request fence was reused";
+    let edited_a =
+      staged_fixture ~source_identity:"photos:a" 70 "/pure-fixture/edit-a-edited.png" "edit-a.png"
+    in
+    let stale, stale_plan =
+      R.step_with_cleanup requested2
+        (Capture_attachment_edited
+           { request_id = Some (request2.id + 1)
+           ; token = Journal_asset_import.staged_token a
+           ; staged = edited_a
+           })
+    in
+    expect [ edited_a ] stale_plan;
+    require (stale == requested2) "stale edit request id changed state";
+    let replaced, plan =
+      R.step_with_cleanup requested2
+        (Capture_attachment_edited
+           { request_id = Some request2.id
+           ; token = Journal_asset_import.staged_token a
+           ; staged = edited_a
+           })
+    in
+    expect [ a ] plan;
+    require (R.capture_edit_request replaced = None)
+      "accepted edit kept its open editor request";
+    let owned =
+      Journal_capture.pending_attachments (Option.get (R.capture replaced))
+    in
+    require (owned = [ edited_a; b ])
+      "root edit did not replace the original ordered slot";
+    let requested3 =
+      R.step replaced
+        (Capture_attachment_edit (Journal_asset_import.staged_token edited_a))
+    in
+    let request3 = Option.get (R.capture_edit_request requested3) in
+    let wrong_token = staged_fixture ~source_identity:"photos:other" 71 "/pure-fixture/other.png" "other.png" in
+    let rejected, plan =
+      R.step_with_cleanup requested3
+        (Capture_attachment_edited
+           { request_id = Some request3.id
+           ; token = Journal_asset_import.staged_token b
+           ; staged = wrong_token
+           })
+    in
+    expect [ wrong_token ] plan;
+    require
+      (R.capture_edit_request rejected = None
+       && Journal_capture.pending_attachments (Option.get (R.capture rejected))
+          = [ edited_a; b ])
+      "wrong target token changed capture or retained edit request";
+    let stale_old = staged_fixture ~source_identity:"photos:a" 72 "/pure-fixture/stale.png" "stale.png" in
+    let unchanged, plan =
+      R.step_with_cleanup rejected
+        (Capture_attachment_edited
+           { request_id = Some request3.id
+           ; token = Journal_asset_import.staged_token edited_a
+           ; staged = stale_old
+           })
+    in
+    expect [ stale_old ] plan;
+    require (unchanged == rejected) "completed request id accepted second completion");
+  check "owned live paths are never scheduled for deletion" (fun () ->
+    let state = own (fresh ()) [ a; b ] in
+    let requested =
+      R.step state (Capture_attachment_edit (Journal_asset_import.staged_token a))
+    in
+    let request = Option.get (R.capture_edit_request requested) in
+    let duplicate_path =
+      staged_fixture ~source_identity:"photos:a" 73
+        (Journal_asset_import.staged_path b) "duplicate.png"
+    in
+    let rejected, plan =
+      R.step_with_cleanup requested
+        (Capture_attachment_edited
+           { request_id = Some request.id
+           ; token = Journal_asset_import.staged_token a
+           ; staged = duplicate_path
+           })
+    in
+    expect [] plan;
+    require
+      (Journal_capture.pending_attachments (Option.get (R.capture rejected)) = [ a; b ])
+      "duplicate live path changed pending capture";
+    let replayed_path =
+      staged_fixture ~source_identity:"photos:a" 74
+        (Journal_asset_import.staged_path a) "replayed.png"
+    in
+    let stale, plan =
+      R.step_with_cleanup requested
+        (Capture_attachment_edited
+           { request_id = Some (request.id + 9)
+           ; token = Journal_asset_import.staged_token a
+           ; staged = replayed_path
+           })
+    in
+    expect [] plan;
+    require (stale == requested)
+      "stale completion with live path changed state or scheduled cleanup");
+  check "locks, modal and non-editable documents guard requests" (fun () ->
+    let state = own (fresh ()) [ a; b ] in
+    let closed = R.step state Capture_closed in
+    require
+      (R.step closed (Capture_attachment_edit (Journal_asset_import.staged_token a))
+       == closed)
+      "closed Capture opened editor";
+    let files_item = staged_fixture ~source_identity:"files:a" 80 "/pure-fixture/files.png" "files.png" in
+    let doc = staged_fixture ~file_type:"pdf" ~source_identity:"photos:doc" 81 "/pure-fixture/document.pdf" "document.pdf" in
+    let doc_state = own (R.step state (Capture_opened)) [ files_item; doc ] in
+    require
+      (R.step doc_state (Capture_attachment_edit (Journal_asset_import.staged_token files_item))
+       == doc_state)
+      "Files image opened editor";
+    require
+      (R.step doc_state (Capture_attachment_edit (Journal_asset_import.staged_token doc))
+       == doc_state)
+      "document opened editor";
+    let locked =
+      let capture =
+        (Journal_capture.Test.step (Option.get (R.capture state)) Lock_for_retry).next
+      in
+      R.step state (Capture_admitted capture)
+    in
+    require
+      (R.step locked (Capture_attachment_edit (Journal_asset_import.staged_token a))
+       == locked)
+      "retry-locked Capture opened editor";
+    let saving =
+      let capture =
+        (Journal_capture.Test.step (Option.get (R.capture state))
+           (Replace_source "Saving with image")).next
+        |> fun capture ->
+        let saved, _ =
+          Journal_capture.admit_save capture
+            ~mutation_id:"74000000-0000-4000-9000-000000000001"
+            ~block_id:"74000000-0000-4000-a000-000000000002"
+            ~sibling_order:"a0"
+            ~calendar_generation:1L
+            ~creation_time:(creation_time 20)
+        in
+        saved
+      in
+      R.step state (Capture_admitted capture)
+    in
+    require
+      (R.step saving (Capture_attachment_edit (Journal_asset_import.staged_token a))
+       == saving)
+      "Saving Capture opened editor");
+  check "edit request clears with close, discard, reuse and account clear" (fun () ->
+    let state = own (fresh ()) [ a; b ] in
+    let requested =
+      R.step state (Capture_attachment_edit (Journal_asset_import.staged_token a))
+    in
+    require (Option.is_some (R.capture_edit_request requested)) "edit request missing";
+    let closed = R.step requested Capture_closed in
+    require
+      (R.capture_edit_request closed = None
+       && Journal_capture.pending_attachments (Option.get (R.capture closed))
+          = [ a; b ])
+      "closing Capture retained edit request or dropped pending attachments";
+    let reopened = R.step closed Capture_opened in
+    let requested2 =
+      R.step reopened (Capture_attachment_edit (Journal_asset_import.staged_token a))
+    in
+    require (Option.is_some (R.capture_edit_request requested2))
+      "reopened Capture did not accept a fresh edit request";
+    let discarded, plan = R.step_with_cleanup requested2 Capture_discarded in
+    expect [ a; b ] plan;
+    require
+      (R.capture_edit_request discarded = None && R.capture discarded = None)
+      "discarding Capture retained edit request";
+    let locked_capture =
+      Option.get (R.capture state)
+      |> fun capture -> (Journal_capture.Test.step capture Lock_for_retry).next
+      |> fun capture ->
+      (Journal_capture.Test.step capture (Fail "interrupted save")).next
+    in
+    let locked_requested = R.step requested (Capture_admitted locked_capture) in
+    let reused = R.step locked_requested Capture_reused in
+    require
+      (R.capture_edit_request reused = None
+       && Journal_capture.phase (Option.get (R.capture reused)) = Journal_capture.Editing)
+      "reusing interrupted capture retained edit request";
+    let requested3 =
+      R.step state (Capture_attachment_edit (Journal_asset_import.staged_token a))
+    in
+    let cleared = R.step requested3 Account_cleared in
+    require (R.capture_edit_request cleared = None) "account clear retained edit request");
+  check "retained graph and resident drafts keep live edited paths" (fun () ->
+    let graph id =
+      Logseq_db_types.Graph_types.Uuid.of_string
+        (Printf.sprintf "74000000-0000-4000-a000-%012d" id)
+      |> Result.get_ok
+    in
+    let reopened_state state =
+      let opened =
+        R.step
+          (R.step state (Graph_replaced { graph_id = Some (graph 1); generation = 1 }))
+          Capture_opened
+      in
+      own opened [ a ]
+    in
+    let first = reopened_state (fresh ()) in
+    let second_graph =
+      R.step first (Graph_replaced { graph_id = Some (graph 2); generation = 2 })
+    in
+    let second = own (R.step second_graph Capture_opened) [ b ] in
+    let requested =
+      R.step second (Capture_attachment_edit (Journal_asset_import.staged_token b))
+    in
+    let request = Option.get (R.capture_edit_request requested) in
+    let foreign_path =
+      staged_fixture ~source_identity:"photos:a" 90
+        (Journal_asset_import.staged_path a) "foreign.png"
+    in
+    let rejected, plan =
+      R.step_with_cleanup requested
+        (Capture_attachment_edited
+           { request_id = Some request.id
+           ; token = Journal_asset_import.staged_token b
+           ; staged = foreign_path
+           })
+    in
+    expect [] plan;
+    require
+      (R.capture_edit_request rejected = None
+       && Journal_capture.pending_attachments (Option.get (R.capture rejected))
+          = [ b ])
+      "rejected completion changed retained path or approval";
+    let resumed =
+      R.step first (Graph_focused { generation = 3; graph_id = graph 3 })
+    in
+    let resident_active = own (R.step resumed Capture_opened) [ b ] in
+    let requested =
+      R.step resident_active (Capture_attachment_edit (Journal_asset_import.staged_token b))
+    in
+    let request = Option.get (R.capture_edit_request requested) in
+    let foreign_resident =
+      staged_fixture ~source_identity:"photos:a" 91
+        (Journal_asset_import.staged_path a) "resident.png"
+    in
+    let rejected_resident, plan =
+      R.step_with_cleanup requested
+        (Capture_attachment_edited
+           { request_id = Some request.id
+           ; token = Journal_asset_import.staged_token b
+           ; staged = foreign_resident
+           })
+    in
+    expect [] plan;
+    require (R.capture_edit_request rejected_resident = None)
+      "resident draft path cleanup changed edit request");
+  check "editing stays available at the attachment limit" (fun () ->
+    let items =
+      List.init Journal_capture.attachment_limit (fun index ->
+        staged_fixture
+          ~source_identity:(Printf.sprintf "photos:limit-%d" index)
+          (300 + index)
+          (Printf.sprintf "/pure-fixture/limit-%d.png" index)
+          (Printf.sprintf "limit-%d.png" index))
+    in
+    let state = own (fresh ()) items in
+    let capture = Option.get (R.capture state) in
+    require (not (Journal_capture.can_attach capture))
+      "limit fixture did not fill attachment capacity";
+    let first = List.hd items in
+    let requested =
+      R.step state (Capture_attachment_edit (Journal_asset_import.staged_token first))
+    in
+    let request = Option.get (R.capture_edit_request requested) in
+    let edited =
+      staged_fixture ~file_type:"jpg"
+        ~source_identity:(Option.get (Journal_asset_import.staged_source_identity first))
+        399 "/pure-fixture/limit-0-edited.jpg" "limit-0.jpg"
+    in
+    let replaced, plan =
+      R.step_with_cleanup requested
+        (Capture_attachment_edited
+           { request_id = Some request.id
+           ; token = Journal_asset_import.staged_token first
+           ; staged = edited
+           })
+    in
+    expect [ first ] plan;
+    let pending =
+      Journal_capture.pending_attachments (Option.get (R.capture replaced))
+    in
+    require
+      (List.length pending = Journal_capture.attachment_limit
+       && List.hd pending = edited
+       && List.tl pending = List.tl items
+       && R.capture_edit_request replaced = None)
+      "edit at attachment limit changed capacity, order or fence");
+  if !failures <> [] then
+    fail "%d edit root cases failed: %s" (List.length !failures)
+      (String.concat "; "
+         (List.map (fun (name, error) -> name ^ ": " ^ error) !failures))
+;;
+let () = test_capture_image_edit_root_flow ()
+
+let test_edited_draft_recovery () =
+  let module S = Journal_platform.Draft_store in
+  let module F = Edited_draft_fixture in
+  let graph = "74000000-0000-4000-a000-000000000100" in
+  F.with_fixture ~user_id:"synthetic-edit-user" (fun fixture ->
+    let open F in
+    let old_path = write_staged fixture "original-a-png" "png" in
+    let b_path = write_staged fixture "original-b-jpg" "jpg" in
+    let c_path = write_staged fixture "original-c-png" "png" in
+    let old_a =
+      staged_fixture ~operation:"74000000-0000-4000-a000-000000000201"
+        ~source_identity:"photos:a" 201 old_path "photo-a.png"
+    in
+    let b =
+      staged_fixture ~operation:"74000000-0000-4000-a000-000000000202"
+        ~file_type:"jpg" ~source_identity:"camera:b" 202 b_path "camera-b.jpg"
+    in
+    let c =
+      staged_fixture ~operation:"74000000-0000-4000-a000-000000000205"
+        ~source_identity:"files:/private/secret/photo.png" 205 c_path "files-c.png"
+    in
+    let capture =
+      initial_capture ()
+      |> fun capture -> add capture old_a
+      |> fun capture -> add capture b
+      |> fun capture -> add capture c
+    in
+    let store = store fixture in
+    let draft = draft ~graph in
+    Result.get_ok (S.save store [ draft capture ]);
+    let account_dir = account_dir fixture in
+    let manifest = Filename.concat account_dir "state.json" in
+    let read_manifest () = read_file manifest in
+    let old_media = media_name old_a in
+    require (Sys.file_exists (Filename.concat account_dir old_media))
+      "first snapshot did not persist original media";
+    let edited_path = write_staged fixture "edited-a-jpeg" "jpg" in
+    let edited_a =
+      staged_fixture ~operation:"74000000-0000-4000-a000-000000000203"
+        ~file_type:"jpg" ~source_identity:"photos:a" 203 edited_path "photo-a.jpg"
+    in
+    let replaced = replace capture old_a edited_a in
+    Result.get_ok (S.save store [ draft replaced ]);
+    require (not (Sys.file_exists (Filename.concat account_dir old_media)))
+      "replacement snapshot did not sweep old media after publish";
+    let new_media = media_name edited_a in
+    require (Sys.file_exists (Filename.concat account_dir new_media))
+      "replacement snapshot did not persist fresh-token media";
+    let saved_manifest = read_manifest () in
+    let saved_json = Yojson.Safe.from_string saved_manifest in
+    let contains substring =
+      let len = String.length substring in
+      let rec loop index =
+        index + len <= String.length saved_manifest
+        && (String.sub saved_manifest index len = substring || loop (index + 1))
+      in
+      loop 0
+    in
+    require (contains "photos:a" && contains "camera:b")
+      "manifest lost photo/camera duplicate identity";
+    require (not (contains "files:/private/secret/photo.png"))
+      "manifest persisted a Files source URL";
+    List.iter
+      (fun path -> if Sys.file_exists path then Unix.unlink path)
+      [ old_path; b_path; c_path; edited_path ];
+    let load () = S.load (S.create ~directory:fixture.root ~binding:fixture.binding) in
+    let restored = Result.get_ok (load ()) |> List.hd in
+    let pending = Journal_capture.pending_attachments restored.capture in
+    require (List.length pending = 3) "restart lost an edited attachment";
+    let first = List.hd pending
+    and second = List.nth pending 1
+    and third = List.nth pending 2 in
+    let read_item item = read_file (Journal_asset_import.staged_path item) in
+    require
+      (read_item first = "edited-a-jpeg"
+       && read_item second = "original-b-jpg"
+       && read_item third = "original-c-png")
+      "restart did not recover edited and unrelated bytes in order";
+    require
+      (Journal_asset_import.staged_title first = "photo-a.jpg"
+       && Journal_asset_import.staged_type first = "jpg"
+       && Journal_asset_import.staged_title second = "camera-b.jpg"
+       && Journal_asset_import.staged_type second = "jpg"
+       && Journal_asset_import.staged_title third = "files-c.png"
+       && Journal_asset_import.staged_type third = "png")
+      "restart lost edited extension or unrelated metadata";
+    require
+      (Journal_asset_import.staged_source_identity first = Some "photos:a"
+       && Journal_asset_import.staged_source_identity second = Some "camera:b"
+       && Journal_asset_import.staged_source_identity third = None)
+      "restart lost only photo/camera duplicate identity";
+    require
+      (Journal_asset_import.staged_token first
+       <> Journal_asset_import.staged_token edited_a
+       && Journal_asset_import.staged_path first
+          <> Journal_asset_import.staged_path edited_a)
+      "restart reused edited execution identity";
+    let duplicate =
+      staged_fixture ~source_identity:"photos:a" 204
+        "/pure-fixture/duplicate-photo-a.png" "duplicate.png"
+    in
+    require
+      ((Journal_capture.Test.step restored.capture (Add_attachment duplicate)).next
+       == restored.capture)
+      "recovered edited image lost duplicate source prevention";
+    List.iter Journal_asset_import.discard_staged_file [ first; second; third ];
+    (* Legacy manifests without the optional identity table still load. *)
+    (match saved_json with
+     | `Assoc fields ->
+       let drafts =
+         match List.assoc "drafts" fields with
+         | `List drafts -> drafts
+         | _ -> fail "manifest drafts changed"
+       in
+       let legacy_drafts =
+         List.map
+           (function
+             | `Assoc draft ->
+               `Assoc (List.remove_assoc "source_identities" draft)
+             | _ -> fail "manifest draft shape changed")
+           drafts
+       in
+       let legacy =
+         `Assoc (("drafts", `List legacy_drafts)
+           :: List.remove_assoc "drafts" fields)
+       in
+       Out_channel.with_open_bin manifest
+         (fun channel -> output_string channel (Yojson.Safe.to_string legacy))
+     | _ -> fail "manifest shape changed");
+    let legacy = Result.get_ok (load ()) |> List.hd in
+    let legacy_pending = Journal_capture.pending_attachments legacy.capture in
+    require
+      (List.length legacy_pending = 3
+       && List.for_all
+            (fun item -> Journal_asset_import.staged_source_identity item = None)
+            legacy_pending
+       && read_item (List.hd legacy_pending) = "edited-a-jpeg")
+      "legacy draft manifest without identity table did not load";
+    List.iter Journal_asset_import.discard_staged_file legacy_pending)
+;;
+let () = test_edited_draft_recovery ()
+
+let test_edited_draft_writer_recovery () =
+  let module S = Journal_platform.Draft_store in
+  let module F = Edited_draft_fixture in
+  let graph = "75000000-0000-4000-a000-000000000100" in
+  F.with_fixture ~user_id:"synthetic-writer-user" (fun fixture ->
+    let open F in
+    let old_path = write_staged fixture "writer-old-png" "png" in
+    let new_path = write_staged fixture "writer-edited-jpg" "jpg" in
+    let old_item =
+      staged_fixture ~operation:"75000000-0000-4000-a000-000000000201"
+        ~source_identity:"photos:writer" 301 old_path "writer.png"
+    in
+    let new_item =
+      staged_fixture ~operation:"75000000-0000-4000-a000-000000000202"
+        ~file_type:"jpg" ~source_identity:"photos:writer" 302 new_path "writer.jpg"
+    in
+    let old_capture = add (initial_capture ()) old_item in
+    let replaced = replace old_capture old_item new_item in
+    let store = store fixture in
+    let draft = draft ~graph in
+    let writer = S.Writer.create store in
+    Result.get_ok
+      (S.Writer.enqueue writer (fun () -> [ draft old_capture ]));
+    Result.get_ok (S.Writer.flush writer);
+    let account_dir = account_dir fixture in
+    let old_media = media_name old_item in
+    require (Sys.file_exists (Filename.concat account_dir old_media))
+      "writer did not publish the original snapshot";
+    Result.get_ok (S.Writer.enqueue writer (fun () -> [ draft replaced ]));
+    Result.get_ok (S.Writer.flush writer);
+    Result.get_ok (S.Writer.close writer);
+    let new_media = media_name new_item in
+    require
+      (Sys.file_exists (Filename.concat account_dir new_media)
+       && not (Sys.file_exists (Filename.concat account_dir old_media)))
+      "active writer did not publish edited media and clean old media";
+    let restored = Result.get_ok (S.load store) |> List.hd in
+    let item =
+      Journal_capture.pending_attachments restored.capture |> List.hd
+    in
+    let bytes = read_file (Journal_asset_import.staged_path item) in
+    require (bytes = "writer-edited-jpg")
+      "active writer recovery did not preserve edited bytes";
+    Journal_asset_import.discard_staged_file item)
+;;
+let () = test_edited_draft_writer_recovery ()
+
+let test_edited_draft_save_rejection_preserves_original () =
+  let module S = Journal_platform.Draft_store in
+  let module F = Edited_draft_fixture in
+  let graph = "76000000-0000-4000-a000-000000000100" in
+  F.with_fixture ~user_id:"synthetic-reject-user" (fun fixture ->
+    let open F in
+    let original_bytes = "original-edited-source-bytes" in
+    let original_path = write_staged fixture original_bytes "png" in
+    let original =
+      staged_fixture ~operation:"76000000-0000-4000-a000-000000000201"
+        ~source_identity:"photos:reject" 401 original_path "reject.png"
+    in
+    let capture = add (initial_capture ()) original in
+    let store = store fixture in
+    let draft = draft ~graph in
+    Result.get_ok (S.save store [ draft capture ]);
+    let media_path = media_path fixture original in
+    let read_media () = read_file media_path in
+    require (Sys.file_exists media_path && read_media () = original_bytes)
+      "original draft snapshot was not persisted";
+    let same_original () =
+      match Result.get_ok (S.load store) with
+      | [ (restored : S.draft) ] ->
+        (match Journal_capture.pending_attachments restored.capture with
+         | [ item ] ->
+           Journal_asset_import.staged_title item
+             = Journal_asset_import.staged_title original
+           && Journal_asset_import.staged_source_identity item
+              = Journal_asset_import.staged_source_identity original
+           && read_file (Journal_asset_import.staged_path item) = original_bytes
+           && read_media () = original_bytes
+           && Sys.file_exists original_path
+         | [] | _ :: _ :: _ -> false)
+      | [] | _ :: _ :: _ -> false
+    in
+    let oversized_path =
+      sparse_staged fixture (Int64.of_int ((32 * 1024 * 1024) + 1)) "png"
+    in
+    let oversized =
+      staged_fixture ~operation:"76000000-0000-4000-a000-000000000202"
+        ~source_identity:"photos:reject" 402 oversized_path "reject.png"
+    in
+    let replaced = replace capture original oversized in
+    require (Result.is_error (S.save store [ draft replaced ]))
+      "edited output over 32 MiB was accepted into draft storage";
+    require (same_original ())
+      "rejected oversized edit lost the original bytes or snapshot";
+    let huge_items =
+      List.init 5 (fun index ->
+        let path = sparse_staged fixture (Int64.of_int (30 * 1024 * 1024)) "jpg" in
+        staged_fixture ~file_type:"jpg"
+          ~operation:(Printf.sprintf "76000000-0000-4000-a000-%012d" (500 + index))
+          ~source_identity:(Printf.sprintf "photos:huge-%d" index)
+          (410 + index) path (Printf.sprintf "huge-%d.jpg" index))
+    in
+    let huge_capture =
+      List.fold_left (fun capture item -> add capture item) (initial_capture ()) huge_items
+    in
+    require (Result.is_error (S.save store [ draft huge_capture ]))
+      "edited draft total over 128 MiB was accepted";
+    require (same_original ())
+      "rejected edited draft total lost the original snapshot")
+;;
+let () = test_edited_draft_save_rejection_preserves_original ()

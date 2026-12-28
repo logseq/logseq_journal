@@ -48,6 +48,7 @@ import UIKit
     let error: String?
     let request: Request?
     let pending: [PendingItem]?
+    let edit: JournalCaptureAttachment.EditRequest?
   }
 
   @Observable final class Selection {
@@ -134,6 +135,7 @@ import UIKit
     }
 
     private var request: Request? { properties?.request }
+    private var edit: JournalCaptureAttachment.EditRequest? { properties?.edit }
 
     private func emit(_ event: Event) -> Bool {
       guard let data = try? JSONEncoder().encode(event) else { return false }
@@ -349,9 +351,104 @@ import UIKit
         importTask?.cancel()
         selection.release()
       }
+      .modifier(CaptureImageEditorHost(context: context, request: edit))
       .alert("Unable to import file", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
         Button("OK", role: .cancel) { error = nil }
       } message: { Text(error ?? "") }
     }
   }
+}
+
+/// Private host for the full-screen Capture image editor. It rides on the
+/// existing attachment import component and uses a separate edit prop so the
+/// picker request, armed state and enabled flag keep their original behavior,
+/// including editing while the pending strip is at its attachment limit.
+@MainActor
+private struct CaptureImageEditorHost: ViewModifier {
+  let context: LUIAppleExtensionViewContext
+  let request: JournalCaptureAttachment.EditRequest?
+  @State private var presented: JournalCaptureAttachment.EditRequest?
+  @State private var lastRequest = 0
+
+  private func emit(_ event: JournalAssetImport.Event) -> Bool {
+    guard let data = try? JSONEncoder().encode(event) else { return false }
+    return JournalExtensions.emit(context: context, payload: data)
+  }
+
+  private var currentEdit: JournalCaptureAttachment.EditRequest? {
+    JournalExtensions.decode(JournalAssetImport.Properties.self, context: context)?.edit
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .onChange(of: request, initial: true) { _, request in
+        guard let request else {
+          lastRequest = 0
+          if presented != nil { presented = nil }
+          return
+        }
+        guard request.id != lastRequest else { return }
+        lastRequest = request.id
+        #if os(iOS)
+        if context.isUserInteractionEnabled {
+          presented = request
+        }
+        #endif
+      }
+      #if os(iOS)
+      .fullScreenCover(item: $presented) { request in
+        JournalCaptureImageEditor(
+          url: URL(fileURLWithPath: request.path),
+          onCancel: {
+            _ = emit(JournalCaptureAttachment.dismissedEvent(for: request))
+            presented = nil
+          },
+          onSave: { data, ext in
+            await save(data: data, ext: ext, request: request)
+          }
+        )
+        .interactiveDismissDisabled(true)
+      }
+      #endif
+  }
+
+  #if os(iOS)
+  private func save(
+    data: Data, ext rawExt: String, request: JournalCaptureAttachment.EditRequest
+  ) async -> String? {
+    // The editor may have outlived its pending item, capture lock or owner.
+    guard currentEdit == request, context.isUserInteractionEnabled else {
+      return "This image is no longer available to edit."
+    }
+    let destination: URL
+    switch await JournalAssetStaging.shared.writeEdited(data, ext: rawExt) {
+    case .success(let url):
+      destination = url
+    case .failure(let reason):
+      switch reason.category {
+      case .unsupported:
+        return data.isEmpty
+          ? "The edited image could not be saved."
+          : "This image could not be saved in a supported format."
+      case .noSpace where data.count > JournalAssetStaging.maximumEditedBytes:
+        return "The edited image is too large to keep in this draft."
+      default:
+        return "The edited image could not be saved. Try again."
+      }
+    }
+    let ext = JournalAssetStaging.imageExtension(rawExt) ?? ""
+    guard currentEdit == request, context.isUserInteractionEnabled else {
+      JournalAssetStaging.discard(destination)
+      return "This image is no longer available to edit."
+    }
+    let pick = JournalCaptureAttachment.editedPick(
+      for: request, path: destination.path(percentEncoded: false), ext: ext)
+    guard emit(JournalCaptureAttachment.editedEvent(for: request, pick: pick)) else {
+      JournalAssetStaging.discard(destination)
+      return "The edited image could not be saved. Try again."
+    }
+    presented = nil
+    return nil
+  }
+  #endif
 }

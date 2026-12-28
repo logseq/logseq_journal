@@ -16,6 +16,7 @@ type props =
   ; bots : (bot_page Rrbvec.t, string) result option
   ; retry : bool
   ; reuse_draft : bool
+  ; image_editing : bool
   }
 
 type action =
@@ -29,6 +30,7 @@ type action =
   | Reload_bots
   | Attach of Journal_asset_import.source
   | Remove_attachment of string
+  | Edit_attachment of string
 
 let scope = function Capture -> "journal-capture" | Append -> "journal-append"
 let title = function Capture -> "New journal entry" | Append -> "Append a block"
@@ -44,7 +46,80 @@ let can_submit ~capture ~saving ~enabled =
   && Journal_capture.can_save capture
 ;;
 
-let content { kind; capture; saving; enabled; error; assets; bots; retry; reuse_draft } ~on_action =
+let editable_image_card ~key ~path ~title ~on_edit ~on_remove =
+  let module L = Lui_elements in
+  let name = if String.trim title = "" then "Attachment" else title in
+  (* The aspect-fit image is decorative and never pressable: aspect-fill
+     overflowed its clipped 120pt card and intercepted the adjacent card's
+     remove control. A bounded 120pt native button over the image owns the
+     Edit action, with the 44pt remove target later in overlay order above
+     it. Locked cards use the shared LUI composer_attachment read-only preview
+     with disabled remove instead. *)
+  L.column
+    ~key
+    ~width:120
+    ~gap:0
+    ~accessibility_identifier:("composer-attachment:" ^ key)
+    [ L.overlay
+        ~width:120
+        ~height:120
+        ~corner_radius:20
+        ~background:"secondary"
+        [ L.file_image
+            ~path
+            ~max_pixel_size:384
+            ~fit:`fit
+            ~width:120
+            ~height:120
+            ~corner_radius:20
+            []
+        ; L.button
+            ~text:"Edit"
+            ~foreground:"transparent"
+            ~width:120
+            ~height:120
+            ~variant:`ghost
+            ~background:"transparent"
+            ~label:("Edit " ^ name)
+            ~accessibility_identifier:("composer-attachment-edit:" ^ key)
+            ~on_press:(fun _ -> on_edit ())
+            []
+        ; L.align
+            `top_trailing
+            (L.overlay
+               ~width:44
+               ~height:44
+               [ L.column
+                   ~width:44
+                   ~height:44
+                   ~main:`center
+                   ~cross:`center
+                   [ L.box
+                       ~width:28
+                       ~height:28
+                       ~background:"#00000066"
+                       ~corner_radius:14
+                       []
+                   ]
+               ; L.icon_button
+                   ~icon:`x
+                   ~size:`sm
+                   ~width:44
+                   ~height:44
+                   ~variant:`ghost
+                   ~background:"transparent"
+                   ~foreground:"white"
+                   ~disabled:false
+                   ~label:("Remove " ^ name)
+                   ~accessibility_identifier:("composer-attachment-remove:" ^ key)
+                   ~on_press:(fun _ -> on_remove ())
+                   []
+               ])
+        ]
+    ]
+;;
+
+let content { kind; capture; saving; enabled; error; assets; bots; retry; reuse_draft; image_editing } ~on_action =
   let scope = scope kind in
   let title = title kind in
   let ignored = Ui.Event.Handler.create (fun _ -> ()) in
@@ -107,19 +182,36 @@ let content { kind; capture; saving; enabled; error; assets; bots; retry; reuse_
               ~gap:8
               (List.map
                  (fun staged ->
-                    Lui_element_combine.composer_attachment
-                      ~disabled:((not enabled) || saving || Journal_capture.retry_identity_locked capture)
-                      ~key:(Journal_asset_import.staged_token staged)
-                      ~path:(Journal_asset_import.staged_path staged)
-                      ~title:(Journal_asset_import.staged_title staged)
-                      ~file_type:(Journal_asset_import.staged_type staged)
-                      ~on_remove:(fun _ ->
-                        match assets with
-                        | None -> ()
-                        | Some _ when enabled && not saving && not(Journal_capture.retry_identity_locked capture) ->
-                          on_action (Remove_attachment (Journal_asset_import.staged_token staged))
-                        | Some _ -> ())
-                      ())
+                    let key = Journal_asset_import.staged_token staged in
+                    let disabled =
+                      (not enabled) || saving || Journal_capture.retry_identity_locked capture
+                    in
+                    let on_remove () =
+                      if Option.is_some assets && not disabled then
+                        on_action (Remove_attachment key)
+                    in
+                    if
+                      (not disabled)
+                      && image_editing && kind = Capture
+                      && Journal_asset_import.staged_editable_image staged
+                    then
+                      editable_image_card
+                        ~key
+                        ~path:(Journal_asset_import.staged_path staged)
+                        ~title:(Journal_asset_import.staged_title staged)
+                        ~on_edit:(fun () ->
+                          if Option.is_some assets then
+                            on_action (Edit_attachment key))
+                        ~on_remove
+                    else
+                      Lui_element_combine.composer_attachment
+                        ~disabled
+                        ~key
+                        ~path:(Journal_asset_import.staged_path staged)
+                        ~title:(Journal_asset_import.staged_title staged)
+                        ~file_type:(Journal_asset_import.staged_type staged)
+                        ~on_remove:(fun _ -> on_remove ())
+                        ())
                  pending)))
   in
   let selected_bot = Journal_capture.bot_page capture in
