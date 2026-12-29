@@ -15,7 +15,8 @@ let initial = { observed = "No action"; expanded = true }
 
 let reducer model = function
   | Observe value -> { model with observed = value }
-  | Expand value -> { model with expanded = value }
+  | Expand value ->
+    { observed = "expanded:parent:" ^ string_of_bool value; expanded = value }
 ;;
 
 let outline_list ~expanded send : Lui_elements.t =
@@ -44,11 +45,15 @@ let outline_list ~expanded send : Lui_elements.t =
 ;;
 
 let view _context model_source send =
-  let model = sample model_source in
   column
     ~gap:16
-    [ text ~value:("Observed: " ^ model.observed) []
-    ; outline_list ~expanded:model.expanded send
+    [ text
+        ~value_signal:(map (fun (model : model) -> "Observed: " ^ model.observed) model_source)
+        []
+    ; dyn
+        ~equal:(fun (left : model) (right : model) -> left.expanded = right.expanded)
+        (fun model -> outline_list ~expanded:model.expanded send)
+        model_source
     ]
 ;;
 
@@ -74,8 +79,10 @@ let app () =
 let init platform_code host_code _payload =
   latest_patch := "";
   let value =
-    Lui_app.create
+    Lui_app.create_with_extensions
+      ~virtual_rows:(Lui_native_bridge.virtual_rows_supported host_code)
       (backend (Lui_native_bridge.profile platform_code host_code))
+      Journal_lui_native.registry
       initial
       reducer
       view
@@ -93,7 +100,29 @@ let dispatch event =
   !latest_patch
 ;;
 
-let extension_event _node _name _payload = ""
+let extension_event node name payload =
+  latest_patch := "";
+  match !current_app with
+  | None -> ""
+  | Some value ->
+    let runtime = Lui_app.runtime value in
+    (match Lui_runtime.extension_identifier runtime node with
+     | None -> ""
+     | Some identifier ->
+       (match Lui_json.parse_values payload with
+        | exception Lui_json.Parse_error _ -> ""
+        | values ->
+          (match Lui_extension.schema runtime.runtime_extension_registry identifier with
+           | Some schema
+             when String.equal identifier schema.Lui_extension.extension_identifier
+                  && Lui_extension.event_payload_supported schema name values ->
+             ignore
+               (Lui_app.dispatch_event value
+                  (Lui_protocol.ExtensionEvent (node, identifier, name, values)));
+             ignore (Lui_app.flush value);
+             !latest_patch
+           | Some _ | None -> "")))
+;;
 
 let pump () =
   latest_patch := "";
