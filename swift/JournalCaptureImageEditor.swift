@@ -44,6 +44,7 @@ struct JournalCaptureImageEditor: View {
 
   // MARK: - State
 
+  @ScaledMetric(relativeTo: .body) private var primaryActionTextWidth: CGFloat = 44
   @State private var loadState: LoadState = .loading
   @State private var document = EditorState()
   @State private var undoStack: [EditorState] = []
@@ -150,41 +151,63 @@ struct JournalCaptureImageEditor: View {
   // MARK: - Top bar
 
   private var topBar: some View {
-    ZStack {
-      if isEditing, case .loaded = loadState {
-        Text("Edit Image")
-          .font(.headline)
-          .foregroundStyle(.primary)
-          .accessibilityAddTraits(.isHeader)
+    topBarControls
+      .padding(.horizontal, 12)
+      .frame(minHeight: 52)
+      .background(.ultraThinMaterial)
+      .alert("Save Reduced Resolution?", isPresented: $confirmReducedResolution) {
+        Button("Cancel", role: .cancel) {}
+        Button("Save Anyway") { saveEdits() }
+      } message: {
+        Text(loadedImage.map(reducedResolutionAlertMessage) ?? "")
       }
+  }
+
+  @ViewBuilder private var topBarControls: some View {
+    if isEditing, case .loaded = loadState {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) {
+          leadingTopControl
+            .frame(maxWidth: .infinity, alignment: .leading)
+          Text("Edit Image")
+            .font(.headline)
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityAddTraits(.isHeader)
+          trailingTopControl
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        HStack(spacing: 8) {
+          leadingTopControl
+          Spacer(minLength: 8)
+          trailingTopControl
+        }
+      }
+    } else {
       HStack(spacing: 8) {
         leadingTopControl
         Spacer(minLength: 8)
         trailingTopControl
       }
     }
-    .padding(.horizontal, 12)
-    .frame(minHeight: 52)
-    .background(.ultraThinMaterial)
-    .alert("Save Reduced Resolution?", isPresented: $confirmReducedResolution) {
-      Button("Cancel", role: .cancel) {}
-      Button("Save Anyway") { saveEdits() }
-    } message: {
-      Text(loadedImage.map(reducedResolutionAlertMessage) ?? "")
-    }
   }
 
   @ViewBuilder private var leadingTopControl: some View {
     if isEditing, case .loaded = loadState {
-      Button("Cancel") { cancelEditing() }
-        .font(.body.weight(.medium))
-        .foregroundStyle(.primary)
-        .frame(minWidth: 44, minHeight: 44)
-        .buttonStyle(.plain)
-        .disabled(!interactionEnabled)
-        .opacity(interactionEnabled ? 1 : 0.4)
-        .accessibilityLabel("Cancel")
-        .accessibilityIdentifier("journal-capture-editor-cancel")
+      Button { cancelEditing() } label: {
+        Text("Cancel")
+          .font(.body.weight(.medium))
+          .foregroundStyle(.primary)
+          .lineLimit(1)
+          .minimumScaleFactor(0.5)
+          .frame(minWidth: 44, minHeight: 44)
+      }
+      .buttonStyle(.plain)
+      .disabled(!interactionEnabled)
+      .opacity(interactionEnabled ? 1 : 0.4)
+      .accessibilityLabel("Cancel")
+      .accessibilityIdentifier("journal-capture-editor-cancel")
     } else {
       Button { cancelEditing() } label: {
         Image(systemName: "xmark")
@@ -220,32 +243,42 @@ struct JournalCaptureImageEditor: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Saving edited image")
       } else {
-        Button("Done") { finishEditing() }
-          .font(.body.weight(.semibold))
-          .frame(minHeight: 44)
-          .buttonStyle(.borderedProminent)
-          .controlSize(.regular)
-          .accessibilityLabel("Done")
-          .accessibilityIdentifier("journal-capture-editor-done")
+        primaryTopButton(editing: true) { finishEditing() }
       }
     } else {
-      Button { beginEditing() } label: {
-        Label("Edit", systemImage: "pencil")
-          .font(.body.weight(.semibold))
-          .padding(.horizontal, 4)
-          .frame(minHeight: 44)
-      }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.regular)
-      .disabled(loadedImage == nil || loadedImage?.isMultiFrame == true || !interactionEnabled)
-      .accessibilityLabel("Edit")
-      .accessibilityHint(
-        loadedImage?.isMultiFrame == true
-          ? "Editing is unavailable for animated or multi-page images."
-          : "Opens editing controls."
-      )
-      .accessibilityIdentifier("journal-capture-editor-edit")
+      let editUnavailable =
+        loadedImage == nil || loadedImage?.isMultiFrame == true || !interactionEnabled
+      primaryTopButton(editing: false) { beginEditing() }
+        .disabled(editUnavailable)
+        .opacity(editUnavailable ? 0.4 : 1)
+        .accessibilityHint(
+          loadedImage?.isMultiFrame == true
+            ? "Editing is unavailable for animated or multi-page images."
+            : "Opens editing controls."
+        )
     }
+  }
+
+  /// One blue capsule for Edit and Done; both reserve the same text width.
+  private func primaryTopButton(editing: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(editing ? "Done" : "Edit")
+        .font(.body.weight(.semibold))
+        .foregroundStyle(.white)
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
+        .frame(width: primaryActionTextWidth)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .frame(minWidth: 76, minHeight: 44)
+        .background(Color.accentColor, in: Capsule())
+        .contentShape(Capsule())
+        .fixedSize(horizontal: true, vertical: false)
+    }
+    .buttonStyle(.plain)
+    .layoutPriority(1)
+    .accessibilityLabel(editing ? Text("Done") : Text("Edit"))
+    .accessibilityIdentifier(editing ? "journal-capture-editor-done" : "journal-capture-editor-edit")
   }
 
   // MARK: - Content
