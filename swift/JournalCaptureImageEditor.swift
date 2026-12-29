@@ -258,6 +258,7 @@ struct JournalCaptureImageEditor: View {
           .lineLimit(1)
           .minimumScaleFactor(0.5)
           .frame(minWidth: 44, minHeight: 44)
+          .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .disabled(!interactionEnabled)
