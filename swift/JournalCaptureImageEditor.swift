@@ -398,77 +398,114 @@ struct JournalCaptureImageEditor: View {
   // MARK: - Bottom controls
 
   private var bottomControls: some View {
-    VStack(spacing: 8) {
-      // All editing actions stay visible in one row of native symbols on
-      // compact iPhones; no horizontal scrolling hides a tool.
-      HStack(spacing: 4) {
-        toolButton(
-          .move,
-          systemImage: "arrow.up.and.down.and.arrow.left.and.right",
-          accessibilityLabel: "Move and zoom image",
-          identifier: "journal-capture-editor-move"
-        )
-        toolButton(
-          .draw,
-          systemImage: "pencil.tip",
-          accessibilityLabel: "Draw with finger",
-          identifier: "journal-capture-editor-draw"
-        )
-        symbolButton(
-          systemImage: "textformat",
-          accessibilityLabel: "Add text",
-          identifier: "journal-capture-editor-text"
-        ) {
-          dragSession = nil
-          textDraft = ""
-          showingTextEntry = true
+    // Wide layouts keep tools and palette side by side so the canvas gets the
+    // height back. Narrow layouts stack them as before, with named tools when
+    // the labels fit and the compact symbol row when they cannot.
+    ViewThatFits(in: .horizontal) {
+      sideBySideTools(labeled: true)
+      sideBySideTools(labeled: false)
+      VStack(spacing: 8) {
+        ViewThatFits(in: .horizontal) {
+          editingTools(labeled: true)
+          editingTools(labeled: false)
         }
-        symbolButton(
-          systemImage: "rotate.right",
-          accessibilityLabel: "Rotate 90 degrees clockwise",
-          identifier: "journal-capture-editor-rotate"
-        ) {
-          rotateClockwise()
-        }
-        symbolButton(
-          systemImage: "text.viewfinder",
-          accessibilityLabel: "Recognize text",
-          identifier: "journal-capture-editor-recognize"
-        ) {
-          startRecognition()
-        }
-        symbolButton(
-          systemImage: "arrow.uturn.backward",
-          accessibilityLabel: "Undo",
-          identifier: "journal-capture-editor-undo",
-          disabled: undoStack.isEmpty
-        ) {
-          performUndo()
-        }
+        colorPalette
       }
-      .padding(.horizontal, 8)
-      .padding(.vertical, 2)
-      HStack(spacing: 0) {
-        ForEach(InkColor.allCases, id: \.self) { color in
-          colorSwatch(color)
-        }
-      }
-      .padding(.horizontal, 8)
     }
     .padding(.vertical, 8)
+    .frame(maxWidth: .infinity)
     .background(.ultraThinMaterial)
     .disabled(!interactionEnabled)
     .opacity(interactionEnabled ? 1 : 0.55)
   }
 
+  private func sideBySideTools(labeled: Bool) -> some View {
+    HStack(alignment: .center, spacing: 12) {
+      editingTools(labeled: labeled)
+        .frame(maxWidth: .infinity)
+      colorPalette
+        .frame(maxWidth: .infinity)
+    }
+  }
+
+  private var colorPalette: some View {
+    HStack(spacing: 0) {
+      ForEach(InkColor.allCases, id: \.self) { color in
+        colorSwatch(color)
+      }
+    }
+    .padding(.horizontal, 8)
+  }
+
+  /// All editing actions stay visible; no horizontal scrolling hides a tool.
+  /// Labels sit beneath their symbols and drop to the compact row when the
+  /// current Dynamic Type size cannot fit them.
+  @ViewBuilder private func editingTools(labeled: Bool) -> some View {
+    HStack(spacing: 4) {
+      toolButton(
+        .move,
+        systemImage: "arrow.up.and.down.and.arrow.left.and.right",
+        title: labeled ? "Move" : nil,
+        accessibilityLabel: "Move and zoom image",
+        identifier: "journal-capture-editor-move"
+      )
+      toolButton(
+        .draw,
+        systemImage: "pencil.tip",
+        title: labeled ? "Draw" : nil,
+        accessibilityLabel: "Draw with finger",
+        identifier: "journal-capture-editor-draw"
+      )
+      symbolButton(
+        systemImage: "textformat",
+        title: labeled ? "Text" : nil,
+        accessibilityLabel: "Add text",
+        identifier: "journal-capture-editor-text"
+      ) {
+        dragSession = nil
+        textDraft = ""
+        showingTextEntry = true
+      }
+      symbolButton(
+        systemImage: "rotate.right",
+        title: labeled ? "Rotate" : nil,
+        accessibilityLabel: "Rotate 90 degrees clockwise",
+        identifier: "journal-capture-editor-rotate"
+      ) {
+        rotateClockwise()
+      }
+      symbolButton(
+        systemImage: "text.viewfinder",
+        title: labeled ? "Scan" : nil,
+        accessibilityLabel: "Recognize text",
+        identifier: "journal-capture-editor-recognize"
+      ) {
+        startRecognition()
+      }
+      symbolButton(
+        systemImage: "arrow.uturn.backward",
+        title: labeled ? "Undo" : nil,
+        accessibilityLabel: "Undo",
+        identifier: "journal-capture-editor-undo",
+        disabled: undoStack.isEmpty
+      ) {
+        performUndo()
+      }
+    }
+    .padding(.horizontal, 8)
+    .padding(.vertical, 2)
+  }
+
   private func toolButton(
     _ tool: EditTool,
     systemImage: String,
+    title: String?,
     accessibilityLabel: String,
     identifier: String
   ) -> some View {
     symbolButton(
       systemImage: systemImage,
+      title: title,
       accessibilityLabel: accessibilityLabel,
       identifier: identifier,
       selected: activeTool == tool
@@ -479,6 +516,7 @@ struct JournalCaptureImageEditor: View {
 
   private func symbolButton(
     systemImage: String,
+    title: String? = nil,
     accessibilityLabel: String,
     identifier: String,
     selected: Bool? = nil,
@@ -488,13 +526,25 @@ struct JournalCaptureImageEditor: View {
     let active: Bool = selected == true
     let blocked: Bool = disabled || !interactionEnabled
     let tint: Color = blocked
-      ? Color.white.opacity(0.28)
+      ? Color.white.opacity(0.34)
       : (active ? Color.white : Color.primary)
-    let fill: Color = active ? Color.accentColor : Color.white.opacity(0.10)
-    let stroke: Color = active
-      ? Color.white.opacity(0.5)
-      : Color.white.opacity(0.14)
-    let strokeWidth: CGFloat = active ? 1.5 : 1
+    let fill: Color
+    let stroke: Color
+    let strokeWidth: CGFloat
+    if active {
+      // A deeper blue keeps the white caption and symbol above 6:1 contrast.
+      fill = Color(.sRGB, red: 0, green: 0.35, blue: 0.76, opacity: 1)
+      stroke = Color.white.opacity(0.42)
+      strokeWidth = 1.5
+    } else if blocked {
+      fill = Color.white.opacity(0.04)
+      stroke = Color.white.opacity(0.08)
+      strokeWidth = 1
+    } else {
+      fill = Color.white.opacity(0.08)
+      stroke = Color.white.opacity(0.12)
+      strokeWidth = 1
+    }
     let selectionValue: String
     if let selected {
       selectionValue = selected ? "Selected" : "Not selected"
@@ -502,11 +552,22 @@ struct JournalCaptureImageEditor: View {
       selectionValue = ""
     }
     let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-    let icon = Image(systemName: systemImage)
-      .font(.system(size: 19, weight: .semibold))
-      .frame(width: 44, height: 44)
-      .contentShape(Rectangle())
-    let control = Button(action: action) { icon }
+    let maxWidth: CGFloat? = title == nil ? nil : .infinity
+    let content = VStack(spacing: 1) {
+      Image(systemName: systemImage)
+        .font(.system(size: 18, weight: .semibold))
+        .frame(height: 22)
+      if let title {
+        Text(title)
+          .font(.caption.weight(.semibold))
+          .lineLimit(1)
+          .fixedSize(horizontal: true, vertical: false)
+      }
+    }
+    .padding(.horizontal, title == nil ? 0 : 4)
+    .frame(minWidth: 44, maxWidth: maxWidth, minHeight: 44)
+    .contentShape(shape)
+    let control = Button(action: action) { content }
       .buttonStyle(.plain)
       .foregroundStyle(tint)
       .background(shape.fill(fill))
@@ -517,6 +578,7 @@ struct JournalCaptureImageEditor: View {
       .accessibilityValue(Text(verbatim: selectionValue))
       .accessibilityAddTraits(active ? .isSelected : [])
       .accessibilityIdentifier(identifier)
+      .frame(maxWidth: .infinity)
   }
 
   private func colorSwatch(_ color: InkColor) -> some View {
@@ -546,6 +608,7 @@ struct JournalCaptureImageEditor: View {
         }
       }
       .frame(width: 44, height: 44)
+      .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
