@@ -122,8 +122,23 @@ struct JournalCaptureImageEditor: View {
     ) == nil
   }
 
+  /// True when a new label draft would extend past the displayed image at the
+  /// minimum readable label size. Add stays disabled so a first label is never
+  /// silently clipped, and `addText` repeats the same fit check before mutating.
+  private var isTextAddDraftUnfit: Bool {
+    guard textEditTargetID == nil,
+          let loaded = loadedImage,
+          !trimmedTextDraft.isEmpty else { return false }
+    let display = EditorGeometry.displayedSize(
+      baseSize: loaded.pixelSize,
+      quarterTurns: document.quarterTurns
+    )
+    return fittedNewText(trimmedTextDraft, display: display) == nil
+  }
+
   private static let addTextGuidance =
-    "Enter the text to place on the image. In Move, drag a label to reposition it or tap it to edit."
+    "Enter text. In Move, drag to reposition or tap to edit. "
+    + "Add is unavailable while the text is blank or too long to fit on the image."
   private static let editTextGuidance =
     "Change this label's text, or delete it. Other marks are kept. "
     + "Save is unavailable while the text is blank or too long to fit on the image."
@@ -448,8 +463,8 @@ struct JournalCaptureImageEditor: View {
         Button("Save") { saveTextEdit(targetID, draft: textDraft) }
           .disabled(trimmedTextDraft.isEmpty || isTextEditDraftUnfit)
       } else {
-        Button("Add") { addText(textDraft) }
-          .disabled(trimmedTextDraft.isEmpty)
+        Button("Add") { addText(textDraft, size: size) }
+          .disabled(trimmedTextDraft.isEmpty || isTextAddDraftUnfit)
       }
     } message: {
       Text(textEntryGuidance)
@@ -869,7 +884,7 @@ struct JournalCaptureImageEditor: View {
     textEntryGuidance = ""
   }
 
-  private func addText(_ raw: String) {
+  private func addText(_ raw: String, size: CGSize) {
     clearTextEntry()
     guard let loaded = loadedImage, interactionEnabled else { return }
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -878,10 +893,11 @@ struct JournalCaptureImageEditor: View {
       baseSize: loaded.pixelSize,
       quarterTurns: document.quarterTurns
     )
-    let fontSize = fittedFontSize(defaultFontSize(for: display), for: text, display: display)
-    let metrics = AnnotationFont.metrics(for: text, fontSize: fontSize)
-    let step = max(metrics.height * 1.2, fontSize * 1.15)
-    let center = placementCenter(for: metrics, display: display, step: step)
+    guard let fit = fittedNewText(text, display: display) else { return }
+    let step = max(fit.metrics.height * 1.2, fit.fontSize * 1.15)
+    let visible = visibleDocumentRect(loaded: loaded, size: size, display: display)
+    let center = placementCenter(for: fit.metrics, display: display, visibleRect: visible, step: step)
+    revealNewText(center, metrics: fit.metrics, visibleRect: visible, loaded: loaded, size: size)
     pushUndo()
     dragSession = nil
     document.texts.append(
@@ -890,7 +906,7 @@ struct JournalCaptureImageEditor: View {
         string: text,
         center: center,
         color: selectedColor,
-        fontSize: fontSize,
+        fontSize: fit.fontSize,
         rotation: 0
       )
     )
@@ -898,27 +914,29 @@ struct JournalCaptureImageEditor: View {
     pinchStartZoom = nil
   }
 
-  /// Keeps a label's preferred size unless its line would exceed the same
-  /// 90 percent display-width budget used when new text is added.
-  private func fittedFontSize(_ preferred: CGFloat, for text: String, display: CGSize) -> CGFloat {
-    let maxWidth = display.width * 0.9
-    let width = AnnotationFont.metrics(for: text, fontSize: preferred).width
-    guard width > maxWidth, maxWidth > 0, width > 0 else { return preferred }
-    return max(12, preferred * maxWidth / width)
+  /// Fits new text at the default size for the displayed image. Both the Add
+  /// button and `addText` use this single validation path.
+  private func fittedNewText(
+    _ text: String,
+    display: CGSize
+  ) -> (fontSize: CGFloat, metrics: TextMetrics, extentX: CGFloat, extentY: CGFloat)? {
+    fittedTextSize(
+      text,
+      preferredSize: defaultFontSize(for: display),
+      rotation: 0,
+      display: display
+    )
   }
 
-  /// Fits replacement text inside the displayed image along the label's
-  /// actual rotation axis. A line over the 90 percent budget shrinks no lower
-  /// than 12 points; nil means even that size would extend past the image.
-  /// Text that already fits keeps its preferred size, and an offset center
-  /// shifts only as far as needed to keep the rotated bounds on the image.
-  private func fittedText(
+  /// Measures text along its rotation axis inside the displayed image. A line
+  /// over the 90 percent budget shrinks no lower than 12 points; nil means
+  /// even that size would extend past the image. Add and Edit share this rule.
+  private func fittedTextSize(
     _ text: String,
     preferredSize: CGFloat,
     rotation: CGFloat,
-    center: CGPoint,
     display: CGSize
-  ) -> (fontSize: CGFloat, center: CGPoint)? {
+  ) -> (fontSize: CGFloat, metrics: TextMetrics, extentX: CGFloat, extentY: CGFloat)? {
     let cosAngle = abs(cos(rotation))
     let sinAngle = abs(sin(rotation))
     let runsVertically = sinAngle > cosAngle
@@ -933,12 +951,32 @@ struct JournalCaptureImageEditor: View {
     let extentX = cosAngle * metrics.width + sinAngle * metrics.height
     let extentY = sinAngle * metrics.width + cosAngle * metrics.height
     guard extentX <= display.width, extentY <= display.height else { return nil }
-    let minX = extentX / 2
-    let maxX = display.width - extentX / 2
-    let minY = extentY / 2
-    let maxY = display.height - extentY / 2
+    return (fontSize, metrics, extentX, extentY)
+  }
+
+  /// Fits replacement text inside the displayed image along the label's
+  /// actual rotation axis. Text that already fits keeps its preferred size,
+  /// and an offset center shifts only as far as needed to keep the rotated
+  /// bounds on the image.
+  private func fittedText(
+    _ text: String,
+    preferredSize: CGFloat,
+    rotation: CGFloat,
+    center: CGPoint,
+    display: CGSize
+  ) -> (fontSize: CGFloat, center: CGPoint)? {
+    guard let fit = fittedTextSize(
+      text,
+      preferredSize: preferredSize,
+      rotation: rotation,
+      display: display
+    ) else { return nil }
+    let minX = fit.extentX / 2
+    let maxX = display.width - fit.extentX / 2
+    let minY = fit.extentY / 2
+    let maxY = display.height - fit.extentY / 2
     return (
-      fontSize,
+      fit.fontSize,
       CGPoint(
         x: min(max(center.x, minX), maxX),
         y: min(max(center.y, minY), maxY)
@@ -993,22 +1031,92 @@ struct JournalCaptureImageEditor: View {
     return min(512, max(24, (shortSide * 0.09).rounded()))
   }
 
-  private func placementCenter(for metrics: TextMetrics, display: CGSize, step: CGFloat) -> CGPoint {
-    let x = display.width / 2
-    let margin = metrics.height / 2 + 6
+  /// The part of the displayed image currently visible in the canvas view,
+  /// in display pixel coordinates. At 100 percent it is the whole image.
+  private func visibleDocumentRect(loaded: LoadedImage, size: CGSize, display: CGSize) -> CGRect {
+    let document = CGRect(origin: .zero, size: display)
+    guard let geometry = makeGeometry(loaded: loaded, size: size) else { return document }
+    let topLeft = geometry.pixelPoint(from: .zero)
+    let bottomRight = geometry.pixelPoint(from: CGPoint(x: size.width, y: size.height))
+    let viewport = CGRect(
+      x: min(topLeft.x, bottomRight.x),
+      y: min(topLeft.y, bottomRight.y),
+      width: abs(bottomRight.x - topLeft.x),
+      height: abs(bottomRight.y - topLeft.y)
+    )
+    let visible = viewport.intersection(document)
+    return visible.isNull || visible.isEmpty ? document : visible
+  }
+
+  /// Starts a new label at the center of the visible image, then steps in
+  /// document space with the original spacing around existing labels. Only
+  /// the document bounds clamp the candidate so tight viewports do not stack
+  /// labels on their edges; `revealNewText` pans minimally afterward.
+  private func placementCenter(
+    for metrics: TextMetrics,
+    display: CGSize,
+    visibleRect: CGRect,
+    step: CGFloat
+  ) -> CGPoint {
+    let halfWidth = metrics.width / 2
+    let x = min(max(visibleRect.midX, halfWidth), display.width - halfWidth)
+    let halfHeight = metrics.height / 2
+    let margin = halfHeight + 6
     let lowY = min(margin, display.height / 2)
     let highY = max(display.height - margin, display.height / 2)
-    for slot in [0, 1, -1, 2, -2, 3, -3] {
+    let baseY = min(max(visibleRect.midY, lowY), highY)
+    let zoomed = zoomScale > 1.0001
+    // Actual label height is smaller than step, so a rounded adjacent step
+    // is never misread as occupied by the strict clearance comparison.
+    let clearance = zoomed ? metrics.height : step * 0.5
+    let slots: [Int]
+    if zoomed {
+      let reach = max(3, Int((display.height / max(step, 1)).rounded(.up)) + 1)
+      slots = Array(0...reach).flatMap { $0 == 0 ? [0] : [$0, -$0] }
+    } else {
+      slots = [0, 1, -1, 2, -2, 3, -3]
+    }
+    for slot in slots {
       let candidate = CGPoint(
         x: x,
-        y: min(max(display.height / 2 + CGFloat(slot) * step, lowY), highY)
+        y: min(max(baseY + CGFloat(slot) * step, lowY), highY)
       )
       let occupied = document.texts.contains { annotation in
-        hypot(annotation.center.x - candidate.x, annotation.center.y - candidate.y) < step * 0.5
+        hypot(annotation.center.x - candidate.x, annotation.center.y - candidate.y) < clearance
       }
       if !occupied { return candidate }
     }
-    return CGPoint(x: x, y: display.height / 2)
+    return CGPoint(x: x, y: baseY)
+  }
+
+  /// Keeps the existing zoom and pan when a new label is already visible.
+  /// When a stepped label would extend past the visible vertical span, move
+  /// the pan only by that overflow. Labels wider than the viewport never pan
+  /// sideways, and labels taller than the viewport keep the current pan.
+  private func revealNewText(
+    _ center: CGPoint,
+    metrics: TextMetrics,
+    visibleRect: CGRect,
+    loaded: LoadedImage,
+    size: CGSize
+  ) {
+    guard metrics.height <= visibleRect.height,
+          let geometry = makeGeometry(loaded: loaded, size: size) else { return }
+    let halfHeight = metrics.height / 2
+    let overflow: CGFloat
+    if center.y - halfHeight < visibleRect.minY {
+      overflow = visibleRect.minY - (center.y - halfHeight)
+    } else if center.y + halfHeight > visibleRect.maxY {
+      overflow = -(center.y + halfHeight - visibleRect.maxY)
+    } else {
+      return
+    }
+    let delta = overflow * geometry.fitScale * geometry.zoomScale
+    panOffset = clampedPan(
+      CGSize(width: panOffset.width, height: panOffset.height + delta),
+      loaded: loaded,
+      size: size
+    )
   }
 
   // MARK: - Canvas geometry and gestures
