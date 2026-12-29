@@ -1547,6 +1547,8 @@ private enum EditorCanvasPainter {
       layer.draw(baseImage, in: baseRect)
     }
 
+    context.clip(to: Path(CGRect(origin: origin, size: fitSize)))
+
     for stroke in state.strokes {
       guard let firstPixel = stroke.points.first else { continue }
       let color = stroke.color.rgba.color
