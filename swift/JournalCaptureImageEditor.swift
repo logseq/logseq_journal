@@ -20,7 +20,8 @@ import Vision
 ///   dismiss the editor. A non-`nil` string is shown as a failure and the
 ///   editor stays open with all edits intact.
 ///
-/// Close and Cancel call `onCancel` without writing files or calling `onSave`.
+/// Close, and Cancel with no document changes, call `onCancel` without writing
+/// files or calling `onSave`. Dirty Cancel asks to discard first.
 /// Done with no net document changes (including after undoing every edit or
 /// four quarter turns with no annotations) also dismisses through `onCancel`
 /// without re-encoding or replacing the original. Multi-frame files are
@@ -70,6 +71,7 @@ struct JournalCaptureImageEditor: View {
   @State private var saveWorker: Task<Result<(Data, String), EditorFailure>, Never>?
   @State private var loadTask: Task<Result<LoadedImage, EditorFailure>, Never>?
   @State private var confirmReducedResolution = false
+  @State private var confirmDiscardChanges = false
 
   private var loadedImage: LoadedImage? {
     if case .loaded(let loaded) = loadState { return loaded }
@@ -118,6 +120,10 @@ struct JournalCaptureImageEditor: View {
         if isEditing, case .loaded = loadState {
           bottomControls
         }
+      }
+      .alert("Discard changes?", isPresented: $confirmDiscardChanges) {
+        Button("Discard Changes", role: .destructive) { cancelEditing() }
+        Button("Keep Editing", role: .cancel) {}
       }
     }
     .preferredColorScheme(.dark)
@@ -195,7 +201,7 @@ struct JournalCaptureImageEditor: View {
 
   @ViewBuilder private var leadingTopControl: some View {
     if isEditing, case .loaded = loadState {
-      Button { cancelEditing() } label: {
+      Button { requestCancelEditing() } label: {
         Text("Cancel")
           .font(.body.weight(.medium))
           .foregroundStyle(.primary)
@@ -696,6 +702,7 @@ struct JournalCaptureImageEditor: View {
     accepted = false
     saveError = nil
     confirmReducedResolution = false
+    confirmDiscardChanges = false
   }
 
   private func cancelOCRWork() {
@@ -726,10 +733,20 @@ struct JournalCaptureImageEditor: View {
     isEditing = true
   }
 
+  private func requestCancelEditing() {
+    guard interactionEnabled else { return }
+    if hasDocumentChanges {
+      confirmDiscardChanges = true
+    } else {
+      cancelEditing()
+    }
+  }
+
   /// Discards in-memory edits and asks the host to dismiss. The source image
   /// file is never written by this view.
   private func cancelEditing() {
     guard interactionEnabled else { return }
+    confirmDiscardChanges = false
     dragSession = nil
     pinchStartZoom = nil
     showingTextEntry = false
