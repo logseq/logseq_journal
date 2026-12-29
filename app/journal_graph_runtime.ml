@@ -660,12 +660,6 @@ let remember_blocks t page blocks =
     blocks
 ;;
 
-let page_by_day t day =
-  List.find_map
-    (fun (_, (page : Projection.page)) -> if page.day = day then Some page else None)
-    t.pages
-;;
-
 let parse_uuid field value =
   match uuid value with
   | Ok value -> Ok value
@@ -1066,8 +1060,16 @@ let submit_unowned t (request : Journal_graph_request.t) =
     requests [ read t (Admission_info request) Worker.Admission ]
   | Load_feed { cursor; root_limit; day_limit; request_generation } ->
     feed t (Load_feed {cursor;root_limit;day_limit;request_generation})
-  | Load_day_blocks { day; after; limit; request_generation } ->
-    (match page_by_day t day with
+  | Load_day_blocks { day; page_id; after; limit; request_generation } ->
+    let retained =
+      match Graph.Uuid.of_string page_id with
+      | Error _ -> None
+      | Ok uuid ->
+        (match page_by_uuid t uuid with
+         | Some page when page.day = day -> Some page
+         | Some _ | None -> None)
+    in
+    (match retained with
      | None -> day_failure ~day request_generation "The requested journal page is not retained."
      | Some page ->
        feed t (Load_day {page;after;limit;request_generation}))

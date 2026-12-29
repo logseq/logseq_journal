@@ -48,11 +48,17 @@ type feed_scan =
   ; root_start_day : int option
   ; root_before_day : int option
   ; root_source_cursor : Projection.feed_cursor option
+  ; root_after_page : string option
   ; root_requested_root_limit : int
   ; root_requested_day_limit : int
   ; root_skipped_day : int option
   ; mutable root_date_boundary : int option
-  ; mutable root_priority_pending : bool
+  ; mutable root_boundary_page : string option
+  ; mutable root_skipped_page : string option
+  ; mutable root_priority_active : bool
+  ; mutable root_today_started : bool
+  ; mutable root_today_done : bool
+  ; mutable root_today_cursor : Worker_pure_data.journal_item Paging.cursor option
   ; root_publish_partial : bool
   ; root_consumed_by_page : int Strings.t
   ; mutable root_remaining : int
@@ -595,21 +601,63 @@ let read_root_dates t ~ports scan =
   empty
 ;;
 
+let priority_catalog_done scan =
+  if scan.root_today_started
+  then scan.root_today_done
+  else
+    scan.root_journals_done
+    ||
+    match scan.root_skipped_day, scan.root_journal_boundary with
+    | Some today, Some day -> day < today
+    | _ -> false
+;;
+
+let finish_priority_if_drained scan =
+  if scan.root_priority_active then
+    match Rrbvec.nth_opt scan.root_queued 0 with
+    | Some (page : Projection.page) when Some page.day = scan.root_skipped_day -> ()
+    | _ when priority_catalog_done scan -> scan.root_priority_active <- false
+    | _ -> ()
+;;
+
 let root_date_continuation scan =
   if Rrbvec.is_empty scan.root_queued && scan.root_journals_done
+     && not (scan.root_today_started && not scan.root_today_done)
   then None
+  else if scan.root_priority_active then
+    Some
+      Projection.
+        { before_day = None
+        ; skipped_day = scan.root_skipped_day
+        ; after_page = scan.root_skipped_page
+        }
   else
     Some
       Projection.
-        { before_day = scan.root_date_boundary; skipped_day = scan.root_skipped_day }
+        { before_day = scan.root_date_boundary
+        ; skipped_day = scan.root_skipped_day
+        ; after_page = scan.root_boundary_page
+        }
 ;;
+
+let consume_page_boundary t scan (page : Projection.page) =
+  if Some page.day = scan.root_skipped_day then
+    scan.root_skipped_page <- Some page.id
+  else (
+    scan.root_date_boundary <- Some page.day;
+    scan.root_boundary_page <- Some page.id);
+  Strings.replace t.root_page_following_days page.id (root_date_continuation scan)
+;;
+
 let read_priority_today t ~ports scan =
   match scan.root_skipped_day with
   | None -> scan_failure scan "The priority date is unavailable."
   | Some today -> match Worker.journal_day today with
   | Error error -> scan_failure scan (Paging.error_message (Paging.Read_failed error))
   | Ok day ->
-  let params = { from_day = day; through_day = day; limit = 1; after = None } in
+  scan.root_today_started <- true;
+  let limit = max 1 scan.root_list_size in
+  let params = { from_day = day; through_day = day; limit; after = scan.root_today_cursor } in
   let request =
     ports.plan_read
       (Root_today (scan, params))
@@ -622,9 +670,9 @@ let read_priority_today t ~ports scan =
     "runtime-feed-request"
     [ "requestGeneration", `String (Int64.to_string scan.root_generation)
     ; "day", `Int today
-    ; "dayLimit", `Int 1
+    ; "dayLimit", `Int limit
     ; "rootRemaining", `Int scan.root_remaining
-    ; "hasContinuation", `Bool false
+    ; "hasContinuation", `Bool (Option.is_some params.after)
     ; "kind", `String "priority-today"
     ];
   empty
@@ -693,26 +741,40 @@ let validate_retained t ~ports ~request_generation ~refresh =
 let rec next_feed_batch ?(verified=false) t ~ports scan =
   if not (root_owner_current t (Feed_roots scan))
   then empty
-  else if scan.root_remaining = 0
-  then (if verified then responses [root_feed_response ~ports scan true] else check t ~ports (Publish_feed scan))
   else (
-    match Rrbvec.pop_front scan.root_queued with
-    | Some (page, rest) ->
-      scan.root_queued <- rest;
-      (match if scan.root_reuse then Strings.find_opt t.retained_prefixes page.id else None with
-       | Some day when day.page.day = page.day && Rrbvec.length day.entries <= scan.root_remaining ->
-         scan.root_remaining <- scan.root_remaining - Rrbvec.length day.entries;
-         if not (Rrbvec.is_empty day.entries) then
-           scan.root_days <- Rrbvec.push_back scan.root_days {day with page};
-         if Some page.day <> scan.root_skipped_day then scan.root_date_boundary <- Some page.day;
-         next_feed_batch t ~ports scan
-       | _ -> continue_root_batch t ~ports (Feed_roots scan) page None
-           (min scan.root_page_size scan.root_remaining))
-    | None when scan.root_journals_done -> if verified then responses [root_feed_response ~ports scan true] else check t ~ports (Publish_feed scan)
-    | None when scan.root_journal_through < scan.root_from_day ->
-      scan.root_journals_done <- true;
-      if not (has_retained t) then responses [root_feed_response ~ports scan true] else check t ~ports (Publish_feed scan)
-    | None -> read_root_dates t ~ports scan)
+    finish_priority_if_drained scan;
+    if scan.root_remaining = 0
+    then (if verified then responses [root_feed_response ~ports scan true] else check t ~ports (Publish_feed scan))
+    else if scan.root_priority_active then
+      (match Rrbvec.nth_opt scan.root_queued 0 with
+       | Some (page : Projection.page) when Some page.day = scan.root_skipped_day ->
+         next_feed_pop ~verified t ~ports scan
+       | _ when scan.root_today_started && not scan.root_today_done ->
+         read_priority_today t ~ports scan
+       | _ when scan.root_journal_through < scan.root_from_day ->
+         scan.root_journals_done <- true;
+         scan.root_priority_active <- false;
+         next_feed_batch ~verified t ~ports scan
+       | _ -> read_root_dates t ~ports scan)
+    else next_feed_pop ~verified t ~ports scan)
+and next_feed_pop ?(verified=false) t ~ports scan =
+  match Rrbvec.pop_front scan.root_queued with
+  | Some (page, rest) ->
+    scan.root_queued <- rest;
+    (match if scan.root_reuse then Strings.find_opt t.retained_prefixes page.id else None with
+     | Some day when day.page.day = page.day && Rrbvec.length day.entries <= scan.root_remaining ->
+       scan.root_remaining <- scan.root_remaining - Rrbvec.length day.entries;
+       if not (Rrbvec.is_empty day.entries) then
+         scan.root_days <- Rrbvec.push_back scan.root_days {day with page};
+       consume_page_boundary t scan page;
+       next_feed_batch t ~ports scan
+     | _ -> continue_root_batch t ~ports (Feed_roots scan) page None
+         (min scan.root_page_size scan.root_remaining))
+  | None when scan.root_journals_done -> if verified then responses [root_feed_response ~ports scan true] else check t ~ports (Publish_feed scan)
+  | None when scan.root_journal_through < scan.root_from_day ->
+    scan.root_journals_done <- true;
+    if not (has_retained t) then responses [root_feed_response ~ports scan true] else check t ~ports (Publish_feed scan)
+  | None -> read_root_dates t ~ports scan
 ;;
 
 let complete_verified_batch t ~ports batch =
@@ -735,10 +797,7 @@ let complete_verified_batch t ~ports batch =
          (match batch.root_owner with
           | Changed_roots _ -> ()
           | Feed_roots scan ->
-            if Some batch.root_page.day <> scan.root_skipped_day then
-              scan.root_date_boundary <- Some batch.root_page.day;
-            Strings.replace t.root_page_following_days batch.root_page.id
-              (root_date_continuation scan));
+            consume_page_boundary t scan batch.root_page);
          ports.remember_fragment { page = batch.root_page
            ; members = batch.root_members
            ; entries = Rrbvec.of_list projected.entries };
@@ -943,6 +1002,15 @@ let start_root_previews t ~ports batch todo =
 
 let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation ?(reuse=false) ?after () =
   let before_day = Option.bind cursor (fun c -> c.Projection.before_day) in
+  let cursor_skipped_day = Option.bind cursor (fun c -> c.Projection.skipped_day) in
+  let after_page =
+    match Option.bind cursor (fun c -> c.Projection.after_page) with
+    | None -> Ok None
+    | Some value ->
+      (match Graph.Uuid.of_string value with
+       | Ok uuid -> Ok (Some (Graph.Uuid.to_string uuid))
+       | Error message -> Error message)
+  in
   let start_day = Option.map (fun ((page : Projection.page), _) -> page.day) after in
   let from_day, through_day = Option.value t.days ~default:(10101, 99991231) in
   if from_day > through_day || Result.is_error (Worker.journal_day from_day)
@@ -966,7 +1034,26 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
     match start_day with
     | None -> feed_failure request_generation "The date continuation boundary is invalid."
     | Some day -> day_failure ~day request_generation "The date continuation boundary is invalid.")
+  else if Option.exists (fun day -> Result.is_error (Worker.journal_day day)) cursor_skipped_day
+  then (
+    match start_day with
+    | None -> feed_failure request_generation "The date continuation boundary is invalid."
+    | Some day -> day_failure ~day request_generation "The date continuation boundary is invalid.")
+  else if (match after_page with
+      | Error _ -> true
+      | Ok (Some _) when before_day = None && cursor_skipped_day = None -> true
+      | Ok _ -> false)
+  then (
+    match start_day with
+    | None -> feed_failure request_generation "The page continuation boundary is invalid."
+    | Some day -> day_failure ~day request_generation "The page continuation boundary is invalid.")
   else (
+    let after_page =
+      match after_page with
+      | Ok (Some value) -> Some value
+      | Ok None -> None
+      | Error _ -> assert false
+    in
     t.feed_session <- Int64.succ t.feed_session;
     t.window_epoch <- Int64.succ t.window_epoch;
     let appended_coverage =
@@ -977,6 +1064,26 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
       | Dates_scope _ -> None | _ -> Some proof) t.retained;
     if cursor = None && after = None
     then t.initial_feed_spec <- Some (root_limit, day_limit);
+    let skipped_day =
+      match cursor, after with
+      | Some _, _ -> cursor_skipped_day
+      | None, None ->
+        Option.bind (ports.context ()).today (fun day ->
+          if day >= from_day && day <= through_day then Some day else None)
+      | None, Some _ -> None
+    in
+    let priority_active =
+      let skipped_in_range =
+        Option.exists (fun day -> day >= from_day && day <= through_day) skipped_day
+      in
+      match cursor, after with
+      | None, None -> skipped_in_range
+      | Some c, _ ->
+        c.Projection.before_day = None
+        && skipped_in_range
+        && Option.is_some after_page
+      | None, Some _ -> false
+    in
     let scan =
       { root_session = t.feed_session
       ; root_from_day = from_day
@@ -989,17 +1096,17 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
       ; root_start_day = start_day
       ; root_before_day = before_day
       ; root_source_cursor = cursor
+      ; root_after_page = after_page
       ; root_requested_root_limit = root_limit
       ; root_requested_day_limit = day_limit
-      ; root_skipped_day =
-          (match cursor, after with
-           | Some c, _ -> c.Projection.skipped_day
-           | None, None ->
-             Option.bind (ports.context ()).today (fun day ->
-               if day >= from_day && day <= through_day then Some day else None)
-           | None, Some _ -> None)
+      ; root_skipped_day = skipped_day
       ; root_date_boundary = before_day
-      ; root_priority_pending = cursor = None && after = None
+      ; root_boundary_page = (if Option.is_some before_day then after_page else None)
+      ; root_skipped_page = (if before_day = None && Option.is_some skipped_day then after_page else None)
+      ; root_priority_active = priority_active
+      ; root_today_started = false
+      ; root_today_done = false
+      ; root_today_cursor = None
       ; root_publish_partial = cursor = None && after = None
       ; root_consumed_by_page = Strings.create ()
       ; root_remaining = root_limit
@@ -1009,7 +1116,11 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
       ; root_queued = Rrbvec.empty
       ; root_journal_cursor = None
       ; root_journal_through =
-          min through_day (Option.fold ~none:through_day ~some:previous_journal_day before_day)
+          min through_day
+            (match before_day with
+             | Some day when Option.is_some after_page -> day
+             | Some day -> previous_journal_day day
+             | None -> through_day)
       ; root_journal_boundary = None
       ; root_journal_boundary_pages = Strings.create ()
       ; root_date_retries = 0
@@ -1017,7 +1128,10 @@ let start_feed_scan t ~ports ~cursor ~root_limit ~day_limit ~request_generation 
       }
     in
     match after with
-    | None -> next_feed_batch t ~ports scan
+    | None ->
+      if scan.root_priority_active && scan.root_before_day = None && Option.is_some scan.root_after_page
+      then read_priority_today t ~ports scan
+      else next_feed_batch t ~ports scan
     | Some (page, cursor) ->
       if Option.is_some cursor
       then
@@ -1086,8 +1200,7 @@ let receive_root_tree t ~ports batch (packet : Worker_pure_data.tree_member Pagi
            | None ->
              if not (retained_page t batch.root_page.id) then
                Strings.remove t.root_page_epochs batch.root_page.id;
-             if Some batch.root_page.day <> scan.root_skipped_day then
-               scan.root_date_boundary <- Some batch.root_page.day;
+             consume_page_boundary t scan batch.root_page;
              next_feed_batch t ~ports scan)
         | _ ->
           if has_membership_filter t && not (Rrbvec.is_empty todo) then (
@@ -1236,13 +1349,39 @@ let restart_dates t ~ports scan =
     scan.root_queued <- Rrbvec.empty;
     scan.root_remaining <- scan.root_requested_root_limit;
     scan.root_date_boundary <- scan.root_before_day;
-    scan.root_priority_pending <- scan.root_source_cursor = None && scan.root_start_day = None;
+    scan.root_boundary_page <- (if Option.is_some scan.root_before_day then scan.root_after_page else None);
+    scan.root_skipped_page <-
+      (if scan.root_before_day = None && Option.is_some scan.root_skipped_day
+       then scan.root_after_page else None);
+    let skipped_in_range =
+      Option.exists
+        (fun day -> day >= scan.root_from_day && day <= scan.root_through_day)
+        scan.root_skipped_day
+    in
+    scan.root_priority_active <-
+      (match scan.root_source_cursor with
+       | None ->
+         scan.root_start_day = None && skipped_in_range
+       | Some c ->
+         c.Projection.before_day = None
+         && skipped_in_range
+         && Option.is_some scan.root_after_page);
+    scan.root_today_started <- false;
+    scan.root_today_done <- false;
+    scan.root_today_cursor <- None;
     scan.root_journal_cursor <- None;
-    scan.root_journal_through <- min scan.root_through_day (Option.fold ~none:scan.root_through_day ~some:previous_journal_day scan.root_before_day);
+    scan.root_journal_through <-
+      min scan.root_through_day
+        (match scan.root_before_day with
+         | Some day when Option.is_some scan.root_after_page -> day
+         | Some day -> previous_journal_day day
+         | None -> scan.root_through_day);
     scan.root_journal_boundary <- None;
     Strings.clear scan.root_journal_boundary_pages;
     scan.root_journals_done <- false;
-    read_root_dates t ~ports scan)
+    if scan.root_priority_active && scan.root_before_day = None && Option.is_some scan.root_after_page
+    then read_priority_today t ~ports scan
+    else read_root_dates t ~ports scan)
 ;;
 
 let with_coverage t ~ports scan receipt accept =
@@ -1456,17 +1595,40 @@ let receive : type a. ?session:Worker.session -> t -> ports:turn
             Rrbvec.filter_map
               (fun (i : Worker_pure_data.journal_item) -> Projection.page_of_graph_page i.page)
               items
-            |> Rrbvec.sort (fun a b -> Int.compare b.Projection.day a.Projection.day)
+            |> Rrbvec.sort (fun (a : Projection.page) (b : Projection.page) ->
+                 let by_day = Int.compare b.day a.day in
+                 if by_day <> 0 then by_day else String.compare a.id b.id)
           in
           let pages =
-            if scan.root_priority_pending
-            then pages
+            if scan.root_priority_active
+            then
+              Rrbvec.filter
+                (fun (p : Projection.page) ->
+                   match scan.root_skipped_day with
+                   | Some day when p.day = day ->
+                     Option.fold ~none:true
+                       ~some:(fun after -> String.compare p.id after > 0)
+                       scan.root_skipped_page
+                   | _ -> true)
+                pages
             else
               Rrbvec.filter
-                (fun (p : Projection.page) -> Some p.day <> scan.root_skipped_day)
+                (fun (p : Projection.page) ->
+                   (match scan.root_skipped_day with
+                    | Some day -> p.day <> day
+                    | None -> true)
+                   &&
+                   match scan.root_date_boundary with
+                   | None -> true
+                   | Some day ->
+                     if p.day < day then true
+                     else if p.day > day then false
+                     else
+                       Option.fold ~none:false
+                         ~some:(fun after -> String.compare p.id after > 0)
+                         scan.root_boundary_page)
                 pages
           in
-          scan.root_queued <- pages;
           Rrbvec.iter
             (fun (i : Worker_pure_data.journal_item) ->
                if Option.fold ~none:true ~some:(fun day -> i.journal_day < day)
@@ -1483,44 +1645,71 @@ let receive : type a. ?session:Worker.session -> t -> ports:turn
             items;
           scan.root_journal_cursor <- next_cursor;
           scan.root_journals_done <- next_cursor = None;
-          if scan.root_priority_pending
-          then (
-            scan.root_priority_pending <- false;
-            match
-              Rrbvec.find_opt
-                (fun (p : Projection.page) -> Some p.day = scan.root_skipped_day)
+          if scan.root_priority_active then (
+            let pages =
+              Rrbvec.filter
+                (fun (p : Projection.page) ->
+                   not
+                     (Rrbvec.exists
+                        (fun (queued : Projection.page) -> queued.id = p.id)
+                        scan.root_queued))
                 pages
-            with
-            | Some today ->
-              scan.root_queued
-              <- Rrbvec.push_front (Rrbvec.filter (fun (p : Projection.page) -> p.day <> today.day) pages) today;
-              next_feed_batch t ~ports scan
-            | None
-              when next_cursor <> None
-                   && Option.is_some scan.root_skipped_day
-                   && Rrbvec.for_all
-                        (fun (p : Projection.page) ->
-                           Option.fold
-                             ~none:false
-                             ~some:(fun day -> p.day > day)
-                             scan.root_skipped_day)
-                        pages -> read_priority_today t ~ports scan
-            | None -> next_feed_batch t ~ports scan)
-          else next_feed_batch t ~ports scan))
+            in
+            let priority_pages, other_pages =
+              Rrbvec.fold_left
+                (fun (priority, other) (p : Projection.page) ->
+                   if Some p.day = scan.root_skipped_day
+                   then Rrbvec.push_back priority p, other
+                   else priority, Rrbvec.push_back other p)
+                (Rrbvec.empty, Rrbvec.empty) pages
+            in
+            scan.root_queued
+            <- Rrbvec.append priority_pages
+                 (Rrbvec.append scan.root_queued other_pages);
+            let saw_priority = not (Rrbvec.is_empty priority_pages) in
+            let all_above =
+              Rrbvec.for_all
+                (fun (p : Projection.page) ->
+                   Option.fold ~none:false
+                     ~some:(fun day -> p.day > day)
+                     scan.root_skipped_day)
+                pages
+            in
+            if (not saw_priority) && next_cursor <> None && all_above
+            then read_priority_today t ~ports scan
+            else next_feed_batch t ~ports scan)
+          else (
+            scan.root_queued <- pages;
+            next_feed_batch t ~ports scan)))
       | Root_today (scan, params), Worker.Timeline_read {query=Paging.Dates _;_}, Ok packet ->
         with_coverage t ~ports scan packet.receipt (fun () ->
         if not (has_membership_filter t) then Scopes.replace scan.root_proofs
           (Dates_scope (params.from_day, params.through_day))
           (Paging.Receipt packet.receipt);
         let items = packet.items in
+        let next_cursor = match packet.next with Paging.End -> None | More cursor -> Some cursor in
         ports.observe_packet (Dates (Rrbvec.to_seq items));
-        let today =
-          Rrbvec.filter_map
-            (fun (i : Worker_pure_data.journal_item) -> Projection.page_of_graph_page i.page)
-            items
-        in
-        scan.root_queued <- Rrbvec.append today scan.root_queued;
-        next_feed_batch t ~ports scan)
+        if next_cursor <> None && next_cursor = scan.root_today_cursor
+        then scan_failure scan "The priority date cursor did not advance."
+        else (
+          let pages =
+            Rrbvec.filter_map
+              (fun (i : Worker_pure_data.journal_item) -> Projection.page_of_graph_page i.page)
+              items
+            |> Rrbvec.filter
+                 (fun (p : Projection.page) ->
+                    Some p.day = scan.root_skipped_day
+                    && Option.fold ~none:true
+                         ~some:(fun after -> String.compare p.id after > 0)
+                         scan.root_skipped_page)
+            |> Rrbvec.sort (fun (a : Projection.page) (b : Projection.page) ->
+                 let by_day = Int.compare b.day a.day in
+                 if by_day <> 0 then by_day else String.compare a.id b.id)
+          in
+          scan.root_queued <- Rrbvec.append pages scan.root_queued;
+          scan.root_today_cursor <- next_cursor;
+          scan.root_today_done <- next_cursor = None;
+          next_feed_batch t ~ports scan))
      | Root_tree batch, Worker.Timeline_read {query=Paging.Roots _;_}, Ok packet ->
        let accept () =
          ports.observe_packet (Roots (Rrbvec.to_seq packet.items));
@@ -1547,6 +1736,9 @@ let failed t ~ports operation ~code =
     | Root_dates (scan,_),Logseq_db_worker.Error.Response_too_large -> scan.root_list_size>1
     | Root_dates (scan,_),Logseq_db_worker.Error.Stale_read_cursor ->
       Option.is_some scan.root_journal_cursor && scan.root_date_retries<2
+    | Root_today (scan,_),Logseq_db_worker.Error.Response_too_large -> scan.root_list_size>1
+    | Root_today (scan,_),Logseq_db_worker.Error.Stale_read_cursor ->
+      Option.is_some scan.root_today_cursor && scan.root_date_retries<2
     | Root_tree batch,Logseq_db_worker.Error.Response_too_large -> batch.root_limit>1
     | Root_preview preview,Logseq_db_worker.Error.Response_too_large -> preview.preview_limit>1
     | _ -> false in
@@ -1562,6 +1754,16 @@ let failed t ~ports operation ~code =
        Option.iter (fun day -> scan.root_journal_through <- day) scan.root_journal_boundary;
        scan.root_journal_cursor <- None;
        read_root_dates t ~ports scan
+     | Root_today (scan, _), Logseq_db_worker.Error.Stale_read_cursor ->
+       if not (root_owner_current t (Feed_roots scan)) then empty else (
+         scan.root_date_retries <- scan.root_date_retries + 1;
+         scan.root_today_cursor <- None;
+         read_priority_today t ~ports scan)
+     | Root_today (scan, _), Logseq_db_worker.Error.Response_too_large when scan.root_list_size>1 ->
+       if not (root_owner_current t (Feed_roots scan)) then empty else (
+         scan.root_list_size <- max 1 (scan.root_list_size/2);
+         scan.root_today_cursor <- None;
+         read_priority_today t ~ports scan)
      | Root_tree batch, Logseq_db_worker.Error.Response_too_large when batch.root_limit>1 ->
        let limit=max 1 (batch.root_limit/2) in
        (match batch.root_owner with

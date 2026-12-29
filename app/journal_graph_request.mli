@@ -34,6 +34,7 @@ type t =
       }
   | Load_day_blocks of
       { day : int
+      ; page_id : string
       ; after : Journal_graph_projection.block_cursor option
       ; limit : int
       ; request_generation : int64

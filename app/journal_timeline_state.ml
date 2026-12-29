@@ -2,6 +2,7 @@ type request =
   | Feed of { cursor : Journal_graph_projection.feed_cursor option }
   | Day of
       { day : int
+      ; page_id : string
       ; after : Journal_graph_projection.block_cursor option
       }
 
@@ -10,6 +11,7 @@ type slot =
   | Top_level of Journal_graph_projection.timeline_entry
   | Day_continuation of
       { day : int
+      ; page_id : string
       ; after : Journal_graph_projection.block_cursor option
       }
   | Feed_continuation of { cursor : Journal_graph_projection.feed_cursor }
@@ -46,6 +48,7 @@ module Entries = Map.Make (String)
 
 type recovery =
   { day : int
+  ; page_id : string
   ; target_count : int
   ; anchor_ids : string Rrbvec.t
   ; entries : Journal_graph_projection.timeline_entry Rrbvec.t
@@ -55,6 +58,7 @@ type recovery =
 
 type day_knowledge =
   { page : Journal_graph_projection.page
+  ; pages : Journal_graph_projection.page list
   ; block_count : int
   ; complete : bool
   ; hidden : bool
@@ -75,7 +79,7 @@ type t =
   ; visible_demand : request list option
   ; pending : (int64 * request) option
   ; recovery : recovery option
-  ; day_failures : (int * string) list
+  ; day_failures : (int * string * string) list
   }
 
 type transition =
@@ -129,7 +133,8 @@ let compare_blocks left right =
 let slot_key = function
   | Day_heading page -> "day:" ^ string_of_int page.Journal_graph_projection.day
   | Top_level entry -> "block:" ^ Journal_model.id entry.block
-  | Day_continuation { day; _ } -> "day-continuation:" ^ string_of_int day
+  | Day_continuation { day; page_id; _ } ->
+    "day-continuation:" ^ string_of_int day ^ ":" ^ page_id
   | Feed_continuation { cursor } ->
     "feed-continuation:"
     ^ Option.fold ~none:"latest" ~some:string_of_int cursor.before_day
@@ -137,6 +142,10 @@ let slot_key = function
         ~none:""
         ~some:(fun day -> ":skip:" ^ string_of_int day)
         cursor.skipped_day
+    ^ Option.fold
+        ~none:""
+        ~some:(fun page -> ":after:" ^ page)
+        cursor.after_page
 ;;
 let slice slots start stop = Rrbvec.subvec slots start stop |> Option.get
 
@@ -228,20 +237,76 @@ let insert_day_slots slots day replacement =
 let insert_entry slots (entry : Journal_graph_projection.timeline_entry) =
   let block = entry.block in
   let day = Journal_model.journal_day block in
+  let page_id = Journal_model.page_id block in
   let index =
     find_slot_index
       (function
         | Top_level candidate ->
           let candidate_day = Journal_model.journal_day candidate.block in
+          let block_owner = Journal_model.page_id candidate.block in
           day > candidate_day
-          || (day = candidate_day && compare_blocks block candidate.block <= 0)
+          || (day = candidate_day
+              && (String.compare page_id block_owner < 0
+                  || (String.equal page_id block_owner
+                      && compare_blocks block candidate.block <= 0)))
         | Day_heading page -> day > page.day
-        | Day_continuation candidate -> day >= candidate.day
+        | Day_continuation candidate ->
+          day > candidate.day
+          || (day = candidate.day
+              && String.compare page_id candidate.page_id <= 0)
         | Feed_continuation _ -> true)
       slots
     |> Option.value ~default:(Rrbvec.length slots)
   in
   splice slots index index (Rrbvec.singleton (Top_level entry))
+;;
+
+let insert_page_region slots day page_id replacement =
+  let index =
+    find_slot_index
+      (function
+        | Top_level candidate ->
+          let candidate_day = Journal_model.journal_day candidate.block in
+          let block_owner = Journal_model.page_id candidate.block in
+          candidate_day < day
+          || (candidate_day = day
+              && String.compare block_owner page_id > 0)
+        | Day_continuation candidate ->
+          candidate.day < day
+          || (candidate.day = day
+              && String.compare candidate.page_id page_id > 0)
+        | Day_heading header -> header.day < day
+        | Feed_continuation _ -> true)
+      slots
+    |> Option.value ~default:(Rrbvec.length slots)
+  in
+  splice slots index index replacement
+;;
+
+let insert_day_continuation slots ~day ~page_id ~after =
+  match after with
+  | None -> slots
+  | Some after ->
+    let replacement =
+      Rrbvec.singleton (Day_continuation { day; page_id; after = Some after })
+    in
+    insert_page_region slots day page_id replacement
+;;
+
+let add_page (pages : Journal_graph_projection.page list) (page : Journal_graph_projection.page) =
+  let rec add = function
+    | [] -> [ page ]
+    | (candidate : Journal_graph_projection.page) :: rest ->
+      let order = String.compare page.id candidate.id in
+      if order < 0 then page :: candidate :: rest
+      else if order = 0 then page :: rest
+      else candidate :: add rest
+  in
+  add pages
+;;
+
+let merge_pages left right =
+  List.fold_left add_page left right
 ;;
 
 let preserve_anchor (before : t) (state : t) =
@@ -373,6 +438,7 @@ let update_day state day f =
 
 let knowledge_of_feed (day : Journal_graph_projection.day_feed) =
   { page = day.page
+  ; pages = [ day.page ]
   ; block_count = List.length day.entries
   ; complete = not day.has_more_entries
   ; hidden = false
@@ -380,8 +446,43 @@ let knowledge_of_feed (day : Journal_graph_projection.day_feed) =
   }
 ;;
 
+let sync_slot_days (state : t) =
+  let counts = Hashtbl.create 16 in
+  let continuations = Hashtbl.create 16 in
+  let present = Hashtbl.create 16 in
+  Rrbvec.iter
+    (function
+      | Top_level entry ->
+        let day = Journal_model.journal_day entry.block in
+        Hashtbl.replace present day ();
+        Hashtbl.replace
+          counts
+          day
+          (1 + Option.value (Hashtbl.find_opt counts day) ~default:0)
+      | Day_continuation candidate ->
+        Hashtbl.replace present candidate.day ();
+        Hashtbl.replace continuations candidate.day ()
+      | Day_heading header ->
+        Hashtbl.replace present header.day ()
+      | Feed_continuation _ -> ())
+    state.slots;
+  let days =
+    Days.mapi
+      (fun day knowledge ->
+         if Hashtbl.mem present day
+         then
+           { knowledge with
+             block_count = Option.value (Hashtbl.find_opt counts day) ~default:0
+           ; complete = not (Hashtbl.mem continuations day)
+           }
+         else knowledge)
+      state.days
+  in
+  { state with days }
+;;
+
 let finish_change before state =
-  normalize_days state |> preserve_anchor before |> prune_days
+  state |> sync_slot_days |> normalize_days |> preserve_anchor before |> prune_days
 ;;
 
 let begin_request (state : t) ~generation request =
@@ -410,19 +511,44 @@ let fail_feed_request state ~generation =
   | _ -> state
 ;;
 
-let day_error (state : t) ~day = List.assoc_opt day state.day_failures
+let day_error (state : t) ~day =
+  List.find_map
+    (fun (candidate, _, message) ->
+       if candidate = day then Some message else None)
+    state.day_failures
+;;
 
-let terminal_day_failure (state : t) ~day message =
+let page_error (state : t) ~day ~page_id =
+  List.find_map
+    (fun (candidate, block_owner, message) ->
+       if candidate = day && String.equal block_owner page_id
+       then Some message
+       else None)
+    state.day_failures
+;;
+
+let remove_day_failure (state : t) ~day ~page_id =
+  List.filter
+    (fun (candidate, block_owner, _) ->
+       not (candidate = day && String.equal block_owner page_id))
+    state.day_failures
+;;
+
+let terminal_day_failure (state : t) ~day ~page_id message =
   { state with
     pending = None
   ; recovery = None
-  ; day_failures = (day, message) :: List.remove_assoc day state.day_failures
+  ; day_failures =
+      (day, page_id, message) :: remove_day_failure state ~day ~page_id
   }
 ;;
 
-let start_recovery (state : t) ~day =
+let start_recovery (state : t) ~day ~page_id =
   let day_count = Rrbvec.fold_left (fun count -> function
-    | Top_level entry when Journal_model.journal_day entry.block = day -> count + 1
+    | Top_level entry
+      when Journal_model.journal_day entry.block = day
+           && String.equal (Journal_model.page_id entry.block) page_id ->
+      count + 1
     | _ -> count) 0 state.slots in
   let anchor_ids = ref Rrbvec.empty in
   let length = Rrbvec.length state.slots in
@@ -438,10 +564,11 @@ let start_recovery (state : t) ~day =
   done;
   { state with
     pending = None
-  ; day_failures = List.remove_assoc day state.day_failures
+  ; day_failures = remove_day_failure state ~day ~page_id
   ; recovery =
       Some
         { day
+        ; page_id
         ; target_count = day_count + 30
         ; anchor_ids = !anchor_ids
         ; entries = Rrbvec.empty
@@ -453,30 +580,38 @@ let start_recovery (state : t) ~day =
 
 let fail_day_request (state : t) ~generation ~day ~stale_cursor ~message =
   match state.pending with
-  | Some (expected, Day request) when Int64.equal expected generation && request.day = day
-    ->
+  | Some (expected, Day request)
+    when Int64.equal expected generation && request.day = day ->
     let next =
       if stale_cursor && Option.is_none state.recovery && Option.is_some request.after
-      then start_recovery state ~day
-      else terminal_day_failure state ~day message
+      then start_recovery state ~day ~page_id:request.page_id
+      else terminal_day_failure state ~day ~page_id:request.page_id message
     in
     if next.jump_day = Some day then { next with jump_day = None } else next
   | _ -> state
 ;;
 
 let retry_day (state : t) ~day =
-  if Option.is_some state.pending || Option.is_none (day_error state ~day)
+  if Option.is_some state.pending
   then state
-  else start_recovery state ~day
+  else
+    match
+      List.find_opt
+        (fun (candidate, _, _) -> candidate = day)
+        state.day_failures
+    with
+    | None -> state
+    | Some (_, page_id, _) -> start_recovery state ~day ~page_id
 ;;
 
 let invalidate_recovery_for_day (state : t) day =
   match state.recovery with
-  | Some recovery when recovery.day = day -> start_recovery state ~day
+  | Some recovery when recovery.day = day ->
+    start_recovery state ~day ~page_id:recovery.page_id
   | _ -> state
 ;;
 
-let day_slots ~today (day : Journal_graph_projection.day_feed) =
+let entries_slots (day : Journal_graph_projection.day_feed) =
   let entries =
     List.sort
       (fun (left : Journal_graph_projection.timeline_entry)
@@ -484,30 +619,75 @@ let day_slots ~today (day : Journal_graph_projection.day_feed) =
          compare_blocks left.block right.block)
       day.entries
   in
-  let heading = if day.page.day = today then [] else [ Day_heading day.page ] in
   let rows = List.map (fun entry -> Top_level entry) entries in
   let continuation =
     if day.has_more_entries
-    then [ Day_continuation { day = day.page.day; after = day.continuation } ]
+    then
+      [ Day_continuation
+          { day = day.page.day
+          ; page_id = day.page.id
+          ; after = day.continuation
+          }
+      ]
     else []
   in
-  heading @ rows @ continuation
+  rows @ continuation
 ;;
 
 let feed_slots ~today (feed : Journal_graph_projection.feed) =
-  let days =
+  let ordered =
     List.sort
-      (fun left right ->
-         Int.compare right.Journal_graph_projection.page.day left.page.day)
+      (fun (left : Journal_graph_projection.day_feed)
+        (right : Journal_graph_projection.day_feed) ->
+         let by_day = Int.compare right.page.day left.page.day in
+         if by_day <> 0 then by_day else String.compare left.page.id right.page.id)
       feed.days
   in
-  let rows = List.concat_map (day_slots ~today) days in
-  let continuation = Option.fold ~none:[] ~some:(fun cursor -> [Feed_continuation {cursor}]) feed.continuation in
+  let rec group current_day current feeds acc =
+    match feeds with
+    | [] ->
+      let acc =
+        match current with
+        | [] -> acc
+        | _ -> (current_day, List.rev current) :: acc
+      in
+      List.rev acc
+    | (day : Journal_graph_projection.day_feed) :: rest ->
+      if Some day.page.day = current_day
+      then group current_day (day :: current) rest acc
+      else
+        let acc =
+          match current with
+          | [] -> acc
+          | _ -> (current_day, List.rev current) :: acc
+        in
+        group (Some day.page.day) [ day ] rest acc
+  in
+  let groups = group None [] ordered [] in
+  let rows =
+    List.concat_map
+      (fun (day, days) ->
+         let heading =
+           match day, days with
+           | Some day, (first : Journal_graph_projection.day_feed) :: _ when day <> today ->
+             [ Day_heading first.page ]
+           | _ -> []
+         in
+         heading @ List.concat_map entries_slots days)
+      groups
+  in
+  let continuation =
+    Option.fold
+      ~none:[]
+      ~some:(fun cursor -> [ Feed_continuation { cursor } ])
+      feed.continuation
+  in
   rows @ continuation
 ;;
 
 let request_of_slot = function
-  | Day_continuation { day; after } -> Some (Day { day; after })
+  | Day_continuation { day; page_id; after } ->
+    Some (Day { day; page_id; after })
   | Feed_continuation { cursor } -> Some (Feed { cursor = Some cursor })
   | Day_heading _ | Top_level _ -> None
 ;;
@@ -540,7 +720,7 @@ let next_visible_request (state : t) requests =
        request_is_retained state request
        &&
        match request with
-       | Day { day; _ } -> Option.is_none (day_error state ~day)
+       | Day { day; page_id; _ } -> Option.is_none (page_error state ~day ~page_id)
        | _ -> true)
     requests
 ;;
@@ -578,10 +758,13 @@ let stop_visible_drain state =
 let merge_feed_days (state : t) incoming =
   List.fold_left
     (fun state (d : Journal_graph_projection.day_feed) ->
+       let page_id = d.page.id in
        let old_last =
          Rrbvec.fold_left
            (fun last -> function
-              | Top_level e when Journal_model.journal_day e.block = d.page.day ->
+              | Top_level e
+                when Journal_model.journal_day e.block = d.page.day
+                     && String.equal (Journal_model.page_id e.block) page_id ->
                 Some e.block
               | _ -> last)
            None
@@ -590,7 +773,9 @@ let merge_feed_days (state : t) incoming =
        let old_cursor =
          Rrbvec.find_map
            (function
-             | Day_continuation c when c.day = d.page.day -> Some c.after
+             | Day_continuation c
+               when c.day = d.page.day && String.equal c.page_id page_id ->
+               Some c.after
              | _ -> None)
            state.slots
          |> Option.join
@@ -620,7 +805,9 @@ let merge_feed_days (state : t) incoming =
                removed
                := Days.update day (fun n -> Some (1 + Option.value n ~default:0)) !removed;
                false
-             | Day_continuation c when c.day = d.page.day -> false
+             | Day_continuation c
+               when c.day = d.page.day && String.equal c.page_id page_id ->
+               false
              | _ -> true)
            state.slots
        in
@@ -638,25 +825,7 @@ let merge_feed_days (state : t) incoming =
          else slots
        in
        let slots =
-         match continuation with
-         | None -> slots
-         | Some _ ->
-           let index =
-             find_slot_index
-               (fun slot ->
-                  Option.fold
-                    ~none:true
-                    ~some:(fun day -> day < d.page.day)
-                    (slot_day slot))
-               slots
-             |> Option.value ~default:(Rrbvec.length slots)
-           in
-           splice
-             slots
-             index
-             index
-             (Rrbvec.singleton
-                (Day_continuation { day = d.page.day; after = continuation }))
+         insert_day_continuation slots ~day:d.page.day ~page_id ~after:continuation
        in
        let days =
          Days.fold
@@ -667,16 +836,20 @@ let merge_feed_days (state : t) incoming =
            !removed
            state.days
        in
+       let existing = Days.find_opt d.page.day days in
        let retained =
-         Option.fold
-           ~none:0
-           ~some:(fun k -> k.block_count)
-           (Days.find_opt d.page.day days)
+         Option.fold ~none:0 ~some:(fun k -> k.block_count) existing
+       in
+       let pages =
+         Option.fold ~none:[ d.page ] ~some:(fun k -> merge_pages k.pages [ d.page ]) existing
        in
        let knowledge =
-         { (knowledge_of_feed d) with
-           block_count = retained + List.length d.entries
+         { page = Option.fold ~none:d.page ~some:(fun k -> k.page) existing
+         ; pages
+         ; block_count = retained + List.length d.entries
          ; complete = Option.is_none continuation
+         ; hidden = false
+         ; hidden_entry = None
          }
        in
        { state with slots; days = Days.add d.page.day knowledge days })
@@ -688,10 +861,24 @@ let apply_feed_dates (state : t) ~generation feed =
   | Some (expected_generation, Feed { cursor })
     when Int64.equal expected_generation generation ->
     let before = state in
+    let add_knowledge days (day : Journal_graph_projection.day_feed) =
+      Days.update
+        day.page.day
+        (function
+          | None -> Some (knowledge_of_feed day)
+          | Some knowledge ->
+            Some
+              { knowledge with
+                pages = merge_pages knowledge.pages [ day.page ]
+              ; block_count = knowledge.block_count + List.length day.entries
+              ; complete = knowledge.complete && not day.has_more_entries
+              ; hidden = false
+              })
+        days
+    in
     let days =
       List.fold_left
-        (fun days day ->
-           Days.add day.Journal_graph_projection.page.day (knowledge_of_feed day) days)
+        add_knowledge
         (match cursor with
          | None -> Days.empty
          | Some _ -> state.days)
@@ -707,6 +894,7 @@ let apply_feed_dates (state : t) ~generation feed =
        ; visible_last_exclusive = min initial_visible_count (List.length projected)
        ; pending = None
        }
+       |> sync_slot_days
        |> normalize_days
        |> prune_days
      | None ->
@@ -755,14 +943,15 @@ let refresh_chronological_feed (state : t) ~generation ~complete (feed : Journal
            (fun (d : Journal_graph_projection.day_feed) -> not d.has_more_entries)
            feed.days
     in
-    let cutoff =
+    let cutoff, cutoff_feed =
       List.fold_left
-        (fun last (d : Journal_graph_projection.day_feed) ->
+        (fun (last, last_feed) (d : Journal_graph_projection.day_feed) ->
            List.fold_left
-             (fun _ (e : Journal_graph_projection.timeline_entry) -> Some e.block)
-             last
+             (fun (_, _) (e : Journal_graph_projection.timeline_entry) ->
+                Some e.block, Some d)
+             (last, last_feed)
              d.entries)
-        None
+        (None, None)
         feed.days
     in
     (match cutoff with
@@ -773,30 +962,51 @@ let refresh_chronological_feed (state : t) ~generation ~complete (feed : Journal
      | Some _ when exhausted -> apply_feed_dates state ~generation feed
      | Some cutoff ->
        let day = Journal_model.journal_day cutoff in
+       let cutoff_page = Journal_model.page_id cutoff in
+       let cutoff_complete =
+         Option.fold ~none:false
+           ~some:(fun (d : Journal_graph_projection.day_feed) ->
+             not d.has_more_entries)
+           cutoff_feed
+       in
        let start =
          find_slot_index
            (function
              | Top_level e ->
-               let candidate = Journal_model.journal_day e.block in
-               candidate < day || (candidate = day && compare_blocks e.block cutoff > 0)
+               let candidate_day = Journal_model.journal_day e.block in
+               let block_owner = Journal_model.page_id e.block in
+               candidate_day < day
+               || (candidate_day = day
+                   && (String.compare block_owner cutoff_page > 0
+                       || ((not cutoff_complete)
+                           && String.equal block_owner cutoff_page
+                           && compare_blocks e.block cutoff > 0)))
              | Day_heading p -> p.day < day
-             | Day_continuation d -> d.day < day
+             | Day_continuation d ->
+               d.day < day
+               || (d.day = day && String.compare d.page_id cutoff_page > 0)
              | Feed_continuation _ -> false)
            state.slots
        in
        (match start with
         | None -> apply_feed_dates state ~generation feed
         | Some start ->
-          let same_day_tail =
+          let same_day_tail_page =
             match Rrbvec.nth state.slots start with
-            | Top_level e -> Journal_model.journal_day e.block = day
-            | _ -> false
+            | Top_level e when Journal_model.journal_day e.block = day ->
+              Some (Journal_model.page_id e.block)
+            | _ -> None
           in
           let prefix =
             feed_slots ~today:state.today feed
             |> List.filter (function
               | Feed_continuation _ -> false
-              | Day_continuation d when d.day = day && same_day_tail -> false
+              | Day_continuation d
+                when d.day = day
+                     && Option.exists
+                          (fun page_id -> String.equal d.page_id page_id)
+                          same_day_tail_page ->
+                false
               | _ -> true)
             |> Rrbvec.of_list
           in
@@ -808,58 +1018,82 @@ let refresh_chronological_feed (state : t) ~generation ~complete (feed : Journal
               Entries.empty
               prefix
           in
-          let moved_from = ref Days.empty in
           let suffix =
             slice state.slots start (Rrbvec.length state.slots)
             |> filter_slots (function
               | Top_level e when Entries.mem (Journal_model.id e.block) prefix_ids ->
-                let day = Journal_model.journal_day e.block in
-                moved_from := Days.update day
-                    (fun count -> Some (1 + Option.value count ~default:0)) !moved_from;
                 false
               | _ -> true)
           in
+          let suffix_page_ids day =
+            Rrbvec.fold_left
+              (fun ids -> function
+                 | Top_level e when Journal_model.journal_day e.block = day ->
+                   Journal_model.page_id e.block :: ids
+                 | Day_continuation c when c.day = day -> c.page_id :: ids
+                 | _ -> ids)
+              []
+              suffix
+          in
+          let feed_pages = Hashtbl.create 8 in
+          List.iter
+            (fun (d : Journal_graph_projection.day_feed) ->
+               let existing =
+                 Option.value
+                   ~default:[]
+                   (Hashtbl.find_opt feed_pages d.page.day)
+               in
+               Hashtbl.replace feed_pages d.page.day (d.page :: existing))
+            feed.days;
           let days =
-            List.fold_left
-              (fun days (d : Journal_graph_projection.day_feed) ->
-                 Days.add d.page.day (knowledge_of_feed d) days)
+            Hashtbl.fold
+              (fun day fresh_reversed days ->
+                 let fresh_pages = merge_pages [] (List.rev fresh_reversed) in
+                 match Days.find_opt day state.days with
+                 | None ->
+                   let page = List.hd fresh_pages in
+                   Days.add
+                     day
+                     { page
+                     ; pages = fresh_pages
+                     ; block_count = 0
+                     ; complete = true
+                     ; hidden = false
+                     ; hidden_entry = None
+                     }
+                     days
+                 | Some knowledge ->
+                   let retained_ids = suffix_page_ids day in
+                   let old_retained =
+                     List.filter
+                       (fun (page : Journal_graph_projection.page) ->
+                          List.mem page.id retained_ids)
+                       knowledge.pages
+                   in
+                   let pages = merge_pages fresh_pages old_retained in
+                   let page =
+                     if List.exists
+                          (fun (page : Journal_graph_projection.page) ->
+                             String.equal page.id knowledge.page.id)
+                          pages
+                     then knowledge.page
+                     else List.hd pages
+                   in
+                   Days.add
+                     day
+                     { knowledge with
+                       page
+                     ; pages
+                     ; hidden = false
+                     ; hidden_entry = None
+                     }
+                     days)
+              feed_pages
               state.days
-              feed.days
           in
-          let days =
-            if not same_day_tail
-            then days
-            else (
-              let removed =
-                Rrbvec.fold_left
-                  (fun n -> function
-                     | Top_level e when Journal_model.journal_day e.block = day -> n + 1
-                     | _ -> n)
-                  0
-                  (slice state.slots 0 start)
-              in
-              let old = Days.find day state.days in
-              Days.update
-                day
-                (Option.map (fun fresh ->
-                   { fresh with
-                     block_count = fresh.block_count + max 0 (old.block_count - removed)
-                   ; complete = old.complete
-                   }))
-                days)
-          in
-          let days =
-            Days.fold
-              (fun day count days ->
-                 Days.update day
-                   (Option.map (fun knowledge ->
-                      { knowledge with block_count = max 0 (knowledge.block_count - count) }))
-                   days)
-              !moved_from
-              days
-          in
+          let slots = Rrbvec.append prefix suffix in
           { state with
-            slots = Rrbvec.append prefix suffix
+            slots = slots
           ; days
           ; pending = None
           }
@@ -918,23 +1152,40 @@ let refresh_feed (state : t) ~generation ~complete (feed : Journal_graph_project
       ; days = Days.filter (fun day _ -> day = today) days
       }
     in
-    let today_feed =
-      List.find_opt
+    let today_feeds =
+      List.filter
         (fun (d : Journal_graph_projection.day_feed) -> d.page.day = today)
         feed.days
     in
+    let today_continuation =
+      match feed.continuation with
+      | Some cursor
+        when Option.is_some cursor.after_page
+             && (match cursor.before_day, cursor.skipped_day with
+                 | None, Some skipped -> skipped = today
+                 | Some day, _ -> day = today
+                 | None, None -> false) ->
+        feed.continuation
+      | _ -> None
+    in
     let today_value =
       { feed with
-        days = Option.to_list today_feed
-      ; continuation = None
+        days = today_feeds
+      ; continuation = today_continuation
       ; prioritized_day = None
       }
     in
     let today_state =
-      match today_feed with
-      | Some d when d.has_more_entries ->
-        refresh_chronological_feed today_state ~generation ~complete today_value
-      | _ -> apply_feed_dates today_state ~generation today_value
+      refresh_chronological_feed today_state ~generation ~complete today_value
+      |> fun state ->
+      { state with
+        slots =
+          filter_slots
+            (function
+              | Feed_continuation _ -> false
+              | _ -> true)
+            state.slots
+      }
     in
     let chronological =
       { cleaned with
@@ -994,12 +1245,15 @@ let append_timeline_entry_page
       (page : Journal_graph_projection.timeline_entry_page)
   =
   match state.pending with
-  | Some (expected_generation, Day { day; after })
+  | Some (expected_generation, Day { day; page_id; after })
     when Int64.equal expected_generation generation ->
     (match
        find_slot_index
          (function
-           | Day_continuation candidate -> candidate.day = day && candidate.after = after
+           | Day_continuation candidate ->
+             candidate.day = day
+             && String.equal candidate.page_id page_id
+             && candidate.after = after
            | _ -> false)
          state.slots
      with
@@ -1009,7 +1263,9 @@ let append_timeline_entry_page
        let start =
          find_slot_index
            (function
-             | Top_level entry when Journal_model.journal_day entry.block = day ->
+             | Top_level entry
+               when Journal_model.journal_day entry.block = day
+                    && String.equal (Journal_model.page_id entry.block) page_id ->
                (match after with
                 | None -> true
                 | Some cursor ->
@@ -1063,15 +1319,18 @@ let append_timeline_entry_page
          @
          match page.continuation with
          | None -> []
-         | Some continuation -> [ Day_continuation { day; after = Some continuation } ]
+         | Some continuation ->
+           [ Day_continuation { day; page_id; after = Some continuation } ]
        in
        let slots =
          splice state.slots start (continuation_index + 1) (Rrbvec.of_list replacement)
        in
        let state = { state with slots; pending = None } |> finish_change before in
-       let request = Day { day; after } in
+       let request = Day { day; page_id; after } in
        let successor =
-         Option.map (fun after -> Day { day; after = Some after }) page.continuation
+         Option.map
+           (fun after -> Day { day; page_id; after = Some after })
+           page.continuation
        in
        if successor = Some request
        then stop_visible_drain state
@@ -1102,20 +1361,35 @@ let point_in_loaded_range (state : t) block =
   match Journal_model.journal_day_opt block with
   | None -> false
   | Some day ->
+    let page_id = Journal_model.page_id block in
     (match Days.find_opt day state.days with
      | Some k
-       when k.page.id = Journal_model.page_id block
+       when List.exists
+              (fun (page : Journal_graph_projection.page) ->
+                 String.equal page.id page_id)
+              k.pages
             && Journal_model.parent_id block = None ->
-       k.complete
+       let incomplete =
+         Rrbvec.exists
+           (function
+             | Day_continuation candidate ->
+               candidate.day = day && String.equal candidate.page_id page_id
+             | _ -> false)
+           state.slots
+       in
+       (not incomplete)
        ||
        let key = Journal_model.sibling_order block, Journal_model.id block in
        Rrbvec.exists
          (function
-           | Top_level e when Journal_model.page_id e.block = k.page.id ->
+           | Top_level e
+             when Journal_model.journal_day e.block = day
+                  && String.equal (Journal_model.page_id e.block) page_id ->
              compare key (Journal_model.sibling_order e.block, Journal_model.id e.block)
              <= 0
-           | Day_continuation { day = candidate; after = Some cursor }
-             when candidate = day ->
+           | Day_continuation
+               { day = candidate; page_id = continuation_page; after = Some cursor }
+             when candidate = day && String.equal continuation_page page_id ->
              compare key (cursor.after_sibling_order, cursor.after_block_id) <= 0
            | _ -> false)
          state.slots
@@ -1386,95 +1660,111 @@ let replace_timeline_entries
       ~continuation
   =
   let before = state in
-  let ids, body, count =
+  let ids =
     Rrbvec.fold_left
-      (fun (ids, slots, count) (entry : Journal_graph_projection.timeline_entry) ->
-         ( Entries.add (Journal_model.id entry.block) () ids
-         , Rrbvec.push_back slots (Top_level entry)
-         , count + 1 ))
-      (Entries.empty, Rrbvec.empty, 0)
+      (fun ids (entry : Journal_graph_projection.timeline_entry) ->
+         Entries.add (Journal_model.id entry.block) () ids)
+      Entries.empty
       entries
   in
-  let removed = ref Days.empty in
   let slots =
     filter_slots
       (function
         | Top_level e ->
-          let day = Journal_model.journal_day e.block in
-          if
-            Journal_model.page_id e.block = page.id
-            || day = page.day
-            || Entries.mem (Journal_model.id e.block) ids
-          then (
-            removed
-            := Days.update day (fun n -> Some (1 + Option.value n ~default:0)) !removed;
-            false)
-          else true
-        | Day_heading p -> p.id <> page.id && p.day <> page.day
-        | Day_continuation c -> c.day <> page.day
+          not
+            (Journal_model.page_id e.block = page.id
+             || Entries.mem (Journal_model.id e.block) ids)
+        | Day_heading p -> p.day <> page.day
+        | Day_continuation c ->
+          not (c.day = page.day && String.equal c.page_id page.id)
         | Feed_continuation _ -> true)
       state.slots
   in
   let days =
     Days.mapi
-      (fun day k ->
+      (fun _ knowledge ->
          let hidden =
            Option.fold
              ~none:false
              ~some:(fun (e : Journal_graph_projection.timeline_entry) ->
                Entries.mem (Journal_model.id e.block) ids)
-             k.hidden_entry
+             knowledge.hidden_entry
          in
-         { k with
-           block_count =
-             max
-               0
-               (k.block_count
-                - Option.value (Days.find_opt day !removed) ~default:0
-                - if hidden && k.hidden then 1 else 0)
-         ; hidden_entry = (if hidden then None else k.hidden_entry)
-         ; hidden = k.hidden && not hidden
+         { knowledge with
+           hidden_entry = (if hidden then None else knowledge.hidden_entry)
+         ; hidden = knowledge.hidden && not hidden
          })
       state.days
   in
   let days =
-    Days.add
-      page.day
-      { page
-      ; block_count = count
-      ; complete = Option.is_none continuation
-      ; hidden = false
-      ; hidden_entry = None
-      }
-      days
+    match Days.find_opt page.day days with
+    | None ->
+      Days.add
+        page.day
+        { page
+        ; pages = [ page ]
+        ; block_count = 0
+        ; complete = true
+        ; hidden = false
+        ; hidden_entry = None
+        }
+        days
+    | Some knowledge ->
+      let pages = add_page knowledge.pages page in
+      Days.add
+        page.day
+        { knowledge with
+          page =
+            (if String.equal knowledge.page.id page.id || knowledge.hidden
+             then page
+             else knowledge.page)
+        ; pages
+        ; hidden = false
+        ; hidden_entry = None
+        }
+        days
+  in
+  let sorted_entries =
+    Rrbvec.to_list entries
+    |> List.sort
+         (fun (left : Journal_graph_projection.timeline_entry)
+           (right : Journal_graph_projection.timeline_entry) ->
+            compare_blocks left.block right.block)
   in
   let body =
-    if page.day = state.today
-    then body
-    else Rrbvec.append (Rrbvec.singleton (Day_heading page)) body
-  in
-  let body =
+    List.map (fun entry -> Top_level entry) sorted_entries
+    @
     match continuation with
-    | None -> body
+    | None -> []
     | Some after ->
-      Rrbvec.push_back body (Day_continuation { day = page.day; after = Some after })
+      [ Day_continuation { day = page.day; page_id = page.id; after = Some after } ]
   in
-  let index =
-    find_slot_index
-      (fun slot ->
-         Option.fold ~none:true ~some:(fun day -> day < page.day) (slot_day slot))
-      slots
-    |> Option.value ~default:(Rrbvec.length slots)
+  let slots =
+    if page.day <> state.today
+       && not
+            (Rrbvec.exists
+               (function
+                 | Day_heading header -> header.day = page.day
+                 | _ -> false)
+               slots)
+    then insert_day_slots slots page.day [ Day_heading page ]
+    else slots
   in
-  let slots = splice slots index index body in
+  let slots =
+    if body = []
+    then slots
+    else insert_page_region slots page.day page.id (Rrbvec.of_list body)
+  in
   let pending =
     match state.pending with
-    | Some (_, Day { day; _ }) when day = page.day -> None
+    | Some (_, Day request)
+      when request.day = page.day && String.equal request.page_id page.id ->
+      None
     | value -> value
   in
   let recovery =
     match state.recovery with
-    | Some r when r.day = page.day -> None
+    | Some r when r.day = page.day && String.equal r.page_id page.id -> None
     | value -> value
   in
   { state with
@@ -1482,7 +1772,7 @@ let replace_timeline_entries
   ; days
   ; pending
   ; recovery
-  ; day_failures = List.remove_assoc page.day state.day_failures
+  ; day_failures = remove_day_failure state ~day:page.day ~page_id:page.id
   }
   |> finish_change before
 ;;
@@ -1499,7 +1789,9 @@ let apply_timeline_entry_page
   =
   match state.pending, state.recovery with
   | Some (expected, Day request), Some recovery
-    when Int64.equal generation expected && request.day = recovery.day ->
+    when Int64.equal generation expected
+         && request.day = recovery.day
+         && String.equal request.page_id recovery.page_id ->
     let packet_count = List.length page.entries in
     let entry_ids, duplicate = List.fold_left
       (fun (ids, duplicate) (entry : Journal_graph_projection.timeline_entry) ->
@@ -1511,7 +1803,7 @@ let apply_timeline_entry_page
       || (Option.is_some page.continuation
           && (page.entries = [] || page.continuation = request.after)) in
     if invalid then
-      terminal_day_failure state ~day:recovery.day
+      terminal_day_failure state ~day:recovery.day ~page_id:recovery.page_id
         "The journal recovery returned a duplicate, oversized or nonadvancing page."
     else
     let entries = Rrbvec.append recovery.entries (Rrbvec.of_list page.entries) in
@@ -1525,13 +1817,18 @@ let apply_timeline_entry_page
       }
     else (
       let owner_page =
-        Option.map (fun knowledge -> knowledge.page) (Days.find_opt recovery.day state.days)
+        Option.bind (Days.find_opt recovery.day state.days) (fun knowledge ->
+          List.find_opt
+            (fun (page : Journal_graph_projection.page) ->
+               String.equal page.id recovery.page_id)
+            knowledge.pages)
       in
       match owner_page with
       | None ->
         terminal_day_failure
           state
           ~day:recovery.day
+          ~page_id:recovery.page_id
           "This journal is no longer available."
       | Some owner_page ->
         let updated =
@@ -1562,12 +1859,16 @@ let apply_timeline_entry_page
 
 let apply_feed (state : t) ~generation (feed : Journal_graph_projection.feed) =
   match state.pending with
-  | Some (expected, Day { day; after }) when generation = expected ->
-    let first, older =
-      match feed.days with
-      | first :: rest when first.page.day = day -> Some first, rest
-      | days -> None, days
+  | Some (expected, Day { day; page_id; after }) when generation = expected ->
+    let rec split older = function
+      | [] -> None, List.rev older
+      | (candidate : Journal_graph_projection.day_feed) :: rest
+        when candidate.page.day = day
+             && String.equal candidate.page.id page_id ->
+        Some candidate, List.rev_append older rest
+      | candidate :: rest -> split (candidate :: older) rest
     in
+    let first, older = split [] feed.days in
     let page : Journal_graph_projection.timeline_entry_page =
       match first with
       | None -> { entries = []; continuation = None }
@@ -1591,7 +1892,7 @@ let apply_feed (state : t) ~generation (feed : Journal_graph_projection.feed) =
         | None -> slots
       in
       let merged = { merged with slots } |> finish_change state in
-      let request = Day { day; after } in
+      let request = Day { day; page_id; after } in
       let successor =
         Rrbvec.fold_left
           (fun next slot ->
@@ -1609,7 +1910,13 @@ let next_request (state : t) =
   then None
   else (
     match state.recovery with
-    | Some recovery -> Some (Day { day = recovery.day; after = recovery.next_cursor })
+    | Some recovery ->
+      Some
+        (Day
+           { day = recovery.day
+           ; page_id = recovery.page_id
+           ; after = recovery.next_cursor
+           })
     | None -> Option.bind state.visible_demand (next_visible_request state))
 ;;
 
@@ -1617,7 +1924,7 @@ let pending_request (state : t) = state.pending
 
 type jump_decision =
   | Jump_scroll of string * string * Journal_view.View.Native_list.anchor
-  | Jump_load of int * Journal_graph_projection.block_cursor option
+  | Jump_load of int * string * Journal_graph_projection.block_cursor option
   | Jump_none
 
 let scan_day (state : t) day =
@@ -1628,8 +1935,10 @@ let scan_day (state : t) day =
        match slot with
        | Top_level entry when Journal_model.journal_day entry.block = day ->
          last_block := Some (index, slot_key slot)
-       | Day_continuation candidate when candidate.day = day ->
-         continuation := Some (index, slot_key slot, candidate.after)
+       | Day_continuation candidate
+         when candidate.day = day && Option.is_none !continuation ->
+         continuation :=
+           Some (index, slot_key slot, candidate.page_id, candidate.after)
        | Day_heading _ | Top_level _ | Day_continuation _ | Feed_continuation _ -> ())
     state.slots;
   !last_block, !continuation
@@ -1707,7 +2016,7 @@ let older_jump_target (state : t) day =
 let jump_decision (state : t) day =
   let last_block, continuation = scan_day state day in
   match continuation with
-  | Some (_, _, after) -> Jump_load (day, after)
+  | Some (_, _, page_id, after) -> Jump_load (day, page_id, after)
   | None ->
     let complete =
       Option.fold ~none:true ~some:(fun knowledge -> knowledge.complete) (Days.find_opt day state.days)
@@ -1724,11 +2033,13 @@ let jump_decision (state : t) day =
 let jump_request (state : t) =
   Option.bind state.jump_day (fun day ->
     let _, continuation = scan_day state day in
-    Option.map (fun (_, _, after) -> Day { day; after }) continuation)
+    Option.map
+      (fun (_, _, page_id, after) -> Day { day; page_id; after })
+      continuation)
 ;;
 
-let enqueue_jump_load (state : t) day after =
-  let request = Day { day; after } in
+let enqueue_jump_load (state : t) day page_id after =
+  let request = Day { day; page_id; after } in
   if not (request_is_retained state request)
   then { state with jump_day = None }
   else (
@@ -1762,7 +2073,7 @@ let request_jump_down (state : t) =
     let day = jump_primary_day state in
     match jump_decision state day with
     | Jump_scroll (section, key, anchor) -> scroll_jump state section key anchor
-    | Jump_load (day, after) -> enqueue_jump_load state day after
+    | Jump_load (day, page_id, after) -> enqueue_jump_load state day page_id after
     | Jump_none -> state)
 ;;
 
@@ -1781,7 +2092,7 @@ let continue_jump (state : t) =
      | Jump_scroll (section, key, anchor) ->
        let next = scroll_jump state section key anchor in
        if next == state then { state with jump_day = None } else next
-     | Jump_load (day, after) -> enqueue_jump_load state day after
+     | Jump_load (day, page_id, after) -> enqueue_jump_load state day page_id after
      | Jump_none -> { state with jump_day = None })
 ;;
 
@@ -1842,14 +2153,27 @@ let prepend_timeline_entry (state : t) (entry : Journal_graph_projection.timelin
               day
               (function
                 | Some knowledge ->
-                  Some { knowledge with block_count = knowledge.block_count + 1 }
-                | None ->
+                  let page : Journal_graph_projection.page =
+                    { id = Journal_model.page_id block
+                    ; day
+                    ; title = string_of_int day
+                    }
+                  in
                   Some
-                    { page =
-                        { id = Journal_model.page_id block
-                        ; day
-                        ; title = string_of_int day
-                        }
+                    { knowledge with
+                      block_count = knowledge.block_count + 1
+                    ; pages = add_page knowledge.pages page
+                    }
+                | None ->
+                  let page : Journal_graph_projection.page =
+                    { id = Journal_model.page_id block
+                    ; day
+                    ; title = string_of_int day
+                    }
+                  in
+                  Some
+                    { page
+                    ; pages = [ page ]
                     ; block_count = 1
                     ; complete = false
                     ; hidden = true
@@ -1876,7 +2200,12 @@ let prepend_timeline_entry (state : t) (entry : Journal_graph_projection.timelin
             slots
             index
             index
-            (Rrbvec.singleton (Day_continuation { day; after = None })))
+            (Rrbvec.singleton
+               (Day_continuation
+                  { day
+                  ; page_id = Journal_model.page_id block
+                  ; after = None
+                  })))
       in
       { state with slots } |> finish_change before)
   in
@@ -1935,19 +2264,20 @@ let remove_block (state : t) ~block_id =
     let slots = splice state.slots index stop Rrbvec.empty in
     let total_count = Rrbvec.length slots in
     let deleted =
-      normalize_days
-        { state with
-          days =
-            Days.update
-              (Journal_model.journal_day block)
-              (Option.map (fun knowledge ->
-                 { knowledge with block_count = max 0 (knowledge.block_count - 1) }))
-              state.days
-        ; slots
-        ; visible_first = min state.visible_first total_count
-        ; visible_last_exclusive = min state.visible_last_exclusive total_count
-        ; pending = None
-        }
+      { state with
+        days =
+          Days.update
+            (Journal_model.journal_day block)
+            (Option.map (fun knowledge ->
+               { knowledge with block_count = max 0 (knowledge.block_count - 1) }))
+            state.days
+      ; slots
+      ; visible_first = min state.visible_first total_count
+      ; visible_last_exclusive = min state.visible_last_exclusive total_count
+      ; pending = None
+      }
+      |> sync_slot_days
+      |> normalize_days
       |> preserve_anchor state
     in
     prune_days deleted
@@ -2009,8 +2339,19 @@ let retired ~before ~after =
     if before.days != after.days then (
       Days.iter (fun day knowledge ->
         let fresh = Days.find_opt day after.days in
-        if not (Option.exists (fun fresh -> fresh.page.id = knowledge.page.id) fresh) then
-          pages := Rrbvec.push_back !pages knowledge.page;
+        let fresh_ids =
+          match fresh with
+          | None -> []
+          | Some fresh ->
+            List.map
+              (fun (page : Journal_graph_projection.page) -> page.id)
+              fresh.pages
+        in
+        List.iter
+          (fun (page : Journal_graph_projection.page) ->
+             if not (List.mem page.id fresh_ids) then
+               pages := Rrbvec.push_back !pages page)
+          knowledge.pages;
         let fresh_hidden = Option.bind fresh (fun knowledge -> knowledge.hidden_entry) in
         if not (Option.equal ( == ) knowledge.hidden_entry fresh_hidden) then (
           Option.iter (add old_entries) knowledge.hidden_entry;
@@ -2020,9 +2361,16 @@ let retired ~before ~after =
           Option.iter (add new_entries) knowledge.hidden_entry) after.days);
     let pages = if Rrbvec.is_empty !pages then !pages else (
       let retained_pages = Hashtbl.create (Days.cardinal after.days) in
-      Days.iter (fun _ knowledge -> Hashtbl.replace retained_pages knowledge.page.id ()) after.days;
+      Days.iter (fun _ knowledge ->
+        List.iter
+          (fun (page : Journal_graph_projection.page) ->
+             Hashtbl.replace retained_pages page.id ())
+          knowledge.pages) after.days;
+      let seen = Hashtbl.create (Rrbvec.length !pages) in
       Rrbvec.filter (fun (page:Journal_graph_projection.page) ->
-        not (Hashtbl.mem retained_pages page.id)) !pages) in
+        not (Hashtbl.mem retained_pages page.id)
+        && not (Hashtbl.mem seen page.id)
+        && (Hashtbl.replace seen page.id (); true)) !pages) in
     let entries = Hashtbl.to_seq old_entries |> Seq.filter_map (fun (id,entry) ->
       let replacement = Hashtbl.find_opt new_entries id in
       if Option.exists (( == ) entry) replacement then None else Some (entry,replacement))
@@ -2197,7 +2545,9 @@ module Test = struct
          retained
          || match slot, request with
             | Day_continuation slot, Day request ->
-              slot.day = request.day && slot.after = request.after
+              slot.day = request.day
+              && String.equal slot.page_id request.page_id
+              && slot.after = request.after
             | Feed_continuation slot, Feed { cursor = Some cursor } -> slot.cursor = cursor
             | _ -> false)
       false
@@ -2271,10 +2621,11 @@ module Test = struct
           | Some (active, Feed { cursor = None }) when active = generation -> idle
           | Some (active, (Feed _ as request)) when active = generation ->
             if retains_continuation state request then idle else next == state
-          | Some (active, (Day { day; _ } as request)) when active = generation ->
+          | Some (active, (Day { day; page_id; _ } as request)) when active = generation ->
             let can_complete =
               match state.recovery with
-              | Some recovery -> recovery.day = day
+              | Some recovery ->
+                recovery.day = day && String.equal recovery.page_id page_id
               | None -> retains_continuation state request
             in
             if can_complete then idle else next == state
@@ -2283,7 +2634,14 @@ module Test = struct
          (match pending with
           | Some (active, Feed _) when active = generation ->
             let demand =
-              Option.map (fun r -> Day { day = r.day; after = r.next_cursor }) state.recovery
+              Option.map
+                (fun r ->
+                   Day
+                     { day = r.day
+                     ; page_id = r.page_id
+                     ; after = r.next_cursor
+                     })
+                state.recovery
             in
             idle && same_rows && next_request next = demand
           | _ -> next == state)
@@ -2293,13 +2651,25 @@ module Test = struct
             idle
             && same_rows
             && (if stale_cursor && request.after <> None && state.recovery = None
-                then day_error next ~day = None && next_request next = Some (Day { day; after = None })
+                then day_error next ~day = None
+                     && next_request next
+                        = Some
+                            (Day
+                               { day
+                               ; page_id = request.page_id
+                               ; after = None
+                               })
                 else day_error next ~day = Some message)
           | _ -> next == state)
        | Retry_day { day } ->
          if precond state event
-         then idle && same_rows && day_error next ~day = None
-              && next_request next = Some (Day { day; after = None })
+         then
+           idle
+           && same_rows
+           && day_error next ~day = None
+           && (match next_request next with
+               | Some (Day request) -> request.day = day && request.after = None
+               | _ -> false)
          else next == state
        | Observe_visible_range { first_index; last_exclusive } ->
          let first = max 0 (min (retained_slot_count state) first_index) in
@@ -2342,7 +2712,10 @@ module Test = struct
          && Option.fold ~none:true ~some:(fun (active, _, _, _, _) -> active = token) (scroll_target next)
        | Replace_timeline_entry_page { page; _ } ->
          (match pending with
-          | Some (_, Day { day; _ }) when day = page.day -> idle
+          | Some (_, Day request)
+            when request.day = page.day
+                 && String.equal request.page_id page.id ->
+            idle
           | _ -> pending_request next = pending && same_scroll state next)
        | Replace_block _ | Remove_block _ | Replace_timeline_entry _ -> true
   ;;
@@ -2393,16 +2766,22 @@ module Test = struct
           }
         ]
     ; slot_count = 3
-    ; continuation = Some { before_day = Some fixture_day; skipped_day = None }
+    ; continuation =
+        Some
+          { before_day = Some fixture_day
+          ; skipped_day = None
+          ; after_page = None
+          }
     ; prioritized_day = None
     }
   ;;
 
   let day_completion_feed state (value : Journal_graph_projection.timeline_entry_page) =
-    let day =
+    let page =
       match pending_request state with
-      | Some (_, Day { day; _ }) -> day
-      | Some (_, Feed _) | None -> today state
+      | Some (_, Day { day; page_id; _ }) ->
+        { fixture_page with id = page_id; day }
+      | Some (_, Feed _) | None -> fixture_page
     in
     let continuation =
       match retained_slot state (retained_slot_count state - 1) with
@@ -2410,7 +2789,7 @@ module Test = struct
       | Some _ | None -> None
     in
     { Journal_graph_projection.days =
-        [ { page = { fixture_page with day }
+        [ { page
           ; entries = value.entries
           ; has_more_entries = Option.is_some value.continuation
           ; continuation = value.continuation
@@ -2459,7 +2838,7 @@ module Test = struct
           (Fail_feed_request { generation }
            :: Fail_feed_request { generation = Int64.pred generation }
            :: completions)
-      | Some (generation, Day { day; after }) ->
+      | Some (generation, Day { day; after; _ }) ->
         let entries =
           if day <> fixture_day then []
           else if after = None then [ first; fixture_entry 2 ]
