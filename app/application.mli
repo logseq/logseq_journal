@@ -145,6 +145,13 @@ module Root_navigation : sig
     | Capture_asset_picked of Journal_asset_import.staged * int option
     | Capture_assets_picked of
         Journal_asset_import.staged list * int option * string option
+    | Capture_attachment_edit of string
+    | Capture_attachment_edit_closed of int option
+    | Capture_attachment_edited of
+        { request_id : int option
+        ; token : string
+        ; staged : Journal_asset_import.staged
+        }
     | Capture_native_edit of Journal_view.Event.Payload.text_edit
     | Capture_task_intent of bool
     | Capture_edited of string
@@ -202,6 +209,7 @@ module Root_navigation : sig
   val capture_presented : t -> bool
   val capture : t -> Journal_capture.t option
   val favorites : t -> Journal_routes.Favorites.t
+  val capture_edit_request : t -> Journal_asset_import.edit_request option
 
   (** Pure properties for navigation, graph draft ownership, picker lifecycle,
       and initial feed acceptance. [precond] selects the event scenarios modeled by

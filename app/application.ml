@@ -303,6 +303,8 @@ type state =
   ; capture_picker_armed : bool
   ; capture_pick_owner : composer_owner option
   ; capture_pick_source : Journal_asset_import.source
+  ; capture_edit_request : Journal_asset_import.edit_request option
+  ; capture_edit_sequence : int
   ; capture_imports : capture_import_batch option
   ; failed_capture_imports : capture_import_batch list
   ; capture_error : capture_failure option
@@ -505,6 +507,8 @@ let root_startup_state =
   ; capture_picker_armed = false
   ; capture_pick_owner = None
   ; capture_pick_source = Journal_asset_import.Files
+  ; capture_edit_request = None
+  ; capture_edit_sequence = 0
   ; capture_imports = None
   ; failed_capture_imports = []
   ; capture_error = None
@@ -651,6 +655,67 @@ let retain_import_failure ~discard state batch =
 
 let picker_owner state = Option.value state.capture_pick_owner ~default:Timeline_composer
 
+(* Pending staged files remain owned by every retained draft and in-flight or
+   failed import batch, not only by the active composer. Stale edit cleanup
+   must never unlink bytes another draft still references. *)
+let rec state_owns_staged_path (state : state) path =
+  let owns staged = String.equal path (Journal_asset_import.staged_path staged) in
+  let owns_capture capture =
+    List.exists owns (Journal_capture.pending_attachments capture)
+  in
+  let owns_batch batch = List.exists owns batch.batch_items in
+  let owns_draft draft =
+    Option.fold ~none:false ~some:owns_capture draft.capture_draft
+    || List.exists owns (Journal_routes.retained_attachments draft.append_drafts)
+  in
+  Option.fold ~none:false ~some:owns_capture state.direct_capture
+  || List.exists owns (Journal_routes.pending_attachments state.routes)
+  || List.exists owns_batch state.failed_capture_imports
+  || Option.fold ~none:false ~some:owns_batch state.capture_imports
+  || Graph_drafts.fold (fun _ draft found -> found || owns_draft draft) state.graph_drafts false
+  || Graph_drafts.fold
+       (fun _ resident found -> found || state_owns_staged_path resident path)
+       state.resident_states false
+
+let find_editable_pending capture token =
+  List.find_opt
+    (fun staged ->
+       String.equal (Journal_asset_import.staged_token staged) token
+       && Journal_asset_import.staged_editable_image staged)
+    (Journal_capture.pending_attachments capture)
+;;
+
+(* Single owner for the command/host eligibility rule that is stronger than the
+   pure reducer guard: live iOS Capture surface, write access, no delete/status
+   or save in flight, unlocked editing phase, and an editable staged target. *)
+let capture_edit_ready state capture =
+  state.environment.platform = "ios"
+  && state.modal = Capture_sheet
+  && state.write_enabled
+  && Option.is_none state.pending_delete
+  && Option.is_none state.pending_status
+  && not (composer_saving state Timeline_composer)
+  && not (Journal_capture.retry_identity_locked capture)
+  && Journal_capture.phase capture = Journal_capture.Editing
+;;
+
+let capture_edit_target state token =
+  match state.direct_capture with
+  | Some capture when capture_edit_ready state capture ->
+    find_editable_pending capture token
+  | Some _ | None -> None
+;;
+
+let active_capture_edit_request state =
+  match state.capture_edit_request with
+  | Some request ->
+    (match capture_edit_target state request.token with
+     | Some staged when String.equal (Journal_asset_import.staged_path staged) request.path ->
+       Some request
+     | Some _ | None -> None)
+  | None -> None
+;;
+
 let feed_projection_context (calendar : Journal_calendar.t) =
   { local_day = Journal_calendar.local_day calendar
   ; projection_fingerprint = Journal_calendar.projection_fingerprint calendar
@@ -727,6 +792,7 @@ let clear_graph_surface ~discard ?(discard_capture = true) state =
   { state with
     capture_picker_armed = false
   ; capture_pick_owner = None
+  ; capture_edit_request = None
   ; capture_pick_request =
       (state.capture_pick_request
        +
@@ -2140,6 +2206,13 @@ module Root_navigation_machine = struct
     | Capture_asset_picked of Journal_asset_import.staged * int option
     | Capture_assets_picked of
         Journal_asset_import.staged list * int option * string option
+    | Capture_attachment_edit of string
+    | Capture_attachment_edit_closed of int option
+    | Capture_attachment_edited of
+        { request_id : int option
+        ; token : string
+        ; staged : Journal_asset_import.staged
+        }
     | Capture_native_edit of Ui.Event.Payload.text_edit
     | Capture_task_intent of bool
     | Capture_edited of string
@@ -2182,6 +2255,7 @@ module Root_navigation_machine = struct
     { state with
       favorites = initial_favorites ~graph_generation:generation
     ; favorites_media_roots = Rrbvec.empty
+    ; capture_edit_request = None
     ; favorites_requests = []
     ; pending_delete = None
     ; pending_status = None
@@ -2250,6 +2324,10 @@ module Root_navigation_machine = struct
   ;;
 
   let step_transition ~discard ~record_feed_loaded state event =
+    let discard_unless_owned state staged =
+      if not (state_owns_staged_path state (Journal_asset_import.staged_path staged)) then
+        discard staged
+    in
     let state =
       match event with
       | Select destination -> select_destination state destination
@@ -2271,9 +2349,14 @@ module Root_navigation_machine = struct
         then state
         else { state with modal = Capture_sheet }
       | Capture_closed ->
-        if state.modal = No_modal
+        if state.modal = No_modal && Option.is_none state.capture_edit_request
         then state
-        else { state with modal = No_modal; capture_bot_menu = None }
+        else
+          { state with
+            modal = No_modal
+          ; capture_bot_menu = None
+          ; capture_edit_request = None
+          }
       | Capture_discarded ->
         (match state.direct_capture with
          | Some capture when Journal_capture.phase capture = Journal_capture.Editing ->
@@ -2283,6 +2366,7 @@ module Root_navigation_machine = struct
            { state with
              modal = No_modal
            ; direct_capture = None
+           ; capture_edit_request = None
            ; capture_error = None
            ; capture_picker_armed = false
            ; capture_pick_request = state.capture_pick_request + 1
@@ -2295,7 +2379,7 @@ module Root_navigation_machine = struct
              (Journal_capture.step capture Journal_capture.Reuse_interrupted).next
            in
            set_composer_error
-             { state with direct_capture = Some capture }
+             { state with direct_capture = Some capture; capture_edit_request = None }
              Timeline_composer
              None
          | None | Some _ -> state)
@@ -2306,6 +2390,82 @@ module Root_navigation_machine = struct
         ; capture_pick_source = source
         ; capture_pick_request = state.capture_pick_request + 1
         }
+      | Capture_attachment_edit token ->
+        (match state.direct_capture with
+         | Some capture
+           when state.modal = Capture_sheet
+                && not (composer_saving state Timeline_composer)
+                && not (Journal_capture.retry_identity_locked capture)
+                && Journal_capture.phase capture = Editing ->
+           (match find_editable_pending capture token with
+            | Some staged ->
+              let id = state.capture_edit_sequence + 1 in
+              { state with
+                capture_edit_sequence = id
+              ; capture_edit_request =
+                  Some
+                    { Journal_asset_import.id
+                    ; token
+                    ; path = Journal_asset_import.staged_path staged
+                    ; title = Journal_asset_import.staged_title staged
+                    ; source_identity =
+                        Journal_asset_import.staged_source_identity staged
+                    }
+              }
+            | None -> state)
+         | Some _ | None -> state)
+      | Capture_attachment_edit_closed request_id ->
+        (match state.capture_edit_request, request_id with
+         | Some request, Some id when request.id = id ->
+           { state with capture_edit_request = None }
+         | _ -> state)
+      | Capture_attachment_edited { request_id; token; staged } ->
+        let clear_request =
+          match state.capture_edit_request with
+          | Some _ -> { state with capture_edit_request = None }
+          | None -> state
+        in
+        (match state.capture_edit_request, state.direct_capture with
+         | Some request, Some capture
+           when request_id = Some request.id
+                && String.equal request.token token
+                && state.modal = Capture_sheet
+                && not (composer_saving state Timeline_composer)
+                && not (Journal_capture.retry_identity_locked capture)
+                && Journal_capture.phase capture = Editing
+                && Journal_asset_import.staged_editable_image staged ->
+           (match
+              List.find_opt
+                (fun owned ->
+                   String.equal
+                     (Journal_asset_import.staged_token owned)
+                     token)
+                (Journal_capture.pending_attachments capture)
+            with
+            | Some previous
+              when String.equal
+                     (Journal_asset_import.staged_path previous)
+                     request.path ->
+              let next =
+                (Journal_capture.step capture
+                   (Replace_attachment { token; staged })).next
+              in
+              if next == capture then (
+                discard_unless_owned state staged;
+                clear_request)
+              else (
+                let replaced = { clear_request with direct_capture = Some next } in
+                discard_unless_owned replaced previous;
+                replaced)
+            | Some _ | None ->
+              discard_unless_owned state staged;
+              clear_request)
+         | Some request, _ when request_id = Some request.id ->
+           discard_unless_owned state staged;
+           clear_request
+         | _ ->
+           discard_unless_owned state staged;
+           state)
       | (Capture_asset_picked (_, _) as event)
       | (Capture_assets_picked (_, _, _) as event) ->
         let items, request_id, error =
@@ -2468,6 +2628,7 @@ module Root_navigation_machine = struct
             state.resident_states,{fresh with graph_state={fresh.graph_state with graph_id=Some graph_id}} in
         let graph_drafts=Graph_drafts.remove graph_key state.graph_drafts in
         {retained with startup_presentation=state.startup_presentation;resident_states;graph_drafts;calendar=state.calendar;environment=state.environment;
+          capture_edit_request=None;
           manager=state.manager;account_user_id=state.account_user_id;
           graph_catalog=state.graph_catalog;local_copies=state.local_copies;
           local_copy_check=state.local_copy_check;local_copy_deleting=state.local_copy_deleting;
@@ -2501,6 +2662,7 @@ module Root_navigation_machine = struct
   let capture_presented state = state.modal = Capture_sheet
   let capture state = state.direct_capture
   let favorites state = state.favorites
+  let capture_edit_request state = state.capture_edit_request
 
   let show_input_event = function
     | Select Journals -> "Select Journals"
@@ -2512,6 +2674,9 @@ module Root_navigation_machine = struct
     | Capture_picker_requested _ -> "Capture_picker_requested"
     | Capture_asset_picked _ -> "Capture_asset_picked"
     | Capture_assets_picked _ -> "Capture_assets_picked"
+    | Capture_attachment_edit _ -> "Capture_attachment_edit"
+    | Capture_attachment_edit_closed _ -> "Capture_attachment_edit_closed"
+    | Capture_attachment_edited _ -> "Capture_attachment_edited"
     | Capture_native_edit _ -> "Capture_native_edit"
     | Capture_task_intent _ -> "Capture_task_intent"
     | Capture_edited _ -> "Capture_edited"
@@ -2605,7 +2770,9 @@ module Root_navigation = struct
         && (Journal_timeline_state.pending_request state.timeline = None
             || Option.is_some (pending_initial_feed state))
       | Capture_asset_picked _ | Capture_native_edit _ | Capture_task_intent _
-      | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _ -> false
+      | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _
+      | Capture_attachment_edit _ | Capture_attachment_edit_closed _
+      | Capture_attachment_edited _ -> false
     ;;
 
     let cleanup items = List.map (fun item -> Cleanup (Discard_staged_file item)) items
@@ -2725,6 +2892,8 @@ module Root_navigation = struct
                  && next.presented_feed_context = state.presented_feed_context)
       | Capture_asset_picked _ | Capture_native_edit _ | Capture_task_intent _
       | Capture_edited _ | Capture_admitted _ | Completed _ | Graph_focused _ -> false
+      | Capture_attachment_edit _ | Capture_attachment_edit_closed _
+      | Capture_attachment_edited _ -> false
     ;;
 
     let staged_fixtures = lazy (
@@ -3119,6 +3288,7 @@ type command =
   | Import_asset of string
   | Select_graph of string
   | Capture_attach of Journal_asset_import.source
+  | Capture_edit_attachment of string
   | Capture_asset of Journal_asset_import.event
   | Timeline_retry of string
   | Timeline_jump_down
@@ -3511,6 +3681,7 @@ type composer_assets =
   ; on_attach : Journal_asset_import.source -> unit
   ; on_event : string -> unit
   ; on_remove : string -> unit
+  ; on_edit : string -> unit
   }
 
 let composer_view
@@ -3530,7 +3701,8 @@ let composer_view
     | Select_bot page -> on_edit.send (Pick_capture_bot page)
     | Reload_bots -> on_edit.send Reload_capture_bots
     | Attach source -> Option.iter (fun assets -> assets.on_attach source) assets
-    | Remove_attachment token -> Option.iter (fun assets -> assets.on_remove token) assets)
+    | Remove_attachment token -> Option.iter (fun assets -> assets.on_remove token) assets
+    | Edit_attachment token -> Option.iter (fun assets -> assets.on_edit token) assets)
 ;;
 
 let recovered_draft_message =
@@ -3565,6 +3737,7 @@ let capture_composer_props ~enabled ~bots ~camera (state : Root_navigation.t) =
         ; bots
         ; retry
         ; reuse_draft
+        ; image_editing = String.equal state.environment.platform "ios"
         } : Journal_composer_view.props))
     state.direct_capture
 ;;
@@ -3599,6 +3772,7 @@ let append_composer_props ~enabled ~composer_error ~camera
           ; bots = None
           ; retry
           ; reuse_draft
+          ; image_editing = false
           } : Journal_composer_view.props))
       (Journal_detail.child_capture detail))
 ;;
@@ -8966,6 +9140,11 @@ let start
                     (composer_capture state owner) ->
           step_root state (Capture_picker_requested value)
         | _ -> state)
+    | Capture_edit_attachment token ->
+      update (fun state ->
+        match capture_edit_target state token with
+        | Some _ -> step_root state (Capture_attachment_edit token)
+        | None -> state)
     | Capture_asset value ->
       (match value with
        | Journal_asset_import.Dismissed -> Effect.ignore
@@ -9000,7 +9179,16 @@ let start
        | Journal_asset_import.Picked_batch (items, request_id, error) ->
          set_state_and_effect (root_event (Capture_assets_picked (items, request_id, error)))
        | Journal_asset_import.Picked (staged, request_id) ->
-         set_state_and_effect (root_event (Capture_asset_picked (staged, request_id))))
+         set_state_and_effect (root_event (Capture_asset_picked (staged, request_id)))
+       | Journal_asset_import.Edited { token; staged; request_id } ->
+         set_state_and_effect
+           (fun state ->
+              root_event
+                (Capture_attachment_edited { request_id; token; staged })
+                state)
+       | Journal_asset_import.Edit_dismissed request_id ->
+         update (fun state ->
+           step_root state (Capture_attachment_edit_closed request_id)))
     | (Capture_task_on | Capture_task_off) as action ->
       update (fun state ->
         step_root state (Capture_task_intent (action = Capture_task_on)))
@@ -10185,6 +10373,9 @@ let start
     && left.capture_pick_owner = right.capture_pick_owner
     && left.capture_pick_request = right.capture_pick_request
     && left.capture_pick_source = right.capture_pick_source
+    && left.capture_edit_request = right.capture_edit_request
+    && (Option.is_some left.pending_delete = Option.is_some right.pending_delete)
+    && (Option.is_some left.pending_status = Option.is_some right.pending_status)
     && left.import_completion = right.import_completion
     && left.environment.platform = right.environment.platform
   in
@@ -10326,11 +10517,17 @@ let start
           ~default:
             (Option.value (current_composer_owner state) ~default:(picker_owner state))
       in
+      let outer_dispatch = dispatch in
       let on_event payload =
         match Journal_asset_import.decode_event payload with
         | Ok event -> dispatch.send (Capture_asset event)
         | Error source -> Effect.run (set_state (fun state ->
             report_decode_error state ~operation:"decodeAttachmentSelection" source))
+      in
+      let on_edit token =
+        match owner with
+        | Timeline_composer -> outer_dispatch.send (Capture_edit_attachment token)
+        | Detail_composer _ -> ()
       in
       let dispatch =
         match owner with
@@ -10362,6 +10559,7 @@ let start
       ; on_remove =
           (fun token ->
             dispatch.send (Capture_asset (Journal_asset_import.Removed token)))
+      ; on_edit
       }
     in
     let append_composer state ~render =
@@ -10593,6 +10791,11 @@ let start
           let assets =
             capture_assets ~owner current
           in
+          let edit =
+            match owner with
+            | Timeline_composer -> active_capture_edit_request current
+            | Detail_composer _ -> None
+          in
           Journal_asset_import.view
             ~key:(Ui.Key.string "journal-capture-asset-import")
             ~enabled:
@@ -10600,6 +10803,7 @@ let start
                && (not (composer_saving current owner))
                && Journal_capture.can_attach capture)
             ~completion:assets.completion
+            ?edit
             ~request:assets.request
             ~pending:(Journal_capture.pending_attachments capture)
             ~on_select:assets.on_event
@@ -11040,7 +11244,7 @@ let start
         let current=root () in
         let focused=model_key current=Some key && presentation_owner ()=Some key && show_graphs current in
         let permitted = focused || match action with
-          | Capture_asset _ -> true
+          | Capture_asset _ | Capture_edit_attachment _ -> true
           | Media (_,event) -> (not event.Journal_media_view.visible)
             || (event.action<>Journal_media_view.Preview && eligible current owner)
           | Native_payload (Ui.Event.Payload.Int64_pair _ | Visible_range _) -> eligible current owner

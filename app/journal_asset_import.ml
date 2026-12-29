@@ -46,6 +46,31 @@ let staged_title (staged : staged) = staged.title
 let staged_type (staged : staged) = staged.file_type
 let staged_source_identity (staged : staged) = staged.source_identity
 
+let image_types =
+  [ "png"; "jpg"; "jpeg"; "gif"; "webp"; "heic"; "heif"; "tif"; "tiff"; "bmp"; "avif" ]
+;;
+
+let editable_image staged =
+  List.mem (String.lowercase_ascii (String.trim staged.file_type)) image_types
+;;
+
+let staged_editable_image staged =
+  editable_image staged
+  && match staged.source_identity with
+     | Some identity ->
+       String.starts_with ~prefix:"photos:" identity
+       || String.starts_with ~prefix:"camera:" identity
+     | None -> false
+;;
+
+type edit_request =
+  { id : int
+  ; token : string
+  ; path : string
+  ; title : string
+  ; source_identity : string option
+  }
+
 let maximum_staged_bytes = 209715200L
 
 (* Validate the owned staged temp file before the first dispatch. Only a
@@ -89,9 +114,13 @@ module Json = struct
     { token : string; path : string; title : string; file_type : string [@key "type"]
     ; sourceIdentity : string option [@default None] }
   [@@deriving yojson]
+  type edit =
+    { id : int; token : string; path : string; title : string
+    ; source_identity : string option [@key "sourceIdentity"] [@default None] }
+  [@@deriving yojson]
   type props =
     { enabled : bool; completion : string option [@default None]; error : string option [@default None]
-    ; request : request; pending : pending list }
+    ; request : request; pending : pending list; edit : edit option [@default None] }
   [@@deriving yojson]
 end
 
@@ -168,6 +197,8 @@ let decode ~target payload =
 type event =
   | Picked of staged * int option
   | Picked_batch of staged list * int option * string option
+  | Edited of { token : string; staged : staged; request_id : int option }
+  | Edit_dismissed of int option
   | Removed of string
   | Dismissed
   | Picker_dismissed of int option
@@ -190,6 +221,14 @@ let decode_event payload =
            decode (staged :: reversed) rest
        in
        decode [] items)
+  | "edited" ->
+    (match wire.token, wire.selection with
+     | Some token, Some selection ->
+       Result.map
+         (fun staged -> Edited { token; staged; request_id })
+         (staged_of_pick selection)
+     | _ -> Error "Invalid attachment edit")
+  | "edit-dismissed" -> Ok (Edit_dismissed request_id)
   | "dismissed" -> Ok (match request_id with None -> Dismissed | Some _ -> Picker_dismissed request_id)
   | "unavailable" ->
     (match wire.reason with Some reason -> Ok (Unavailable reason) | None -> Error "Invalid attachment source")
@@ -226,15 +265,27 @@ let is_dismissal payload =
   | _ -> false
 ;;
 
-let view ~key ~enabled ~completion ~request ~pending ~on_select body =
+let view ?edit ~key ~enabled ~completion ~(request : request) ~pending ~on_select body =
   let completion, error = match completion with None -> None, None | Some (operation, error) -> Some operation, error in
   let wire_request : Json.request =
     { id = request.id; source = Some (source_to_string request.source); staged = Some request.staged
     ; maxSelections = request.max_selections }
   in
+  let edit =
+    Option.map
+      (fun (request : edit_request) ->
+         Json.
+           { id = request.id
+           ; token = request.token
+           ; path = request.path
+           ; title = request.title
+           ; source_identity = request.source_identity
+           })
+      edit
+  in
   Ui.Native_widget.widget extension ~key
     ~props:Json.
-      { enabled; completion; error; request = wire_request
+      { enabled; completion; error; request = wire_request; edit
       ; pending = List.map (fun (item : staged) ->
           { token = item.token; path = item.source_file; title = item.title
           ; file_type = item.file_type; sourceIdentity = item.source_identity }) pending }

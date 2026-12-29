@@ -120,6 +120,7 @@ type input_event =
   | Set_task_state of Journal_model.task_state
   | Add_attachment of Journal_asset_import.staged
   | Remove_attachment of string
+  | Replace_attachment of { token : string; staged : Journal_asset_import.staged }
   | Save_requested of save
   | Retry_requested
   | Reuse_interrupted
@@ -308,6 +309,64 @@ let duplicate_attachment t staged =
     t.pending_attachments
 ;;
 
+let replace_attachment t ~token staged =
+  match
+    List.find_opt
+      (fun owned -> String.equal (Journal_asset_import.staged_token owned) token)
+      t.pending_attachments
+  with
+  | None -> None
+  | Some previous ->
+    let fresh_token =
+      not
+        (List.exists
+           (fun owned ->
+              String.equal
+                (Journal_asset_import.staged_token owned)
+                (Journal_asset_import.staged_token staged))
+           t.pending_attachments)
+    in
+    let fresh_path =
+      not
+        (List.exists
+           (fun owned ->
+              String.equal
+                (Journal_asset_import.staged_path owned)
+                (Journal_asset_import.staged_path staged))
+           t.pending_attachments)
+    in
+    let same_source_identity =
+      Option.equal String.equal
+        (Journal_asset_import.staged_source_identity previous)
+        (Journal_asset_import.staged_source_identity staged)
+    in
+    let unique_source_identity =
+      match Journal_asset_import.staged_source_identity staged with
+      | None -> true
+      | Some identity ->
+        not
+          (List.exists
+             (fun owned ->
+                not
+                  (String.equal (Journal_asset_import.staged_token owned) token)
+                &&
+                match Journal_asset_import.staged_source_identity owned with
+                | Some other -> String.equal identity other
+                | None -> false)
+             t.pending_attachments)
+    in
+    if fresh_token && fresh_path && same_source_identity && unique_source_identity
+    then
+      Some
+        (List.map
+           (fun owned ->
+              if String.equal (Journal_asset_import.staged_token owned) token
+              then staged
+              else owned)
+           t.pending_attachments)
+    else None
+;;
+
 let set_task_state t task_state =
   if t.phase = Saving || t.task_state = task_state
   then t
@@ -443,6 +502,14 @@ let step t event =
         t.pending_attachments
     in
     state (clear_empty_share { t with pending_attachments })
+  | Replace_attachment { token; staged }
+    when Option.is_none t.submitted_source
+         && t.phase <> Saving
+         && not t.retry_identity_locked ->
+    (match replace_attachment t ~token staged with
+     | None -> state t
+     | Some pending_attachments ->
+       state { (replace_attempt t) with pending_attachments })
   | Save_requested save when can_save t ->
     if asset_only t then
       state (admit_asset_save t ~creation_time:save.creation_time)
@@ -512,8 +579,8 @@ let step t event =
       (keep_chain t chain (fun () ->
          Journal_graph_mutation_confirmation.Pure_insertion.matches_child chain command
          && admitted_source t = command.source))
-  | Add_attachment _ | Remove_attachment _ | Save_requested _
-  | Await_confirmation | Fail _ -> state t
+  | Add_attachment _ | Remove_attachment _ | Replace_attachment _
+  | Save_requested _ | Await_confirmation | Fail _ -> state t
 ;;
 
 
@@ -524,6 +591,7 @@ let show_input_event = function
   | Set_task_state _ -> "Set_task_state"
   | Add_attachment _ -> "Add_attachment"
   | Remove_attachment _ -> "Remove_attachment"
+  | Replace_attachment _ -> "Replace_attachment"
   | Save_requested _ -> "Save_requested"
   | Retry_requested -> "Retry_requested"
   | Reuse_interrupted -> "Reuse_interrupted"
@@ -737,6 +805,16 @@ module Test : Stm_spec.TEST
       else only (clear_empty_share { before with pending_attachments =
         List.filter (fun staged -> Journal_asset_import.staged_token staged <> token)
           before.pending_attachments })
+    | Replace_attachment { token; staged } ->
+      if Option.is_some before.submitted_source
+         || before.phase = Saving
+         || before.retry_identity_locked
+      then unchanged
+      else
+        (match replace_attachment before ~token staged with
+         | None -> unchanged
+         | Some pending_attachments ->
+           only { before with phase = Editing; pending = None; pending_attachments })
     | Save_requested save ->
       if before.phase <> Editing || Option.is_some before.submitted_source
          || (source_is_blank (source before) && before.pending_attachments = [])
@@ -920,7 +998,25 @@ module Test : Stm_spec.TEST
       let candidates =
         match t.pending_attachments with
         | staged :: _ ->
-          Remove_attachment (Journal_asset_import.staged_token staged) :: candidates
+          let replacement () =
+            let identity =
+              Printf.sprintf
+                {|{"action":"picked","selection":{"operation":"71000000-0000-4000-a000-%012x","asset":"71000000-0000-4000-a000-%012x","localMutation":"71000000-0000-4000-a000-%012x","metadataMutation":"71000000-0000-4000-a000-%012x","path":"/pure-fixture/replacement-%d.png","title":"Replacement.png","type":"png"%s}}|}
+                salt (salt + 1) (salt + 2) (salt + 3) salt
+                (match Journal_asset_import.staged_source_identity staged with
+                 | Some value -> Printf.sprintf ",\"sourceIdentity\":%S" value
+                 | None -> "")
+            in
+            match Journal_asset_import.decode_event identity with
+            | Ok (Picked (fresh, _)) ->
+              Some
+                (Replace_attachment
+                   { token = Journal_asset_import.staged_token staged; staged = fresh })
+            | _ -> None
+          in
+          Remove_attachment (Journal_asset_import.staged_token staged)
+          :: (match replacement () with Some event -> [ event ] | None -> [])
+          @ candidates
         | [] -> candidates
       in
       let candidates =

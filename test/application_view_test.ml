@@ -10217,12 +10217,14 @@ let composer_test_capture source =
   Result.get_ok (Journal_capture.Test.initial { session_number = 20L; source })
 ;;
 
-let composer_test_staged title =
+let composer_test_staged ?(file_type = "bin") ?source_identity ?path title =
+  let identity = Option.value source_identity ~default:title in
+  let path = Option.value path ~default:(Printf.sprintf "/pure-fixture/%s.bin" title) in
   let wire =
     Printf.sprintf
-      {|{"action":"picked","selection":{"operation":"70000000-0000-4000-a000-%012x","asset":"70000000-0000-4000-a000-%012x","localMutation":"70000000-0000-4000-a000-%012x","metadataMutation":"70000000-0000-4000-a000-%012x","path":"/pure-fixture/%s.bin","title":%S,"type":"bin","sourceIdentity":%S}}|}
+      {|{"action":"picked","selection":{"operation":"70000000-0000-4000-a000-%012x","asset":"70000000-0000-4000-a000-%012x","localMutation":"70000000-0000-4000-a000-%012x","metadataMutation":"70000000-0000-4000-a000-%012x","path":%S,"title":%S,"type":%S,"sourceIdentity":%S}}|}
       (String.length title + 1) (String.length title + 2) (String.length title + 3)
-      (String.length title + 4) title title title
+      (String.length title + 4) path title file_type identity
   in
   match Journal_asset_import.decode_event wire with
   | Ok (Journal_asset_import.Picked (staged, _)) -> staged
@@ -10238,7 +10240,7 @@ let composer_test_locked_capture source =
   (Journal_capture.Test.step capture (Fail "The previous save could not be confirmed.")).next
 ;;
 
-let with_composer_render props f =
+let with_composer_render_ops props f =
   let ops = ref [] in
   let actions = ref [] in
   let backend : Lui_protocol.backend =
@@ -10288,7 +10290,11 @@ let with_composer_render props f =
          ignore (Lui_app.dispatch_event app (Lui_protocol.Press id));
          ignore (Lui_app.flush app)
        in
-       f (node_id, enabled, strings, press, actions))
+       f (!ops, (node_id, enabled, strings, press, actions)))
+;;
+
+let with_composer_render props f =
+  with_composer_render_ops props (fun (_, view) -> f view)
 ;;
 
 let composer_creation_time () = Journal_model.creation_time (composer_test_block ())
@@ -10429,7 +10435,8 @@ let test_composer_recovery_controls () =
           ; message = "Capture failed"
           })).next
   in
-  let props kind capture ?error ?(retry = false) ?(reuse_draft = false) () =
+  let props kind capture ?error ?(retry = false) ?(reuse_draft = false)
+      ?(image_editing = false) () =
     { Journal_composer_view.kind = kind
     ; capture
     ; saving = Journal_capture.phase capture = Journal_capture.Saving
@@ -10439,6 +10446,7 @@ let test_composer_recovery_controls () =
     ; bots = None
     ; retry
     ; reuse_draft
+    ; image_editing
     }
   in
   let failed_capture = capture_failed () in
@@ -11249,6 +11257,291 @@ let test_asset_only_retry_controls () =
      | None -> false)
 ;;
 
+let test_capture_editable_image_card () =
+  let image =
+    composer_test_staged ~file_type:"png" ~source_identity:"photos:asset-1"
+      ~path:"/pure-fixture/photo.png" "photo.png"
+  in
+  let token = Journal_asset_import.staged_token image in
+  let attached =
+    composer_test_capture ""
+    |> fun capture -> (Journal_capture.Test.step capture (Add_attachment image)).next
+  in
+  let props ?(kind = Journal_composer_view.Capture) ?(enabled = true)
+      ?(image_editing = true) ?(assets = Some { Journal_composer_view.camera = true })
+      capture =
+    { Journal_composer_view.kind
+    ; capture
+    ; saving = Journal_capture.phase capture = Journal_capture.Saving
+    ; enabled
+    ; error = None
+    ; assets
+    ; bots = None
+    ; retry = false
+    ; reuse_draft = false
+    ; image_editing
+    }
+  in
+  let container = "composer-attachment:" ^ token in
+  let edit = "composer-attachment-edit:" ^ token in
+  let remove = "composer-attachment-remove:" ^ token in
+  let node_kind ops id =
+    List.find_map
+      (function
+        | Lui_protocol.CreateNode (node, kind) when node = id -> Some kind
+        | _ -> None)
+      ops
+  in
+  let prop ops id property =
+    List.find_map
+      (function
+        | Lui_protocol.SetProp (node, key, value) when node = id && key = property ->
+          Some value
+        | _ -> None)
+      ops
+  in
+  with_composer_render_ops (props attached) (fun (ops, (node_id, enabled, strings, press, actions)) ->
+      Alcotest.(check bool) "120pt card identifier preserved" true
+        (Option.is_some (node_id container));
+      Alcotest.(check bool) "edit target exists on editable image" true
+        (Option.is_some (node_id edit));
+      Alcotest.(check bool) "edit label exposes action" true (List.mem "Edit photo.png" strings);
+      Alcotest.(check bool) "remove target exists" true (Option.is_some (node_id remove));
+      Alcotest.(check (option bool)) "remove target enabled" (Some true) (enabled remove);
+      let edit_id = Option.get (node_id edit) in
+      let remove_id = Option.get (node_id remove) in
+      Alcotest.(check bool) "edit is a bounded native button" true
+        (node_kind ops edit_id = Some Lui_protocol.Button
+         && prop ops edit_id Lui_protocol.WidthValue = Some (Lui_protocol.IntValue 120)
+         && prop ops edit_id Lui_protocol.HeightValue = Some (Lui_protocol.IntValue 120)
+         && prop ops edit_id Lui_protocol.AccessibilityLabel
+            = Some (Lui_protocol.StringValue "Edit photo.png"));
+      Alcotest.(check bool) "remove is a 44pt native button" true
+        (node_kind ops remove_id = Some Lui_protocol.Button
+         && prop ops remove_id Lui_protocol.WidthValue = Some (Lui_protocol.IntValue 44)
+         && prop ops remove_id Lui_protocol.HeightValue = Some (Lui_protocol.IntValue 44));
+      let image_ids =
+        List.filter_map
+          (function
+            | Lui_protocol.CreateNode (node, Lui_protocol.FileImage) -> Some node
+            | _ -> None)
+          ops
+      in
+      Alcotest.(check bool) "preview image is contained by aspect fit" true
+        (image_ids <> []
+         && List.for_all
+              (fun id ->
+                 prop ops id Lui_protocol.ImageFitValue
+                 = Some (Lui_protocol.StringValue "fit")
+                 && prop ops id Lui_protocol.WidthValue = Some (Lui_protocol.IntValue 120)
+                 && prop ops id Lui_protocol.HeightValue = Some (Lui_protocol.IntValue 120))
+              image_ids);
+      List.iter
+        (fun id ->
+           Alcotest.(check bool) "preview image is decorative" false
+             (List.exists
+                (function
+                  | Lui_protocol.SetProp (node, Lui_protocol.PressEnabled, _) when node = id -> true
+                  | Lui_protocol.SetProp (node, Lui_protocol.AccessibilityLabel, _) when node = id -> true
+                  | _ -> false)
+                ops))
+        image_ids;
+      press edit;
+      Alcotest.(check bool) "edit press emits Edit_attachment" true
+        (match !actions with [ Journal_composer_view.Edit_attachment key ] -> key = token | _ -> false);
+      actions := [];
+      press remove;
+      Alcotest.(check bool) "remove press still emits Remove_attachment" true
+        (match !actions with [ Journal_composer_view.Remove_attachment key ] -> key = token | _ -> false));
+  let check_locked_editable label p =
+    with_composer_render_ops p (fun (ops, (node_id, enabled, strings, press, actions)) ->
+        Alcotest.(check bool) (label ^ " keeps preview card identifier") true
+          (Option.is_some (node_id container));
+        Alcotest.(check bool) (label ^ " has no fake edit target") false
+          (Option.is_some (node_id edit));
+        Alcotest.(check bool) (label ^ " has no Edit label") false
+          (List.mem "Edit photo.png" strings);
+        Alcotest.(check (option bool)) (label ^ " keeps disabled remove") (Some false)
+          (enabled remove);
+        Alcotest.(check bool) (label ^ " keeps prior read-only preview label") true
+          (List.mem "Preview photo.png" strings);
+        let image_ids =
+          List.filter_map
+            (function
+              | Lui_protocol.CreateNode (node, Lui_protocol.FileImage) -> Some node
+              | _ -> None)
+            ops
+        in
+        Alcotest.(check bool) (label ^ " preview keeps its tappable enlargement target") true
+          (image_ids <> []
+           && List.for_all
+                (fun id ->
+                   prop ops id Lui_protocol.PressEnabled = Some (Lui_protocol.BoolValue true)
+                   && prop ops id Lui_protocol.AccessibilityLabel
+                      = Some (Lui_protocol.StringValue "Preview photo.png"))
+                image_ids);
+        press remove;
+        Alcotest.(check bool) (label ^ " disabled remove ignores press") true (!actions = []))
+  in
+  check_locked_editable "write-disabled" (props ~enabled:false attached);
+  let locked = (Journal_capture.Test.step attached Lock_for_retry).next in
+  check_locked_editable "retry-locked" (props locked);
+  let check_locked label p =
+    with_composer_render p (fun (node_id, _, strings, _, _) ->
+        Alcotest.(check bool) (label ^ " keeps locked attachment identifier") true
+          (Option.is_some (node_id container));
+        Alcotest.(check bool) (label ^ " has no editable target") false
+          (Option.is_some (node_id edit));
+        Alcotest.(check bool) (label ^ " keeps preview label") true
+          (List.mem "Preview photo.png" strings))
+  in
+  check_locked "Append" (props ~kind:Journal_composer_view.Append ~image_editing:false attached);
+  check_locked "macOS Capture"
+    (props ~image_editing:false ~assets:(Some { Journal_composer_view.camera = false }) attached);
+  let document =
+    composer_test_staged ~file_type:"pdf" ~source_identity:"photos:document"
+      ~path:"/pure-fixture/document.pdf" "document.pdf"
+  in
+  let with_document =
+    composer_test_capture ""
+    |> fun capture -> (Journal_capture.Test.step capture (Add_attachment document)).next
+  in
+  with_composer_render (props with_document)
+    (fun (node_id, _, strings, _, _) ->
+       let token = Journal_asset_import.staged_token document in
+       Alcotest.(check bool) "document keeps locked attachment" true
+         (Option.is_some (node_id ("composer-attachment:" ^ token)));
+       Alcotest.(check bool) "document has no edit target" false
+         (Option.is_some (node_id ("composer-attachment-edit:" ^ token)));
+       Alcotest.(check bool) "document keeps preview label" true
+         (List.mem "Preview document.pdf" strings));
+  (* Adjacent cards each keep bounded action targets and address their own
+     ordered token. The landscape/portrait pair mirrors the two-card removal
+     regression where an inflated edit frame intercepted the first remove. *)
+  let second =
+    composer_test_staged ~file_type:"jpg" ~source_identity:"camera:asset-2"
+      ~path:"/pure-fixture/landscape.jpg" "landscape.jpg"
+  in
+  let two =
+    attached |> fun capture -> (Journal_capture.Test.step capture (Add_attachment second)).next
+  in
+  let second_token = Journal_asset_import.staged_token second in
+  with_composer_render_ops (props two)
+    (fun (ops, (node_id, _, _, press, actions)) ->
+       let image_ids =
+         List.filter_map
+           (function
+             | Lui_protocol.CreateNode (node, Lui_protocol.FileImage) -> Some node
+             | _ -> None)
+           ops
+       in
+       Alcotest.(check bool) "both cards keep bounded aspect-fit previews" true
+         (List.length image_ids = 2
+          && List.for_all
+               (fun id ->
+                  prop ops id Lui_protocol.ImageFitValue = Some (Lui_protocol.StringValue "fit")
+                  && prop ops id Lui_protocol.WidthValue = Some (Lui_protocol.IntValue 120)
+                  && prop ops id Lui_protocol.HeightValue = Some (Lui_protocol.IntValue 120))
+               image_ids);
+       List.iter
+         (fun (token, name) ->
+            let edit_id = Option.get (node_id ("composer-attachment-edit:" ^ token)) in
+            let remove_id = Option.get (node_id ("composer-attachment-remove:" ^ token)) in
+            Alcotest.(check bool) (name ^ " bounded edit target") true
+              (prop ops edit_id Lui_protocol.WidthValue = Some (Lui_protocol.IntValue 120)
+               && prop ops edit_id Lui_protocol.HeightValue = Some (Lui_protocol.IntValue 120));
+            Alcotest.(check bool) (name ^ " bounded remove target") true
+              (prop ops remove_id Lui_protocol.WidthValue = Some (Lui_protocol.IntValue 44)
+               && prop ops remove_id Lui_protocol.HeightValue = Some (Lui_protocol.IntValue 44));
+            Alcotest.(check bool) (name ^ " edit routes to its own token") true
+              (actions := [];
+               press ("composer-attachment-edit:" ^ token);
+               match !actions with
+               | [ Journal_composer_view.Edit_attachment key ] -> key = token
+               | _ -> false);
+            Alcotest.(check bool) (name ^ " remove routes to its own token") true
+              (actions := [];
+               press ("composer-attachment-remove:" ^ token);
+               match !actions with
+               | [ Journal_composer_view.Remove_attachment key ] -> key = token
+               | _ -> false))
+         [ token, "first card"; second_token, "second card" ])
+;;
+
+let test_asset_import_edit_host_payload () =
+  let staged =
+    composer_test_staged ~file_type:"png" ~source_identity:"photos:edit-host"
+      ~path:"/pure-fixture/edit-host.png" "edit-host.png"
+  in
+  let token = Journal_asset_import.staged_token staged in
+  let request =
+    Journal_asset_import.staged_request ~id:12 ~source:Photos ~max_selections:0 ()
+  in
+  let edit : Journal_asset_import.edit_request =
+    { id = 5
+    ; token
+    ; path = Journal_asset_import.staged_path staged
+    ; title = Journal_asset_import.staged_title staged
+    ; source_identity = Some "photos:edit-host"
+    }
+  in
+  let ops = ref [] in
+  let backend : Lui_protocol.backend =
+    { backend_profile = Lui_protocol.profile IOS SwiftUIHost
+    ; apply_batch = (fun batch -> ops := !ops @ batch.Lui_protocol.ops; true)
+    }
+  in
+  let app =
+    Lui_app.create_with_extensions backend Journal_lui_native.registry () (fun () () -> ())
+      (fun _ _ _ ->
+         Journal_view.mount
+           (Journal_asset_import.view ~key:(Journal_view.Key.string "edit-host-import")
+              ~enabled:false ~completion:None ~edit ~request
+              ~pending:[ staged ] ~on_select:(fun _ -> ())
+              (Journal_view.View.Body.static (Journal_view.View.empty ()))))
+  in
+  Fun.protect
+    ~finally:(fun () -> ignore (Lui_app.dispose app))
+    (fun () ->
+       Alcotest.(check bool) "attachment import host mounts" true (Lui_app.start app);
+       ignore (Lui_app.flush app);
+       Alcotest.(check bool) "edit request rides on existing asset import child" true
+         (List.exists
+            (function
+              | Lui_protocol.CreateExtension (_, "journal-asset-import", _) -> true
+              | _ -> false)
+            !ops
+          && not
+               (List.exists
+                  (function
+                    | Lui_protocol.CreateExtension (_, "journal-capture-attachment", _) -> true
+                    | _ -> false)
+                  !ops));
+       let payload =
+         List.find_map
+           (function
+             | Lui_protocol.SetExtensionProp (_, "payload", Lui_protocol.StringValue json) ->
+               Some (Yojson.Safe.from_string json)
+             | _ -> None)
+           !ops
+         |> Option.get
+       in
+       let open Yojson.Safe.Util in
+       let edit_json = member "edit" payload in
+       Alcotest.(check bool) "picker enabled flag stays false at attachment limit" true
+         (member "enabled" payload = `Bool false);
+       Alcotest.(check bool) "edit request keeps its fence token path title and identity" true
+         (member "id" edit_json = `Int 5
+          && member "token" edit_json = `String token
+          && member "path" edit_json = `String (Journal_asset_import.staged_path staged)
+          && member "title" edit_json = `String "edit-host.png"
+          && member "sourceIdentity" edit_json = `String "photos:edit-host");
+       Alcotest.(check bool) "picker request and pending list are preserved" true
+         (member "id" (member "request" payload) = `Int 12
+          && member "source" (member "request" payload) = `String "photos"
+          && List.length (to_list (member "pending" payload)) = 1));
+;;
+
 let () =
   if Sys.getenv_opt "JOURNAL_UNLOCK_SYNTHETIC_HOST" = Some "1"
   then (
@@ -11271,6 +11564,10 @@ let () =
             test_attachment_saving_ownership
         ; Alcotest.test_case "asset-only retry exposes rendered controls" `Quick
             test_asset_only_retry_controls
+        ; Alcotest.test_case "editable Capture image card and locks" `Quick
+            test_capture_editable_image_card
+        ; Alcotest.test_case "edit request rides on existing attachment import host" `Quick
+            test_asset_import_edit_host_payload
         ] )
     ; ( "Worker admission owner", [
       Alcotest.test_case "exclusive channel response routing" `Quick test_worker_response_routing])
