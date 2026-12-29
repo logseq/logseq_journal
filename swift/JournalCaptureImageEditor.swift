@@ -58,6 +58,8 @@ struct JournalCaptureImageEditor: View {
   @State private var dragSession: DragSession?
   @State private var showingTextEntry = false
   @State private var textDraft = ""
+  @State private var textEditTargetID: UUID?
+  @State private var textEntryGuidance = ""
   @State private var ocrPhase: OCRPhase = .idle
   @State private var showingOCR = false
   @State private var ocrCopied = false
@@ -92,6 +94,39 @@ struct JournalCaptureImageEditor: View {
       || !document.strokes.isEmpty
       || !document.texts.isEmpty
   }
+
+  private var isEditingTextLabel: Bool { textEditTargetID != nil }
+
+  private var trimmedTextDraft: String {
+    textDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// True when the current edit draft would still extend past the displayed
+  /// image at the minimum readable label size. Save stays disabled so a long
+  /// replacement is never silently clipped.
+  private var isTextEditDraftUnfit: Bool {
+    guard let targetID = textEditTargetID,
+          let loaded = loadedImage,
+          let label = document.texts.first(where: { $0.id == targetID }),
+          !trimmedTextDraft.isEmpty else { return false }
+    let display = EditorGeometry.displayedSize(
+      baseSize: loaded.pixelSize,
+      quarterTurns: document.quarterTurns
+    )
+    return fittedText(
+      trimmedTextDraft,
+      preferredSize: label.fontSize,
+      rotation: label.rotation,
+      center: label.center,
+      display: display
+    ) == nil
+  }
+
+  private static let addTextGuidance =
+    "Enter the text to place on the image. In Move, drag a label to reposition it or tap it to edit."
+  private static let editTextGuidance =
+    "Change this label's text, or delete it. Other marks are kept. "
+    + "Save is unavailable while the text is blank or too long to fit on the image."
 
   private var saveErrorBinding: Binding<Bool> {
     Binding(
@@ -394,28 +429,30 @@ struct JournalCaptureImageEditor: View {
     .contentShape(Rectangle())
     .gesture(dragGesture(loaded: loaded, size: size))
     .simultaneousGesture(magnifyGesture(loaded: loaded, size: size), including: canZoom ? .all : .none)
-    .simultaneousGesture(doubleTapGesture(loaded: loaded, size: size), including: canZoom ? .all : .none)
+    .simultaneousGesture(canvasTapGesture(loaded: loaded, size: size), including: canZoom ? .all : .none)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("Image canvas")
     .accessibilityValue(canvasAccessibilityValue)
     .accessibilityHint(
       isEditing
-        ? "Use the editing controls below. Select Move to reposition text or zoom the image."
+        ? "Use the editing controls below. Select Move to drag text, tap text to edit it, or zoom the image."
         : "Pinch or double tap to zoom. Drag to pan while zoomed."
     )
     .accessibilityIdentifier("journal-capture-editor-canvas")
-    .alert("Add Text", isPresented: $showingTextEntry) {
+    .alert(isEditingTextLabel ? "Edit Text" : "Add Text", isPresented: $showingTextEntry) {
       TextField("Text", text: $textDraft)
-        .accessibilityLabel("Text to add")
-      Button("Cancel", role: .cancel) { textDraft = "" }
-      Button("Add") {
-        let draft = textDraft
-        textDraft = ""
-        addText(draft)
+        .accessibilityLabel(isEditingTextLabel ? "Text to edit" : "Text to add")
+      Button("Cancel", role: .cancel) { clearTextEntry() }
+      if let targetID = textEditTargetID {
+        Button("Delete Text", role: .destructive) { deleteText(targetID) }
+        Button("Save") { saveTextEdit(targetID, draft: textDraft) }
+          .disabled(trimmedTextDraft.isEmpty || isTextEditDraftUnfit)
+      } else {
+        Button("Add") { addText(textDraft) }
+          .disabled(trimmedTextDraft.isEmpty)
       }
-      .disabled(textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     } message: {
-      Text("Enter the text to place on the image. Drag it to reposition it.")
+      Text(textEntryGuidance)
     }
   }
 
@@ -503,6 +540,8 @@ struct JournalCaptureImageEditor: View {
       ) {
         dragSession = nil
         textDraft = ""
+        textEditTargetID = nil
+        textEntryGuidance = Self.addTextGuidance
         showingTextEntry = true
       }
       symbolButton(
@@ -693,8 +732,7 @@ struct JournalCaptureImageEditor: View {
     panOffset = .zero
     pinchStartZoom = nil
     dragSession = nil
-    showingTextEntry = false
-    textDraft = ""
+    clearTextEntry()
     showingOCR = false
     ocrPhase = .idle
     ocrCopied = false
@@ -749,8 +787,7 @@ struct JournalCaptureImageEditor: View {
     confirmDiscardChanges = false
     dragSession = nil
     pinchStartZoom = nil
-    showingTextEntry = false
-    textDraft = ""
+    clearTextEntry()
     cancelOCRWork()
     showingOCR = false
     ocrPhase = .idle
@@ -825,7 +862,15 @@ struct JournalCaptureImageEditor: View {
     return value
   }
 
+  private func clearTextEntry() {
+    showingTextEntry = false
+    textDraft = ""
+    textEditTargetID = nil
+    textEntryGuidance = ""
+  }
+
   private func addText(_ raw: String) {
+    clearTextEntry()
     guard let loaded = loadedImage, interactionEnabled else { return }
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { return }
@@ -833,12 +878,7 @@ struct JournalCaptureImageEditor: View {
       baseSize: loaded.pixelSize,
       quarterTurns: document.quarterTurns
     )
-    var fontSize = defaultFontSize(for: display)
-    let maxWidth = display.width * 0.9
-    let initialMetrics = AnnotationFont.metrics(for: text, fontSize: fontSize)
-    if initialMetrics.width > maxWidth, maxWidth > 0, initialMetrics.width > 0 {
-      fontSize = max(12, fontSize * maxWidth / initialMetrics.width)
-    }
+    let fontSize = fittedFontSize(defaultFontSize(for: display), for: text, display: display)
     let metrics = AnnotationFont.metrics(for: text, fontSize: fontSize)
     let step = max(metrics.height * 1.2, fontSize * 1.15)
     let center = placementCenter(for: metrics, display: display, step: step)
@@ -856,6 +896,94 @@ struct JournalCaptureImageEditor: View {
     )
     activeTool = .move
     pinchStartZoom = nil
+  }
+
+  /// Keeps a label's preferred size unless its line would exceed the same
+  /// 90 percent display-width budget used when new text is added.
+  private func fittedFontSize(_ preferred: CGFloat, for text: String, display: CGSize) -> CGFloat {
+    let maxWidth = display.width * 0.9
+    let width = AnnotationFont.metrics(for: text, fontSize: preferred).width
+    guard width > maxWidth, maxWidth > 0, width > 0 else { return preferred }
+    return max(12, preferred * maxWidth / width)
+  }
+
+  /// Fits replacement text inside the displayed image along the label's
+  /// actual rotation axis. A line over the 90 percent budget shrinks no lower
+  /// than 12 points; nil means even that size would extend past the image.
+  /// Text that already fits keeps its preferred size, and an offset center
+  /// shifts only as far as needed to keep the rotated bounds on the image.
+  private func fittedText(
+    _ text: String,
+    preferredSize: CGFloat,
+    rotation: CGFloat,
+    center: CGPoint,
+    display: CGSize
+  ) -> (fontSize: CGFloat, center: CGPoint)? {
+    let cosAngle = abs(cos(rotation))
+    let sinAngle = abs(sin(rotation))
+    let runsVertically = sinAngle > cosAngle
+    let axisLength = runsVertically ? display.height : display.width
+    let maxLineLength = axisLength * 0.9
+    let preferredWidth = AnnotationFont.metrics(for: text, fontSize: preferredSize).width
+    var fontSize = preferredSize
+    if preferredWidth > maxLineLength, maxLineLength > 0, preferredWidth > 0 {
+      fontSize = max(12, preferredSize * maxLineLength / preferredWidth)
+    }
+    let metrics = AnnotationFont.metrics(for: text, fontSize: fontSize)
+    let extentX = cosAngle * metrics.width + sinAngle * metrics.height
+    let extentY = sinAngle * metrics.width + cosAngle * metrics.height
+    guard extentX <= display.width, extentY <= display.height else { return nil }
+    let minX = extentX / 2
+    let maxX = display.width - extentX / 2
+    let minY = extentY / 2
+    let maxY = display.height - extentY / 2
+    return (
+      fontSize,
+      CGPoint(
+        x: min(max(center.x, minX), maxX),
+        y: min(max(center.y, minY), maxY)
+      )
+    )
+  }
+
+  /// Saves one trimmed nonblank label change in place. Identity, color,
+  /// rotation, stacking order and, when it still fits, position stay; longer
+  /// text shrinks along the label's rotation axis, and an off-center label
+  /// shifts only enough to stay on the image. Unchanged text is a no-op.
+  private func saveTextEdit(_ id: UUID, draft: String) {
+    clearTextEntry()
+    guard let loaded = loadedImage, isEditing, interactionEnabled else { return }
+    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty,
+          let index = document.texts.firstIndex(where: { $0.id == id }),
+          document.texts[index].string != text else { return }
+    let display = EditorGeometry.displayedSize(
+      baseSize: loaded.pixelSize,
+      quarterTurns: document.quarterTurns
+    )
+    guard let fit = fittedText(
+      text,
+      preferredSize: document.texts[index].fontSize,
+      rotation: document.texts[index].rotation,
+      center: document.texts[index].center,
+      display: display
+    ) else { return }
+    pushUndo()
+    dragSession = nil
+    document.texts[index].string = text
+    document.texts[index].fontSize = fit.fontSize
+    document.texts[index].center = fit.center
+  }
+
+  /// Removes only the targeted label with a single undo step that restores it
+  /// in its original stacking order.
+  private func deleteText(_ id: UUID) {
+    clearTextEntry()
+    guard isEditing, interactionEnabled,
+          let index = document.texts.firstIndex(where: { $0.id == id }) else { return }
+    pushUndo()
+    dragSession = nil
+    document.texts.remove(at: index)
   }
 
   /// Chooses a legible default text size relative to the current displayed
@@ -946,18 +1074,38 @@ struct JournalCaptureImageEditor: View {
       }
   }
 
-  private func doubleTapGesture(loaded: LoadedImage, size: CGSize) -> some Gesture {
+  /// Double tap wins over single tap without a manual timer. Single tap only
+  /// opens Edit Text in Move; drag still repositions text and pans when zoomed.
+  private func canvasTapGesture(loaded: LoadedImage, size: CGSize) -> some Gesture {
     TapGesture(count: 2)
-      .onEnded {
-        guard canZoom else { return }
-        if zoomScale > 1.01 {
-          zoomScale = 1
-          panOffset = .zero
-        } else {
-          zoomScale = EditorLimits.doubleTapZoomScale
-          panOffset = clampedPan(.zero, loaded: loaded, size: size)
+      .exclusively(before: SpatialTapGesture(count: 1, coordinateSpace: .local))
+      .onEnded { value in
+        switch value {
+        case .first:
+          guard canZoom else { return }
+          if zoomScale > 1.01 {
+            zoomScale = 1
+            panOffset = .zero
+          } else {
+            zoomScale = EditorLimits.doubleTapZoomScale
+            panOffset = clampedPan(.zero, loaded: loaded, size: size)
+          }
+        case .second(let tap):
+          handleSingleTap(at: tap.location, loaded: loaded, size: size)
         }
       }
+  }
+
+  private func handleSingleTap(at location: CGPoint, loaded: LoadedImage, size: CGSize) {
+    guard interactionEnabled, isEditing, activeTool == .move else { return }
+    guard let geometry = makeGeometry(loaded: loaded, size: size),
+          let hit = hitText(at: location, geometry: geometry) else { return }
+    dragSession = nil
+    pinchStartZoom = nil
+    textDraft = hit.string
+    textEditTargetID = hit.id
+    textEntryGuidance = Self.editTextGuidance
+    showingTextEntry = true
   }
 
   private func handleDragChanged(_ value: DragGesture.Value, loaded: LoadedImage, size: CGSize) {
@@ -1296,10 +1444,10 @@ private struct BrushStroke: Equatable, Sendable {
 
 private struct TextAnnotation: Equatable, Sendable {
   let id: UUID
-  let string: String
+  var string: String
   var center: CGPoint
   let color: InkColor
-  let fontSize: CGFloat
+  var fontSize: CGFloat
   var rotation: CGFloat
 }
 
@@ -1477,6 +1625,27 @@ private enum AnnotationFont {
     var leading: CGFloat = 0
     let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
     return TextMetrics(width: max(0, width), ascent: max(0, ascent), descent: max(0, descent))
+  }
+
+  /// Draws one label centered at `center` in a context whose user space has a
+  /// top-left origin and y increasing downward, as SwiftUI Canvas does. The
+  /// line keeps its document font size and is scaled only through the context
+  /// matrix, so preview and export share identical glyph shapes, baselines,
+  /// color, rotation and scale without optical-size drift.
+  static func draw(_ annotation: TextAnnotation, in context: CGContext, center: CGPoint, scale: CGFloat) {
+    let line = line(annotation.string, size: annotation.fontSize, color: annotation.color)
+    var ascent: CGFloat = 0
+    var descent: CGFloat = 0
+    var leading: CGFloat = 0
+    let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+    context.saveGState()
+    context.translateBy(x: center.x, y: center.y)
+    context.rotate(by: annotation.rotation)
+    context.scaleBy(x: scale, y: -scale)
+    context.textMatrix = .identity
+    context.textPosition = CGPoint(x: -width / 2, y: -(ascent - descent) / 2)
+    CTLineDraw(line, context)
+    context.restoreGState()
   }
 }
 
@@ -1704,14 +1873,8 @@ private enum EditorCanvasPainter {
         x: origin.x + annotation.center.x * fitScale,
         y: origin.y + annotation.center.y * fitScale
       )
-      let fontSize = max(1, annotation.fontSize * fitScale)
-      let text = Text(annotation.string)
-        .font(.system(size: fontSize, weight: .bold))
-        .foregroundStyle(annotation.color.rgba.color)
-      context.drawLayer { layer in
-        layer.translateBy(x: position.x, y: position.y)
-        layer.rotate(by: .radians(Double(annotation.rotation)))
-        layer.draw(text, at: .zero, anchor: .center)
+      context.withCGContext { cgContext in
+        AnnotationFont.draw(annotation, in: cgContext, center: position, scale: fitScale)
       }
     }
   }
@@ -1808,33 +1971,25 @@ private enum ImageCompositor {
       context.strokePath()
     }
 
-    // Text annotations, rotated clockwise on screen (negative in Quartz).
+    // Text annotations share the preview's CoreText helper. Map Quartz's
+    // bottom-left space to top-left display pixels, then draw each label at
+    // its document font size through the context scale.
+    context.saveGState()
+    context.translateBy(x: 0, y: CGFloat(outHeight))
+    context.scaleBy(x: 1, y: -1)
     for annotation in state.texts {
       guard !isCancelled() else { return nil }
-      let line = AnnotationFont.line(
-        annotation.string,
-        size: annotation.fontSize * uniformScale,
-        color: annotation.color
+      AnnotationFont.draw(
+        annotation,
+        in: context,
+        center: CGPoint(
+          x: annotation.center.x * scaleX,
+          y: annotation.center.y * scaleY
+        ),
+        scale: uniformScale
       )
-      var ascent: CGFloat = 0
-      var descent: CGFloat = 0
-      var leading: CGFloat = 0
-      let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-      let center = CGPoint(
-        x: annotation.center.x * scaleX,
-        y: (displaySize.height - annotation.center.y) * scaleY
-      )
-      context.saveGState()
-      context.translateBy(x: center.x, y: center.y)
-      context.rotate(by: -annotation.rotation)
-      context.textMatrix = .identity
-      context.textPosition = CGPoint(
-        x: -width / 2,
-        y: -(ascent - descent) / 2
-      )
-      CTLineDraw(line, context)
-      context.restoreGState()
     }
+    context.restoreGState()
 
     guard !isCancelled() else { return nil }
     return context.makeImage()
