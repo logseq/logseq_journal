@@ -18,12 +18,18 @@ def check(video, start, end):
         "stream=width,height:frame=pts_time", "-of", "json", video]))
     width = metadata["streams"][0]["width"]
     height = metadata["streams"][0]["height"]
-    times = [float(frame["pts_time"]) for frame in metadata["frames"]
-             if start <= float(frame["pts_time"]) <= end]
+    all_times = [float(frame["pts_time"]) for frame in metadata["frames"]]
+    selected = [index for index, time in enumerate(all_times) if start <= time <= end]
+    assert len(selected) >= 3, "Interval needs motion and settled frames"
+    assert selected == list(range(selected[0], selected[-1] + 1)), \
+        "Selected frames are not contiguous"
+    times = [all_times[index] for index in selected]
+    first, last = selected[0], selected[-1]
     band_y, band_h = int(height * .316), int(height * .474)
     raw = subprocess.check_output([
-        "ffmpeg", "-v", "fatal", "-fflags", "+igndts", "-i", video, "-vf",
-        f"select=between(t\\,{start}\\,{end}),crop={width}:{band_h}:0:{band_y},"
+        "ffmpeg", "-v", "fatal", "-fflags", "+igndts", "-i", video,
+        "-map", "0:v:0", "-vf",
+        f"select=between(n\\,{first}\\,{last}),crop={width}:{band_h}:0:{band_y},"
         f"scale={width}:1,format=gray", "-fps_mode", "passthrough",
         "-f", "rawvideo", "-"])
     assert len(raw) == len(times) * width, "Frame/timestamp count differs"
@@ -31,8 +37,9 @@ def check(video, start, end):
     frames = [raw[i:i + width] for i in range(0, len(raw), width)]
     target = frames[-1]
     vertical = subprocess.check_output([
-        "ffmpeg", "-v", "fatal", "-fflags", "+igndts", "-i", video, "-vf",
-        f"select=between(t\\,{start}\\,{end}),crop={width}:{band_h}:0:{band_y},"
+        "ffmpeg", "-v", "fatal", "-fflags", "+igndts", "-i", video,
+        "-map", "0:v:0", "-vf",
+        f"select=between(n\\,{first}\\,{last}),crop={width}:{band_h}:0:{band_y},"
         f"scale=1:{band_h},format=gray", "-fps_mode", "passthrough",
         "-f", "rawvideo", "-"])
     assert len(vertical) == len(times) * band_h, "Vertical frame count differs"
