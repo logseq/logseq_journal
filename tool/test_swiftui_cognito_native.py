@@ -45,4 +45,4 @@ with tempfile.TemporaryDirectory(prefix='journal-cognito-native-') as directory:
     subprocess.run(['openssl', 'dgst', '-sha256', '-sign', str(private_key),
                     '-out', str(destination/'signature.bin'), str(message)], check=True)
     subprocess.run([str(destination/'tests'), str(destination)],check=True,timeout=30)
-    subprocess.run([*command,str(root/'swift/JournalCognitoNative.swift'),'-typecheck'],check=True)
+    subprocess.run([*command,str(root/'swift/JournalLocalAccountBindingStore.swift'),str(root/'swift/JournalCognitoNative.swift'),'-typecheck'],check=True)
