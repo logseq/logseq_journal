@@ -1,5 +1,13 @@
 # A1 Timeline filter: integration and API review
 
+> Historical status. This A1 design record predates named filters and is kept
+> for history. Current behavior is defined by the
+> [timeline filter interface](timeline_filter.mli) and the
+> [timeline filter contract tests](../../../test/timeline_filter_contract_test.ml).
+> Apply activates the draft in memory and clears the saved selection. A named
+> selection persists across restart and can be restored. The default range
+> covers three months.
+
 Design only. `timeline_filter.mli` owns settings values and the sheet draft.
 The existing graph feed plan owns selection, pagination, freshness and assembly.
 
