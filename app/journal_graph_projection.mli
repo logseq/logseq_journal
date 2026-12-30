@@ -73,10 +73,17 @@ type delete_subtree =
   }
 
 (** App-local traversal, independent of displayed date order. [before_day = None]
-    resumes at the latest date; [skipped_day] is the already-prioritized day. *)
+    resumes at the latest date; [skipped_day] is the already-prioritized day.
+    [after_page = Some uuid] resumes inside the boundary day in storage order
+    (descending day, ascending page UUID) strictly after that page. With
+    [before_day = Some day] it continues chronological pages on [day] before
+    older days; with [before_day = None] and [skipped_day = Some day] it first
+    drains the prioritized day's remaining tied pages before chronological
+    pages. [after_page = None] keeps the legacy day-only boundary semantics. *)
 type feed_cursor =
   { before_day : int option
   ; skipped_day : int option
+  ; after_page : string option
   }
 
 type child_cursor =

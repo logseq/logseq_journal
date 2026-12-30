@@ -79,6 +79,7 @@ let creation_time ?(day = 20260809) ?(minute = 540) () =
 
 let block
       ?(day = 20260809)
+      ?page_id
       ?parent_id
       ?(order = "000000000001")
       ?(source = "Journal entry")
@@ -89,7 +90,7 @@ let block
   =
   Journal_model.create
     ~id:(id "block" index)
-    ~page_id:(id "page" day)
+    ~page_id:(Option.value ~default:(id "page" day) page_id)
     ~journal_day:day
     ~parent_id
     ~sibling_order:order
@@ -105,6 +106,9 @@ let block
 ;;
 
 let page day title : Journal_graph_projection.page = { id = id "page" day; day; title }
+
+let tied_page index day title : Journal_graph_projection.page =
+  { id = Printf.sprintf "a1000000-0000-4000-8000-%012d" index; day; title }
 
 let entry ?(child_summaries = []) block : Journal_graph_projection.timeline_entry =
   { block; child_summaries }
@@ -126,7 +130,7 @@ let feed ?(more = false) days : Journal_graph_projection.feed =
          Option.map
            (fun (d : Journal_graph_projection.day_feed) ->
               Journal_graph_projection.
-                { before_day = Some d.page.day; skipped_day = None })
+                { before_day = Some d.page.day; skipped_day = None; after_page = None })
            (List.sort
               (fun (a : Journal_graph_projection.day_feed) b ->
                  Int.compare a.page.day b.page.day)
@@ -169,6 +173,14 @@ let day_feed_entries ?(more = false) day title entries : Journal_graph_projectio
   ; continuation = continuation_of_entries ~more entries
   }
 ;;
+let tied_day_feed ?(more = false) (page : Journal_graph_projection.page) blocks =
+  let entries = List.map entry blocks in
+  { Journal_graph_projection.page
+  ; entries
+  ; has_more_entries = more
+  ; continuation = continuation_of_entries ~more entries
+  }
+;;
 
 let timeline_page ?(continuation = None) blocks
   : Journal_graph_projection.timeline_entry_page
@@ -185,13 +197,20 @@ let begin_and_apply_feed ~generation ~before_day value state =
          { cursor =
              Option.map
                (fun day ->
-                  Journal_graph_projection.{ before_day = Some day; skipped_day = None })
+                  Journal_graph_projection.{ before_day = Some day; skipped_day = None; after_page = None })
                before_day
          })
   in
   Timeline.apply_feed state ~generation value
 ;;
 let slot_keys state = retained_slots state |> List.map Timeline.slot_key
+let observe_all_slots state =
+  Timeline.observe_visible_range state ~first_index:0
+    ~last_exclusive:(Timeline.retained_slot_count state)
+let day_continuations state =
+  List.filter_map
+    (function Timeline.Day_continuation value -> Some (value.page_id, value.after) | _ -> None)
+    (retained_slots state)
 
 let test_projection_order_today_suppression_and_continuations () =
   let today_late = block ~order:"b" ~source:"Today B" 3 in
@@ -215,7 +234,7 @@ let test_projection_order_today_suppression_and_continuations () =
     [ "block:" ^ Journal_model.id today_tie_a
     ; "block:" ^ Journal_model.id today_tie_b
     ; "block:" ^ Journal_model.id today_late
-    ; "day-continuation:20260809"
+    ; ("day-continuation:20260809:" ^ id "page" 20260809)
     ; "day:20260808"
     ; "block:" ^ Journal_model.id older_early
     ; "block:" ^ Journal_model.id older_late
@@ -375,7 +394,7 @@ let test_stale_generations_and_page_append () =
     Timeline.begin_request
       base
       ~generation:11L
-      (Timeline.Day { day = 20260809; after = Some cursor })
+      (Timeline.Day { day = 20260809; page_id = (id "page" 20260809); after = Some cursor })
   in
   let stale =
     Timeline.apply_timeline_entry_page waiting ~generation:9L (timeline_page [ second ])
@@ -472,7 +491,7 @@ let test_ten_thousand_record_projection_preserves_loaded_history () =
     := Timeline.begin_request
          !state
          ~generation:!generation
-         (Timeline.Day { day = 20260809; after });
+         (Timeline.Day { day = 20260809; page_id = (id "page" 20260809); after });
     state
     := Timeline.apply_timeline_entry_page
          !state
@@ -661,7 +680,7 @@ let paginating_day () =
          (feed ~more:true [ day_feed ~more:true 20260809 "Today" [ initial ] ])
   in
   let after = continuation_of_entries ~more:true [ entry initial ] in
-  Timeline.begin_request state ~generation:2L (Day { day = 20260809; after })
+  Timeline.begin_request state ~generation:2L (Day { day = 20260809; page_id = (id "page" 20260809); after })
 ;;
 
 let stale_day state generation =
@@ -690,7 +709,7 @@ let test_stale_day_rebuild_is_atomic_and_generation_owned () =
     (Timeline.pending_request recovering = None)
     "stale request retained pending ownership";
   require
-    (Timeline.next_request recovering = Some (Day { day = 20260809; after = None }))
+    (Timeline.next_request recovering = Some (Day { day = 20260809; page_id = (id "page" 20260809); after = None }))
     "recovery reused the stale cursor";
   let recovering = begin_next recovering 3L in
   let continuation = continuation_of_entries ~more:true [ entry (block ~order:"a" 2) ] in
@@ -746,11 +765,11 @@ let test_repeated_staleness_stops_until_retry_and_does_not_block_feed () =
       ~last_exclusive:(Timeline.retained_slot_count failed)
   in
   require
-    (Timeline.next_request failed = Some (Feed { cursor = Some {before_day=Some 20260809;skipped_day=None} }))
+    (Timeline.next_request failed = Some (Feed { cursor = Some {before_day=Some 20260809;skipped_day=None;after_page=None} }))
     "failed day blocked older days or automatically retried";
   let retried = Timeline.retry_day failed ~day:20260809 in
   require
-    (Timeline.next_request retried = Some (Day { day = 20260809; after = None }))
+    (Timeline.next_request retried = Some (Day { day = 20260809; page_id = (id "page" 20260809); after = None }))
     "explicit Retry did not reset recovery";
   let retried = begin_next retried 4L in
   let ignored = stale_day retried 3L in
@@ -787,7 +806,7 @@ let test_terminal_day_failure_and_listener_supersession () =
          (Timeline.pending_request changed = None)
          "%s retained superseded recovery ownership" label;
        require
-         (Timeline.next_request changed = Some (Day { day = 20260809; after = None }))
+         (Timeline.next_request changed = Some (Day { day = 20260809; page_id = (id "page" 20260809); after = None }))
          "%s stranded local recovery" label;
        require
          (Timeline.day_error changed ~day:20260809 = None)
@@ -823,7 +842,7 @@ let test_terminal_day_failure_and_listener_supersession () =
     (slot_keys changed)
     "late recovery overwrote a listener update";
   require
-    (Timeline.next_request late = Some (Day { day = 20260809; after = None }))
+    (Timeline.next_request late = Some (Day { day = 20260809; page_id = (id "page" 20260809); after = None }))
     "listener update stranded local pagination instead of restarting recovery";
   require
     (Timeline.day_error late ~day:20260809 = None)
@@ -913,7 +932,7 @@ let test_deep_recovery_has_no_fixed_total_budget () =
   let rec load offset generation state =
     if offset = 1200 then state else
     let after = cursor (offset - 30) in
-    let state = Timeline.begin_request state ~generation (Day {day=20260809;after}) in
+    let state = Timeline.begin_request state ~generation (Day {day=20260809;page_id = (id "page" 20260809);after}) in
     let state = Timeline.apply_timeline_entry_page state ~generation
       (timeline_page ~continuation:(cursor offset) (packet offset 30)) in
     load (offset + 30) (Int64.succ generation) state
@@ -921,7 +940,7 @@ let test_deep_recovery_has_no_fixed_total_budget () =
   let loaded = load 30 2L initial in
   let loaded = Timeline.observe_visible_range loaded ~first_index:1150 ~last_exclusive:1201 in
   let pending = Timeline.begin_request loaded ~generation:100L
-    (Day {day=20260809;after=cursor 1170}) in
+    (Day {day=20260809;page_id = (id "page" 20260809);after=cursor 1170}) in
   let recovering = stale_day pending 100L in
   let rec recover offset generation state =
     let state = begin_next state generation in
@@ -1012,7 +1031,7 @@ let test_page_replacement_invalidates_pending_continuation () =
   in
   let after = continuation_of_entries ~more:true [ entry initial ] in
   let state =
-    Timeline.begin_request state ~generation:2L (Day { day = 20260809; after })
+    Timeline.begin_request state ~generation:2L (Day { day = 20260809; page_id = (id "page" 20260809); after })
   in
   let replacement = timeline_page [ block ~source:"Authoritative replacement" 2 ] in
   let replaced =
@@ -1114,7 +1133,7 @@ let test_capture_converges_with_later_pagination () =
        let captured_state = Timeline.prepend_timeline_entry initial (entry captured) in
        let apply state generation after value =
          let state =
-           Timeline.begin_request state ~generation (Timeline.Day { day; after })
+           Timeline.begin_request state ~generation (Timeline.Day { day; page_id = (id "page" day); after })
          in
          Timeline.apply_timeline_entry_page state ~generation value
        in
@@ -1420,7 +1439,7 @@ let test_empty_day_pagination_and_failure () =
       ~message:"Offline"
   in
   require
-    (List.mem "day-continuation:20260808" (slot_keys failed))
+    (List.mem ("day-continuation:20260808:" ^ id "page" 20260808) (slot_keys failed))
     "failed partial day lost retry affordance";
   let completed =
     Timeline.apply_timeline_entry_page pending ~generation:2L (timeline_page [])
@@ -1430,7 +1449,7 @@ let test_empty_day_pagination_and_failure () =
     [ "feed-continuation:20260808" ]
     "complete placeholder day was not removed";
   require
-    (Timeline.next_request completed = Some (Feed { cursor = Some {before_day=Some 20260808;skipped_day=None} }))
+    (Timeline.next_request completed = Some (Feed { cursor = Some {before_day=Some 20260808;skipped_day=None;after_page=None} }))
     "hidden day stopped visible feed demand";
   let empty_batch =
     begin_and_apply_feed
@@ -1440,7 +1459,7 @@ let test_empty_day_pagination_and_failure () =
       completed
   in
   require
-    (Timeline.next_request empty_batch = Some (Feed { cursor = Some {before_day=Some 20260807;skipped_day=None} }))
+    (Timeline.next_request empty_batch = Some (Feed { cursor = Some {before_day=Some 20260807;skipped_day=None;after_page=None} }))
     "empty batch did not advance by fetched boundary";
   let populated =
     begin_and_apply_feed
@@ -1457,7 +1476,7 @@ let test_empty_day_pagination_and_failure () =
   in
   require_equal_string_list
     (slot_keys state)
-    [ "day:20260808"; "day-continuation:20260808" ]
+    [ "day:20260808"; ("day-continuation:20260808:" ^ id "page" 20260808) ]
     "unknown day was mistaken for empty"
 ;;
 
@@ -1765,7 +1784,7 @@ let test_jump_down_after_first_capture_loads_absent_day () =
     (Timeline.scroll_target waiting = None)
     "first Capture jumped before establishing whether the new day was complete";
   (match Timeline.next_request waiting with
-   | Some (Timeline.Day { day = 20260809; after = None }) -> ()
+   | Some (Timeline.Day { day = 20260809; page_id = _; after = None }) -> ()
    | Some (Timeline.Day { after = Some _; _ }) ->
      fail "first Capture jump pagination did not start at the day's initial cursor"
    | Some (Timeline.Day _) | Some (Timeline.Feed _) | None ->
@@ -2144,7 +2163,7 @@ let test_unified_batch_continues_across_days () =
     |> Timeline.observe_visible_range ~first_index:36 ~last_exclusive:39 in
   let anchor state = Timeline.retained_slot state (Timeline.first_visible_index state) |> Option.map Timeline.slot_key in
   let continuation = List.find_map (function Timeline.Day_continuation d -> Some d.after | _ -> None) (retained_slots loaded) |> Option.get in
-  let pending = Timeline.begin_request loaded ~generation:2L (Timeline.Day {day=20260809;after=continuation}) in
+  let pending = Timeline.begin_request loaded ~generation:2L (Timeline.Day {day=20260809;page_id = (id "page" 20260809);after=continuation}) in
   let batch = feed ~more:true [day_feed 20260809 "Today" (List.drop 30 roots);day_feed ~more:true 20260808 "Yesterday" older] in
   let complete = Timeline.apply_feed pending ~generation:2L batch in
   let ids state = retained_slots state |> List.filter_map (function Timeline.Top_level e -> Some (Journal_model.id e.block) | _ -> None) in
@@ -2161,7 +2180,7 @@ let test_older_feed_failure_releases_request () =
     |> begin_and_apply_feed ~generation:1L ~before_day:None
       (feed ~more:true [day_feed 20260809 "Today" [block 8000]])
     |> Timeline.observe_visible_range ~first_index:0 ~last_exclusive:2 in
-  let pending=Timeline.begin_request loaded ~generation:2L (Timeline.Feed { cursor = Some {before_day=Some 20260809;skipped_day=None} }) in
+  let pending=Timeline.begin_request loaded ~generation:2L (Timeline.Feed { cursor = Some {before_day=Some 20260809;skipped_day=None;after_page=None} }) in
   let ignored=Timeline.fail_feed_request pending ~generation:1L in
   require (ignored==pending) "old feed failure retired a newer request";
   let failed=Timeline.fail_feed_request pending ~generation:2L in
@@ -2169,7 +2188,7 @@ let test_older_feed_failure_releases_request () =
   require (Timeline.next_request failed=None) "older-date failure started an automatic retry loop";
   require (slot_keys failed=slot_keys loaded) "older-date failure discarded retained rows";
   let retried=Timeline.observe_visible_range failed ~first_index:0 ~last_exclusive:2 in
-  require (Timeline.next_request retried=Some (Timeline.Feed { cursor = Some {before_day=Some 20260809;skipped_day=None} })) "new visible demand cannot retry older dates"
+  require (Timeline.next_request retried=Some (Timeline.Feed { cursor = Some {before_day=Some 20260809;skipped_day=None;after_page=None} })) "new visible demand cannot retry older dates"
 ;;
 
 let prefix_root_ids state =
@@ -2198,7 +2217,7 @@ let load_prefix_history count =
     |> begin_and_apply_feed ~generation:1L ~before_day:None
       (feed [day_feed ~more:true 20260809 "Today" first]) in
   let after = continuation_of_entries ~more:true (List.map entry first) in
-  let loaded = Timeline.begin_request initial ~generation:2L (Timeline.Day {day=20260809;after})
+  let loaded = Timeline.begin_request initial ~generation:2L (Timeline.Day {day=20260809;page_id = (id "page" 20260809);after})
     |> fun state -> Timeline.apply_timeline_entry_page state ~generation:2L
       (timeline_page (List.drop 30 roots)) in
   require_prefix_identity loaded roots;
@@ -2267,7 +2286,7 @@ let check_cross_day_prefix_move ~complete_older () =
     require (List.exists (function Timeline.Day_continuation d -> d.day=20260808 && d.after=after | _ -> false)
         (retained_slots refreshed)) "move discarded the unread old-day continuation";
     let rest = [block ~day:20260808 ~order:"0001" 9201;block ~day:20260808 ~order:"0002" 9202] in
-    let completed = Timeline.begin_request refreshed ~generation:4L (Timeline.Day {day=20260808;after})
+    let completed = Timeline.begin_request refreshed ~generation:4L (Timeline.Day {day=20260808;page_id = (id "page" 20260808);after})
       |> fun state -> Timeline.apply_timeline_entry_page state ~generation:4L (timeline_page rest) in
     require_prefix_identity completed (expected @ rest);
     require (prefix_anchor completed = prefix_anchor refreshed) "later page moved the retained UUID anchor";
@@ -2285,7 +2304,7 @@ let check_root_reordered_out_of_prefix () =
   require_prefix_identity refreshed first;
   require (prefix_anchor refreshed = prefix_anchor loaded) "outward reorder moved an unaffected anchor";
   let after = continuation_of_entries ~more:true (List.map entry first) in
-  let completed = Timeline.begin_request refreshed ~generation:4L (Timeline.Day {day=20260809;after})
+  let completed = Timeline.begin_request refreshed ~generation:4L (Timeline.Day {day=20260809;page_id = (id "page" 20260809);after})
     |> fun state -> Timeline.apply_timeline_entry_page state ~generation:4L (timeline_page [moved]) in
   require_prefix_identity completed (first @ [moved]);
   require (prefix_anchor completed = prefix_anchor loaded) "pagination lost the surviving anchor";
@@ -2316,7 +2335,7 @@ let test_today_priority_projection_and_refresh () =
   and today_roots = roots today 16000 61
   and older_roots = roots older 17000 3 in
   let cursor before_day =
-    Journal_graph_projection.{ before_day; skipped_day = Some today }
+    Journal_graph_projection.{ before_day; skipped_day = Some today; after_page = None }
   in
   let priority ?continuation days =
     { (feed days) with prioritized_day = Some today; continuation }
@@ -2711,7 +2730,7 @@ let test_cross_page_ownership () =
     let visible_target = block ~day:target ~order:"0000" 24000
     and unread_target = block ~day:target ~order:"0001" 24001 in
     let cursor =
-      Journal_graph_projection.{ before_day = Some target; skipped_day = Some today }
+      Journal_graph_projection.{ before_day = Some target; skipped_day = Some today; after_page = None }
     in
     let initial_feed =
       { (feed
@@ -2813,7 +2832,7 @@ let test_cross_page_ownership () =
       Timeline.begin_request
         state
         ~generation:2L
-        (Day { day = source; after = continuation })
+        (Day { day = source; page_id = (id "page" source); after = continuation })
       |> fun state ->
       Timeline.apply_timeline_entry_page
         state
@@ -3046,7 +3065,7 @@ let test_child_preview_point_updates () =
            ~before_day:None
            (feed [ day_feed_entries ~more:true 20260808 "Older" entries ])
       |> fun state ->
-      Timeline.begin_request state ~generation:2L (Day { day = 20260808; after = cursor })
+      Timeline.begin_request state ~generation:2L (Day { day = 20260808; page_id = (id "page" 20260808); after = cursor })
       |> fun state ->
       Timeline.apply_timeline_entry_page
         state
@@ -3211,6 +3230,614 @@ let test_child_preview_point_updates () =
   if !failures <> [] then fail "%s" (String.concat "\n" (List.rev !failures))
 ;;
 
+let test_tied_today_refresh_and_owner_routing () =
+  let today = 20260809
+  and older = 20260808 in
+  let p1 = tied_page 1 today "Today A"
+  and p2 = tied_page 2 today "Today B"
+  and p3 = tied_page 3 today "Today C"
+  and p4 = tied_page 4 older "Yesterday" in
+  let mk (page : Journal_graph_projection.page) index order source =
+    block ~day:page.day ~page_id:page.id ~order ~source index
+  in
+  let b1 = mk p1 40001 "0001" "A1"
+  and b2 = mk p2 40002 "0001" "B1"
+  and b3 = mk p3 40003 "0001" "C1"
+  and b4 = mk p4 40004 "0001" "Older" in
+  let full =
+    { (feed [ tied_day_feed p4 [ b4 ] ]) with
+      days = [ tied_day_feed p1 [ b1 ]; tied_day_feed p2 [ b2 ]; tied_day_feed p3 [ b3 ]; tied_day_feed p4 [ b4 ] ]
+    ; prioritized_day = Some today
+    ; continuation = None
+    }
+  in
+  let loaded =
+    Timeline.empty ~today
+    |> begin_and_apply_feed ~generation:1L ~before_day:None full
+  in
+  let expected_ids = List.map Journal_model.id [ b1; b2; b3; b4 ] in
+  require (prefix_root_ids loaded = expected_ids) "initial tied Today feed lost roots";
+  let refreshed =
+    loaded |> observe_all_slots
+    |> fun state -> Timeline.begin_request state ~generation:2L (Timeline.Feed { cursor = None })
+    |> fun state -> Timeline.refresh_feed state ~generation:2L ~complete:true full
+  in
+  require
+    (List.sort String.compare (prefix_root_ids refreshed) = List.sort String.compare expected_ids)
+    "priority refresh dropped tied Today page roots";
+  let headings =
+    List.filter (function Timeline.Day_heading page -> page.day = older | _ -> false)
+      (retained_slots refreshed)
+  in
+  require (List.length headings = 1) "priority refresh duplicated an older heading";
+  let partial =
+    { (feed [ tied_day_feed p1 [ b1 ]; tied_day_feed p2 [ b2 ]; tied_day_feed p3 [ b3 ] ]) with
+      days = [ tied_day_feed p1 [ b1 ]; tied_day_feed p2 [ b2 ]; tied_day_feed p3 [ b3 ] ]
+    ; prioritized_day = Some today
+    ; continuation =
+        Some
+          { Journal_graph_projection.before_day = Some older
+          ; skipped_day = None
+          ; after_page = None
+          }
+    }
+  in
+  let staged =
+    loaded |> observe_all_slots
+    |> fun state -> Timeline.begin_request state ~generation:3L (Timeline.Feed { cursor = None })
+    |> fun state ->
+    Timeline.refresh_feed state ~generation:3L ~complete:false partial
+  in
+  require
+    (List.sort String.compare (prefix_root_ids staged) = List.sort String.compare expected_ids)
+    "partial priority refresh dropped tied Today page roots";
+  require
+    (List.exists
+       (function Timeline.Feed_continuation _ -> true | _ -> false)
+       (retained_slots staged))
+    "partial priority refresh dropped the feed continuation";
+  let partial_more =
+    { (feed []) with
+      days =
+        [ { page = p1
+          ; entries = [ entry b1 ]
+          ; has_more_entries = true
+          ; continuation =
+              continuation_of_entries ~more:true [ entry b1 ]
+          }
+        ]
+    ; prioritized_day = Some today
+    ; continuation = None
+    }
+  in
+  let staged_more =
+    loaded |> observe_all_slots
+    |> fun state -> Timeline.begin_request state ~generation:4L (Timeline.Feed { cursor = None })
+    |> fun state ->
+    Timeline.refresh_feed state ~generation:4L ~complete:false partial_more
+  in
+  require
+    (List.sort String.compare (prefix_root_ids staged_more)
+     = List.sort String.compare expected_ids)
+    "tied Today refresh with a continuation dropped sibling or older roots";
+  let staged_more_day =
+    day_continuations staged_more
+  in
+  require
+    (List.length staged_more_day = 1 && fst (List.hd staged_more_day) = p1.id)
+    "tied Today refresh lost or misowned its continuation";
+  let day = older in
+  let q1 = tied_page 11 day "Yesterday A"
+  and q2 = tied_page 12 day "Yesterday B"
+  and q3 = tied_page 13 day "Yesterday C" in
+  let c1 = mk q1 40101 "0001" "Y-A1"
+  and c2 = mk q1 40102 "0002" "Y-A2"
+  and c3 = mk q1 40103 "0003" "Y-A3"
+  and c4 = mk q2 40201 "0001" "Y-B1"
+  and c5 = mk q2 40202 "0002" "Y-B2"
+  and c6 = mk q3 40301 "0001" "Y-C1" in
+  let feed1 =
+    { (feed []) with
+      days =
+        [ { page = q1
+          ; entries = [ entry c1; entry c2 ]
+          ; has_more_entries = true
+          ; continuation =
+              continuation_of_entries ~more:true [ entry c1; entry c2 ]
+          }
+        ]
+    ; continuation =
+        Some
+          { Journal_graph_projection.before_day = Some day
+          ; skipped_day = None
+          ; after_page = Some q1.id
+          }
+    }
+  in
+  let feed2 =
+    { (feed []) with
+      days =
+        [ { page = q2
+          ; entries = [ entry c4; entry c5 ]
+          ; has_more_entries = false
+          ; continuation = None
+          }
+        ]
+    ; continuation = None
+    }
+  in
+  let s1 =
+    Timeline.empty ~today
+    |> begin_and_apply_feed ~generation:1L ~before_day:None feed1
+  in
+  let q1_id, q1_after =
+    List.find_map
+      (function Timeline.Day_continuation value -> Some (value.page_id, value.after) | _ -> None)
+      (retained_slots s1)
+    |> Option.get
+  in
+  require (q1_id = q1.id) "day continuation lost its owning page";
+  let next = Timeline.next_request (observe_all_slots s1) |> Option.get in
+  require
+    (next = Timeline.Day { day; page_id = q1.id; after = q1_after })
+    "tied day routing did not target page one";
+  let s2 =
+    s1
+    |> fun state -> Timeline.begin_request state ~generation:2L
+         (Timeline.Feed { cursor = feed1.continuation })
+    |> fun state -> Timeline.apply_feed state ~generation:2L feed2
+  in
+  let ids state =
+    List.filter_map
+      (function Timeline.Top_level value -> Some (Journal_model.id value.block) | _ -> None)
+      (retained_slots state)
+  in
+  require
+    (ids s2
+     = List.map Journal_model.id [ c1; c2; c4; c5 ])
+    "sibling page merge lost page order or entries";
+  let s2_continuations = day_continuations s2 in
+  require
+    (s2_continuations = [ q1.id, q1_after ])
+    "sibling page merge dropped or moved page-one continuation";
+  let keys = slot_keys s2 in
+  require
+    (List.length keys = List.length (List.sort_uniq String.compare keys))
+    "same-day continuation slot keys collided";
+  ignore (Timeline.retired ~before:s1 ~after:s2);
+  let s2_next = Timeline.next_request (observe_all_slots s2) |> Option.get in
+  require
+    (s2_next = Timeline.Day { day; page_id = q1.id; after = q1_after })
+    "sibling merge routed demand to the wrong page";
+  let p1_completion =
+    { (feed []) with
+      days =
+        [ { page = q1
+          ; entries = [ entry c3 ]
+          ; has_more_entries = false
+          ; continuation = None
+          }
+        ]
+    ; continuation = None
+    }
+  in
+  let s3 =
+    s2
+    |> fun state -> Timeline.begin_request state ~generation:3L s2_next
+    |> fun state -> Timeline.apply_feed state ~generation:3L p1_completion
+  in
+  require
+    (ids s3
+     = List.map Journal_model.id [ c1; c2; c3; c4; c5 ])
+    "page-one continuation append corrupted page order or sibling roots";
+  require
+    (day_continuations s3 = [])
+    "completed page-one continuation was not retired";
+  let issued = ref 0 in
+  let check name run =
+    incr issued;
+    try run () with Failure message -> fail "%s: %s" name message
+  in
+  check "both incomplete tied continuations" (fun () ->
+    let feed2_more =
+      { feed2 with
+        days =
+          [ { page = q2
+            ; entries = [ entry c4; entry c5 ]
+            ; has_more_entries = true
+            ; continuation =
+                continuation_of_entries ~more:true [ entry c4; entry c5 ]
+            }
+          ]
+      ; continuation =
+          Some
+            { Journal_graph_projection.before_day = Some day
+            ; skipped_day = None
+            ; after_page = Some q2.id
+            }
+      }
+    in
+    let both =
+      s1
+      |> fun state -> Timeline.begin_request state ~generation:2L
+           (Timeline.Feed { cursor = feed1.continuation })
+      |> fun state -> Timeline.apply_feed state ~generation:2L feed2_more
+    in
+    let continuations = day_continuations both in
+    require
+      (List.length continuations = 2)
+      "two incomplete tied pages did not keep two continuations";
+    require
+      (List.length (List.sort_uniq String.compare (slot_keys both))
+       = List.length (slot_keys both))
+      "two incomplete tied pages reused one slot key";
+    require
+      (List.map fst continuations = [ q1.id; q2.id ])
+      "two incomplete tied pages lost page order";
+    let first_request = Timeline.next_request (observe_all_slots both) |> Option.get in
+    require
+      (match first_request with
+       | Timeline.Day value -> value.page_id = q1.id
+       | _ -> false)
+      "tied visible demand did not start with page one";
+    let after_p2 =
+      both
+      |> fun state -> Timeline.begin_request state ~generation:3L
+           (Timeline.Day
+              { day
+              ; page_id = q2.id
+              ; after = snd (List.nth continuations 1)
+              })
+      |> fun state ->
+      Timeline.apply_feed state ~generation:3L
+        { (feed []) with
+          days =
+            [ { page = q2
+              ; entries = [ entry c6 ]
+              ; has_more_entries = false
+              ; continuation = None
+              }
+            ]
+        ; continuation = None
+        }
+    in
+    require
+      (List.mem (Journal_model.id c6) (ids after_p2))
+      "page-two continuation did not append to its owner";
+    let left = List.map fst (day_continuations after_p2) in
+    require (left = [ q1.id ]) "draining page two disturbed page-one continuation";
+    let all =
+      after_p2
+      |> fun state -> Timeline.begin_request state ~generation:4L
+           (Timeline.Day { day; page_id = q1.id; after = q1_after })
+      |> fun state -> Timeline.apply_feed state ~generation:4L p1_completion
+    in
+    require
+      (List.sort String.compare (ids all)
+       = List.sort String.compare (List.map Journal_model.id [ c1; c2; c3; c4; c5; c6 ]))
+      "draining both tied continuations lost or duplicated roots"
+  );
+  check "tied day stale failure and retry resume page one" (fun () ->
+    let feed2_more =
+      { feed2 with
+        days =
+          [ { page = q2
+            ; entries = [ entry c4; entry c5 ]
+            ; has_more_entries = true
+            ; continuation =
+                continuation_of_entries ~more:true [ entry c4; entry c5 ]
+            }
+          ]
+      ; continuation =
+          Some
+            { Journal_graph_projection.before_day = Some day
+            ; skipped_day = None
+            ; after_page = Some q2.id
+            }
+      }
+    in
+    let both =
+      s1
+      |> fun state -> Timeline.begin_request state ~generation:2L
+           (Timeline.Feed { cursor = feed1.continuation })
+      |> fun state -> Timeline.apply_feed state ~generation:2L feed2_more
+    in
+    let request = Timeline.next_request (observe_all_slots both) |> Option.get in
+    let pending =
+      Timeline.begin_request both ~generation:3L request
+    in
+    let recovering =
+      Timeline.fail_day_request pending ~generation:3L ~day ~stale_cursor:true
+        ~message:"stale"
+    in
+    require
+      (Timeline.next_request recovering
+       = Some (Timeline.Day { day; page_id = q1.id; after = None }))
+      "stale tied day failure did not restart page one";
+    let terminal =
+      Timeline.fail_day_request pending ~generation:3L ~day ~stale_cursor:false
+        ~message:"terminal"
+    in
+    require
+      (Timeline.day_error terminal ~day = Some "terminal")
+      "tied day failure lost day presentation error";
+    require
+      (Timeline.next_request (observe_all_slots terminal)
+       = Some
+           (Timeline.Day
+              { day
+              ; page_id = q2.id
+              ; after = snd (List.nth (day_continuations terminal) 1)
+              }))
+      "terminal page-one failure blocked sibling page demand";
+    let retried = Timeline.retry_day terminal ~day in
+    require
+      (Timeline.next_request retried
+       = Some (Timeline.Day { day; page_id = q1.id; after = None }))
+      "retry resumed the wrong tied page";
+    let completed =
+      retried
+      |> fun state -> Timeline.begin_request state ~generation:4L
+           (Timeline.Day { day; page_id = q1.id; after = None })
+      |> fun state -> Timeline.apply_feed state ~generation:4L p1_completion
+    in
+    require
+      (List.mem (Journal_model.id c3) (ids completed)
+       && List.mem (Journal_model.id c4) (ids completed))
+      "tied recovery append lost page or sibling roots";
+    ignore (Timeline.retired ~before:pending ~after:completed)
+  );
+  require (!issued = 2) "tied timeline checks did not run"
+;;
+
+let test_priority_refresh_preserves_uncovered_today_and_deletes_authoritatively () =
+  let today = 20260809
+  and older = 20260808 in
+  let p1 = tied_page 1 today "Today A"
+  and p2 = tied_page 2 today "Today B"
+  and p3 = tied_page 3 today "Today C"
+  and p4 = tied_page 4 older "Yesterday" in
+  let mk (page : Journal_graph_projection.page) index order source =
+    block ~day:page.day ~page_id:page.id ~order ~source index
+  in
+  let r1 = mk p1 45001 "0001" "A1"
+  and r2 = mk p2 45002 "0001" "B1"
+  and r3 = mk p3 45003 "0001" "C1"
+  and r4 = mk p4 45004 "0001" "Older" in
+  let make_feed ?(continuation = None) ?(prioritized_day = None) days =
+    { (feed days) with continuation; prioritized_day }
+  in
+  let cursor_after (page : Journal_graph_projection.page) =
+    { Journal_graph_projection.before_day = None
+    ; skipped_day = Some today
+    ; after_page = Some page.id
+    }
+  in
+  let refresh state generation complete value =
+    state |> observe_all_slots
+    |> fun state ->
+    Timeline.begin_request state ~generation (Timeline.Feed { cursor = None })
+    |> fun state -> Timeline.refresh_feed state ~generation ~complete value
+  in
+  let require_unique label state =
+    let keys = slot_keys state in
+    require
+      (List.length keys = List.length (List.sort_uniq String.compare keys))
+      "%s duplicated a slot key" label
+  in
+  let require_older_heading label state =
+    let headings =
+      List.filter
+        (function Timeline.Day_heading page -> page.day = older | _ -> false)
+        (retained_slots state)
+      |> List.length
+    in
+    require (headings = 1) "%s duplicated or lost the older heading" label
+  in
+  let feed_continuation state =
+    List.find_map
+      (function
+        | Timeline.Feed_continuation { cursor } -> Some cursor
+        | _ -> None)
+      (retained_slots state)
+  in
+  let full_days = [ tied_day_feed p1 [ r1 ]; tied_day_feed p2 [ r2 ]; tied_day_feed p3 [ r3 ]; tied_day_feed p4 [ r4 ] ] in
+  let loaded =
+    Timeline.empty ~today
+    |> begin_and_apply_feed ~generation:1L ~before_day:None
+         (make_feed ~prioritized_day:(Some today) full_days)
+  in
+  let expected_all = List.map Journal_model.id [ r1; r2; r3; r4 ] in
+  let check_partial () =
+    let c1 = cursor_after p1 in
+    let staged =
+      refresh loaded 2L false
+        (make_feed ~continuation:(Some c1) ~prioritized_day:(Some today)
+           [ tied_day_feed p1 [ r1 ] ])
+    in
+    require
+      (prefix_root_ids staged = expected_all)
+      "partial priority refresh dropped retained tied Today pages";
+    require_unique "partial priority refresh" staged;
+    require_older_heading "partial priority refresh" staged;
+    require
+      (feed_continuation staged = Some c1)
+      "partial priority refresh lost the producer continuation";
+    require
+      (Timeline.next_request (observe_all_slots staged)
+       = Some (Timeline.Feed { cursor = Some c1 }))
+      "partial priority refresh did not retain feed demand"
+  and check_truncated_and_drain () =
+    let c2 = cursor_after p2 in
+    let truncated =
+      refresh loaded 3L true
+        (make_feed ~continuation:(Some c2) ~prioritized_day:(Some today)
+           [ tied_day_feed p1 [ r1 ]; tied_day_feed p2 [ r2 ] ])
+    in
+    require
+      (prefix_root_ids truncated = expected_all)
+      "truncated complete priority refresh dropped a tied Today suffix";
+    require_unique "truncated priority refresh" truncated;
+    require_older_heading "truncated priority refresh" truncated;
+    require
+      (feed_continuation truncated = Some c2)
+      "truncated priority refresh lost the producer continuation";
+    require
+      (Timeline.next_request (observe_all_slots truncated)
+       = Some (Timeline.Feed { cursor = Some c2 }))
+      "truncated priority refresh did not retain feed demand";
+    let continuation_feed =
+      make_feed ~prioritized_day:(Some today) [ tied_day_feed p3 [ r3 ]; tied_day_feed p4 [ r4 ] ]
+    in
+    let drained =
+      truncated
+      |> fun state ->
+      Timeline.begin_request state ~generation:4L
+        (Timeline.Feed { cursor = Some c2 })
+      |> fun state ->
+      Timeline.apply_feed state ~generation:4L continuation_feed
+    in
+    require
+      (prefix_root_ids drained = expected_all)
+      "eventual continuation drain lost or reordered roots";
+    require_unique "eventual continuation drain" drained;
+    require_older_heading "eventual continuation drain" drained;
+    require
+      (feed_continuation drained = None)
+      "eventual continuation drain retained the feed slot";
+    require
+      (Timeline.next_request (observe_all_slots drained) = None)
+      "eventual continuation drain left demand";
+    ignore (Timeline.retired ~before:truncated ~after:drained)
+  and check_authoritative_deletion () =
+    let deleted =
+      refresh loaded 5L true
+        (make_feed ~prioritized_day:(Some today)
+           [ tied_day_feed p1 [ r1 ]; tied_day_feed p3 [ r3 ]; tied_day_feed p4 [ r4 ] ])
+    in
+    require
+      (prefix_root_ids deleted = List.map Journal_model.id [ r1; r3; r4 ])
+      "authoritative refresh retained a deleted Today page or root";
+    require_unique "authoritative deletion" deleted;
+    require_older_heading "authoritative deletion" deleted;
+    require
+      (feed_continuation deleted = None)
+      "authoritative deletion retained a feed slot";
+    require
+      (Timeline.find_block deleted ~block_id:(Journal_model.id r2) = None)
+      "authoritative deletion retained the deleted page root";
+    ignore (Timeline.retired ~before:loaded ~after:deleted)
+  and check_preserved_continuation_owner () =
+    let older_cont = continuation_of_entries ~more:true [ entry r3 ] in
+    let p3_more =
+      { (tied_day_feed ~more:true p3 [ r3 ]) with continuation = older_cont }
+    in
+    let loaded_more =
+      Timeline.empty ~today
+      |> begin_and_apply_feed ~generation:1L ~before_day:None
+           (make_feed ~prioritized_day:(Some today)
+              [ tied_day_feed p1 [ r1 ]; tied_day_feed p2 [ r2 ]; p3_more; tied_day_feed p4 [ r4 ] ])
+    in
+    let c2 = cursor_after p2 in
+    let truncated =
+      refresh loaded_more 2L true
+        (make_feed ~continuation:(Some c2) ~prioritized_day:(Some today)
+           [ tied_day_feed p1 [ r1 ]; tied_day_feed p2 [ r2 ] ])
+    in
+    require
+      (prefix_root_ids truncated = expected_all)
+      "truncated refresh dropped an incomplete sibling root";
+    require
+      (day_continuations truncated = [ p3.id, older_cont ])
+      "truncated refresh lost continuation ownership or position";
+    require
+      (feed_continuation truncated = Some c2)
+      "truncated refresh lost the trailing feed continuation";
+    require_unique "truncated continuation ownership" truncated
+  and check_repeated_truncated_first_packet () =
+    let c1 = cursor_after p1 in
+    let packet =
+      make_feed ~continuation:(Some c1) ~prioritized_day:(Some today)
+        [ tied_day_feed p1 [ r1 ] ]
+    in
+    let only_first =
+      Timeline.empty ~today
+      |> begin_and_apply_feed ~generation:1L ~before_day:None
+           (make_feed ~prioritized_day:(Some today)
+              [ tied_day_feed p1 [ r1 ]; tied_day_feed p4 [ r4 ] ])
+    in
+    let refreshed = refresh only_first 2L true packet in
+    let check_state label state =
+      require_unique label state;
+      require
+        (prefix_root_ids state = List.map Journal_model.id [ r1; r4 ])
+        "%s lost roots" label;
+      let continuations =
+        List.filter_map
+          (function
+            | Timeline.Feed_continuation { cursor } -> Some cursor
+            | _ -> None)
+          (retained_slots state)
+      in
+      require
+        (continuations = [ c1 ])
+        "%s duplicated or lost the truncated packet continuation" label;
+      require_older_heading label state
+    in
+    check_state "first truncated packet refresh" refreshed;
+    check_state "repeated truncated packet refresh" (refresh refreshed 3L true packet)
+  and check_truncated_root_vs_completed_page () =
+    let page = tied_page 10 today "Today single" in
+    let s1 = mk page 45101 "0001" "S1"
+    and s2 = mk page 45102 "0002" "S2"
+    and s3 = mk page 45103 "0003" "S3" in
+    let old_after = continuation_of_entries ~more:true [ entry s3 ] in
+    let loaded_single =
+      Timeline.empty ~today
+      |> begin_and_apply_feed ~generation:1L ~before_day:None
+           (make_feed ~prioritized_day:(Some today)
+              [ { (tied_day_feed ~more:true page [ s1; s2; s3 ]) with continuation = old_after }
+              ; tied_day_feed p4 [ r4 ]
+              ])
+    in
+    let truncated =
+      refresh loaded_single 2L true
+        (make_feed ~prioritized_day:(Some today)
+           [ { (tied_day_feed ~more:true page [ s1 ]) with
+               continuation = continuation_of_entries ~more:true [ entry s1 ]
+             }
+           ])
+    in
+    require
+      (prefix_root_ids truncated
+       = List.map Journal_model.id [ s1; s2; s3; r4 ])
+      "truncated root refresh discarded retained same-page suffix";
+    require
+      (day_continuations truncated = [ page.id, old_after ])
+      "truncated root refresh lost same-page continuation ownership";
+    require_older_heading "truncated root refresh" truncated;
+    let completed =
+      refresh loaded_single 3L true
+        (make_feed ~prioritized_day:(Some today)
+           [ tied_day_feed page [ s1 ]; tied_day_feed p4 [ r4 ] ])
+    in
+    require
+      (prefix_root_ids completed = List.map Journal_model.id [ s1; r4 ])
+      "completed page refresh retained deleted same-page roots";
+    require
+      (day_continuations completed = [])
+      "completed page refresh retained a stale day continuation";
+    require_older_heading "completed page refresh" completed;
+    require_unique "completed page refresh" completed
+  in
+  check_partial ();
+  check_truncated_and_drain ();
+  check_authoritative_deletion ();
+  check_preserved_continuation_owner ();
+  check_repeated_truncated_first_packet ();
+  check_truncated_root_vs_completed_page ()
+;;
+
 let test_transition_contract () =
   let module Machine = Timeline.Test in
   let test =
@@ -3241,6 +3868,8 @@ let test_transition_contract () =
 ;;
 
 let () =
+  test_priority_refresh_preserves_uncovered_today_and_deletes_authoritatively ();
+  test_tied_today_refresh_and_owner_routing ();
   test_transition_contract ();
   test_child_preview_point_updates ();
   test_cross_page_ownership ();

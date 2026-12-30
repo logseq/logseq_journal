@@ -1211,7 +1211,7 @@ let test_client_to_typed_read () =
       Journal_graph_runtime.submit
         business
         (Load_feed
-           { cursor = Some { before_day = Some 20260831; skipped_day = None }
+           { cursor = Some { before_day = Some 20260831; skipped_day = None; after_page = None }
            ; root_limit = 1
            ; day_limit = 1
            ; request_generation = 320L
@@ -1450,7 +1450,7 @@ let test_client_to_typed_read () =
     let first, reads =
       drive_feed
         (Load_feed
-           { cursor = Some { before_day = Some 20260830; skipped_day = None }
+           { cursor = Some { before_day = Some 20260830; skipped_day = None; after_page = None }
            ; root_limit = 30
            ; day_limit = 1
            ; request_generation = 330L
@@ -1466,6 +1466,7 @@ let test_client_to_typed_read () =
       drive_feed
         (Load_day_blocks
            { day = day.page.day
+           ; page_id = day.page.id
            ; after = day.continuation
            ; limit = 30
            ; request_generation = 331L
@@ -1494,7 +1495,7 @@ let test_client_to_typed_read () =
       drive_feed
         ~maximum_bytes:16384
         (Load_feed
-           { cursor = Some { before_day = Some 20260901; skipped_day = None }
+           { cursor = Some { before_day = Some 20260901; skipped_day = None; after_page = None }
            ; root_limit = 30
            ; day_limit = 1
            ; request_generation = 332L
@@ -1514,6 +1515,7 @@ let test_client_to_typed_read () =
         ~maximum_bytes:16384
         (Load_day_blocks
            { day = day.page.day
+           ; page_id = day.page.id
            ; after = day.continuation
            ; limit = 30
            ; request_generation = 333L

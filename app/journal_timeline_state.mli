@@ -8,7 +8,11 @@ type t
 
 type request =
   | Feed of { cursor : Journal_graph_projection.feed_cursor option }
-  | Day of { day : int; after : Journal_graph_projection.block_cursor option }
+  | Day of
+      { day : int
+      ; page_id : string
+      ; after : Journal_graph_projection.block_cursor option
+      }
 
 type input_event =
   | Reset of { today : int }
@@ -85,7 +89,11 @@ val scroll_outcome : t -> Journal_view.View.Native_list.outcome option
 type slot =
   | Day_heading of Journal_graph_projection.page
   | Top_level of Journal_graph_projection.timeline_entry
-  | Day_continuation of { day : int; after : Journal_graph_projection.block_cursor option }
+  | Day_continuation of
+      { day : int
+      ; page_id : string
+      ; after : Journal_graph_projection.block_cursor option
+      }
   | Feed_continuation of { cursor : Journal_graph_projection.feed_cursor }
 
 (** Equality of rendered content. Scroll commands, demand windows and recovery

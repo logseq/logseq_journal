@@ -1088,9 +1088,9 @@ let worker_request generation = function
     Journal_graph_request.Load_feed
       { cursor; root_limit = feed_root_limit; day_limit = feed_day_limit
       ; request_generation = generation }
-  | Day { day; after } ->
+  | Day { day; page_id; after } ->
     Journal_graph_request.Load_day_blocks
-      { day; after; limit = feed_root_limit; request_generation = generation }
+      { day; page_id; after; limit = feed_root_limit; request_generation = generation }
 ;;
 
 let block_in_timeline timeline block_id =

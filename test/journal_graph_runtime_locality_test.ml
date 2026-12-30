@@ -997,7 +997,7 @@ let test_read_failure_conversion_preserves_category_and_ownership () =
          Runtime.submit
            runtime
            (Journal_graph_request.Load_day_blocks
-              { day = 20260901; after = None; limit = 64; request_generation = 23L })
+              { day = 20260901; page_id = Graph.Uuid.to_string page_uuid; after = None; limit = 64; request_generation = 23L })
          |> fun output -> only "day read" output.requests
        in
        let rec reject request =
@@ -1045,7 +1045,7 @@ let test_older_feed_uses_calendar_upper_bound () =
          Runtime.submit
            runtime
            (Journal_graph_request.Load_feed
-              { cursor = Some {before_day=Some before_day;skipped_day=None}
+              { cursor = Some {before_day=Some before_day;skipped_day=None;after_page=None}
               ; day_limit = 3
               ; root_limit = 4
 
@@ -1226,7 +1226,7 @@ let test_detail_forwards_child_cursor () =
     Runtime.submit
       runtime
       (Journal_graph_request.Load_day_blocks
-         { day = 20260901; after = Some after; limit = 1; request_generation = 93L })
+         { day = 20260901; page_id = Graph.Uuid.to_string page_uuid; after = Some after; limit = 1; request_generation = 93L })
   in
   Alcotest.(check int)
     "child cursor cannot dispatch Timeline read"
@@ -2198,7 +2198,7 @@ let test_child_only_day_pages outcome =
     Runtime.submit
       runtime
       (Journal_graph_request.Load_day_blocks
-         { day = 20260901; after = Some after; limit = 4; request_generation = 19L })
+         { day = 20260901; page_id = Graph.Uuid.to_string page_uuid; after = Some after; limit = 4; request_generation = 19L })
     |> fun output -> only "day page" output.requests
   in
   let request =
@@ -4284,7 +4284,7 @@ let test_feed_dates_reject_invalid_local_boundary () =
          Runtime.submit
            runtime
            (Journal_graph_request.Load_feed
-              { cursor = Some { before_day = Some before_day; skipped_day = None }
+              { cursor = Some { before_day = Some before_day; skipped_day = None; after_page = None }
               ; root_limit = 1
               ; day_limit = 3
               ; request_generation = 321L
@@ -4558,6 +4558,7 @@ let test_bounded_preview_tree_paths () =
       runtime
       (Journal_graph_request.Load_day_blocks
          { day = 20260901
+         ; page_id = day.page.id
          ; after = day.continuation
          ; limit = 200
          ; request_generation = 8L
@@ -4957,6 +4958,7 @@ let test_parent_visibility_tree_paths () =
       runtime
       (Journal_graph_request.Load_day_blocks
          { day = 20260901
+         ; page_id = day.page.id
          ; after = day.continuation
          ; limit = 200
          ; request_generation = 8L
@@ -7447,6 +7449,7 @@ let test_today_priority_continuations () =
                        Some
                          (Journal_graph_request.Load_day_blocks
                             { day = d.page.day
+                            ; page_id = d.page.id
                             ; after = d.continuation
                             ; limit = 30
                             ; request_generation = Int64.succ generation
@@ -7631,9 +7634,9 @@ let test_today_date_traversal_survives_recovery () =
                 let request = T.next_request !state |> Option.get in
                 let command =
                   match request with
-                  | T.Day { day; after } ->
+                  | T.Day { day; page_id; after } ->
                     Journal_graph_request.Load_day_blocks
-                      { day; after; limit = 30; request_generation = !generation }
+                      { day; page_id; after; limit = 30; request_generation = !generation }
                   | _ -> Alcotest.fail "Today continuation missing"
                 in
                 state := advance_timeline !state (Begin_request { generation = !generation; request });
@@ -7676,9 +7679,9 @@ let test_today_date_traversal_survives_recovery () =
                 | Some request ->
                   let command =
                     match request with
-                    | T.Day { day; after } ->
+                    | T.Day { day; page_id; after } ->
                       Journal_graph_request.Load_day_blocks
-                        { day; after; limit = 30; request_generation = !generation }
+                        { day; page_id; after; limit = 30; request_generation = !generation }
                     | Feed { cursor } ->
                       Load_feed
                         { cursor
@@ -8199,6 +8202,7 @@ let test_initial_thirty_roots () =
       runtime
       (Journal_graph_request.Load_day_blocks
          { day = last.page.day
+         ; page_id = last.page.id
          ; after = last.continuation
          ; limit = 30
          ; request_generation = 78L
@@ -8220,7 +8224,7 @@ let test_later_thirty_crosses_dates () =
   let feed,_ = drive_roots runtime fixtures (initial_roots runtime 77L) in
   let day=List.hd feed.days in
   let output=Runtime.submit runtime (Journal_graph_request.Load_day_blocks
-      {day=day.page.day;after=day.continuation;limit=30;request_generation=78L}) in
+      {day=day.page.day;page_id=day.page.id;after=day.continuation;limit=30;request_generation=78L}) in
   let feed,_=drive_roots runtime fixtures output in
   Alcotest.(check int) "every later batch fills thirty roots across dates" 30
     (List.fold_left (fun n (d:Journal_graph_projection.day_feed)->n+List.length d.entries) 0 feed.days);
@@ -8228,7 +8232,7 @@ let test_later_thirty_crosses_dates () =
     (List.map (fun (d:Journal_graph_projection.day_feed)->List.length d.entries) feed.days);
   let last=List.hd (List.rev feed.days) in
   let third,_=drive_roots runtime fixtures (Runtime.submit runtime (Journal_graph_request.Load_day_blocks
-      {day=last.page.day;after=last.continuation;limit=30;request_generation=79L})) in
+      {day=last.page.day;page_id=last.page.id;after=last.continuation;limit=30;request_generation=79L})) in
   Alcotest.(check int) "third batch remains thirty" 30
     (List.fold_left (fun n (d:Journal_graph_projection.day_feed)->n+List.length d.entries) 0 third.days);
   let ids feeds=List.concat_map (fun (f:Journal_graph_projection.feed)->
@@ -8363,7 +8367,7 @@ let test_later_date_cursor_no_progress_settles () =
   let feed,_=drive_roots runtime [fixture;root_fixture 1 1 0] (initial_roots runtime 77L) in
   let day=List.hd feed.days in
   let root=Runtime.submit runtime (Journal_graph_request.Load_day_blocks
-      {day=day.page.day;after=day.continuation;limit=30;request_generation=78L})
+      {day=day.page.day;page_id=day.page.id;after=day.continuation;limit=30;request_generation=78L})
     |> fun o->only "later tail query" o.requests in
   let output=deliver_sample runtime (sample root ((tree_sample ~items:(([] : Worker_pure_data.tree_member list)) ~next:(None)))) in
   let listing=only "older date query" output.requests in
@@ -8512,7 +8516,7 @@ let test_initial_reset_and_later_quota () =
     Runtime.submit
       runtime
       (Journal_graph_request.Load_feed
-         { cursor = Some {before_day=Some 20260901;skipped_day=None}
+         { cursor = Some {before_day=Some 20260901;skipped_day=None;after_page=None}
          ; day_limit = 7
          ; root_limit = 30
 
@@ -8540,6 +8544,7 @@ let test_initial_refresh_range split_bytes () =
         runtime
         (Journal_graph_request.Load_day_blocks
            { day = day.page.day
+           ; page_id = day.page.id
            ; after = day.continuation
            ; limit = 30
            ; request_generation = 78L
@@ -8594,6 +8599,7 @@ let test_initial_refresh_after_restarting_prefix () =
           runtime
           (Journal_graph_request.Load_day_blocks
              { day = day.page.day
+             ; page_id = day.page.id
              ; after = day.continuation
              ; limit = 30
              ; request_generation = 78L
@@ -8640,7 +8646,7 @@ let load_ninety_roots runtime fixture =
   for generation = 78 to 79 do
     let output = Runtime.submit runtime
         (Journal_graph_request.Load_day_blocks
-           { day = !day.page.day; after = !day.continuation; limit = 30
+           { day = !day.page.day; page_id = !day.page.id; after = !day.continuation; limit = 30
            ; request_generation = Int64.of_int generation }) in
     let feed, _ = drive_roots runtime [ fixture ] output in
     day := List.hd feed.days
@@ -8767,7 +8773,7 @@ let test_continuation_scope_change_uses_stale_recovery () =
   let feed, _ = drive_roots runtime [fixture] (initial_roots runtime 77L) in
   let day = List.hd feed.days in
   let request = Runtime.submit runtime (Journal_graph_request.Load_day_blocks
-      {day=day.page.day;after=day.continuation;limit=30;request_generation=78L})
+      {day=day.page.day;page_id=day.page.id;after=day.continuation;limit=30;request_generation=78L})
     |> fun output -> only "continued day request" output.requests in
   let output = Worker_producer.deliver runtime request
       (query_sample (fun (Read.Read_query (budget,query)) -> match query with
@@ -8902,7 +8908,7 @@ let test_rolling_dates_refresh_only_invalidated_roots () =
 let pending_retained_assembly_check runtime fixture =
   let day = match fixture.owner.kind with Journal_page {journal_day} -> journal_day | _ -> assert false in
   let root = Runtime.submit runtime (Journal_graph_request.Load_day_blocks
-      {day;after=None;limit=1;request_generation=990L})
+      {day;page_id=Graph.Uuid.to_string fixture.owner.uuid;after=None;limit=1;request_generation=990L})
     |> fun output -> only "retained root request" output.requests in
   let preview = Worker_producer.deliver runtime root
       (tree_sample ~items:[Worker_pure_data.{value=List.hd fixture.roots;revision="root";depth=0;parent=fixture.owner.uuid}]
@@ -9317,6 +9323,7 @@ let test_initial_later_read_superseded () =
       runtime
       (Journal_graph_request.Load_day_blocks
          { day = day.page.day
+         ; page_id = day.page.id
          ; after = day.continuation
          ; limit = 30
          ; request_generation = 78L
@@ -9424,6 +9431,7 @@ let test_root_sealed_budget_preserves_visible_quota_and_tail () =
          runtime
          (Journal_graph_request.Load_day_blocks
             { day = day.page.day
+            ; page_id = day.page.id
             ; after = day.continuation
             ; limit = 30
             ; request_generation = 902L
@@ -9574,7 +9582,7 @@ let test_root_quota_generated_traces () =
             Runtime.submit
               runtime
               (Journal_graph_request.Load_day_blocks
-                 { day; after = Some cursor; limit = quota; request_generation = 951L })
+                 { day; page_id = Graph.Uuid.to_string fixture.owner.uuid; after = Some cursor; limit = quota; request_generation = 951L })
           in
           if output.requests <> [] then failwith "revoked root cursor issued new reads";
           match
@@ -9593,6 +9601,7 @@ let test_root_quota_generated_traces () =
                  runtime
                  (Journal_graph_request.Load_day_blocks
                     { day
+                    ; page_id = Graph.Uuid.to_string fixture.owner.uuid
                     ; after = Some cursor
                     ; limit = quota
                     ; request_generation = Int64.of_int (952 + round)
@@ -9690,6 +9699,133 @@ let test_timeline_root_filter () =
     List.map (fun (child : Worker_pure_data.block_record) -> Graph.Uuid.to_string child.block.uuid)
       (List.assoc root fixture.descendants)) [tag;status] in
   Alcotest.(check (list (list string))) "matched roots publish ordinary children in order" expected previews
+;;
+
+let test_tied_day_request_routes_exact_page () =
+  let module T = Journal_timeline_state in
+  let runtime = Runtime.create ~localtime:Unix.gmtime () in
+  set_calendar runtime;
+  let first = root_fixture 0 35 0 in
+  let second_base = root_fixture 1 35 0 in
+  let second =
+    { second_base with
+      owner =
+        { second_base.owner with
+          kind = Journal_page { journal_day = 20260930 }
+        ; name = "20260930"
+        ; title = "2026-09-30"
+        }
+    }
+  in
+  let fixtures = [ first; second ] in
+  let page_id fixture = Graph.Uuid.to_string fixture.owner.uuid in
+  let first_feed, _ =
+    drive_roots runtime fixtures (initial_roots runtime 77L)
+  in
+  let first_cursor = Option.get first_feed.continuation in
+  let second_output =
+    Runtime.submit runtime
+      (Journal_graph_request.Load_feed
+         { cursor = Some first_cursor
+         ; root_limit = 30
+         ; day_limit = 7
+         ; request_generation = 78L
+         })
+  in
+  let second_feed, _ = drive_roots runtime fixtures second_output in
+  let day_continuation fixture (feed : Journal_graph_projection.feed) =
+    List.find_map
+      (fun (day : Journal_graph_projection.day_feed) ->
+         if day.page.id = page_id fixture then day.continuation else None)
+      feed.days
+    |> Option.get
+  in
+  let first_day_cursor = day_continuation first first_feed in
+  let second_day_cursor = day_continuation second second_feed in
+  let timeline =
+    initial_timeline 20260901
+    |> fun state ->
+    advance_timeline state
+      (T.Begin_request { generation = 1L; request = T.Feed { cursor = None } })
+    |> fun state -> advance_timeline state (T.Apply_feed { generation = 1L; feed = first_feed })
+  in
+  let merged =
+    timeline
+    |> fun state ->
+    advance_timeline state
+      (T.Begin_request
+         { generation = 2L; request = T.Feed { cursor = Some first_cursor } })
+    |> fun state -> advance_timeline state (T.Apply_feed { generation = 2L; feed = second_feed })
+  in
+  ignore (Runtime.retire_timeline runtime ~before:timeline ~after:merged);
+  let check_route fixture day after generation =
+    let output =
+      Runtime.submit runtime
+        (Journal_graph_request.Load_day_blocks
+           { day
+           ; page_id = page_id fixture
+           ; after = Some after
+           ; limit = 30
+           ; request_generation = generation
+           })
+    in
+    let request = only "exact tied page route" output.requests in
+    (match Worker_producer.transport runtime request with
+     | Ok
+         (Worker_producer.S.Coordination_query
+            { read =
+                Read.Read_query
+                  (budget, Read.Timeline_read { query = Read.Timeline.Roots page; _ })
+            ; _
+            }) ->
+       Alcotest.(check bool)
+         "runtime routed the continuation's retained page"
+         true
+         (Graph.Uuid.equal page fixture.owner.uuid);
+       Alcotest.(check int) "route keeps bounded root demand" 30
+         (Read.For_worker.read_budget_maximum_items budget)
+     | _ -> Alcotest.fail "tied day route did not issue Timeline roots for its owner");
+    ignore (Runtime.abandon runtime request)
+  in
+  check_route first 20260930 first_day_cursor 80L;
+  check_route second 20260930 second_day_cursor 81L;
+  let rejected fixture day generation =
+    let output =
+      Runtime.submit runtime
+        (Journal_graph_request.Load_day_blocks
+           { day
+           ; page_id = page_id fixture
+           ; after = None
+           ; limit = 30
+           ; request_generation = generation
+           })
+    in
+    Alcotest.(check int) "invalid tied route issues no read" 0
+      (List.length output.requests);
+    match (only "invalid tied route settles" output.responses).payload with
+    | Day_blocks_failed { day = failed_day; stale_cursor = false; _ } ->
+      Alcotest.(check int) "route failure keeps requested day scope" day failed_day
+    | _ -> Alcotest.fail "invalid tied day route lost day failure owner"
+  in
+  rejected first 20260929 82L;
+  let unknown =
+    { first.owner with uuid = unrelated_uuid; kind = Journal_page { journal_day = 20260930 } }
+  in
+  let output =
+    Runtime.submit runtime
+      (Journal_graph_request.Load_day_blocks
+         { day = 20260930
+         ; page_id = Graph.Uuid.to_string unknown.uuid
+         ; after = None
+         ; limit = 30
+         ; request_generation = 83L
+         })
+  in
+  Alcotest.(check int) "unknown page id issues no read" 0
+    (List.length output.requests);
+  match (only "unknown page route settles" output.responses).payload with
+  | Day_blocks_failed { day = 20260930; stale_cursor = false; _ } -> ()
+  | _ -> Alcotest.fail "unknown tied page fell back to a day lookup"
 ;;
 
 let () =
@@ -9932,6 +10068,7 @@ let () =
         Alcotest.test_case "Today date traversal survives recovery" `Quick test_today_date_traversal_survives_recovery;
         Alcotest.test_case "Today priority continuations and midnight" `Quick test_today_priority_continuations;
         Alcotest.test_case "thirty roots, previews, assets and continuation" `Quick test_initial_thirty_roots;
+        Alcotest.test_case "tied day continuation routes its exact retained page" `Quick test_tied_day_request_routes_exact_page;
         Alcotest.test_case "sparse dates continue past seven" `Quick test_initial_sparse_roots;
         Alcotest.test_case "filtered roots and exhaustion" `Quick test_initial_filtered_exhaustion;
         Alcotest.test_case "wide branches have bounded previews" `Quick test_initial_wide_preview;

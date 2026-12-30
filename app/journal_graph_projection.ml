@@ -72,6 +72,7 @@ type delete_subtree =
 type feed_cursor =
   { before_day : int option
   ; skipped_day : int option
+  ; after_page : string option
   }
 
 type child_cursor =
