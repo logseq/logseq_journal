@@ -98,6 +98,7 @@ let native_hooks : Journal_bridge.hooks =
   ; pump
   ; platform_event = (fun _ -> ())
   ; platform_response = (fun _ -> ())
+  ; platform_failure = (fun _ -> ())
   ; dispose
   ; root_node
   }
