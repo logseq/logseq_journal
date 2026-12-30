@@ -6,11 +6,47 @@ private enum FixtureSecurity {
     var updateStatus: OSStatus = errSecSuccess
     var data: Data? = nil
     var calls: [String] = []
+    var bindingMode = false
+    var bindingData: Data? = nil
+    var bindingStatus: OSStatus = errSecSuccess
+    var bindingWrongType = false
+    var recoveryData: Data? = nil
+    var recoveryStatus: OSStatus = errSecSuccess
+    var recoveryWrongType = false
+    var recoverDuringBindingRead = false
+    var reads: [String] = []
   }
   static let state = Mutex(State())
+  static func kind(_ query: CFDictionary) -> String {
+    let service = (query as NSDictionary)[kSecAttrService as String] as? String
+    if service == "com.logseq.journal.local-account-binding" { return "binding" }
+    if service == "com.logseq.journal.local-account-binding.recovery" { return "recovery" }
+    return "other"
+  }
   static func copy(_ query: CFDictionary, _ item: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
     state.withLock { value in
       value.calls.append("load")
+      if value.bindingMode {
+        let kind = kind(query)
+        if kind != "other" {
+          value.reads.append(kind)
+          if kind == "binding" {
+            if value.recoverDuringBindingRead, value.recoveryData == nil {
+              value.recoveryData = Data("synthetic-pending".utf8)
+            }
+            if value.bindingStatus != errSecSuccess { return value.bindingStatus }
+            guard let data = value.bindingData else { return errSecItemNotFound }
+            if value.bindingWrongType { item?.pointee = "private-token-sentinel" as CFString }
+            else { item?.pointee = data as CFData }
+            return errSecSuccess
+          }
+          if value.recoveryStatus != errSecSuccess { return value.recoveryStatus }
+          guard let data = value.recoveryData else { return errSecItemNotFound }
+          if value.recoveryWrongType { item?.pointee = "private-token-sentinel" as CFString }
+          else { item?.pointee = data as CFData }
+          return errSecSuccess
+        }
+      }
       if let data = value.data { item?.pointee = data as CFData }
       else { item?.pointee = "private-token-sentinel" as CFString }
       return value.status
@@ -183,5 +219,95 @@ private enum FixtureSecurity {
     do { _ = try await first.value; preconditionFailure("cancel returned success") }
     catch is CancellationError {}
     print("PASS native browser missing-anchor/start-rejected/failed/overlap and cancellation without GUI")
+
+    func backgroundJSON() -> String {
+      let request = #"{"operation":"loadBackgroundBinding"}"#
+      guard let pointer = request.withCString({ journalCognitoNativeJSON($0) }) else {
+        preconditionFailure("backgroundBinding.dispatch returned nil")
+      }
+      defer { free(pointer) }
+      return String(cString: pointer)
+    }
+    func resetBinding(_ configure: (inout FixtureSecurity.State) -> Void) {
+      FixtureSecurity.state.withLock { state in
+        state = FixtureSecurity.State()
+        state.bindingMode = true
+        configure(&state)
+      }
+    }
+    func bindingReads() -> [String] { FixtureSecurity.state.withLock { $0.reads } }
+    func nonReadCalls() -> [String] { FixtureSecurity.state.withLock { $0.calls.filter { $0 != "load" } } }
+    func expectSanitized(_ text: String, _ label: String) {
+      precondition(!text.contains("synthetic") && !text.contains(".invalid")
+        && !text.contains("private-") && !text.contains("osstatus") && !text.contains("-25308")
+        && !text.contains("managedSyncOrigin"), "\(label): failure leaked raw data: \(text)")
+    }
+    func expectFailure(_ text: String, _ label: String, category: String, reason: String) throws {
+      let response = try object(Data(text.utf8))
+      precondition(Set(response.keys) == ["failure"], "\(label): unexpected response keys: \(text)")
+      guard let failure = response["failure"] as? [String: Any] else {
+        preconditionFailure("\(label): missing failure object: \(text)")
+      }
+      precondition(Set(failure.keys) == ["category", "source", "reason"],
+        "\(label): failure keys were not fixed: \(text)")
+      precondition(failure["category"] as? String == category, "\(label): expected category \(category): \(text)")
+      precondition(failure["source"] as? String == "bindingLoad", "\(label): expected source bindingLoad: \(text)")
+      precondition(failure["reason"] as? String == reason, "\(label): expected reason \(reason): \(text)")
+      expectSanitized(text, label)
+      precondition(nonReadCalls().isEmpty, "\(label): background read mutated storage: \(nonReadCalls())")
+    }
+    let validBinding = Data(#"{"version":2,"userId":"synthetic-user","managedSyncOrigin":"https://sync.example.invalid"}"#.utf8)
+    resetBinding { $0.bindingData = validBinding }
+    let presentText = backgroundJSON()
+    let present = try object(Data(presentText.utf8))
+    precondition(Set(present.keys) == ["value"], "backgroundBinding.present: expected only value: \(presentText)")
+    let presentValue = present["value"] as? [String: Any]
+    precondition(presentValue.map { Set($0.keys) == ["version", "userId", "managedSyncOrigin"] } == true,
+      "backgroundBinding.present: unexpected value keys: \(presentText)")
+    precondition(presentValue?["version"] as? Int == 1, "backgroundBinding.present: decode shape version: \(presentText)")
+    precondition(presentValue?["userId"] as? String == "synthetic-user", "backgroundBinding.present: userId round-trip failed: \(presentText)")
+    precondition(presentValue?["managedSyncOrigin"] as? String == "https://sync.example.invalid",
+      "backgroundBinding.present: origin round-trip failed: \(presentText)")
+    precondition(bindingReads().contains("binding"), "backgroundBinding.present: canonical binding not read")
+    precondition(nonReadCalls().isEmpty, "backgroundBinding.present: background read mutated storage")
+
+    resetBinding { _ in }
+    let absentText = backgroundJSON()
+    let absent = try object(Data(absentText.utf8))
+    precondition(Set(absent.keys) == ["value"], "backgroundBinding.absent: explicit value key required: \(absentText)")
+    precondition(absent["value"] is NSNull, "backgroundBinding.absent: value must be JSON null: \(absentText)")
+    precondition(nonReadCalls().isEmpty, "backgroundBinding.absent: background read mutated storage")
+
+    resetBinding { $0.recoveryData = Data("synthetic-pending".utf8); $0.bindingData = Data("not-json".utf8) }
+    try expectFailure(backgroundJSON(), "backgroundBinding.pendingBefore", category: "storage", reason: "recoveryPending")
+    precondition(!bindingReads().contains("binding"), "backgroundBinding.pendingBefore: canonical binding was read")
+
+    resetBinding { $0.bindingData = validBinding; $0.recoverDuringBindingRead = true }
+    try expectFailure(backgroundJSON(), "backgroundBinding.pendingDuringRead", category: "storage", reason: "recoveryPending")
+    precondition(bindingReads().contains("binding"), "backgroundBinding.pendingDuringRead: canonical read did not occur")
+
+    let malformed: [(String, Data)] = [
+      ("corrupt", Data("not-json".utf8)),
+      ("legacy", Data(#"{"version":1,"userId":"synthetic-user","managedSyncOrigin":"https://sync.example.invalid"}"#.utf8)),
+      ("missingVersion", Data("{}".utf8)),
+      ("invalidOrigin", Data(#"{"version":2,"userId":"synthetic-user","managedSyncOrigin":"http://sync.example.invalid"}"#.utf8)),
+      ("oversized", Data(repeating: 65, count: 4097)),
+    ]
+    for (name, payload) in malformed {
+      resetBinding { $0.bindingData = payload }
+      try expectFailure(backgroundJSON(), "backgroundBinding.malformed.\(name)", category: "invalidToken", reason: "unavailable")
+    }
+
+    resetBinding { $0.bindingStatus = -25308 }
+    try expectFailure(backgroundJSON(), "backgroundBinding.bindingStatus", category: "storage", reason: "unavailable")
+    resetBinding { $0.bindingData = validBinding; $0.bindingWrongType = true }
+    try expectFailure(backgroundJSON(), "backgroundBinding.bindingWrongType", category: "storage", reason: "unavailable")
+    resetBinding { $0.bindingData = validBinding; $0.recoveryStatus = -25308 }
+    try expectFailure(backgroundJSON(), "backgroundBinding.recoveryStatus", category: "storage", reason: "unavailable")
+    precondition(!bindingReads().contains("binding"), "backgroundBinding.recoveryStatus: canonical binding was read")
+    resetBinding { $0.bindingData = validBinding; $0.recoverDuringBindingRead = true; $0.recoveryWrongType = true }
+    try expectFailure(backgroundJSON(), "backgroundBinding.recoveryWrongType", category: "storage", reason: "unavailable")
+    precondition(bindingReads().contains("binding"), "backgroundBinding.recoveryWrongType: canonical read did not occur")
+    print("PASS native background binding present/null/pending-before/pending-during/malformed/storage/no-writes via exported JSON dispatch")
   }
 }
