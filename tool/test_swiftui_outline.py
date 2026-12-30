@@ -1,14 +1,7 @@
-"""Build a public journal-list disclosure probe with observable, non-destructive events.
+"""Build a public macOS Outline probe with observable, non-destructive events.
 
-Stages an LUI probe host (.agents/skills/journal-build/scripts/lui_probe_host.py) embedding
-apple-tests/native-outline/outline_probe.ml — a Lui_app signal+update probe
-mounting the `journal-list` extension (Journal_lui_native.list) with
-disclosure rows; expand + row events are decoded back through the extension
-event contract.
-
-The probe's OCaml complete object is produced by the workspace build (see
-.agents/skills/journal-build/scripts/lui_probe_host.py): pass it via --native-object, otherwise the host links
-the stub object and only verifies the Swift side.
+See apple-tests/native-outline/README.md for prerequisites, the complete native
+object requirement, default link-only limits and expected behavior.
 """
 import argparse
 import hashlib
