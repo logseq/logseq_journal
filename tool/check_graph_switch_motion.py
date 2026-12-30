@@ -6,6 +6,7 @@ Uses original presentation timestamps, without resampling or speeding up video.
 This measures recorded visual holds and jumps, not device display FPS.
 """
 import argparse
+from decimal import Decimal
 import json
 import subprocess
 import sys
@@ -55,13 +56,24 @@ def check(video, start, end):
     for frame in trace:
         if -40 <= frame["x_from_settled_px"] <= 2 and abs(frame["y_from_settled_px"]) > 3:
             failures.append({"kind": "vertical_tail_displacement", "frame": frame})
-    for previous, current in zip(trace, trace[1:]):
-        residual = previous["x_from_settled_px"]
-        if -40 <= residual <= -3 and current["time"] - previous["time"] > .09:
-            failures.append({"kind": "unfinished_tail_hold", "from": previous,
-                             "to": current, "seconds": current["time"] - previous["time"]})
-        if -40 <= residual <= 0 and current["x_from_settled_px"] < residual - 3:
-            failures.append({"kind": "tail_moves_backwards", "from": previous, "to": current})
+    hold_start, hold_x = None, None
+    for index, current in enumerate(trace):
+        x = current["x_from_settled_px"]
+        if hold_start is not None and x != hold_x:
+            first = trace[hold_start]
+            seconds = Decimal(str(current["time"])) - Decimal(str(first["time"]))
+            if seconds > Decimal(".09"):
+                failures.append({"kind": "unfinished_tail_hold", "from": first,
+                                 "to": current, "seconds": float(seconds)})
+            hold_start = None
+        if hold_start is None and -40 <= x <= -3:
+            hold_start, hold_x = index, x
+        if index:
+            previous = trace[index - 1]
+            residual = previous["x_from_settled_px"]
+            if -40 <= residual <= 0 and x < residual - 3:
+                failures.append({"kind": "tail_moves_backwards", "from": previous,
+                                 "to": current})
     motion_observed = any(-40 <= frame["x_from_settled_px"] <= -3 for frame in trace)
     assert motion_observed or failures, "No measurable motion or handoff failure in interval"
     assert all(abs(frame["x_from_settled_px"]) <= 2 for frame in trace[-3:]), "End is not settled"
