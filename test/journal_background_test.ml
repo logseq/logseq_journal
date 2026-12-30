@@ -19,22 +19,37 @@ let await pump label ready =
   loop ()
 ;;
 
-let config origin =
+let config origin support =
   Logseq_db_worker.Config.create
-    ~application_support_directory:"/tmp/journal-background-test"
+    ~application_support_directory:support
     ~target:(Managed_sync { base_url = origin })
     ~compatibility_profile:Logseq_65_33_or_newer
     ~response_budget_bytes:262_144 ~default_page_size:25
   |> Result.get_ok
 ;;
 
-let test_headless_and_ui () =
+let rec remove_tree path =
+  match (Unix.lstat path).st_kind with
+  | Unix.S_DIR ->
+    Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+    Unix.rmdir path
+  | _ -> Unix.unlink path
+;;
+
+let with_support_directory test () =
+  let support = Filename.temp_dir "journal-background-test-" "" in
+  Fun.protect
+    ~finally:(fun () -> remove_tree support)
+    (fun () -> test support)
+;;
+
+let test_headless_and_ui support =
   let origin = "https://example.invalid" in
   let graph_id =
     Journal_graph_runtime.Worker.Uuid.of_string "94000000-0000-4000-8000-000000000001"
     |> Result.get_ok
   in
-  let config = config origin in
+  let config = config origin support in
   let entered_binding = Atomic.make false in
   let hold_binding = Atomic.make false in
   let suspended = Atomic.make false in
@@ -237,7 +252,7 @@ let test_headless_and_ui () =
           (Session.client (Background.session attached) == Session.client session)))
 ;;
 
-let test_initial_wake_demand () =
+let test_initial_wake_demand support =
   let origin = "https://example.invalid" in
   let status = Atomic.make (true, false, false) in
   let credential_calls = Atomic.make 0 in
@@ -285,7 +300,7 @@ let test_initial_wake_demand () =
       ~shutdown:ignore ()
   in
   let background =
-    Background.start ~service:fixture ~config:(config origin) ~cognito:owner
+    Background.start ~service:fixture ~config:(config origin support) ~cognito:owner
       ~load_binding:unexpected ~wakeup:ignore ()
     |> Result.get_ok
   in
@@ -338,7 +353,9 @@ let () =
   at_exit Journal_worker_runtime.For_testing.final_shutdown;
   Alcotest.run "Journal background"
     [ "shared runtime",
-      [ Alcotest.test_case "headless tasks and foreground ownership" `Quick test_headless_and_ui
-      ; Alcotest.test_case "foreground exit reads current wake demand" `Quick test_initial_wake_demand
+      [ Alcotest.test_case "headless tasks and foreground ownership" `Quick
+          (with_support_directory test_headless_and_ui)
+      ; Alcotest.test_case "foreground exit reads current wake demand" `Quick
+          (with_support_directory test_initial_wake_demand)
       ]
     ]
