@@ -8380,7 +8380,9 @@ let start
     let generation = state.next_request_generation in
     let owner = timeline_scope state in
     let current state =
-      state.modal = Capture_sheet
+      (match state.modal with
+       | Capture_sheet | Status_sheet "capture-draft" -> true
+       | _ -> false)
       && Option.exists (fun menu -> menu.generation = generation) state.capture_bot_menu
     in
     let publish choices =

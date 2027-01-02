@@ -673,6 +673,8 @@ let run_favorites_native_visibility
       ?(check_filter_dismissal = false)
       ?(check_ios_capture = false)
       ?(check_capture_imports = false)
+      ?(task_default_status = true)
+      ?capture_status_exit
       ?capture_case
       ?detail_capture
       ?(check_detail_observation=false)
@@ -1354,7 +1356,7 @@ let run_favorites_native_visibility
               ~page:None ~items:[] ~next:None ~scope_revision:"children"
               ~generation:"generation:v1:1:1" ~projection_revision:"projection:v1:1")
             | Read.Task_statuses _ ->
-              (Ok(F.task_status_catalog ~property_uuid:(Some (uuid 90001)) ~default_status:(Some (status_uuid "todo")) ~items:(List.map snd status_definitions) ~next:(next (None))))
+              (Ok(F.task_status_catalog ~property_uuid:(Some (uuid 90001)) ~default_status:(if task_default_status then Some (status_uuid "todo") else None) ~items:(List.map snd status_definitions) ~next:(next (None))))
             | Read.Task_status_definitions statuses ->
               Ok
                 (List.map
@@ -5841,6 +5843,47 @@ let run_favorites_native_visibility
            press_root "Journals";
            check_destination false;
            press_root "Capture";
+           let capture_status_checks exit =
+             let rendered label =
+               Option.is_some (find "text" label)
+               || Option.is_some (find "accessibility-label" label)
+             in
+             Alcotest.(check bool) "Capture opens with the bot query still loading" true
+               (Option.is_some (find "style-class" "composer-input")
+                && rendered "Loading bots…");
+             dispatch
+               (Lui_protocol.Press
+                  (Option.get (find "accessibility-label" "Task")));
+             Alcotest.(check bool) "Task opens its own capture-draft status sheet" true
+               (Option.is_some
+                  (find "accessibility-identifier" "journal-status-sheet-page:capture-draft"));
+             settle_worker ();
+             (match exit with
+              | `Close ->
+                dispatch
+                  (Lui_protocol.Press
+                     (Option.get
+                        (find "accessibility-identifier" "journal-status-close")))
+              | `Select ->
+                let tag = G.Uuid.to_string (status_uuid "todo") in
+                dispatch
+                  (Lui_protocol.Press
+                     (Option.get
+                        (find "accessibility-identifier"
+                           ("journal-status-sheet-option:" ^ tag)))));
+             Alcotest.(check bool)
+               (match exit with
+                | `Close -> "closing the status sheet publishes the settled bot result"
+                | `Select -> "choosing a status publishes the settled bot result")
+               true
+               (Option.is_some (find "style-class" "composer-input")
+                && rendered "Retry loading bots");
+             Alcotest.(check bool) "settled bot fallback replaces the loading label" false
+               (rendered "Loading bots…")
+           in
+           (match capture_status_exit with
+            | Some exit -> capture_status_checks exit
+            | None ->
            let label = Option.get (find "text" "Timeline fixture 1") in
            dispatch (Lui_protocol.Appear (ancestor_property label "appear-enabled"));
            for _ = 1 to 10 do
@@ -5899,7 +5942,7 @@ let run_favorites_native_visibility
              "iOS reopen retains latest draft"
              true
              (Option.is_some (find "text" "iOS persistent draft"));
-           dismiss_capture ());
+           dismiss_capture ()));
          let connecting () =
            Hashtbl.fold
              (fun _ values found ->
@@ -7322,6 +7365,11 @@ let test_application_region_chrome () =
 
 let test_application_region_generation () =
   run_favorites_native_visibility ~check_generation:true ()
+;;
+
+let test_application_region_capture_bots_during_status exit =
+  run_favorites_native_visibility ~check_ios_capture:true
+    ~task_default_status:false ~capture_status_exit:exit ()
 ;;
 
 let test_application_ios_capture () =
@@ -12151,6 +12199,10 @@ let () =
             test_fixture_exception_cleanup (Failure "fixture body failure"))
         ; Alcotest.test_case "fixture early exit releases Worker" `Quick (fun () ->
             test_fixture_exception_cleanup Exit)
+        ; Alcotest.test_case "Status close publishes loading bot result" `Quick
+            (fun () -> test_application_region_capture_bots_during_status `Close)
+        ; Alcotest.test_case "Status selection publishes loading bot result" `Quick
+            (fun () -> test_application_region_capture_bots_during_status `Select)
         ] )
     ; ( "Pending changes recovery"
       , [Alcotest.test_case "keeps original Diagnostics without recovery controls" `Quick (fun () ->
