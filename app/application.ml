@@ -150,6 +150,7 @@ type modal =
   | No_modal
   | Filters_sheet
   | Capture_sheet
+  | Capture_bots_sheet of int
   | Append_sheet
   | Status_sheet of string
   | Diagnostics
@@ -1028,12 +1029,20 @@ let apply_manager_state ~discard state (manager_state : Graph_service.state) =
   in
   let modal =
     match state.modal, snapshot.selected_graph with
-    | (Filters_sheet | Status_sheet _ | Capture_sheet | Append_sheet | Feature_demos), _ when graph_context_changed ->
+    | ( Filters_sheet
+      | Status_sheet _
+      | Capture_sheet
+      | Capture_bots_sheet _
+      | Append_sheet
+      | Feature_demos )
+      , _
+      when graph_context_changed ->
       No_modal
     | Cache_reset_confirmation _, _ when not owner_changed -> state.modal
     | ( ( No_modal
         | Filters_sheet
         | Capture_sheet
+        | Capture_bots_sheet _
         | Append_sheet
         | Status_sheet _
         | Diagnostics
@@ -1510,7 +1519,11 @@ let finish_timeline_asset_capture state =
        ; capture_error_owner =
            (if clear_error then None else state.capture_error_owner)
        ; modal =
-           (if next_capture = None && state.modal = Capture_sheet
+           (if
+              next_capture = None
+              && (match state.modal with
+                  | Capture_sheet | Capture_bots_sheet _ -> true
+                  | _ -> false)
             then No_modal
             else state.modal)
        })
@@ -1933,7 +1946,14 @@ let rec apply_worker_response ?(settling=false) ~discard ~record_feed_loaded sta
     let retained=Option.bind completed_capture Journal_capture.finish_submission in
     { state with
       direct_capture = (if completed then retained else state.direct_capture)
-    ; modal = (if completed && retained=None && state.modal = Capture_sheet then No_modal else state.modal)
+    ; modal =
+        (if
+           completed && retained = None
+           && (match state.modal with
+               | Capture_sheet | Capture_bots_sheet _ -> true
+               | _ -> false)
+         then No_modal
+         else state.modal)
     ; capture_error =
         (if
            completed
@@ -3253,6 +3273,9 @@ type command =
   | Capture_reuse_draft
   | Pick_capture_bot of Journal_composer_view.bot_page option
   | Reload_capture_bots
+  | Open_capture_bots
+  | Close_capture_bots
+  | Capture_bots_page of int
   | Capture_task_on
   | Capture_task_off
   | Open_append
@@ -3700,6 +3723,9 @@ let composer_view
         Ui.Event.Handler.Private.invoke handler Ui.Event.Payload.Unit) on_close
     | Select_bot page -> on_edit.send (Pick_capture_bot page)
     | Reload_bots -> on_edit.send Reload_capture_bots
+    | Open_bots -> on_edit.send Open_capture_bots
+    | Bot_page page -> on_edit.send (Capture_bots_page page)
+    | Close_bots -> on_edit.send Close_capture_bots
     | Attach source -> Option.iter (fun assets -> assets.on_attach source) assets
     | Remove_attachment token -> Option.iter (fun assets -> assets.on_remove token) assets
     | Edit_attachment token -> Option.iter (fun assets -> assets.on_edit token) assets)
@@ -8876,6 +8902,13 @@ let start
           }
         | No_modal | Feature_demos -> state
         | Capture_sheet -> step_root state Capture_closed
+        | Capture_bots_sheet _ ->
+          { state with
+            modal =
+              (match state.direct_capture with
+               | Some _ -> Capture_sheet
+               | None -> No_modal)
+          }
         | Filters_sheet -> cancel_filters state
         | Append_sheet | Status_sheet _ | Error_info | Cache_reset_confirmation _ ->
           { state with modal = No_modal })
@@ -9114,17 +9147,85 @@ let start
       update (fun state -> step_root state Capture_reused)
     | Reload_capture_bots when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
       set_state_and_effect load_capture_bots
-    | Pick_capture_bot page when snapshot.modal = Capture_sheet && snapshot.write_enabled ->
+    | Open_capture_bots when snapshot.modal = Capture_sheet ->
+      update (fun state ->
+        match state.modal, state.direct_capture, state.capture_bot_menu with
+        | Capture_sheet, Some _, Some { choices = Some (Ok pages); _ }
+          when Rrbvec.length pages > Journal_composer_view.bot_page_size ->
+          { state with modal = Capture_bots_sheet 0 }
+        | _ -> state)
+    | Close_capture_bots ->
+      update (fun state ->
+        match state.modal with
+        | Capture_bots_sheet _ ->
+          { state with
+            modal =
+              (match state.direct_capture with
+               | Some _ -> Capture_sheet
+               | None -> No_modal)
+          }
+        | _ -> state)
+    | Capture_bots_page page ->
+      update (fun state ->
+        match state.modal, state.capture_bot_menu with
+        | Capture_bots_sheet _, Some { choices = Some (Ok pages); _ }
+          when Rrbvec.length pages > Journal_composer_view.bot_page_size ->
+          { state with
+            modal = Capture_bots_sheet (Journal_composer_view.clamp_bot_page pages page)
+          }
+        | _ -> state)
+    | Pick_capture_bot page
+      when snapshot.write_enabled
+           && (match snapshot.modal with
+               | Capture_sheet | Capture_bots_sheet _ -> true
+               | _ -> false) ->
       update (fun state ->
         match state.direct_capture with
-        | Some capture
-          when Option.for_all (fun (page : Journal_composer_view.bot_page) ->
-            match state.capture_bot_menu with
-            | Some { choices = Some (Ok pages); _ } ->
-              Rrbvec.exists (fun (candidate : Journal_composer_view.bot_page) -> candidate.uuid = page.uuid) pages
-            | _ -> false) page ->
-          let next = Journal_capture.select_bot capture page in
-          if next == capture then state else { state with direct_capture = Some next }
+        | Some capture ->
+          let accepted, canonical =
+            match state.modal, state.capture_bot_menu with
+            | Capture_sheet, _ ->
+              let bots =
+                Option.bind state.capture_bot_menu (fun menu -> menu.choices)
+              in
+              (match Journal_composer_view.resolve_bot_choice ~bots page with
+               | Some canonical -> true, canonical
+               | None -> false, None)
+            | Capture_bots_sheet sheet_page, Some { choices = Some (Ok pages); _ }
+              when Rrbvec.length pages > Journal_composer_view.bot_page_size ->
+              let visible =
+                Journal_composer_view.bot_page_options pages ~page:sheet_page
+              in
+              (match page with
+               | None -> true, None
+               | Some selected ->
+                 (match
+                    List.find_opt
+                      (fun (candidate : Journal_composer_view.bot_page) ->
+                         candidate.uuid = selected.uuid)
+                      visible
+                  with
+                  | Some canonical -> true, Some canonical
+                  | None -> false, None))
+            | _ -> false, None
+          in
+          if not accepted
+          then state
+          else (
+            match state.modal with
+            | Capture_bots_sheet _ ->
+              if
+                Journal_capture.phase capture = Saving
+                || Journal_capture.retry_identity_locked capture
+              then state
+              else
+                { state with
+                  direct_capture = Some (Journal_capture.select_bot capture canonical)
+                ; modal = Capture_sheet
+                }
+            | _ ->
+              let next = Journal_capture.select_bot capture canonical in
+              if next == capture then state else { state with direct_capture = Some next })
         | _ -> state)
     | Capture_attach value ->
       update (fun state ->
@@ -9704,6 +9805,7 @@ let start
        | No_modal, _, _, _, _
        | Filters_sheet, _, _, _, _
        | Capture_sheet, _, _, _, _
+       | Capture_bots_sheet _, _, _, _, _
        | Append_sheet, _, _, _, _
        | (Diagnostics | Loading_logs _ | Logs _), _, _, _, _
        | Error_info, _, _, _, _
@@ -10463,6 +10565,8 @@ let start
     | (No_modal, No_modal) | (Feature_demos, Feature_demos) -> true
     | (Loading_logs _ | Logs _), _ -> left.modal == right.modal
     | Capture_sheet, Capture_sheet -> equal_capture_presentation left right
+    | Capture_bots_sheet left_page, Capture_bots_sheet right_page ->
+      left_page = right_page && equal_capture_presentation left right
     | Append_sheet, Append_sheet ->
       equal_capture_presentation left right
       && Journal_routes.active_entry_id left.routes
@@ -10962,6 +11066,19 @@ let start
           capture_composer
             state
             ~render:(composer_page ~on_close:(bind_action dispatch Close_composer))
+      | Capture_bots_sheet page ->
+        let bots = Option.bind state.capture_bot_menu (fun menu -> menu.choices) in
+        Option.map
+          (fun (props : Journal_composer_view.props) ->
+             Journal_composer_view.bot_sheet props ~page ~on_action:(function
+               | Select_bot selected -> dispatch.send (Pick_capture_bot selected)
+               | Bot_page page -> dispatch.send (Capture_bots_page page)
+               | Close_bots -> dispatch.send Close_capture_bots
+               | Reload_bots -> dispatch.send Reload_capture_bots
+               | _ -> ()))
+          (capture_composer_props ~enabled:state.write_enabled ~bots
+             ~camera:(Some (state.environment.platform = "ios"))
+             state)
       | Append_sheet ->
         append_composer
           state
@@ -11023,6 +11140,7 @@ let start
       | No_modal | Feature_demos -> ""
       | Filters_sheet -> "Filters"
       | Capture_sheet -> "Capture"
+      | Capture_bots_sheet _ -> "Choose a bot"
       | Append_sheet -> "Append"
       | Status_sheet _ -> "Set status"
       | Cache_reset_confirmation _ -> "Delete local graph copy?"
