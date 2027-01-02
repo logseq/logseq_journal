@@ -28,6 +28,9 @@ type action =
   | Close
   | Select_bot of bot_page option
   | Reload_bots
+  | Open_bots
+  | Bot_page of int
+  | Close_bots
   | Attach of Journal_asset_import.source
   | Remove_attachment of string
   | Edit_attachment of string
@@ -44,6 +47,59 @@ let can_submit ~capture ~saving ~enabled =
   enabled
   && (not saving)
   && Journal_capture.can_save capture
+;;
+
+let bot_page_size = 100
+
+(* Bounded by the maximum supported bot catalog (10,000 bots = 100 pages). *)
+let max_bot_pages = 100
+
+let bot_page_count pages =
+  let length = Rrbvec.length pages in
+  if length = 0 then 0 else (length + bot_page_size - 1) / bot_page_size
+;;
+
+let clamp_bot_page pages page =
+  max 0 (min page (max 0 (bot_page_count pages - 1)))
+;;
+
+let bot_page_options pages ~page =
+  let length = Rrbvec.length pages in
+  if length = 0
+  then []
+  else (
+    let page = clamp_bot_page pages page in
+    let start = page * bot_page_size in
+    let count = min bot_page_size (length - start) in
+    let rec collect index acc =
+      if index < 0
+      then acc
+      else collect (index - 1) (Rrbvec.nth pages (start + index) :: acc)
+    in
+    collect (count - 1) [])
+;;
+
+let can_select_bot { enabled; saving; capture; _ } =
+  enabled && (not saving) && not (Journal_capture.retry_identity_locked capture)
+;;
+
+let resolve_bot_choice ~bots (choice : bot_page option) =
+  match choice with
+  | None -> Some None
+  | Some (selected : bot_page) ->
+    (match bots with
+     | Some (Ok pages) ->
+       let rec find index =
+         if index >= Rrbvec.length pages
+         then None
+         else (
+           let candidate : bot_page = Rrbvec.nth pages index in
+           if candidate.uuid = selected.uuid
+           then Some (Some candidate)
+           else find (index + 1))
+       in
+       find 0
+     | None | Some (Error _) -> None)
 ;;
 
 let editable_image_card ~key ~path ~title ~on_edit ~on_remove =
@@ -223,27 +279,6 @@ let content { kind; capture; saving; enabled; error; assets; bots; retry; reuse_
       let is_selected (page : bot_page) =
         Option.exists (fun (selected : bot_page) -> selected.uuid = page.uuid) selected_bot
       in
-      let choices =
-        match bots with
-        | None -> [ V.Menu.action ~id:1L ~title:"Loading bots…" ~enabled:false () ]
-        | Some (Error _) ->
-          [ V.Menu.action ~id:1L ~title:"Retry loading bots" ~enabled:can_select () ]
-        | Some (Ok pages) when Rrbvec.is_empty pages ->
-          [ V.Menu.action ~id:1L ~title:"No bots found" ~enabled:false () ]
-        | Some (Ok pages) ->
-          Rrbvec.mapi
-            (fun index (page : bot_page) ->
-               V.Menu.action ~id:(Int64.of_int (index + 1)) ~title:page.title
-                 ?icon:(if is_selected page then Some "checkmark.circle" else None)
-                 ~enabled:can_select ())
-            pages
-          |> Rrbvec.to_list
-      in
-      let choices =
-        match selected_bot with
-        | None -> choices
-        | Some _ -> V.Menu.action ~id:0L ~title:"No bot" ~enabled:can_select () :: choices
-      in
       let on_select = Ui.Event.Handler.create ~name:"journal-action" (function
         | Ui.Event.Payload.Int64 0L when can_select -> on_action (Select_bot None)
         | Ui.Event.Payload.Int64 id when can_select && id > 0L ->
@@ -254,9 +289,51 @@ let content { kind; capture; saving; enabled; error; assets; bots; retry; reuse_
            | Some (Error _) when id = 1L -> on_action Reload_bots
            | None | Some _ -> ())
         | _ -> ()) in
-      [ V.buttons ~actions:[ V.buttons_menu_action ~label:"Bot" ~icon:"robot" ~on_select choices ] ()
+      let menu choices =
+        V.buttons ~actions:[ V.buttons_menu_action ~label:"Bot" ~icon:"robot" ~on_select choices ] ()
         |> V.with_test_id (Ui.Test_id.string (scope ^ "-bot"))
-      ]
+      in
+      let choices_with_clear choices =
+        match selected_bot with
+        | None -> choices
+        | Some _ -> V.Menu.action ~id:0L ~title:"No bot" ~enabled:can_select () :: choices
+      in
+      match bots with
+      | None ->
+        [ menu (choices_with_clear [ V.Menu.action ~id:1L ~title:"Loading bots…" ~enabled:false () ]) ]
+      | Some (Error _) ->
+        [ menu
+            (choices_with_clear
+               [ V.Menu.action ~id:1L ~title:"Retry loading bots" ~enabled:can_select () ])
+        ]
+      | Some (Ok pages) when Rrbvec.is_empty pages ->
+        [ menu (choices_with_clear [ V.Menu.action ~id:1L ~title:"No bots found" ~enabled:false () ]) ]
+      | Some (Ok pages) when Rrbvec.length pages <= bot_page_size ->
+        let choices =
+          Rrbvec.mapi
+            (fun index (page : bot_page) ->
+               V.Menu.action ~id:(Int64.of_int (index + 1)) ~title:page.title
+                 ?icon:(if is_selected page then Some "checkmark.circle" else None)
+                 ~enabled:can_select ())
+            pages
+          |> Rrbvec.to_list
+        in
+        [ menu (choices_with_clear choices) ]
+      | Some (Ok _) ->
+        [ V.of_lui
+            (Lui_elements.icon_button
+               ~label:"Bot"
+               ~icon:(`app "robot")
+               ~variant:`ghost
+               ~foreground:"foreground"
+               ~size:`icon
+               ~width:44
+               ~height:44
+               ~disabled:(not can_select)
+               ~on_press:(fun _ -> if can_select then on_action Open_bots)
+               [])
+          |> V.with_test_id (Ui.Test_id.string (scope ^ "-bot"))
+        ]
   in
   let feedback =
     let messages =
@@ -331,6 +408,137 @@ let content { kind; capture; saving; enabled; error; assets; bots; retry; reuse_
     |> V.padding ~insets:(Ui.Layout.Edge_insets.all 16.)
   in
   content
+;;
+
+let bot_sheet ({ bots; _ } as props) ~page ~on_action =
+  let selected_bot = Journal_capture.bot_page props.capture in
+  let can_select = can_select_bot props in
+  let pages =
+    match bots with
+    | Some (Ok pages) -> pages
+    | None | Some (Error _) -> Rrbvec.empty
+  in
+  let page_count = bot_page_count pages in
+  let page = clamp_bot_page pages page in
+  let is_selected (candidate : bot_page) =
+    Option.exists (fun (selected : bot_page) -> selected.uuid = candidate.uuid) selected_bot
+  in
+  let option (choice : bot_page option) =
+    let selected, tag, title =
+      match choice with
+      | Some (candidate : bot_page) ->
+        let title =
+          if String.trim candidate.title = "" then " " else candidate.title
+        in
+        is_selected candidate, Logseq_db_types.Graph_types.Uuid.to_string candidate.uuid, title
+      | None -> Option.is_none selected_bot, "clear", "No bot"
+    in
+    let label =
+      if selected
+      then title ^ ", current bot"
+      else
+        match choice with
+        | None -> "Clear bot"
+        | Some _ -> "Set bot to " ^ title
+    in
+    V.of_lui
+      (Lui_elements.list_item
+         ~key:("bot:" ^ tag)
+         ~disabled:(not can_select)
+         ~height:44
+         ~padding_horizontal:12
+         ~padding_vertical:4
+         ~corner_radius:12
+         ~separator:`hidden
+         ?on_press:
+           (if can_select
+            then Some (fun _ -> on_action (Select_bot choice))
+            else None)
+         [ Lui_elements.row ~grow:1.0 ~gap:12
+             ([ Lui_elements.text ~value:title ~grow:1.0 ~text_alignment:`start
+                  ~style_class:"single-line" [] ]
+              @ if selected
+                then [ Lui_elements.icon ~name:`check ~foreground:"primary" [] ]
+                else []) ])
+    |> V.with_test_id (Ui.Test_id.string ("journal-capture-bot-sheet-option:" ^ tag))
+    |> V.semantics ~properties:(Ui.Semantics.create ~label ~selected ())
+    |> Ui.mount
+  in
+  let page_choices =
+    List.map
+      (fun (candidate : bot_page) -> option (Some candidate))
+      (bot_page_options pages ~page)
+  in
+  let jump =
+    let jump_pages = min page_count max_bot_pages in
+    if jump_pages <= 1
+    then []
+    else
+      let entries =
+        List.init jump_pages (fun index ->
+          let number = index + 1 in
+          V.Menu.action
+            ~id:(Int64.of_int number)
+            ~title:(Printf.sprintf "Page %d of %d" number page_count)
+            ?icon:(if index = page then Some "checkmark.circle" else None)
+            ~test_id:(Ui.Test_id.string (Printf.sprintf "journal-capture-bot-sheet-jump:%d" number))
+            ())
+      in
+      let on_select =
+        Ui.Event.Handler.create ~name:"journal-action" (function
+          | Ui.Event.Payload.Int64 id when id >= 1L && id <= Int64.of_int jump_pages ->
+            on_action (Bot_page (Int64.to_int id - 1))
+          | _ -> ())
+      in
+      [ V.buttons
+          ~actions:
+            [ V.buttons_menu_action
+                ~label:"Jump to page"
+                ~icon:"chevron.down"
+                ~text:(Printf.sprintf "Page %d of %d" (page + 1) page_count)
+                ~on_select
+                entries
+            ]
+          ()
+        |> V.with_test_id (Ui.Test_id.string "journal-capture-bot-sheet-jump")
+        |> Ui.mount
+      ]
+  in
+  let current_title =
+    match selected_bot with
+    | None -> "Current · No bot"
+    | Some (selected : bot_page) -> "Current · " ^ selected.title
+  in
+  let message =
+    match bots with
+    | None -> "Loading bots…"
+    | Some (Error error) -> error
+    | Some (Ok pages) when Rrbvec.is_empty pages -> "No bots found"
+    | Some (Ok _) -> ""
+  in
+  let controls =
+    (if String.equal message ""
+     then []
+     else [ Lui_elements.text ~value:message ~foreground:"secondary" [] ])
+    @ (if jump = [] then [] else [ Lui_elements.row ~gap:12 jump ])
+    @ [ Lui_elements.card
+          ~padding:6
+          ~corner_radius:18
+          ~border_width:0
+          ~background:"secondary"
+          [ Lui_elements.column ~cross:`stretch ~gap:0 (option None :: page_choices) ]
+      ]
+  in
+  V.of_lui
+    (Lui_elements.scroll ~orientation:`vertical ~padding:20
+       [ Lui_elements.column ~cross:`stretch ~gap:18
+           ([ Lui_elements.row ~gap:10 ~padding:12 ~background:"secondary" ~corner_radius:12
+                [ Lui_elements.text ~value:current_title [] ]
+            ]
+            @ controls) ])
+  |> Journal_page_layout.dismiss_toolbar ~test_id:"journal-capture-bot-close"
+       ~on_close:(Ui.Event.Handler.create ~name:"journal-action" (fun _ -> on_action Close_bots))
+  |> V.Body.with_test_id (Ui.Test_id.string "journal-capture-bot-sheet-page")
 ;;
 
 let page ({ kind; capture; saving; enabled; _ } as props) ~on_action =

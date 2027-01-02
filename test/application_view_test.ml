@@ -11542,6 +11542,311 @@ let test_asset_import_edit_host_payload () =
           && List.length (to_list (member "pending" payload)) = 1));
 ;;
 
+let composer_bot_page index =
+  let module G = Logseq_db_types.Graph_types in
+  let uuid =
+    G.Uuid.of_string (Printf.sprintf "b1000000-0000-4000-8000-%012d" (index + 1))
+    |> Result.get_ok
+  in
+  ({ uuid; title = Printf.sprintf "Bot %d" (index + 1) } : G.bot_page)
+;;
+
+let with_bot_sheet_render_ops props ~page f =
+  let ops = ref [] in
+  let actions = ref [] in
+  let backend : Lui_protocol.backend =
+    { backend_profile = Lui_protocol.profile IOS SwiftUIHost
+    ; apply_batch = (fun batch -> ops := !ops @ batch.Lui_protocol.ops; true)
+    }
+  in
+  let app =
+    Lui_app.create_with_extensions backend Journal_lui_native.registry () (fun () () -> ())
+      (fun _ _ _ ->
+         Journal_view.mount
+           (Journal_composer_view.bot_sheet props ~page ~on_action:(fun action ->
+              actions := action :: !actions)))
+  in
+  Fun.protect
+    ~finally:(fun () -> ignore (Lui_app.dispose app))
+    (fun () ->
+       Alcotest.(check bool) "bot sheet mounts" true (Lui_app.start app);
+       ignore (Lui_app.flush app);
+       let node_id identifier =
+         List.find_map
+           (function
+             | Lui_protocol.SetProp (id, AccessibilityIdentifier, StringValue value)
+               when value = identifier -> Some id
+             | _ -> None)
+           !ops
+       in
+       let enabled identifier =
+         match node_id identifier with
+         | None -> None
+         | Some id ->
+           List.find_map
+             (function
+               | Lui_protocol.SetProp (node, Enabled, BoolValue value) when node = id -> Some value
+               | _ -> None)
+             !ops
+       in
+       let strings =
+         List.filter_map
+           (function
+             | Lui_protocol.SetProp (_, _, StringValue text) -> Some text
+             | _ -> None)
+           !ops
+       in
+       let press identifier =
+         let id = Option.get (node_id identifier) in
+         ignore (Lui_app.dispatch_event app (Lui_protocol.Press id));
+         ignore (Lui_app.flush app)
+       in
+       f (!ops, (node_id, enabled, strings, press, actions)))
+;;
+
+let composer_props_with_bots ?selected ?(enabled = true) ?(saving = false) bots =
+  let capture =
+    match selected with
+    | None -> composer_test_capture "Draft text"
+    | Some page -> Journal_capture.select_bot (composer_test_capture "Draft text") (Some page)
+  in
+  ({ Journal_composer_view.kind = Capture
+   ; capture
+   ; saving
+   ; enabled
+   ; error = None
+   ; assets = None
+   ; bots
+   ; retry = false
+   ; reuse_draft = false
+   ; image_editing = false
+   }
+    : Journal_composer_view.props)
+;;
+
+let bot_sheet_option_id index =
+  let module G = Logseq_db_types.Graph_types in
+  "journal-capture-bot-sheet-option:" ^ G.Uuid.to_string (composer_bot_page index).uuid
+;;
+
+let test_bot_page_options_bounds () =
+  let module G = Logseq_db_types.Graph_types in
+  let pages = Rrbvec.of_list (List.init 9801 composer_bot_page) in
+  let page0 = Journal_composer_view.bot_page_options pages ~page:0 in
+  Alcotest.(check int) "first page has at most 100 rows" 100 (List.length page0);
+  Alcotest.(check string) "first bot" "Bot 1" (List.hd page0).title;
+  Alcotest.(check string) "last row on first page" "Bot 100" (List.nth page0 99).title;
+  let page1 = Journal_composer_view.bot_page_options pages ~page:1 in
+  Alcotest.(check string) "second page starts at 101" "Bot 101" (List.hd page1).title;
+  Alcotest.(check string) "second page ends at 200" "Bot 200" (List.nth page1 99).title;
+  let last = Journal_composer_view.bot_page_options pages ~page:98 in
+  Alcotest.(check int) "last page retains the final range" 1 (List.length last);
+  Alcotest.(check string) "last bot title" "Bot 9801" (List.hd last).title;
+  let last_uuid = (composer_bot_page 9800).uuid in
+  Alcotest.(check bool) "last bot keeps UUID identity" true
+    (G.Uuid.equal last_uuid (List.hd last).uuid);
+  Alcotest.(check int) "negative page clamps to first" 0
+    (Journal_composer_view.clamp_bot_page pages (-7));
+  Alcotest.(check int) "large page clamps to last" 98
+    (Journal_composer_view.clamp_bot_page pages 1000);
+  let max_pages = Rrbvec.of_list (List.init 10000 composer_bot_page) in
+  let max_last = Journal_composer_view.bot_page_options max_pages ~page:99 in
+  Alcotest.(check int) "10000 bots keep the last page bounded" 100 (List.length max_last);
+  Alcotest.(check string) "max catalog last range starts at 9901" "Bot 9901"
+    (List.hd max_last).title;
+  Alcotest.(check string) "max catalog last range ends at 10000" "Bot 10000"
+    (List.nth max_last 99).title;
+  Alcotest.(check int) "max catalog clamps to page 99" 99
+    (Journal_composer_view.clamp_bot_page max_pages 1000)
+;;
+
+let test_composer_bot_menu_and_sheet_trigger () =
+  let bots_100 = Rrbvec.of_list (List.init 100 composer_bot_page) in
+  let selected = Rrbvec.nth bots_100 49 in
+  let small = composer_props_with_bots ~selected (Some (Ok bots_100)) in
+  with_composer_render_ops small (fun (_, (node_id, _, strings, _, actions)) ->
+    Alcotest.(check bool) "100 bots keep the Bot menu capsule" true
+      (Option.is_some (node_id "journal-capture-bot"));
+    Alcotest.(check bool) "100 bots retain every menu entry and selected clear" true
+      (List.mem "Bot 1" strings && List.mem "Bot 100" strings && List.mem "No bot" strings);
+    Alcotest.(check bool) "small menu does not open the sheet" true (!actions = []));
+  let bots_101 = Rrbvec.of_list (List.init 101 composer_bot_page) in
+  let large = composer_props_with_bots (Some (Ok bots_101)) in
+  with_composer_render_ops large (fun (_, (_, enabled, strings, press, actions)) ->
+    Alcotest.(check (option bool)) "large Bot control is available" (Some true)
+      (enabled "journal-capture-bot");
+    Alcotest.(check bool) "large Bot control does not map the catalog" true
+      (not (List.mem "Bot 1" strings) && not (List.mem "Bot 101" strings));
+    press "journal-capture-bot";
+    Alcotest.(check bool) "large Bot press requests the sheet" true
+      (!actions = [ Journal_composer_view.Open_bots ]));
+  let disabled = composer_props_with_bots ~enabled:false (Some (Ok bots_101)) in
+  with_composer_render_ops disabled (fun (_, (node_id, enabled, _, press, actions)) ->
+    Alcotest.(check bool) "disabled large Bot control stays mounted" true
+      (Option.is_some (node_id "journal-capture-bot"));
+    Alcotest.(check (option bool)) "disabled large Bot control is visibly disabled" (Some false)
+      (enabled "journal-capture-bot");
+    press "journal-capture-bot";
+    Alcotest.(check bool) "disabled large Bot control does not silently act" true
+      (!actions = []))
+;;
+
+let test_bot_sheet_bounds_selection_clear () =
+  let pages = Rrbvec.of_list (List.init 250 composer_bot_page) in
+  let selected = Rrbvec.nth pages 150 in
+  let props = composer_props_with_bots ~selected (Some (Ok pages)) in
+  with_bot_sheet_render_ops props ~page:0
+    (fun (_, (node_id, _, strings, press, actions)) ->
+       Alcotest.(check bool) "sheet page mounts" true
+         (Option.is_some (node_id "journal-capture-bot-sheet-page"));
+       Alcotest.(check bool) "first page has first and last rows" true
+         (Option.is_some (node_id (bot_sheet_option_id 0))
+          && Option.is_some (node_id (bot_sheet_option_id 99)));
+       Alcotest.(check bool) "first page omits later rows" true
+         (Option.is_none (node_id (bot_sheet_option_id 100)));
+       Alcotest.(check bool) "clear is above the rows and reachable" true
+         (Option.is_some (node_id "journal-capture-bot-sheet-option:clear"));
+       Alcotest.(check bool) "current selection is shown across pages" true
+         (List.mem "Current · Bot 151" strings && List.mem "Page 1 of 3" strings);
+       Alcotest.(check bool) "sheet does not render the full catalog" true
+         (not (List.mem "Bot 101" strings) && not (List.mem "Bot 151" strings));
+       Alcotest.(check bool) "jump menu includes the last page" true
+         (Option.is_some (node_id "journal-capture-bot-sheet-jump:3"));
+       press (bot_sheet_option_id 0);
+       Alcotest.(check bool) "selecting a bot uses canonical page record" true
+         (!actions = [ Journal_composer_view.Select_bot (Some (composer_bot_page 0)) ]);
+       actions := [];
+       press "journal-capture-bot-sheet-option:clear";
+       Alcotest.(check bool) "clear selects no bot" true
+         (!actions = [ Journal_composer_view.Select_bot None ]);
+       actions := [];
+       press "journal-capture-bot-sheet-jump:3";
+       Alcotest.(check bool) "direct jump requests the last bounded page" true
+         (!actions = [ Journal_composer_view.Bot_page 2 ]);
+       actions := [];
+       press "journal-capture-bot-close";
+       Alcotest.(check bool) "cancel closes the sheet back to the draft" true
+         (!actions = [ Journal_composer_view.Close_bots ]));
+  with_bot_sheet_render_ops props ~page:2
+    (fun (_, (node_id, _, strings, _, actions)) ->
+       Alcotest.(check bool) "last page shows its final range" true
+         (Option.is_some (node_id (bot_sheet_option_id 200))
+          && Option.is_some (node_id (bot_sheet_option_id 249))
+          && Option.is_none (node_id (bot_sheet_option_id 250)));
+       Alcotest.(check bool) "last page reports its position" true
+         (List.mem "Page 3 of 3" strings && !actions = []));
+  with_bot_sheet_render_ops props ~page:(-5)
+    (fun (_, (node_id, _, strings, _, _)) ->
+       Alcotest.(check bool) "negative page renders first range" true
+         (Option.is_some (node_id (bot_sheet_option_id 0))
+          && List.mem "Page 1 of 3" strings));
+  with_bot_sheet_render_ops props ~page:99
+    (fun (_, (node_id, _, strings, _, _)) ->
+       Alcotest.(check bool) "oversized page renders last range" true
+         (Option.is_some (node_id (bot_sheet_option_id 249))
+          && List.mem "Page 3 of 3" strings && Option.is_none (node_id (bot_sheet_option_id 0))))
+;;
+
+let test_bot_sheet_bounded_catalog_and_disabled () =
+  let policy_bots = Rrbvec.of_list (List.init 10000 composer_bot_page) in
+  let props = composer_props_with_bots (Some (Ok policy_bots)) in
+  with_bot_sheet_render_ops props ~page:0
+    (fun (ops, (_, _, strings, press, actions)) ->
+       let titles =
+         List.sort_uniq String.compare
+           (List.filter (fun text -> String.starts_with ~prefix:"Bot " text) strings)
+       in
+       Alcotest.(check int) "one page maps only 100 bot titles" 100 (List.length titles);
+       Alcotest.(check bool) "max catalog row names stay on the current page" true
+         (List.mem "Bot 1" titles && List.mem "Bot 100" titles
+          && not (List.mem "Bot 101" titles) && not (List.mem "Bot 10000" titles));
+       let jump_ids =
+         List.sort_uniq String.compare
+           (List.filter_map
+              (function
+                | Lui_protocol.SetProp (_, AccessibilityIdentifier, StringValue value)
+                  when String.starts_with ~prefix:"journal-capture-bot-sheet-jump:" value ->
+                  Some value
+                | _ -> None)
+              ops)
+       in
+       Alcotest.(check int) "direct page jump menu stays bounded at 100 entries" 100
+         (List.length jump_ids);
+       press "journal-capture-bot-sheet-jump:100";
+       Alcotest.(check bool) "bounded jump reaches the final page" true
+         (!actions = [ Journal_composer_view.Bot_page 99 ]));
+  with_bot_sheet_render_ops props ~page:99
+    (fun (_, (node_id, _, strings, _, _)) ->
+       Alcotest.(check bool) "max catalog last range is rendered" true
+         (Option.is_some (node_id (bot_sheet_option_id 9900))
+          && Option.is_some (node_id (bot_sheet_option_id 9999))
+          && List.mem "Page 100 of 100" strings));
+  with_composer_render_ops props (fun (_, (_, _, strings, _, _)) ->
+    Alcotest.(check int) "composer trigger never maps the max catalog" 0
+      (List.length (List.filter (fun text -> String.starts_with ~prefix:"Bot " text) strings)));
+  let disabled_props = composer_props_with_bots ~enabled:false (Some (Ok policy_bots)) in
+  with_bot_sheet_render_ops disabled_props ~page:0
+    (fun (_, (_, enabled, _, press, actions)) ->
+       Alcotest.(check (option bool)) "disabled bot row is visibly unavailable" (Some false)
+         (enabled (bot_sheet_option_id 0));
+       Alcotest.(check (option bool)) "disabled clear row is visibly unavailable" (Some false)
+         (enabled "journal-capture-bot-sheet-option:clear");
+       press (bot_sheet_option_id 0);
+       press "journal-capture-bot-sheet-option:clear";
+       Alcotest.(check bool) "disabled rows emit no selection or clear" true (!actions = []);
+       press "journal-capture-bot-close";
+       Alcotest.(check bool) "cancel still dismisses a disabled sheet to the draft" true
+         (!actions = [ Journal_composer_view.Close_bots ]))
+;;
+
+let test_bot_clear_allowed_without_catalog () =
+  let selected = Some (composer_bot_page 0) in
+  List.iter
+    (fun (label, bots) ->
+       Alcotest.(check bool)
+         ("clear accepted while " ^ label)
+         true
+         (Journal_composer_view.resolve_bot_choice ~bots None = Some None);
+       Alcotest.(check bool)
+         ("selecting rejected while " ^ label)
+         true
+         (Journal_composer_view.resolve_bot_choice ~bots selected = None))
+    [ "loading", None
+    ; "error", Some (Error "Bots unavailable")
+    ; "empty", Some (Ok Rrbvec.empty)
+    ];
+  let page = composer_bot_page 0 in
+  let renamed : Logseq_db_types.Graph_types.bot_page =
+    { page with title = "Renamed bot" }
+  in
+  let catalog = Some (Ok (Rrbvec.of_list [ renamed ])) in
+  Alcotest.(check bool) "selection returns the current UUID match" true
+    (match Journal_composer_view.resolve_bot_choice ~bots:catalog (Some page) with
+     | Some (Some canonical) ->
+       Logseq_db_types.Graph_types.Uuid.equal canonical.uuid page.uuid
+       && canonical.title = "Renamed bot"
+     | Some None | None -> false)
+;;
+
+let test_bot_selection_preserves_draft () =
+  let first = composer_bot_page 0 in
+  let draft = composer_test_capture "Draft with bot" in
+  let selected = Journal_capture.select_bot draft (Some first) in
+  Alcotest.(check string) "selecting a bot retains draft text" "Draft with bot"
+    (Journal_capture.source selected);
+  Alcotest.(check (option string)) "selecting a bot retains UUID identity"
+    (Some (Logseq_db_types.Graph_types.Uuid.to_string first.uuid))
+    (Option.map
+       (fun (page : Logseq_db_types.Graph_types.bot_page) ->
+          Logseq_db_types.Graph_types.Uuid.to_string page.uuid)
+       (Journal_capture.bot_page selected));
+  let cleared = Journal_capture.select_bot selected None in
+  Alcotest.(check string) "clearing a bot retains draft text" "Draft with bot"
+    (Journal_capture.source cleared);
+  Alcotest.(check bool) "clearing removes only the bot selection" true
+    (Option.is_none (Journal_capture.bot_page cleared))
+;;
+
 let () =
   if Sys.getenv_opt "JOURNAL_UNLOCK_SYNTHETIC_HOST" = Some "1"
   then (
@@ -11568,6 +11873,19 @@ let () =
             test_capture_editable_image_card
         ; Alcotest.test_case "edit request rides on existing attachment import host" `Quick
             test_asset_import_edit_host_payload
+        ] )
+    ; ( "Capture Composer bot picker",
+        [ Alcotest.test_case "bot page slices stay bounded" `Quick test_bot_page_options_bounds
+        ; Alcotest.test_case "small list keeps menu and large list opens sheet" `Quick
+            test_composer_bot_menu_and_sheet_trigger
+        ; Alcotest.test_case "paged sheet selects clears cancels and clamps pages" `Quick
+            test_bot_sheet_bounds_selection_clear
+        ; Alcotest.test_case "bounded catalog maps one page and respects disabled state" `Quick
+            test_bot_sheet_bounded_catalog_and_disabled
+        ; Alcotest.test_case "clear stays accepted while bots load or fail" `Quick
+            test_bot_clear_allowed_without_catalog
+        ; Alcotest.test_case "selecting and clearing retain draft text" `Quick
+            test_bot_selection_preserves_draft
         ] )
     ; ( "Worker admission owner", [
       Alcotest.test_case "exclusive channel response routing" `Quick test_worker_response_routing])
